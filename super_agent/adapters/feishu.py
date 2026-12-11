@@ -155,24 +155,26 @@ class FeishuInbox:
         self.lock = threading.Lock()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY,payload TEXT NOT NULL,"
-            "status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,"
-            "retry_at REAL NOT NULL DEFAULT 0,last_error TEXT)"
-        )
+        for table in ("inbox", "inbox_receipts"):
+            self.db.execute(
+                f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY,payload TEXT NOT NULL,"
+                "status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,"
+                "retry_at REAL NOT NULL DEFAULT 0,last_error TEXT)"
+            )
         self.db.commit()
 
     def put(self, event):
-        with self.lock:
-            self.db.execute("INSERT OR IGNORE INTO inbox(id,payload) VALUES(?,?)", (
-                event["external_id"], json.dumps(event, ensure_ascii=False),
-            ))
-            self.db.commit()
+        with self.lock, self.db:
+            values = (event["external_id"], json.dumps(event, ensure_ascii=False))
+            inserted = self.db.execute("INSERT OR IGNORE INTO inbox(id,payload) VALUES(?,?)", values)
+            if inserted.rowcount:
+                self.db.execute("INSERT INTO inbox_receipts(id,payload) VALUES(?,?)", values)
 
-    def dispatch_once(self, send):
+    def dispatch_once(self, send, *, receipt=False):
+        table = "inbox_receipts" if receipt else "inbox"
         with self.lock:
             row = self.db.execute(
-                "SELECT id,payload,attempts FROM inbox WHERE status='pending' AND retry_at<=? ORDER BY rowid LIMIT 1",
+                f"SELECT id,payload,attempts FROM {table} WHERE status='pending' AND retry_at<=? ORDER BY rowid LIMIT 1",
                 (time.time(),),
             ).fetchone()
         if row is None:
@@ -183,13 +185,13 @@ class FeishuInbox:
             # Preserve the pending event across network and server failures.
             with self.lock:
                 self.db.execute(
-                    "UPDATE inbox SET attempts=attempts+1,retry_at=?,last_error=? WHERE id=?",
+                    f"UPDATE {table} SET attempts=attempts+1,retry_at=?,last_error=? WHERE id=?",
                     (time.time() + min(60, 2 ** min(row[2], 6)), type(error).__name__, row[0]),
                 )
                 self.db.commit()
             return False
         with self.lock:
-            self.db.execute("UPDATE inbox SET status='delivered',last_error=NULL WHERE id=?", (row[0],))
+            self.db.execute(f"UPDATE {table} SET status='delivered',last_error=NULL WHERE id=?", (row[0],))
             self.db.commit()
         return True
 
@@ -220,16 +222,28 @@ def main():
     from ..infrastructure.process_lock import StateLock
     state_lock = StateLock(state, lock_name="feishu.lock")
     inbox = FeishuInbox(state / "feishu-inbox.sqlite")
+    receipt_client = FeishuAppClient()
+    receipt_ready = threading.Event()
 
     def receive(data):
         event = normalize_message(json.loads(lark.JSON.marshal(data)), config)
         if event is not None:
             inbox.put(event)
+            receipt_ready.set()
+
+    def authorized(event):
+        target = FEISHU_THREAD_RE.fullmatch(event["thread_key"])
+        return target and target.group(1) in config.feishu_allowed_chats and event["actor"] in config.allowed_actors
+
+    def acknowledge(event):
+        if authorized(event):
+            receipt_client.reply(event["external_id"], {
+                "elements": [{"tag": "markdown", "content": "已收到，正在处理。"}],
+            }, "feishu:receipt:" + event["external_id"])
 
     def send(event):
         # Recheck authorization when replaying entries saved under an older config.
-        chat = event["thread_key"].split(":")[1]
-        if event["actor"] not in config.allowed_actors or chat not in config.feishu_allowed_chats:
+        if not authorized(event):
             return
         request = urllib.request.Request(
             os.environ["SUPER_AGENT_FEISHU_LOCAL_URL"] + "/api/feishu/events",
@@ -249,6 +263,14 @@ def main():
             time.sleep(0.2)
 
     worker = threading.Thread(target=drain, name="feishu-inbox", daemon=True)
+    def drain_receipts():
+        while True:
+            receipt_ready.wait(timeout=0.2)
+            receipt_ready.clear()
+            while inbox.dispatch_once(acknowledge, receipt=True):
+                pass
+
+    threading.Thread(target=drain_receipts, name="feishu-receipts", daemon=True).start()
     worker.start()
     handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(receive).build()
     client = lark.ws.Client(

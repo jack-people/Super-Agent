@@ -613,7 +613,7 @@ class V04UpgradeTests(unittest.TestCase):
                 report = json.loads((root / "attempt/report.json").read_text(encoding="utf-8"))
                 self.assertFalse((Path(report["worktree"]) / ".aider.tags.cache.v4").exists())
                 if not changed:
-                    self.assertIn("尚无实现", result["error"])
+                    self.assertEqual(json.loads(result["result"])["block_reason"], "no_file_changes")
                 self.assertEqual(client.deleted_sandboxes, ["sb-1"])
 
     def test_aider_index_failure_stops_execution_and_destroys_sandbox(self):

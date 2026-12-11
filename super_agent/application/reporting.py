@@ -201,7 +201,11 @@ class ReportFormatter:
         elif decision.milestone == "clarify":
             action_required = "请在同一会话（Thread）回复上述澄清问题以启动执行。"
         elif decision.milestone == "blocked":
-            action_required = "任务因安全边界或进展停滞已暂停，请检查原因并在授权范围内决定下一步。"
+            if payload.get("block_reason") == "no_file_changes":
+                badge = "[未产生代码变更]"
+                action_required = "请查看执行日志，并在原话题回复。继续已有实现时请给出仓库内的源码路径；从头开发时请明确目标目录和验收要求。"
+            else:
+                action_required = "任务已暂停，请查看执行日志中的具体原因。"
         elif decision.milestone == "failed":
             action_required = "请检查错误日志，修复环境或确认预算后决定是否重试。"
         else:

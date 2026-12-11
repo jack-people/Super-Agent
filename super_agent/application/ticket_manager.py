@@ -200,6 +200,7 @@ class TicketManager:
                 "title": row["title"],
                 "summary": result_obj.get("summary"),
                 "error": error,
+                "block_reason": result_obj.get("block_reason"),
                 "branch": branch,
                 "worktree": worktree,
                 "changed_files": result_obj.get("changed_files"),

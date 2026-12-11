@@ -469,7 +469,7 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             and "workspace.write" in self._effective_permissions(task)
         )
         completion_error = (
-            "Aider 本轮未产生文件变更，尚无实现可供验收。请检查执行日志中的澄清请求、目标文件和任务上下文。"
+            "Aider 已运行，但本轮没有产生可验收的文件变更。"
             if no_implementation else None
         )
         report = {
@@ -511,6 +511,7 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             "branch": branch,
             "changed_files": git_changes["changed_files"],
             "sandbox_id": sandbox_id,
+            "block_reason": "no_file_changes" if no_implementation else None,
         }
         if returncode == 0:
             self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta)

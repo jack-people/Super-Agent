@@ -72,9 +72,17 @@ class FeishuTests(unittest.TestCase):
             with patch("super_agent.adapters.feishu.time.time", return_value=0):
                 self.assertFalse(inbox.dispatch_once(lambda _: (_ for _ in ()).throw(ConnectionError())))
             received = []
-            self.assertTrue(inbox.dispatch_once(received.append))
-            self.assertFalse(inbox.dispatch_once(received.append))
+            receipts = []
+
+            def route(event):
+                self.assertTrue(inbox.dispatch_once(receipts.append, receipt=True))
+                received.append(event)
+
+            self.assertTrue(inbox.dispatch_once(route))
+            self.assertFalse(inbox.dispatch_once(route))
+            self.assertFalse(inbox.dispatch_once(receipts.append, receipt=True))
             self.assertEqual(received, [event])
+            self.assertEqual(receipts, [event])
             inbox.close()
 
     def test_clarification_followup_and_outbox_reply_to_origin(self):
