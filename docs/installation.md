@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 .\run.ps1
 ```
 
-安装脚本建立 .venv 并安装项目；run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认数据库为 data/super-agent.sqlite。
+安装脚本建立 .venv 并安装项目；Git 克隆会自动启用推送前密钥检查钩子，run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认数据库为 data/super-agent.sqlite。
 
 需要 PostgreSQL 或 OpenSandbox 驱动时，安装对应的可选依赖。
 
@@ -36,6 +36,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 sh install.sh
 .venv/bin/python -m super_agent
 ```
+
+Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。ZIP 解压目录会提示跳过钩子安装，不影响应用安装；已有自定义钩子时会保留并明确报错，集成方式见 [推送安全说明](push-security.md)。
 
 安装可选依赖可运行 sh install.sh postgres,opensandbox。普通模拟运行只需要 Python。
 

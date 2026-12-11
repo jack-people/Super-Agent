@@ -136,6 +136,57 @@ class PushGuardTests(unittest.TestCase):
             self.assertIn(b"path-api-key", result.stderr)
             self.assertNotIn(secret.encode(), result.stderr + result.stdout)
 
+    def test_auto_install_finds_nested_project_and_can_be_repeated(self):
+        with TemporaryDirectory(prefix="sa-guard-auto-") as tmp:
+            directory = Path(tmp)
+            repo = directory / "repo"
+            repo.mkdir()
+            self.run_git(repo, "init", "-b", "main")
+            project = repo / "Super-Agent"
+            (project / "scripts").mkdir(parents=True)
+            (project / ".githooks").mkdir()
+            shutil.copy2(ROOT / "scripts/check_secrets.py", project / "scripts/check_secrets.py")
+            shutil.copy2(ROOT / ".githooks/pre-push", project / ".githooks/pre-push")
+            self.assertEqual(self.run_git(repo, "add", ".").returncode, 0)
+            for _ in range(2):
+                result = subprocess.run([
+                    sys.executable, str(ROOT / "scripts/install_push_guard.py"),
+                    "--repo", str(project), "--auto",
+                ], capture_output=True)
+                self.assertEqual(result.returncode, 0)
+            self.assertIn(b"Super-Agent managed secret guard", (repo / ".git/hooks/pre-push").read_bytes())
+            self.assertEqual(self.run_git(repo, "config", "--get", "superagent.python").stdout.decode().strip(), sys.executable)
+
+    def test_auto_install_preserves_custom_hook_and_reports_failure(self):
+        with TemporaryDirectory(prefix="sa-guard-custom-") as tmp:
+            repo, _, _ = self.prepare(Path(tmp))
+            (repo / ".githooks").mkdir()
+            shutil.copy2(ROOT / ".githooks/pre-push", repo / ".githooks/pre-push")
+            self.run_git(repo, "add", ".githooks/pre-push")
+            hook = repo / ".git/hooks/pre-push"
+            original = b"#!/bin/sh\n# custom team hook\nexit 0\n"
+            hook.write_bytes(original)
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/install_push_guard.py"), "--repo", str(repo), "--auto",
+            ], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(hook.read_bytes(), original)
+
+    def test_auto_install_skips_zip_and_unrelated_parent_checkout(self):
+        with TemporaryDirectory(prefix="sa-guard-archive-") as tmp:
+            directory = Path(tmp)
+            archive = directory / "archive"
+            archive.mkdir()
+            for in_checkout in (False, True):
+                if in_checkout:
+                    self.run_git(directory, "init", "-b", "main")
+                result = subprocess.run([
+                    sys.executable, str(ROOT / "scripts/install_push_guard.py"),
+                    "--repo", str(archive), "--auto",
+                ], capture_output=True)
+                self.assertEqual(result.returncode, 0)
+                self.assertFalse((directory / ".git/hooks/pre-push").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

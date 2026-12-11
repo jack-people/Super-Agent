@@ -16,4 +16,6 @@ $pythonExe = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $target = if ($Extras) { ".[$Extras]" } else { "." }
 & $pythonExe -m pip install $target
 if ($LASTEXITCODE -ne 0) { throw 'Installation failed. Check the pip output and network connection.' }
+& $pythonExe (Join-Path $PSScriptRoot 'scripts\install_push_guard.py') --auto --repo $PSScriptRoot
+if ($LASTEXITCODE -ne 0) { throw 'Application installed, but the push guard could not be enabled. Check existing Git hooks and docs/push-security.md before pushing.' }
 Write-Host 'Installed. Start with .\run.ps1, then open the Dashboard link printed in the terminal.'

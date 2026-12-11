@@ -1,12 +1,14 @@
 # 推送前密钥检查
 
-两个仓库各自安装 Git pre-push 钩子。安装只写入本地 Git 设置和钩子，不保存密钥。
+新克隆后运行 install.ps1 或 install.sh，会在项目虚拟环境安装完成后自动启用 Git pre-push 钩子。两个仓库各自安装，重复运行可更新本项目管理的钩子。安装只写入本地 Git 设置和钩子，不保存密钥。
+
+已有自定义 pre-push 或 core.hooksPath 时，保留现有配置并停止安装流程，提示手动集成。ZIP 解压目录会提示跳过；放在其它仓库里的 ZIP 目录也会保留父仓库钩子。
 
 ```sh
 python scripts/install_push_guard.py --repo /path/to/checkout --secrets-dir /path/to/local-settings
 ```
 
-secrets-dir 指向存放本机 config.local.json 或 .env.local 的目录。路径只保存在本地 Git 配置中。普通 git push 会先运行检查器。新建检出需要重新安装钩子。
+secrets-dir 指向存放本机 config.local.json 或 .env.local 的目录。路径只保存在本地 Git 配置中。普通 git push 会先运行检查器。新建检出运行项目安装脚本即可启用，也可以使用上述命令单独安装。
 
 ## 同步推送
 

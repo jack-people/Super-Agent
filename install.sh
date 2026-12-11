@@ -10,4 +10,5 @@ python3 -m venv .venv
 target="."
 if [ -n "$extras" ]; then target=".[$extras]"; fi
 .venv/bin/python -m pip install "$target"
+.venv/bin/python scripts/install_push_guard.py --auto --repo .
 printf '%s\n' 'Installed. Start with .venv/bin/python -m super_agent, then open the printed Dashboard link.'
