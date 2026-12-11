@@ -114,7 +114,7 @@ class Engine:
         if thread_id:
             self.event_bus.publish(thread_id, "task.status", {
                 "task_id": task_id,
-                "status": status,
+                "status": out or status,
                 "error": error,
             })
         return out

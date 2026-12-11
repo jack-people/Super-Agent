@@ -254,7 +254,7 @@ def main():
         )
         with urllib.request.urlopen(request, timeout=180) as response:
             result = json.load(response)
-            if result.get("decision") not in ("accepted", "reopened", "continued", "clarify", "ignored", "rejected", "answered"):
+            if result.get("decision") not in ("accepted", "reopened", "continued", "clarify", "ignored", "rejected", "answered", "inspect"):
                 raise RuntimeError("Local event admission returned an invalid response")
 
     def drain():

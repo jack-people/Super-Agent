@@ -380,7 +380,7 @@ class Watchdog:
                         "repository": task["repository"],
                         "actor": task["actor"],
                         "thread_key": thread_key or (f"thread:{thread_id}" if thread_id else None),
-                        "text": nudge_msg,
+                        "text": "补充说明：" + nudge_msg,
                         "thread_id": thread_id,
                         "nudge_count": next_nudge,
                         "reason": diag_text,

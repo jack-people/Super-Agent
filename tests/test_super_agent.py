@@ -44,7 +44,7 @@ class TemporaryApplicationCase(unittest.TestCase):
         data = {
             "source": "manual", "external_id": "request-1",
             "repository": "example/demo", "actor": "local-user",
-            "kind": "issue", "text": "Reproduce export failure\nAdd test evidence",
+            "kind": "issue", "text": "Fix export failure\nAdd test evidence",
             "addressed": True,
         }
         data.update(overrides)
@@ -313,7 +313,7 @@ class HTTPTests(TemporaryApplicationCase):
         return {
             "action": "opened", "repository": {"full_name": "example/demo"},
             "sender": {"login": "local-user", "type": "User", **sender},
-            "issue": {"title": "@super-agent reproduce bug", "body": "Export fails"},
+            "issue": {"title": "@super-agent Fix export bug", "body": "Export fails"},
         }
 
     def webhook(self, payload=None, signature=True, delivery="delivery-1", extra_headers=None):

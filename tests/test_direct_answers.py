@@ -132,12 +132,13 @@ class DirectAnswerTests(unittest.TestCase):
                 code = app.engine.receive(event("om_code"))
                 self.assertEqual(code["decision"], "accepted")
                 followup = app.engine.receive(event("om_followup"))
-                self.assertEqual(followup["decision"], "continued")
-                self.assertEqual(followup["task_id"], code["task_id"])
+                self.assertEqual(followup["decision"], "answered")
+                self.assertIsNone(followup["task_id"])
                 self.assertIsNotNone(app.engine.claim())
-                self.assertEqual(app.engine.receive(event("om_running_followup"))["decision"], "continued")
+                self.assertEqual(app.engine.receive(event("om_running_followup"))["decision"], "answered")
+                self.assertEqual(app.engine.receive(dict(event("om_update"), text="补充：覆盖空 CSV"))["decision"], "continued")
                 self.assertEqual(len(app.store.tasks()), 1)
-                self.assertEqual(app.store.db.execute("SELECT COUNT(*) FROM outbox WHERE topic='thread.answered'").fetchone()[0], 0)
+                self.assertEqual(app.store.db.execute("SELECT COUNT(*) FROM outbox WHERE topic='thread.answered'").fetchone()[0], 2)
             finally:
                 app.close()
 
@@ -175,6 +176,57 @@ class DirectAnswerTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_router_intent_matrix_and_explicit_resume_target(self):
+        def evaluate(_prompt, slow_input):
+            if slow_input.event["text"] == "这项工作有交付物吗":
+                return {"decision": "progress", "subject": "", "reason": "query"}
+            return {"decision": "accepted", "reason": "explicit work"}
+
+        with TemporaryDirectory() as tmp:
+            app = Application(Path(tmp), self.config(), model_gateway=CallableModelGateway(evaluate), channels=[])
+            def send(mid, text, root="om_game"):
+                return app.engine.receive(dict(event(mid), text=text, thread_key="feishu:oc_team:" + root))
+            try:
+                new = send("om_new", "开发中国象棋")
+                self.assertEqual(new["decision"], "accepted")
+                for mid, text in (("om_fast", "象棋做到哪了"), ("om_model", "这项工作有交付物吗")):
+                    result = send(mid, text)
+                    self.assertEqual(result["decision"], "answered")
+                    self.assertIn("排队中", result["final_answer"])
+                claimed = app.engine.claim()
+                self.assertIn("执行中", send("om_running", "当前进度")["final_answer"])
+                self.assertEqual(app.store.poll_assignment_events(claimed["assignment_id"]), [])
+                app.engine.finish(new["task_id"], "blocked", result=json.dumps({"changed_files": []}))
+                self.assertIn("已阻断", send("om_blocked", "当前进度")["final_answer"])
+                self.assertEqual(send("om_empty", "继续上次的象棋")["decision"], "clarify")
+                self.assertEqual(send("om_missing", "继续上次的象棋", "om_missing")["decision"], "clarify")
+                self.assertEqual(len(app.store.tasks()), 1)
+
+                mixed = send("om_mixed", "先给我象棋进度，再检查象棋源码", "om_mixed")
+                self.assertEqual(mixed["decision"], "inspect")
+                self.assertIn(new["task_id"], mixed["final_answer"])
+                self.assertEqual(send("om_mixed", "先给我象棋进度，再检查象棋源码", "om_mixed")["final_answer"], mixed["final_answer"])
+                claimed = app.engine.claim()
+                self.assertNotIn("workspace.write", claimed["mandate"]["permissions"])
+                self.assertEqual(claimed["text"], "检查象棋源码")
+                app.engine.finish(claimed["id"], "ready_for_review")
+                self.assertEqual(app.store.task(claimed["id"])["task"]["status"], "inspection_completed")
+
+                next_work = send("om_next", "实现象棋棋盘", "om_target")
+                app.engine.claim()
+                app.engine.finish(next_work["task_id"], "ready_for_review", result=json.dumps({
+                    "changed_files": ["index.html"], "worktree": tmp,
+                }))
+                resumed = send("om_resume", "继续 " + next_work["task_id"], "om_resume")
+                self.assertEqual(resumed["decision"], "reopened")
+                resumed_task = app.engine.claim()
+                self.assertEqual(resumed_task["previous_worktree"], tmp)
+                self.assertTrue(resumed_task["resume_required"])
+                self.assertEqual(send("om_cancel", "取消任务 " + resumed_task["id"], "om_cancel")["decision"], "answered")
+                self.assertTrue(app.store.task(resumed_task["id"])["task"]["cancel_requested"])
+            finally:
+                app.close()
+
     def test_final_answer_validation_and_redaction(self):
         for answer in (None, "", " " * 5, 2, "x" * 2001, "<think>unfinished", "<analysis>private</analysis>"):
             with self.subTest(answer=repr(answer)[:30]), self.assertRaises(ValueError):
@@ -200,7 +252,8 @@ class DirectAnswerTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             app = Application(Path(tmp), self.config(), model_gateway=CallableModelGateway(offline), channels=[])
             try:
-                self.assertEqual(app.engine.receive(event())["decision"], "accepted")
+                self.assertEqual(app.engine.receive(event())["decision"], "clarify")
+                self.assertEqual(app.engine.receive(dict(event("om_fix"), text="修复导出失败"))["decision"], "accepted")
                 self.assertEqual(len(app.store.tasks()), 1)
                 self.assertEqual(app.store.db.execute("SELECT COUNT(*) FROM outbox WHERE topic='thread.answered'").fetchone()[0], 0)
             finally:

@@ -16,6 +16,8 @@ ALLOWED_SLOW_DECISIONS: tuple[str, ...] = (
     "clarify",
     "ignored",
     "answered",
+    "progress",
+    "inspect",
 )
 
 
@@ -40,6 +42,7 @@ class SlowPathDecision:
     clarification_prompt: str = ""
     structured_plan: str = ""
     final_answer: str = ""
+    subject: str = ""
 
 
 class ModelGateway(Protocol):

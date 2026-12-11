@@ -222,9 +222,9 @@ class V03SuperAgentTests(unittest.TestCase):
                 accept_res = app.engine.receive(self.event(
                     external_id="llm-2",
                     thread_key="case:clamped-2",
-                    text="Diagnose math_utils.py bug",
+                    text="Inspect math_utils.py bug",
                 ))
-                self.assertEqual(accept_res["decision"], "accepted")
+                self.assertEqual(accept_res["decision"], "inspect")
                 mandate = app.store.ticket_mandate(accept_res["task_id"])
                 self.assertEqual(mandate["permissions"], ["workspace.read"])
                 claimed = app.engine.claim(worker_id="w-plan")
@@ -307,7 +307,7 @@ class V03SuperAgentTests(unittest.TestCase):
                     external_id="iter-2",
                     thread_key="github:example/demo#77",
                     kind="comment",
-                    text="@super-agent ITERATION_TWO: also add STEP2.txt",
+                    text="@super-agent Add STEP2.txt (ITERATION_TWO)",
                     addressed=True,
                 ))
                 self.assertEqual(second["decision"], "reopened")

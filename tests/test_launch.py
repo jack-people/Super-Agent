@@ -107,7 +107,7 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual(status["mode"], "simulation")
                 self.assertEqual(status["repository"], "example/demo")
                 self.assertFalse(status["github_webhook_enabled"])
-                body = json.dumps({"source": "manual", "external_id": "launch-event", "repository": "example/demo", "actor": "local-user", "kind": "issue", "text": "CLI smoke test", "addressed": True})
+                body = json.dumps({"source": "manual", "external_id": "launch-event", "repository": "example/demo", "actor": "local-user", "kind": "issue", "text": "Add CLI smoke test", "addressed": True})
                 connection.request("POST", "/api/events", body, {"Content-Type": "application/json", "X-Super-Agent-Token": environment["SUPER_AGENT_TOKEN"]})
                 response = connection.getresponse()
                 self.assertEqual(response.status, 200)

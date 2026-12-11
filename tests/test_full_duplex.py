@@ -70,7 +70,7 @@ class FullDuplexTests(unittest.TestCase):
                     "actor": "local-user",
                     "kind": "issue",
                     "thread_key": "web:fd-1",
-                    "text": "@super-agent Reproduce export hang",
+                    "text": "@super-agent Fix export hang",
                     "addressed": True,
                 })
                 task_id = first["task_id"]
@@ -283,7 +283,7 @@ class FullDuplexTests(unittest.TestCase):
                     "repository": "example/demo",
                     "actor": "local-user",
                     "kind": "issue",
-                    "text": "@super-agent Initial legacy task without thread_key",
+                    "text": "@super-agent Fix legacy task handling without thread_key",
                     "addressed": True,
                 })
                 thread_id = first["thread_id"]
@@ -296,7 +296,7 @@ class FullDuplexTests(unittest.TestCase):
                     "actor": "local-user",
                     "kind": "comment",
                     "thread_key": f"thread:{thread_id}",
-                    "text": "Follow-up attached via thread:<id>",
+                    "text": "补充：记录 thread:<id> 的续接",
                     "addressed": True,
                 })
                 self.assertEqual(follow["decision"], "continued")

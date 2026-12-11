@@ -27,7 +27,7 @@ class V02Tests(unittest.TestCase):
 
     def event(self, **overrides):
         event = {"source":"manual", "external_id":"evt-1", "repository":"example/demo",
-                 "actor":"local-user", "kind":"issue", "text":"Investigate API mismatch", "addressed":True}
+                 "actor":"local-user", "kind":"issue", "text":"Fix API mismatch", "addressed":True}
         event.update(overrides)
         return event
 
@@ -43,7 +43,7 @@ class V02Tests(unittest.TestCase):
     def test_same_thread_follow_up_is_attached_without_duplicate_ticket(self):
         first = self.app.engine.receive(self.event(thread_key="case:follow-up"))
         claimed = self.app.engine.claim(worker_id="unit-worker")
-        followup = self.app.engine.receive(self.event(external_id="evt-2", addressed=False, text="CI failed", kind="ci", thread_key="case:follow-up"))
+        followup = self.app.engine.receive(self.event(external_id="evt-2", source="github", addressed=False, text="CI failed", kind="ci", thread_key="case:follow-up"))
         self.assertEqual(followup["decision"], "continued")
         self.assertEqual(followup["task_id"], first["task_id"])
         events = self.app.thread_manager.poll_assignment(claimed["assignment_id"])

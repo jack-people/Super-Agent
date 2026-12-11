@@ -124,6 +124,12 @@ class RestrainedReportingPolicy:
                     thread_id=thread_id,
                     reason="deliverable is ready for human acceptance review",
                 )
+            if status == "inspection_completed":
+                return ReportingDecision(
+                    should_notify=True, milestone="inspection_completed", severity="info",
+                    dedupe_scope=f"ticket:{ticket_id}:inspection_completed:attempt-{attempt}",
+                    ticket_id=ticket_id, thread_id=thread_id, reason="read-only inspection completed",
+                )
             if status == "blocked":
                 return ReportingDecision(
                     should_notify=True,
@@ -171,6 +177,7 @@ class ReportFormatter:
     _BADGES = {
         "answered": "[答复]",
         "ready_for_review": "[待人工验收]",
+        "inspection_completed": "[检查完成]",
         "blocked": "[需人工介入/已阻断]",
         "clarify": "[需补充澄清]",
         "failed": "[执行失败]",
@@ -198,6 +205,8 @@ class ReportFormatter:
 
         if decision.milestone == "ready_for_review":
             action_required = "请检查独立 Worktree 中的代码差异与执行报告，确认后合并或回复评审修改意见。"
+        elif decision.milestone == "inspection_completed":
+            action_required = "检查结论和证据保存在执行报告中。"
         elif decision.milestone == "clarify":
             action_required = "请在同一会话（Thread）回复上述澄清问题以启动执行。"
         elif decision.milestone == "blocked":

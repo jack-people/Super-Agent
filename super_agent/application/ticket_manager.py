@@ -21,11 +21,26 @@ class TicketManager:
                 return {"ok": True}
             if row["status"] not in ("queued", "running"):
                 raise UserError("only queued or running tasks can be cancelled")
-            state = "cancelled" if row["status"] == "queued" else "running"
-            db.execute("UPDATE tasks SET status=?,cancel_requested=1,updated_at=? WHERE id=?", (state, now(), task_id))
-            db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, now(), task_id))
-            self.store.log(db, task_id, "Human cancellation requested; future execution is blocked.", "warning")
+            if not self.request_cancel(db, self.store, task_id):
+                current = db.execute("SELECT cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not current or not current["cancel_requested"]:
+                    raise UserError("only queued or running tasks can be cancelled")
         return {"ok": True}
+
+    @staticmethod
+    def request_cancel(db, store, task_id):
+        stamp = now()
+        row = db.execute(
+            "UPDATE tasks SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,"
+            "cancel_requested=1,updated_at=? WHERE id=? AND status IN ('queued','running') "
+            "AND cancel_requested=0 RETURNING status", (stamp, task_id),
+        ).fetchone()
+        if row is None:
+            return False
+        if row["status"] == "cancelled":
+            db.execute("UPDATE tickets SET status='cancelled',updated_at=? WHERE id=?", (stamp, task_id))
+        store.log(db, task_id, "Human cancellation requested; future execution is blocked.", "warning")
+        return True
 
     def retry(self, task_id):
         with self.store.tx() as db:
@@ -88,11 +103,17 @@ class TicketManager:
 
     def finish(self, task_id, status, result=None, error=None, workspace=None):
         with self.store.tx() as db:
-            row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            self.store.lock_task(db, task_id)
+            row = db.execute(
+                "SELECT t.*,e.decision FROM tasks t JOIN events e ON e.id=t.event_id WHERE t.id=?",
+                (task_id,),
+            ).fetchone()
             if row is None or row["status"] != "running":
                 return
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
+            elif status == "ready_for_review" and row["decision"] == "inspect":
+                status = "inspection_completed"
             stamp = now()
             db.execute("UPDATE tasks SET status=?,result=?,error=?,workspace=?,updated_at=? WHERE id=?", (status, result, error, workspace, stamp, task_id))
             db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (status, stamp, task_id))
@@ -114,7 +135,7 @@ class TicketManager:
 
             assignment = db.execute("SELECT id FROM assignments WHERE ticket_id=? AND status='running' ORDER BY created_at DESC LIMIT 1", (task_id,)).fetchone()
             if assignment:
-                assignment_status = "succeeded" if status == "ready_for_review" else status
+                assignment_status = "succeeded" if status in ("ready_for_review", "inspection_completed") else status
                 db.execute(
                     "UPDATE assignments SET status=?,ended_at=?,heartbeat_at=?,error=?,worktree_branch=COALESCE(?,worktree_branch),session_id=COALESCE(?,session_id) WHERE id=?",
                     (assignment_status, stamp, stamp, error, branch, conv_id, assignment["id"]),
@@ -213,3 +234,4 @@ class TicketManager:
                 "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                 (uuid.uuid4().hex, "ticket.status_changed", task_id, json.dumps(outbox_payload, ensure_ascii=False), "pending", stamp),
             )
+        return status

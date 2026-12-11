@@ -51,7 +51,7 @@ class RepositoryContractMixin:
             "repository": "example/demo",
             "actor": "local-user",
             "kind": "issue",
-            "text": "Repository contract test request",
+            "text": "Fix repository contract behavior",
             "addressed": True,
         }
 
@@ -97,7 +97,7 @@ class RepositoryContractMixin:
         config = Config(evaluator_fallback_to_rules=False)
         pending_engine = Engine(self.store1, config, evaluator=EvaluationPipeline(model_gateway=CallableModelGateway(evaluate)))
         other_engine = Engine(self.store2, self.config)
-        pending_event = dict(self.event("slow-event"), thread_key="contract:shared")
+        pending_event = dict(self.event("slow-event"), thread_key="contract:shared", text="补充：复现步骤")
         first_event = dict(self.event("first-event"), thread_key=pending_event["thread_key"])
         with ThreadPoolExecutor(max_workers=2) as pool:
             pending = pool.submit(pending_engine.receive, pending_event)
@@ -134,9 +134,9 @@ class RepositoryContractMixin:
         first = self.engine.receive(dict(self.event("summary-first"), thread_key="contract:summary"))
         events = slow_engine.event_bus.subscribe(first["thread_id"])
         for external_id in ("summary-second", "summary-third"):
-            self.engine.receive(dict(self.event(external_id), thread_key="contract:summary"))
-        fourth = dict(self.event("summary-fourth"), thread_key="contract:summary")
-        fifth = dict(self.event("summary-fifth"), thread_key="contract:summary")
+            self.engine.receive(dict(self.event(external_id), thread_key="contract:summary", text="补充：测试边界"))
+        fourth = dict(self.event("summary-fourth"), thread_key="contract:summary", text="补充：第四条")
+        fifth = dict(self.event("summary-fifth"), thread_key="contract:summary", text="补充：第五条")
         with ThreadPoolExecutor(max_workers=2) as pool:
             pending = pool.submit(slow_engine.receive, fourth)
             try:
@@ -168,7 +168,7 @@ class RepositoryContractMixin:
         bus = engine.event_bus.subscribe(first["thread_id"])
         engine.wake.clear()
         for index in range(3):
-            followup = engine.receive(dict(self.event(f"sub-followup-{index}"), thread_key="contract:sub", kind="comment"))
+            followup = engine.receive(dict(self.event(f"sub-followup-{index}"), thread_key="contract:sub", kind="comment", text="补充：检查测试边界"))
         self.assertEqual(followup["decision"], "continued")
         self.assertEqual(followup["task_id"], first["task_id"])
         gateway.evaluate_trigger.assert_not_called()
@@ -248,7 +248,7 @@ class RepositoryContractMixin:
                     return admit(*args, **kwargs)
 
                 with patch.object(engine.router, "_admit", side_effect=gated_admit), ThreadPoolExecutor(max_workers=1) as pool:
-                    pending = pool.submit(engine.receive, dict(self.event(key + ":followup"), thread_key=key))
+                    pending = pool.submit(engine.receive, dict(self.event(key + ":followup"), thread_key=key, text="继续当前任务"))
                     try:
                         self.assertTrue(ready.wait(timeout=5))
                         if finish:
@@ -259,10 +259,10 @@ class RepositoryContractMixin:
                     finally:
                         release.set()
                     result = pending.result(timeout=5)
-                self.assertEqual(model.call_count, 2)
+                self.assertEqual(model.call_count, 1)
                 if finish:
-                    self.assertEqual(result["decision"], "accepted")
-                    self.assertNotEqual(result["task_id"], first["task_id"])
+                    self.assertEqual(result["decision"], "clarify")
+                    self.assertIsNone(result["task_id"])
                 with self.store1.tx() as db:
                     db.execute("UPDATE tasks SET status='cancelled' WHERE status IN ('queued','running')")
 
@@ -277,7 +277,7 @@ class RepositoryContractMixin:
 
         def receive(engine):
             barrier.wait(timeout=5)
-            return engine.receive(dict(self.event("direct-dupe-followup"), thread_key="contract:direct-dupe"))
+            return engine.receive(dict(self.event("direct-dupe-followup"), thread_key="contract:direct-dupe", text="补充：检查边界"))
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(receive, engines))

@@ -80,19 +80,35 @@ class Dispatcher:
             history_rows = db.execute(
                 "SELECT te.seq,te.kind,te.received_at,e.payload,e.decision,e.task_id "
                 "FROM thread_events te JOIN events e ON e.id=te.event_id "
-                "WHERE te.thread_id=? ORDER BY te.seq",
-                (ticket["thread_id"],),
+                "WHERE te.thread_id=? AND (e.task_id IS NULL OR e.task_id=? OR e.decision<>'continued') "
+                "AND e.decision NOT IN ('answered','clarify') ORDER BY te.seq",
+                (ticket["thread_id"], task["id"]),
             ).fetchall()
             eval_row = db.execute(
-                "SELECT plan_json FROM evaluations WHERE trigger_id=? ORDER BY created_at DESC LIMIT 1",
+                "SELECT plan_json,decision FROM evaluations WHERE trigger_id=? ORDER BY created_at DESC LIMIT 1",
                 (task["event_id"],),
             ).fetchone()
             router_plan = ""
+            evaluation_plan = {}
             if eval_row and eval_row["plan_json"]:
                 try:
-                    router_plan = json.loads(eval_row["plan_json"]).get("structured_plan", "")
+                    evaluation_plan = json.loads(eval_row["plan_json"])
+                    router_plan = evaluation_plan.get("structured_plan", "")
                 except (ValueError, TypeError):
                     router_plan = ""
+            resume_source = evaluation_plan.get("resume_source")
+            if resume_source:
+                source = db.execute(
+                    "SELECT result FROM tasks WHERE id=? AND repository=? AND actor=?",
+                    (resume_source, task["repository"], task["actor"]),
+                ).fetchone()
+                anchor = json.loads(source["result"] or "{}") if source else {}
+                prev_worktree = anchor.get("worktree") if anchor.get("changed_files") else None
+                prev_snapshot_id = anchor.get("snapshot_id")
+                prev_branch = anchor.get("branch")
+                parent_conv_id = anchor.get("conversation_id")
+            elif eval_row and eval_row["decision"] != "reopened":
+                prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
 
             trigger_te = db.execute(
                 "SELECT kind FROM thread_events WHERE event_id=? LIMIT 1",
@@ -115,6 +131,7 @@ class Dispatcher:
             task["previous_worktree"] = prev_worktree
             task["previous_branch"] = prev_branch
             task["previous_snapshot_id"] = prev_snapshot_id
+            task["resume_required"] = bool(resume_source)
             task["thread_history"] = [dict(r) for r in history_rows]
             task["router_plan"] = router_plan
             if self.memory is not None:

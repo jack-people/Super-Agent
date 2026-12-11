@@ -7,6 +7,7 @@ from ..adapters.models import HttpJsonModelGateway, parse_slow_path_output
 from ..domain.mandates import clamp_permissions, effective_permission_ceiling
 from ..ports.models import ModelGateway, SlowPathInput
 from .context_builder import ThreadContextBuilder
+from .intent import local_intent
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class EventDecision:
     clarification_prompt: str = ""
     structured_plan: str = ""
     final_answer: str = ""
+    subject: str = ""
 
 
 class FastPathEvaluator:
@@ -38,7 +40,8 @@ class SemanticEvaluator:
     """Deterministic Slow Path rules; also acts as safe fallback when LLM is offline."""
 
     def evaluate(self, event: dict, config, thread_context: dict | None = None) -> EventDecision:
-        requested_perms = ("workspace.read",) if event.get("read_only") else ()
+        intent, _ = local_intent(event)
+        requested_perms = ("workspace.read", "checks.run") if intent == "inspect" else ()
         clamped_perms = clamp_permissions(requested_perms, config)
 
         latest_ticket = (thread_context or {}).get("latest_ticket") if isinstance(thread_context, dict) else None
@@ -46,7 +49,7 @@ class SemanticEvaluator:
 
         # Follow-up on an active queued/running ticket continues the active thread.
         if latest_status in ("queued", "running"):
-            if event["addressed"] or (config.auto_accept and event["kind"] in config.proactive_kinds) or event["kind"] in ("comment", "ci"):
+            if intent in ("update", "resume", "work") or event["source"] == "github" and event["kind"] == "ci":
                 return EventDecision(
                     "continued",
                     "event attached to an active Thread; available to its subscribed Worker",
@@ -54,19 +57,24 @@ class SemanticEvaluator:
                 )
 
         # Follow-up on a review-pending or blocked thread reopens/iterates the thread when actionable.
-        if latest_status in ("ready_for_review", "blocked"):
-            if event["addressed"] or event.get("review_changes_requested") or (config.auto_accept and event["kind"] in config.proactive_kinds):
+        if latest_status in ("ready_for_review", "blocked", "failed"):
+            if intent in ("update", "resume", "work") or event.get("review_changes_requested"):
                 return EventDecision(
                     "reopened",
                     f"follow-up on {latest_status} Thread triggers a continuous iteration",
                     requested_permissions=clamped_perms,
                 )
 
-        if event["addressed"]:
+        if intent in ("work", "fresh", "inspect"):
             return EventDecision(
-                "accepted",
+                "inspect" if intent == "inspect" else "accepted",
                 "explicit request from an authorized actor",
                 requested_permissions=clamped_perms,
+            )
+        if event["addressed"]:
+            return EventDecision(
+                "clarify", "the intended action or target is unclear",
+                clarification_prompt="你想查询进度、检查代码，还是修改项目？如果要续接，请在原任务话题说明目标。",
             )
         if config.auto_accept and event["kind"] in config.proactive_kinds:
             mode_note = "simulation only" if config.executor_mode == "simulation" else config.executor_mode
@@ -113,7 +121,11 @@ class ModelBackedSemanticEvaluator:
             parsed = parse_slow_path_output(raw_output, default_model=getattr(self.gateway, "model_name", "model-gateway"))
         except Exception as exc:
             if not getattr(config, "evaluator_fallback_to_rules", True):
-                raise
+                return EventDecision(
+                    "clarify" if event["addressed"] else "ignored",
+                    f"semantic evaluation unavailable ({type(exc).__name__})",
+                    clarification_prompt="暂时无法判断这条消息的意图。请明确是查进度、检查代码，还是发起开发任务。",
+                )
             fb = self.fallback.evaluate(event, config, thread_context=thread_context)
             return EventDecision(
                 decision=fb.decision,
@@ -127,18 +139,12 @@ class ModelBackedSemanticEvaluator:
 
         # Deterministic permission ceiling clamp: LLM can restrict permissions, never expand them.
         clamped_perms = clamp_permissions(parsed.requested_permissions, config)
-        latest_ticket = (thread_context or {}).get("latest_ticket") if isinstance(thread_context, dict) else None
-        latest_status = (latest_ticket or {}).get("status")
-
         decision = parsed.decision
-        if decision == "answered" and not event["addressed"]:
+        if decision in ("answered", "progress") and not event["addressed"]:
             return EventDecision("ignored", "direct answers require an explicitly addressed request", model=parsed.model)
-        # Guardrail: prevent `continued` if no active queued/running ticket actually exists;
-        # normalize to `reopened` (if prior ticket exists) or `accepted`.
-        if decision == "continued" and latest_status not in ("queued", "running"):
-            decision = "reopened" if latest_status in ("ready_for_review", "blocked") else "accepted"
-        elif decision == "reopened" and not thread_context:
-            decision = "accepted"
+        if decision == "inspect":
+            inspection_perms = ("workspace.read", "checks.run") if "checks.run" in parsed.requested_permissions else ("workspace.read",)
+            clamped_perms = clamp_permissions(inspection_perms, config)
 
         clarification = parsed.clarification_prompt
         if decision == "clarify" and not clarification:
@@ -153,6 +159,7 @@ class ModelBackedSemanticEvaluator:
             clarification_prompt=clarification,
             structured_plan=parsed.structured_plan,
             final_answer=parsed.final_answer if decision == "answered" else "",
+            subject=parsed.subject,
         )
 
 

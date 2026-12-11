@@ -308,7 +308,7 @@ class V04UpgradeTests(unittest.TestCase):
                     external_id="stream-2",
                     thread_key="case:stream-live",
                     kind="comment",
-                    text="LIVE_INJECT: write STREAM_LIVE.txt immediately",
+                    text="补充：LIVE_INJECT: write STREAM_LIVE.txt immediately",
                     addressed=False,
                 ))
                 self.assertEqual(followup["decision"], "continued")
@@ -422,7 +422,7 @@ class V04UpgradeTests(unittest.TestCase):
                     thread_key="case:new-export",
                     text="Investigate CSV export garbled characters in Excel",
                 ))
-                self.assertEqual(t_b["decision"], "accepted")
+                self.assertEqual(t_b["decision"], "inspect")
                 last_slow_input = seen_router_inputs[-1]
                 self.assertIsNotNone(last_slow_input.project_memory)
                 self.assertIn("python -m unittest", last_slow_input.project_memory["markdown_excerpt"])
@@ -438,7 +438,7 @@ class V04UpgradeTests(unittest.TestCase):
                         external_id=f"long-evt-{idx}",
                         thread_key="case:new-export",
                         kind="comment",
-                        text=f"Follow-up detail #{idx}",
+                        text=f"补充：Follow-up detail #{idx}",
                         addressed=False,
                     ))
                 # Subscribed follow-ups build a deterministic summary without

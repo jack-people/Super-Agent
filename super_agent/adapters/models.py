@@ -62,6 +62,7 @@ def parse_slow_path_output(raw: dict[str, Any] | str | SlowPathDecision, default
             "clarification_prompt": raw.clarification_prompt,
             "structured_plan": raw.structured_plan,
             "final_answer": raw.final_answer,
+            "subject": raw.subject,
         }
     elif isinstance(raw, dict):
         data = raw
@@ -77,6 +78,9 @@ def parse_slow_path_output(raw: dict[str, Any] | str | SlowPathDecision, default
     reason = data.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("Slow Path decision requires a non-empty reason")
+    subject = data.get("subject", "")
+    if not isinstance(subject, str) or len(subject) > 120:
+        raise ValueError("Slow Path subject must be a string of at most 120 characters")
 
     confidence = data.get("confidence", 1.0)
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not (0.0 <= float(confidence) <= 1.0):
@@ -114,6 +118,7 @@ def parse_slow_path_output(raw: dict[str, Any] | str | SlowPathDecision, default
         clarification_prompt=clarification.strip()[:1000],
         structured_plan=plan.strip()[:2000],
         final_answer=answer,
+        subject=subject.strip(),
     )
 
 

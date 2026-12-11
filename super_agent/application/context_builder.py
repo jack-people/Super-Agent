@@ -262,7 +262,7 @@ class ThreadContextBuilder:
         "properties": {
             "decision": {
                 "type": "string",
-                "enum": ["accepted", "continued", "reopened", "clarify", "ignored", "answered"],
+                "enum": ["accepted", "continued", "reopened", "clarify", "ignored", "answered", "progress", "inspect"],
             },
             "reason": {"type": "string", "maxLength": 500},
             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
@@ -276,6 +276,7 @@ class ThreadContextBuilder:
             "clarification_prompt": {"type": "string", "maxLength": 1000},
             "structured_plan": {"type": "string", "maxLength": 2000},
             "final_answer": {"type": "string", "maxLength": 2000},
+            "subject": {"type": "string", "maxLength": 120},
         },
     }
 
@@ -511,19 +512,19 @@ class ThreadContextBuilder:
     @classmethod
     def build_router_prompt_bundle(cls, slow_input: SlowPathInput, token_budget: int = 3200) -> dict[str, Any]:
         system_prompt = (
-            "You are the Thin Router of a Super-agent engineering system. "
-            "Your job is to protect human attention while dispatching genuine engineering work.\n"
-            "Rules:\n"
-            "1. Never grant permissions outside `permission_ceiling`. Request only `workspace.read` for pure Q&A/diagnosis.\n"
-            "2. If an active ticket (`queued` or `running`) exists on the thread and the event adds context, choose `continued`.\n"
-            "3. If the latest ticket on the thread is `ready_for_review` or `blocked` and the event requests follow-up changes or answers a blocker, choose `reopened`.\n"
-            "4. For an explicitly addressed, self-contained ordinary question you can answer confidently without tools, repository inspection, execution or changes, choose `answered` and put ONLY the final user-facing answer in `final_answer`, in the user's language. Do not include reasoning, internal context, logs or credentials. Do not claim to have performed actions. Request no permissions. Active-ticket follow-ups must still choose `continued`.\n"
-            "5. For work needing tools, inspection or actions, choose `accepted` (or `clarify` ONLY when critical ambiguity prevents safe execution).\n"
-            "6. Otherwise choose `ignored` to avoid wasting compute or disturbing humans.\n"
-            "Respond ONLY with a single JSON object conforming to `response_schema`."
+            "Classify the requested action before considering thread state. "
+            "Use progress for status or deliverables, with the given title or ID in subject, or empty for the current thread. "
+            "Use answered for ordinary questions, with only the user-facing final_answer. "
+            "Use inspect for read-only repository investigation, accepted for new implementation, "
+            "continued for a genuine update to active work, reopened for iteration or resume, "
+            "clarify for ambiguous intent or missing targets, and ignored for unrelated events. "
+            "Never turn resume into new work, exceed permission_ceiling or disclose private context. "
+            "Return one JSON object following response_schema."
         )
 
-        fixed_overhead = estimate_tokens(system_prompt) + 320
+        fixed_overhead = estimate_tokens(system_prompt) + estimate_tokens(
+            json.dumps(cls.RESPONSE_JSON_SCHEMA, indent=2),
+        ) + 160
         available = max(400, int(token_budget) - fixed_overhead)
         raw_trigger = str(slow_input.event.get("text") or "")
         trigger_desired = max(300, estimate_tokens(raw_trigger))

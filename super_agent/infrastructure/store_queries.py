@@ -22,6 +22,9 @@ class StoreQueries:
     def lock_subscription(self, db, subscription_id):
         """SQLite write transactions already serialize subscription changes."""
 
+    def lock_task(self, db, task_id):
+        """SQLite write transactions already serialize task changes."""
+
     def next_queued_task(self, db):
         """Select the next queued task inside the caller's transaction.
 
@@ -117,7 +120,7 @@ class StoreQueries:
     def thread_events(self, db, thread_id):
         rows = db.execute(
             "SELECT te.seq,te.kind,te.received_at,e.id,e.source,e.external_id,e.repository,e.payload,e.decision,e.reason,e.task_id, "
-            "(SELECT ev.plan_json FROM evaluations ev WHERE e.decision IN ('clarify','answered') AND ev.trigger_id=e.id "
+            "(SELECT ev.plan_json FROM evaluations ev WHERE ev.trigger_id=e.id "
             "ORDER BY ev.created_at DESC,ev.id DESC LIMIT 1) AS clarification_plan "
             "FROM thread_events te JOIN events e ON e.id=te.event_id WHERE te.thread_id=? ORDER BY te.seq",
             (thread_id,),
@@ -128,7 +131,7 @@ class StoreQueries:
             plan = entry.pop("clarification_plan")
             if entry["decision"] == "clarify":
                 entry["clarification_prompt"] = clarification_from_plan(plan, entry["reason"])
-            elif entry["decision"] == "answered":
+            if plan or entry["decision"] == "answered":
                 entry["final_answer"] = json.loads(plan or "{}").get("final_answer", "")
             try:
                 payload = json.loads(entry["payload"] or "{}")
@@ -353,12 +356,13 @@ class StoreQueries:
         """Return new Thread events for an active assignment and advance its cursor atomically."""
         with self.tx() as db:
             sub = db.execute(
-                "SELECT * FROM subscriptions WHERE assignment_id=? AND status='active'", (assignment_id,)
+                "SELECT s.*,a.ticket_id FROM subscriptions s JOIN assignments a ON a.id=s.assignment_id "
+                "WHERE s.assignment_id=? AND s.status='active'", (assignment_id,)
             ).fetchone()
             if not sub:
                 return []
             rows = db.execute(
-                "SELECT te.seq,te.kind,te.received_at,e.id,e.payload,e.decision FROM thread_events te "
+                "SELECT te.seq,te.kind,te.received_at,e.id,e.payload,e.decision,e.task_id FROM thread_events te "
                 "JOIN events e ON e.id=te.event_id WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
                 (sub["thread_id"], sub["last_event_seq"]),
             ).fetchall()
@@ -367,7 +371,8 @@ class StoreQueries:
             pending = []
             for row in rows:
                 event = dict(row)
-                if event.pop("decision") != "answered":
+                target = event.pop("task_id")
+                if event.pop("decision") == "continued" and target == sub["ticket_id"]:
                     pending.append(event)
             return pending
 

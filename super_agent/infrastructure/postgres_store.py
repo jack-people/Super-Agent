@@ -55,6 +55,9 @@ class PostgresStore(StoreQueries):
     def lock_subscription(self, db, subscription_id):
         db.execute("SELECT id FROM subscriptions WHERE id=? FOR UPDATE", (subscription_id,))
 
+    def lock_task(self, db, task_id):
+        db.execute("SELECT id FROM tasks WHERE id=? FOR NO KEY UPDATE", (task_id,))
+
     @staticmethod
     def _lock_key(db, key):
         key_material = key.encode("utf-8")

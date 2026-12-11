@@ -126,7 +126,7 @@ class ComputeStateEnvSeparationTests(unittest.TestCase):
                     "actor": "local-user",
                     "kind": "issue",
                     "thread_key": "case:snap",
-                    "text": "@super-agent ITER_ONE update VALUE and STAGE1",
+                    "text": "@super-agent Update VALUE and STAGE1 (ITER_ONE)",
                     "addressed": True,
                 })
                 t1 = r1["task_id"]
@@ -156,7 +156,7 @@ class ComputeStateEnvSeparationTests(unittest.TestCase):
                     "actor": "local-user",
                     "kind": "comment",
                     "thread_key": "case:snap",
-                    "text": "@super-agent ITER_TWO verify snapshot restore and add STAGE2",
+                    "text": "@super-agent Add STAGE2 and verify snapshot restore (ITER_TWO)",
                     "addressed": True,
                 })
                 self.assertEqual(r2["decision"], "reopened")

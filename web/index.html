@@ -766,6 +766,7 @@ button,input,textarea,select{font:inherit}
             <option value="awaiting_clarification">待补充</option>
             <option value="answered">已答复</option>
             <option value="ready_for_review">待验收</option>
+            <option value="inspection_completed">检查完成</option>
             <option value="blocked">已阻断</option>
             <option value="failed">失败</option>
             <option value="cancelled">已取消</option>
@@ -881,7 +882,7 @@ button,input,textarea,select{font:inherit}
 'use strict';
 (() => {
   const $ = id => document.getElementById(id);
-  const labels = { queued:'排队中', running:'运行中', awaiting_clarification:'待补充', answered:'已答复', ready_for_review:'待验收', blocked:'已阻断', failed:'失败', cancelled:'已取消' };
+  const labels = { queued:'排队中', running:'运行中', awaiting_clarification:'待补充', answered:'已答复', ready_for_review:'待验收', inspection_completed:'检查完成', blocked:'已阻断', failed:'失败', cancelled:'已取消' };
   const modeLabels = { simulation:'模拟执行', agy_cli:'Antigravity CLI', local_process:'本地进程', opensandbox:'OpenSandbox' };
   const supportedModes = new Set(Object.keys(modeLabels));
   const state = {
@@ -1108,7 +1109,7 @@ button,input,textarea,select{font:inherit}
           question.append(meta, node('div', ev.clarification_prompt || ev.reason, 'msg-bubble'));
           fragment.append(question);
         }
-        if (ev.decision === 'answered' && ev.final_answer) {
+        if (ev.final_answer) {
           const answer = node('div', undefined, 'msg-row assistant');
           answer.append(node('div', 'Super-Agent', 'msg-meta'), node('div', ev.final_answer, 'msg-bubble'));
           fragment.append(answer);
@@ -1437,7 +1438,7 @@ button,input,textarea,select{font:inherit}
     }
     try {
       const data = await api('/api/events', state.pendingEvent.payload);
-      if (['accepted', 'reopened', 'continued'].includes(data.decision) && data.task_id) {
+      if (['accepted', 'reopened', 'continued', 'inspect'].includes(data.decision) && data.task_id) {
         state.pendingEvent = null;
         if (data.decision === 'continued') $('submit-feedback').textContent = '已实时注入运行中的对话：' + text(data.task_id);
         else if (data.decision === 'reopened') $('submit-feedback').textContent = '已触发新一轮迭代：' + text(data.task_id);

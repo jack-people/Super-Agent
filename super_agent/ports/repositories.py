@@ -36,6 +36,10 @@ class Repository(Protocol):
         """Order direct event admission against subscription closure or replacement."""
         ...
 
+    def lock_task(self, db: Any, task_id: str) -> None:
+        """Serialize task finalization with cancellation."""
+        ...
+
     def task(self, task_id: str) -> dict[str, Any]:
         ...
 

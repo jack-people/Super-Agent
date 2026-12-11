@@ -597,10 +597,14 @@ class ConfiguredProcessExecutor:
             raise RuntimeError(f"git worktree creation failed: {add.stderr[-2000:]}")
         prev_wt = task.get("previous_worktree")
         prev_wt_path = Path(prev_wt) if prev_wt else None
-        if prev_wt_path and prev_wt_path.exists() and prev_wt_path.is_dir():
-            self._overlay_previous_worktree(prev_wt_path, repo_worktree)
-        elif task.get("previous_snapshot_id") and self.snapshot_store is not None:
+        local_source = prev_wt_path and prev_wt_path.is_dir()
+        restored = self._overlay_previous_worktree(prev_wt_path, repo_worktree) if local_source else 0
+        if local_source and (restored or not task.get("resume_required")):
+            return repo_worktree, branch
+        if task.get("previous_snapshot_id") and self.snapshot_store is not None:
             self.snapshot_store.restore(task["previous_snapshot_id"], repo_worktree)
+        elif task.get("resume_required"):
+            raise RuntimeError("The selected task's worktree or snapshot is unavailable; no fresh implementation was started.")
         return repo_worktree, branch
 
     def _enforce_mandate_after_run(
