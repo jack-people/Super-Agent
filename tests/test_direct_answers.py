@@ -152,7 +152,7 @@ class DirectAnswerTests(unittest.TestCase):
             app = Application(Path(tmp), self.config(), model_gateway=CallableModelGateway(evaluate), channels=[])
             try:
                 created = app.engine.receive(dict(event("om_code"), text="开发一个象棋游戏"))
-                app.engine.claim()
+                claimed = app.engine.claim()
                 check = dict(event("om_status"), text="给我当前象棋开发进度", thread_key="feishu:oc_team:om_status")
                 result = app.engine.receive(check)
                 self.assertEqual(result["decision"], "answered")
@@ -163,6 +163,7 @@ class DirectAnswerTests(unittest.TestCase):
                 same_thread = app.engine.receive(dict(event("om_same"), text="进度怎么样了？"))
                 self.assertEqual(same_thread["decision"], "answered")
                 self.assertIn("执行中", same_thread["final_answer"])
+                self.assertEqual(app.store.poll_assignment_events(claimed["assignment_id"]), [])
                 other_chat = app.engine.receive(dict(check, external_id="om_other", thread_key="feishu:oc_other:om_other"))
                 self.assertNotIn(created["task_id"], other_chat["final_answer"])
                 app.engine.finish(created["task_id"], "ready_for_review", result=json.dumps({"changed_files": []}))

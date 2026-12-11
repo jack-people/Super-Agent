@@ -358,13 +358,18 @@ class StoreQueries:
             if not sub:
                 return []
             rows = db.execute(
-                "SELECT te.seq,te.kind,te.received_at,e.id,e.payload FROM thread_events te "
+                "SELECT te.seq,te.kind,te.received_at,e.id,e.payload,e.decision FROM thread_events te "
                 "JOIN events e ON e.id=te.event_id WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
                 (sub["thread_id"], sub["last_event_seq"]),
             ).fetchall()
             if rows:
                 db.execute("UPDATE subscriptions SET last_event_seq=? WHERE id=?", (rows[-1]["seq"], sub["id"]))
-            return [dict(r) for r in rows]
+            pending = []
+            for row in rows:
+                event = dict(row)
+                if event.pop("decision") != "answered":
+                    pending.append(event)
+            return pending
 
     def metrics_snapshot(self):
         with self.lock:
