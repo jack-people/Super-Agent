@@ -68,6 +68,7 @@ See the [architecture guide](docs/architecture/CURRENT_ARCHITECTURE.md) for perm
 Use Python and Node.js to run the checks.
 
 ```sh
+python -m pip install -r requirements-dev.txt
 python -B -m unittest discover -s tests
 node tests/test_dashboard.cjs
 ```

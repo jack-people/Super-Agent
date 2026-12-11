@@ -239,8 +239,10 @@ class BackgroundJobManager:
         thread_id = thread["id"]
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or job["status"] != "running":
                 return
+            if self._controls[job_id]["cancel_event"].is_set():
+                status, exit_code, error, notify_thread = "cancelled", None, None, False
             job["status"] = status
             job["finished_at"] = finished_at
             job["exit_code"] = exit_code
@@ -449,6 +451,8 @@ class BackgroundJobManager:
             job = self._jobs.get(job_id)
             if job is None:
                 raise KeyError(job_id)
+            if job["status"] != "running":
+                return self._snapshot(job)
             control = self._controls[job_id]
             control["cancel_event"].set()
             proc = control.get("process")

@@ -7,6 +7,7 @@ Use GitHub issues for reproducible bugs and feature proposals. Discuss substanti
 Use Python 3.10 or later and Node.js. Start with the default simulation.
 
 ```sh
+python -m pip install -r requirements-dev.txt
 python -B -m unittest discover -s tests
 node tests/test_dashboard.cjs
 ```
