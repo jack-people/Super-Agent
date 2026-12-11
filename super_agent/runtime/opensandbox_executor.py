@@ -314,6 +314,23 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             env.setdefault("AIDER_CHAT_HISTORY_FILE", "/tmp/super-agent-aider.chat.history.md")
         return env
 
+    def _prepare_aider(self, sandbox_id: str, argv: list[str]) -> list[str]:
+        """Build a disposable source index without exposing the host Git database."""
+        setup = self.client.run_command(
+            sandbox_id, ["git", "init", "--quiet"], "/workspace", 30,
+        )
+        if setup.get("exit_code") != 0:
+            raise RuntimeError("Aider sandbox source index initialization failed")
+        setup = self.client.run_command(
+            sandbox_id, ["git", "add", "--all", "--", "."], "/workspace", 30,
+        )
+        if setup.get("exit_code") != 0:
+            raise RuntimeError("Aider sandbox source indexing failed")
+        # --no-git disabled both file discovery and the repository map. All Git
+        # state here is container-local and excluded from synchronization.
+        argv = [arg for arg in argv if arg not in ("--no-git", "--git")]
+        return argv + ["--git", "--no-auto-commits", "--no-dirty-commits", "--no-gitignore"]
+
     def _collect_upload_files(self, repo_worktree: Path) -> dict[str, bytes]:
         src_root = repo_worktree.resolve()
         bundle: dict[str, bytes] = {}
@@ -404,6 +421,9 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             if cancelled() or stopping.is_set():
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             self.client.upload_files(sandbox_id, upload_bundle)
+            is_aider = Path(self.executable).name == "aider"
+            if is_aider:
+                argv = self._prepare_aider(sandbox_id, argv)
             try:
                 heartbeat(output_bytes=64, force_progress=True)
             except TypeError:
@@ -426,6 +446,12 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
                 heartbeat()
 
             changes = self.client.download_changes(sandbox_id)
+            if is_aider:
+                # Aider's repository-map cache is disposable runtime state.
+                changes["files"] = {
+                    key: value for key, value in changes.get("files", {}).items()
+                    if not key.startswith(".aider.tags.cache.") or key in upload_bundle
+                }
             rejected_paths = self._apply_sandbox_changes(repo_worktree, changes)
         finally:
             try:
@@ -438,11 +464,20 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
         if violation is not None:
             return violation
 
+        no_implementation = (
+            returncode == 0 and is_aider and not git_changes["changed_files"]
+            and "workspace.write" in self._effective_permissions(task)
+        )
+        completion_error = (
+            "Aider 本轮未产生文件变更，尚无实现可供验收。请检查执行日志中的澄清请求、目标文件和任务上下文。"
+            if no_implementation else None
+        )
         report = {
             "mode": self.name,
             "task_id": task["id"],
             "attempt": task["attempt"],
             "return_code": returncode,
+            "completion_error": completion_error,
             "sandbox_id": sandbox_id,
             "sandbox_image": image,
             "network_policy": net_policy,
@@ -454,7 +489,7 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             "diff_preview": git_changes["diff_preview"],
             "worktree": str(repo_worktree),
             "branch": branch,
-            "notice": "OpenSandbox 容器隔离执行完成；变更已同步回独立 Git Worktree 等待人工审查，不会自动提交或推送。",
+            "notice": completion_error or "OpenSandbox 执行结果已同步回独立 Git Worktree，请结合日志与差异核验。",
             "generated_at": now(),
         }
         if task.get("continuation_wave"):
@@ -467,6 +502,10 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             if returncode == 0
             else f"OpenSandbox 容器执行失败（exit={returncode}），请查看执行日志。"
         )
+        if completion_error:
+            summary = completion_error
+        elif returncode == 0 and not git_changes["changed_files"]:
+            summary = "OpenSandbox 执行结束，未产生文件变更；请核对执行报告中的分析和检查结果。"
         extra_meta = {
             "worktree": str(repo_worktree),
             "branch": branch,
@@ -482,6 +521,6 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             summary,
             extra_meta=extra_meta,
         )
-        result["status"] = "ready_for_review" if returncode == 0 else "failed"
-        result["error"] = None if returncode == 0 else f"opensandbox exit code {returncode}"
+        result["status"] = "blocked" if completion_error else ("ready_for_review" if returncode == 0 else "failed")
+        result["error"] = completion_error or (None if returncode == 0 else f"opensandbox exit code {returncode}")
         return result

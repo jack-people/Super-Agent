@@ -582,6 +582,65 @@ class V04UpgradeTests(unittest.TestCase):
                     self.assertEqual(report["violated_files"], ["M app.py"])
                 self.assertEqual(client.deleted_sandboxes, ["sb-1"])
 
+    def test_aider_indexes_sources_and_blocks_empty_implementation(self):
+        from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
+
+        for changed in (False, True):
+            with self.subTest(changed=changed), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                _init_git_repo(repo)
+                files = {".aider.tags.cache.v4/cache.db": b"runtime"}
+                if changed:
+                    files["app.py"] = b"implemented = True\n"
+                client = _FakeOpenSandboxClient(mutate_files=files)
+                executor = OpenSandboxExecutor(Config(
+                    executor_mode="opensandbox", workspace_root=str(repo),
+                    executor_command=["aider", "--no-git", "--message", "{prompt}"],
+                ), client=client)
+                result = executor.execute(
+                    {"id": "coding", "attempt": 1, "title": "Continue the game", "text": "Continue"},
+                    root / "attempt", heartbeat=lambda **_: None, cancelled=lambda: False,
+                    stopping=threading.Event(),
+                )
+                self.assertEqual(result["status"], "ready_for_review" if changed else "blocked")
+                self.assertEqual(client.commands_run[0]["argv"], ["git", "init", "--quiet"])
+                self.assertEqual(client.commands_run[1]["argv"], ["git", "add", "--all", "--", "."])
+                argv = client.commands_run[2]["argv"]
+                self.assertNotIn("--no-git", argv)
+                self.assertIn("--no-auto-commits", argv)
+                self.assertIn("--no-dirty-commits", argv)
+                report = json.loads((root / "attempt/report.json").read_text(encoding="utf-8"))
+                self.assertFalse((Path(report["worktree"]) / ".aider.tags.cache.v4").exists())
+                if not changed:
+                    self.assertIn("尚无实现", result["error"])
+                self.assertEqual(client.deleted_sandboxes, ["sb-1"])
+
+    def test_aider_index_failure_stops_execution_and_destroys_sandbox(self):
+        from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
+
+        class BrokenIndex(_FakeOpenSandboxClient):
+            def run_command(self, *args, **kwargs):
+                super().run_command(*args, **kwargs)
+                return {"exit_code": 1}
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            client = BrokenIndex()
+            executor = OpenSandboxExecutor(Config(
+                executor_mode="opensandbox", workspace_root=str(repo), executor_command=["aider"],
+            ), client=client)
+            with self.assertRaisesRegex(RuntimeError, "source index initialization failed"):
+                executor.execute(
+                    {"id": "coding", "attempt": 1, "title": "game", "text": "game"},
+                    root / "attempt", heartbeat=lambda **_: None, cancelled=lambda: False,
+                    stopping=threading.Event(),
+                )
+            self.assertEqual(len(client.commands_run), 1)
+            self.assertEqual(client.deleted_sandboxes, ["sb-1"])
+
     def test_opensandbox_read_only_mandate_rolls_back_and_blocks(self):
         with TemporaryDirectory(prefix="sa-v04-osb-ro-") as tmp:
             root = Path(tmp)

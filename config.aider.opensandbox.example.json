@@ -28,7 +28,6 @@
     "--edit-format",
     "patch",
     "--no-auto-commits",
-    "--no-git",
     "--yes-always",
     "--no-check-update",
     "--no-show-release-notes",
