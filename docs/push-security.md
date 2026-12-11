@@ -1,0 +1,29 @@
+# 推送前密钥检查
+
+两个仓库各自安装 Git pre-push 钩子。安装只写入本地 Git 设置和钩子，不保存密钥。
+
+```sh
+python scripts/install_push_guard.py --repo /path/to/checkout --secrets-dir /path/to/local-settings
+```
+
+secrets-dir 指向存放本机 config.local.json 或 .env.local 的目录。路径只保存在本地 Git 配置中。普通 git push 会先运行检查器。新建检出需要重新安装钩子。
+
+## 同步推送
+
+完成提交后，在任一包含本工具的项目目录运行下面的命令。private 指向 Agent 仓库根目录，public 指向 Super-Agent 仓库根目录。
+
+```sh
+python scripts/push_both.py --private /path/to/Agent --public /path/to/Super-Agent --secrets-dir /path/to/local-settings
+```
+
+工具检查两个 origin 地址与当前分支，先扫描两边，再开始推送。任何一边扫描失败，两边都停止上传。每次实际推送时，Git 钩子再次扫描实际推送的引用。网络或权限错误导致第二边上传失败时，需要解决错误后补推；工具会停止并提示。
+
+## 检查范围
+
+扫描完整待上传提交历史和暂存区，包括历史中已删除的文件。与本机可读取的凭据精确比对，并检查常见 API Key、访问令牌、私钥、凭据 URL 和本地配置文件。新分支也检查完整历史；浅克隆需要先运行 git fetch --unshallow。
+
+命中时只显示文件路径、行号、类别和 Git 对象编号。不会输出密钥或附近文本。实际凭据命中始终阻止上传。特定现有脱敏测试的虚构值使用文件路径与精确哈希限定例外。
+
+检查报错也会阻止推送。不要使用 --no-verify 绕过，也不要将真实密钥加入例外。若历史中出现真实凭据，应先停止推送并通知维护者，再处理涉及的提交。
+
+GitHub CI 另运行历史扫描，作为远端补充检查。CI 无法读取开发者本机的凭据，推送前的本地检查仍需执行。

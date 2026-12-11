@@ -1,0 +1,13 @@
+#!/bin/sh
+# Super-Agent managed secret guard
+set -eu
+root=$(git rev-parse --show-toplevel)
+project="$root"
+if [ -f "$root/Super-Agent/scripts/check_secrets.py" ]; then
+    project="$root/Super-Agent"
+fi
+python_exe=$(git config --get superagent.python || true)
+if [ -z "$python_exe" ]; then
+    if command -v python3 >/dev/null 2>&1; then python_exe=python3; else python_exe=python; fi
+fi
+exec "$python_exe" "$project/scripts/check_secrets.py" --repo "$root" --pre-push

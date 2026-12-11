@@ -14,9 +14,13 @@ jobs:
         python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Check publication for secrets
+        run: python scripts/check_secrets.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -35,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Build and start deployment
         run: docker compose up -d --build --wait --wait-timeout 120
       - name: Verify dashboard and database
