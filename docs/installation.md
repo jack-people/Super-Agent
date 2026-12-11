@@ -48,7 +48,7 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 - PostgreSQL 使用本机连接地址且端口尚未监听时，尝试启动指定的 Windows 服务，再等待端口就绪。run-postgres.ps1 继续验证数据库账号和密码。
 - 本机 OpenSandbox 配置会检查 Docker Engine，必要时启动已安装的 Docker Desktop 并等待。
 - OpenSandbox Server 尚未运行时，使用现有 ~/.sandbox.toml 隐藏启动，等待带认证的 /sandboxes 接口返回正常。
-- 已运行的服务直接复用；模拟配置与 SQLite 不会额外启动相应服务。远程地址进行连接检查，远端服务由对应主机管理。
+- 已运行的服务直接复用；模拟配置与 SQLite 不会额外启动相应服务。远程沙箱进行 API 检查；远程或复杂 PostgreSQL 配置交由数据库驱动在应用初始化时解析和验证。远端服务由对应主机管理。
 - 服务启动失败、认证失败或等待超时，会在应用接收任务前报错。OpenSandbox 启动日志保存在状态目录的 service-logs 下。
 
 首次使用需已安装并配置对应服务。沙箱运行时优先使用本机独立的 Super-Agent/opensandbox-server 虚拟环境，也可通过 SandboxPython 参数指定；若未找到独立运行时，会尝试项目 Python。该运行时需安装 opensandbox-server==1.3.0。

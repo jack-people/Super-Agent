@@ -28,12 +28,12 @@ try {
     }
     & {
         . $helper
-        function Test-SuperAgentTcp { return $false }
+        function Test-SuperAgentTcp { throw 'Remote database connections belong to the database driver' }
         function Start-Service { throw 'Remote database must not start a local service' }
-        $failed = $false
-        try { Start-SuperAgentPostgres 'postgresql://example@db.example.invalid:5432/example' }
-        catch { $failed = $_.Exception.Message -like 'Remote PostgreSQL*' }
-        if (-not $failed) { throw 'Unavailable remote database was not rejected' }
+        Start-SuperAgentPostgres 'postgresql://example@db.example.invalid:5432/example'
+        Start-SuperAgentPostgres 'postgresql:///example'
+        Start-SuperAgentPostgres 'postgresql://127.0.0.1/example?host=db.example.invalid'
+        Start-SuperAgentPostgres 'postgresql://one.example.invalid:5432,two.example.invalid:5432/example'
     }
     & {
         . $helper

@@ -22,13 +22,14 @@ function Wait-SuperAgentTcp {
 function Start-SuperAgentPostgres {
     param([string]$DatabaseUrl, [string]$ServiceName = 'postgresql-x64-19', [int]$TimeoutSeconds = 120)
     if (-not $DatabaseUrl) { return }
-    try { $address = [Uri]$DatabaseUrl } catch { throw 'Invalid PostgreSQL connection address.' }
-    if ($address.Scheme -notin @('postgres', 'postgresql') -or -not $address.Host) {
-        throw 'Invalid PostgreSQL connection address.'
-    }
+    # Let the database driver validate remote, hostless and multi-host DSNs.
+    # Only manage an unambiguous local Windows service here.
+    try { $address = [Uri]$DatabaseUrl } catch { return }
+    if ($address.Scheme -notin @('postgres', 'postgresql') -or
+        -not $address.Host -or -not $address.IsLoopback -or
+        $address.Query -match '(?i)[?&]host(?:addr)?=') { return }
     $port = if ($address.Port -gt 0) { $address.Port } else { 5432 }
     if (Test-SuperAgentTcp $address.Host $port) { return }
-    if (-not $address.IsLoopback) { throw 'Remote PostgreSQL is unavailable. Check the remote service and network.' }
     $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if (-not $service) { throw "PostgreSQL service '$ServiceName' was not found. Set -PostgresService to the installed service name." }
     if ($service.Status -ne 'Running') {
