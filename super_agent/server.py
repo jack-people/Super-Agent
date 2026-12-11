@@ -15,10 +15,14 @@ from .adapters.github import github_event
 from .core import Application, UserError
 
 MAX_BODY = 65536
-WEB_FILE = Path(__file__).resolve().parent.parent / "web" / "index.html"
+WEB_FILE = Path(__file__).resolve().parent / "web" / "index.html"
+if not WEB_FILE.is_file():
+    WEB_FILE = Path(__file__).resolve().parent.parent / "web" / "index.html"
 
 
-def make_server(app: Application, port: int, token: str, webhook_secret: str = ""):
+def make_server(app: Application, port: int, token: str, webhook_secret: str = "", *, host: str = "127.0.0.1"):
+    if host not in ("127.0.0.1", "0.0.0.0"):
+        raise UserError("host must be 127.0.0.1 or 0.0.0.0")
     session_cookie = hmac.new(b"super-agent-session-v1", token.encode(), hashlib.sha256).hexdigest()
 
     class Handler(BaseHTTPRequestHandler):
@@ -433,7 +437,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
             super().setup()
             self.connection.settimeout(5)
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
     server.timeout = 0.5
     return server

@@ -9,9 +9,9 @@ Updated 2026-12-11.
 - Impact — Offline CI does not establish production readiness for these external integrations.
 - Next step — Maintain dedicated integration environments and publish reproducible results.
 
-## Installation and deployment
+## Optional executor deployment
 
 - Status — Open.
-- Observation — The supported quick start runs from a source checkout. PostgreSQL PowerShell utilities contain installation-specific defaults.
-- Impact — Users must configure their environment for real execution and database utilities.
-- Next step — Add portable packaging and deployment profiles with platform validation.
+- Observation — Source installers, a wheel, and Compose deployment are available. Real executors still need an external coding agent or OpenSandbox service and a target Git workspace.
+- Impact — Enabling real execution requires environment-specific configuration.
+- Next step — Expand reproducible real-executor deployment examples and integration coverage.

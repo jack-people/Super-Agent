@@ -2,6 +2,8 @@
 
 Super-Agent 将网页对话、任务调度、隔离执行与持久化状态连接起来。当前版本为 0.6.0，处于早期开发阶段。
 
+完整的 Windows/Linux 安装脚本、Docker 与 PostgreSQL 部署步骤见 [安装部署指南](installation.md)。
+
 ## 启动体验
 
 安装 Python 3.10 或以上版本，在仓库根目录执行下面的命令。

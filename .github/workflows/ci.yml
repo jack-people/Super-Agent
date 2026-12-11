@@ -24,3 +24,27 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - run: python -B -m unittest discover -s tests
       - run: node tests/test_dashboard.cjs
+      - name: Build wheel
+        run: python -m pip wheel --no-deps --wheel-dir dist .
+      - name: Install built wheel
+        run: python -c "import glob,subprocess,sys; subprocess.check_call([sys.executable,'-m','pip','install','--force-reinstall',glob.glob('dist/*.whl')[0]])"
+      - name: Installed application smoke test
+        run: python scripts/smoke_installed.py
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start deployment
+        run: docker compose up -d --build --wait --wait-timeout 120
+      - name: Verify dashboard and database
+        run: |
+          python - <<'PY'
+          import json, urllib.request
+          assert urllib.request.urlopen("http://127.0.0.1:8765/").status == 200
+          status = json.load(urllib.request.urlopen("http://127.0.0.1:8765/api/status"))
+          assert status["database_backend"] == "sqlite"
+          PY
+      - name: Stop test deployment
+        if: always()
+        run: docker compose down --volumes

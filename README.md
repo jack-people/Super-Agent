@@ -21,17 +21,32 @@ Super-Agent connects a browser conversation dashboard to a task queue, workers, 
 
 ## Quick start
 
-Requires Python 3.10 or later. The default simulation uses the Python standard library.
+Download the ZIP from **Code → Download ZIP** and extract it, or clone this repository. Open a terminal in the project directory.
 
-```sh
-git clone https://github.com/jack-people/Super-Agent.git
-cd Super-Agent
-python -m super_agent --config config.example.json
+**Windows, Python 3.10+**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+.\run.ps1
 ```
 
-Open the Dashboard link printed in the terminal. It signs your browser into a local session. Send a task using the default `local-user` actor.
+**Linux / macOS, Python 3.10+**
 
-The server listens on `127.0.0.1:8765`. Stop it with Ctrl+C. Windows users can also run `.\run.ps1` from PowerShell.
+```sh
+sh install.sh
+.venv/bin/python -m super_agent
+```
+
+**Docker**
+
+```sh
+docker compose up -d --build
+docker compose logs app
+```
+
+Open the Dashboard login link printed in the terminal or container logs. Send a task using the default local-user actor. The default simulation uses SQLite and serves the dashboard at 127.0.0.1:8765.
+
+[Installation, wheel distribution, PostgreSQL, and deployment guide](docs/installation.md)
 
 ## Real execution
 

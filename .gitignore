@@ -15,3 +15,8 @@ backups/
 *.dump
 *.archive-list.txt
 *.manifest.json
+
+.venv/
+build/
+dist/
+*.egg-info/

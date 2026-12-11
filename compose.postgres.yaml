@@ -1,0 +1,28 @@
+services:
+  app:
+    build:
+      args:
+        INSTALL_EXTRAS: postgres
+    environment:
+      SUPER_AGENT_DATABASE_URL: postgresql://super_agent_app@db:5432/super_agent
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting PostgreSQL deployment}
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:19
+    environment:
+      POSTGRES_USER: super_agent_app
+      POSTGRES_DB: super_agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting PostgreSQL deployment}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U super_agent_app -d super_agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  postgres-data:

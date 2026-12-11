@@ -1,0 +1,12 @@
+*
+!pyproject.toml
+!setup.py
+!MANIFEST.in
+!README.md
+!LICENSE
+!super_agent/
+!super_agent/**
+!web/
+!web/**
+**/__pycache__
+**/*.pyc

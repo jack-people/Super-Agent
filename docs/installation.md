@@ -1,0 +1,104 @@
+# 安装与部署
+
+## 下载
+
+在公共仓库点击 Code → Download ZIP 并解压，或运行下面的命令。所有安装命令均在解压后的项目目录执行。
+
+```sh
+git clone https://github.com/jack-people/Super-Agent.git
+cd Super-Agent
+```
+
+## Windows
+
+安装 Python 3.10 或以上版本并启用 PATH，然后在 PowerShell 执行。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+.\run.ps1
+```
+
+安装脚本建立 .venv 并安装项目；run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认数据库为 data/super-agent.sqlite。
+
+需要 PostgreSQL 或 OpenSandbox 驱动时，安装对应的可选依赖。
+
+```powershell
+.\install.ps1 -Extras "postgres,opensandbox"
+```
+
+如果系统限制执行本地 PowerShell 脚本，可在当前终端使用上面的单次 ExecutionPolicy 参数启动脚本。无需修改系统策略。
+
+## Linux / macOS
+
+安装 Python 3.10 或以上版本以及 venv 支持。Debian/Ubuntu 可用 sudo apt install python3-venv 安装 venv 支持。
+
+```sh
+sh install.sh
+.venv/bin/python -m super_agent
+```
+
+安装可选依赖可运行 sh install.sh postgres,opensandbox。普通模拟运行只需要 Python。
+
+## Python 安装包
+
+源码目录内可以运行 python -m pip install .，安装后使用 super-agent 命令启动。离线分发时，在联网构建环境运行下面的命令生成 wheel。
+
+```sh
+python -m pip wheel --no-deps --wheel-dir dist .
+```
+
+将 dist 中的 .whl 文件复制到目标机器，用 python -m pip install 文件路径 安装。默认运行无额外依赖。可选集成依赖需要提前准备。wheel 包含网页资源，可从任意工作目录启动。
+
+服务默认在当前工作目录创建 data，并读取该目录内的 config.local.json。通过 --state-dir 和 --config 指定其它位置。
+
+## Docker Compose
+
+需要运行中的 Docker Engine 或 Docker Desktop，以及 Docker Compose。
+
+```sh
+docker compose up -d --build
+docker compose logs app
+```
+
+打开日志中的 Dashboard 链接。默认映射到本机 127.0.0.1:8765。镜像以非 root 用户运行，SQLite、任务状态与模式选择保存在 agent-data 命名卷。
+
+```sh
+docker compose ps
+docker compose stop
+docker compose start
+docker compose down
+```
+
+down 会移除容器，数据卷保留。更新代码后重新执行 up -d --build。
+
+应用监听端口与浏览器 URL 端口需要一致。更换端口时，同时修改 Compose 的 ports 和应用 command 中的 --port 参数，以及健康检查请求地址。
+
+## Compose 与 PostgreSQL
+
+先设置 POSTGRES_PASSWORD 环境变量，然后合并 PostgreSQL 部署配置。
+
+PowerShell 可以通过交互输入设置当前终端变量。
+
+```powershell
+$credential = Get-Credential -UserName super_agent_app -Message '设置部署数据库密码'
+$env:POSTGRES_PASSWORD = $credential.GetNetworkCredential().Password
+docker compose -f compose.yaml -f compose.postgres.yaml up -d --build
+```
+
+Linux/macOS 可使用 read -r -s POSTGRES_PASSWORD 交互输入后 export POSTGRES_PASSWORD，再执行同样的 compose 命令。
+
+PostgreSQL 部署将数据库存入 postgres-data 命名卷，应用状态继续存入 agent-data。数据库默认仅在 Compose 网络内使用。查看日志中的 Dashboard 链接，网页「数据库」应显示 PostgreSQL。
+
+## 配置真实执行器
+
+从 config.*.example.json 选择模板，复制为 config.local.json，配置目标 Git 仓库、授权账号与执行命令。使用 install.ps1 或 install.sh 的可选依赖参数安装所需 SDK，然后启动应用。
+
+Compose 中启用真实执行器还需挂载配置文件与目标 Git 仓库，并按配置传入环境变量。OpenSandbox 的服务、镜像、网络与目标工作区需要单独配置；初次部署建议先验证默认模拟运行。
+
+## 运行检查
+
+- 网页无法连接时，查看启动终端或 docker compose logs app，确认端口可用。
+- 缺少 Python 时，安装 Python 3.10 或以上并重新打开终端。
+- 缺少 psycopg 或 opensandbox 时，在项目虚拟环境中安装对应可选依赖。
+- 登录后网页顶部显示当前实际模式，选择新模式后点击「切换模式」提交。
+- 服务重启后状态应保留。迁移部署时，需要备份应用数据卷以及使用中的 PostgreSQL 数据库。

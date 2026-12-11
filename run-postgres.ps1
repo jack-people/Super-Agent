@@ -5,7 +5,10 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 $bundledPython = Join-Path $env:USERPROFILE '.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
-if (Test-Path -LiteralPath $bundledPython) {
+$venvPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+if (Test-Path -LiteralPath $venvPython) {
+    $pythonExe = $venvPython
+} elseif (Test-Path -LiteralPath $bundledPython) {
     $pythonExe = $bundledPython
 } else {
     $pythonCommand = Get-Command python -ErrorAction SilentlyContinue

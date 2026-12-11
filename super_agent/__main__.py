@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--version", action="version", version=product)
     parser.add_argument("--config", type=Path, help="optional JSON config")
     parser.add_argument("--state-dir", type=Path, default=Path("data"))
+    parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1", help="listen address; use 0.0.0.0 inside a container")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--role", choices=("all", "control-plane", "worker"), default=None, help="runtime role: all (default), control-plane, or worker")
     parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
@@ -68,7 +69,7 @@ def main():
             token = os.environ.get("SUPER_AGENT_TOKEN") or secrets.token_urlsafe(32)
             if len(token) < 16 or len(token) > 256 or not token.isascii() or not all(c.isalnum() or c in "-_" for c in token):
                 raise UserError("SUPER_AGENT_TOKEN must contain 16-256 ASCII letters, digits, - or _")
-            server = make_server(app, args.port, token, os.environ.get("SUPER_AGENT_WEBHOOK_SECRET", ""))
+            server = make_server(app, args.port, token, os.environ.get("SUPER_AGENT_WEBHOOK_SECRET", ""), host=args.host)
             app.start()
             if config.feishu_enabled:
                 environment = dict(os.environ)

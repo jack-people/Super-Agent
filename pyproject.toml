@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "super-agent-runtime"
+version = "0.6.0"
+description = "A local runtime for persistent engineering tasks and isolated execution"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4"]
+feishu = ["lark-oapi>=1.7.3,<2"]
+opensandbox = ["opensandbox==1.3.0"]
+dev = ["opensandbox==1.3.0"]
+
+[project.scripts]
+super-agent = "super_agent.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/jack-people/Super-Agent"
+Issues = "https://github.com/jack-people/Super-Agent/issues"
+
+[tool.setuptools.packages.find]
+include = ["super_agent*"]

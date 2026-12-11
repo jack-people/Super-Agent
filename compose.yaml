@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - agent-data:/var/lib/super-agent
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  agent-data:
