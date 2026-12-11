@@ -99,7 +99,7 @@ class Dispatcher:
             resume_source = evaluation_plan.get("resume_source")
             if resume_source:
                 source = db.execute(
-                    "SELECT result FROM tasks WHERE id=? AND repository=? AND actor=?",
+                    "SELECT title,text,result FROM tasks WHERE id=? AND repository=? AND actor=?",
                     (resume_source, task["repository"], task["actor"]),
                 ).fetchone()
                 anchor = json.loads(source["result"] or "{}") if source else {}
@@ -107,8 +107,13 @@ class Dispatcher:
                 prev_snapshot_id = anchor.get("snapshot_id")
                 prev_branch = anchor.get("branch")
                 parent_conv_id = anchor.get("conversation_id")
+                if source:
+                    original_goal = source["text"][:3000]
+                    router_plan = f"Resume the selected task: {source['title']}\nOriginal request:\n{original_goal}\n{router_plan}".strip()
             elif eval_row and eval_row["decision"] != "reopened":
                 prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
+            if resume_source or eval_row and eval_row["decision"] != "reopened":
+                db.execute("UPDATE assignments SET parent_conversation_id=? WHERE id=?", (parent_conv_id, assignment_id))
 
             trigger_te = db.execute(
                 "SELECT kind FROM thread_events WHERE event_id=? LIMIT 1",

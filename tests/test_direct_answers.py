@@ -222,6 +222,7 @@ class DirectAnswerTests(unittest.TestCase):
                 resumed_task = app.engine.claim()
                 self.assertEqual(resumed_task["previous_worktree"], tmp)
                 self.assertTrue(resumed_task["resume_required"])
+                self.assertIn("实现象棋棋盘", resumed_task["router_plan"])
                 self.assertEqual(send("om_cancel", "取消任务 " + resumed_task["id"], "om_cancel")["decision"], "answered")
                 self.assertTrue(app.store.task(resumed_task["id"])["task"]["cancel_requested"])
             finally:
