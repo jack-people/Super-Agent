@@ -1,0 +1,136 @@
+"""Dispatcher: atomically creates an Assignment for a queued Ticket after Mandate verification."""
+import json
+import uuid
+from ..config import Config
+from ..domain.clock import now
+from ..domain.mandates import verify_mandate
+
+from ..ports.repositories import Repository
+
+
+class Dispatcher:
+    def __init__(self, store: Repository, config: Config, memory=None):
+        self.store, self.config = store, config
+        self.memory = memory
+
+    def claim(self, worker_id=None):
+        with self.store.tx() as db:
+            row = self.store.next_queued_task(db)
+            if row is None:
+                return None
+            task = dict(row)
+            stamp = now()
+            if task["repository"] != self.config.repository or task["actor"] not in self.config.allowed_actors or task["attempt"] >= self.config.max_attempts:
+                db.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", ("authorization or attempt limit prevents execution", stamp, task["id"]))
+                db.execute("UPDATE tickets SET status='failed',updated_at=? WHERE id=?", (stamp, task["id"]))
+                db.execute("UPDATE threads SET status='failed',updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)", (stamp, task["id"]))
+                self.store.log(db, task["id"], "Claim rejected: authorization or attempt limit.", "error")
+                db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
+                           (uuid.uuid4().hex, "ticket.status_changed", task["id"], json.dumps({"ticket_id": task["id"], "status": "failed", "reason": "authorization_or_attempt_limit"}), "pending", stamp))
+                return None
+
+            mandate_row = db.execute(
+                "SELECT * FROM mandates WHERE ticket_id=? ORDER BY created_at DESC LIMIT 1",
+                (task["id"],),
+            ).fetchone()
+            mandate = dict(mandate_row) if mandate_row else None
+            mandate_check = verify_mandate(
+                mandate,
+                repository=self.config.repository,
+                executor_mode=self.config.executor_mode,
+                current_iso=stamp,
+            )
+            if not mandate_check.valid:
+                err_msg = f"Mandate check failed: {mandate_check.reason}"
+                db.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", (err_msg, stamp, task["id"]))
+                db.execute("UPDATE tickets SET status='failed',updated_at=? WHERE id=?", (stamp, task["id"]))
+                db.execute("UPDATE threads SET status='failed',updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)", (stamp, task["id"]))
+                self.store.log(db, task["id"], f"Claim rejected: {err_msg}", "error")
+                db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
+                           (uuid.uuid4().hex, "ticket.status_changed", task["id"], json.dumps({"ticket_id": task["id"], "status": "failed", "reason": mandate_check.reason}), "pending", stamp))
+                return None
+
+            task["attempt"] += 1
+            db.execute("UPDATE tasks SET status='running',attempt=?,updated_at=? WHERE id=?", (task["attempt"], stamp, task["id"]))
+            db.execute("UPDATE tickets SET status='in_progress',updated_at=? WHERE id=?", (stamp, task["id"]))
+            ticket = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task["id"],)).fetchone()
+            thread_row = db.execute("SELECT * FROM threads WHERE id=?", (ticket["thread_id"],)).fetchone()
+            parent_conv_id = thread_row["last_conversation_id"] if thread_row and "last_conversation_id" in thread_row.keys() else None
+            prev_worktree = thread_row["last_worktree"] if thread_row and "last_worktree" in thread_row.keys() else None
+            prev_branch = thread_row["last_branch"] if thread_row and "last_branch" in thread_row.keys() else None
+            prev_snapshot_id = thread_row["last_snapshot_id"] if thread_row and "last_snapshot_id" in thread_row.keys() else None
+
+            assignment_id = uuid.uuid4().hex
+            worker_id = worker_id or "worker-default"
+            db.execute(
+                "INSERT INTO assignments("
+                "id,ticket_id,executor_type,worker_id,status,attempt_no,started_at,heartbeat_at,progress_at,"
+                "last_output_bytes,parent_conversation_id,created_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,0,?,?)",
+                (assignment_id, task["id"], self.config.executor_mode, worker_id, "running",
+                 task["attempt"], stamp, stamp, stamp, parent_conv_id, stamp),
+            )
+            db.execute("INSERT INTO assignment_attempts(id,assignment_id,attempt_no,started_at,status) VALUES(?,?,?,?,?)",
+                       (uuid.uuid4().hex, assignment_id, task["attempt"], stamp, "running"))
+            latest_event = db.execute("SELECT COALESCE(MAX(seq),0) AS seq FROM thread_events WHERE thread_id=?", (ticket["thread_id"],)).fetchone()["seq"]
+            db.execute("INSERT INTO subscriptions(id,thread_id,assignment_id,event_filter,status,last_event_seq,created_at) VALUES(?,?,?,?,?,?,?)",
+                       (uuid.uuid4().hex, ticket["thread_id"], assignment_id, "*", "active", latest_event, stamp))
+
+            # Collect thread history events for multi-turn continuity
+            history_rows = db.execute(
+                "SELECT te.seq,te.kind,te.received_at,e.payload,e.decision,e.task_id "
+                "FROM thread_events te JOIN events e ON e.id=te.event_id "
+                "WHERE te.thread_id=? ORDER BY te.seq",
+                (ticket["thread_id"],),
+            ).fetchall()
+            eval_row = db.execute(
+                "SELECT plan_json FROM evaluations WHERE trigger_id=? ORDER BY created_at DESC LIMIT 1",
+                (task["event_id"],),
+            ).fetchone()
+            router_plan = ""
+            if eval_row and eval_row["plan_json"]:
+                try:
+                    router_plan = json.loads(eval_row["plan_json"]).get("structured_plan", "")
+                except (ValueError, TypeError):
+                    router_plan = ""
+
+            trigger_te = db.execute(
+                "SELECT kind FROM thread_events WHERE event_id=? LIMIT 1",
+                (task["event_id"],),
+            ).fetchone()
+            task["assignment_id"] = assignment_id
+            task["worker_id"] = worker_id
+            task["thread_id"] = ticket["thread_id"]
+            task["event_kind"] = trigger_te["kind"] if trigger_te and trigger_te["kind"] else "issue"
+            task["thread_summary"] = (
+                thread_row["summary"] if thread_row and "summary" in thread_row.keys() and thread_row["summary"] else ""
+            )
+            task["mandate"] = {
+                "id": mandate["id"],
+                "scope": mandate["scope"],
+                "permissions": list(mandate_check.permissions),
+                "expires_at": mandate.get("expires_at"),
+            }
+            task["parent_conversation_id"] = parent_conv_id
+            task["previous_worktree"] = prev_worktree
+            task["previous_branch"] = prev_branch
+            task["previous_snapshot_id"] = prev_snapshot_id
+            task["thread_history"] = [dict(r) for r in history_rows]
+            task["router_plan"] = router_plan
+            if self.memory is not None:
+                try:
+                    task["project_memory"] = self.memory.recall(
+                        task["repository"],
+                        task["text"],
+                        exclude_thread_id=ticket["thread_id"],
+                    )
+                except Exception:
+                    task["project_memory"] = None
+
+            self.store.log(db, task["id"], f"Worker claimed attempt {task['attempt']} as Assignment {assignment_id} (permissions={list(mandate_check.permissions)}).")
+            db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
+                       (uuid.uuid4().hex, "assignment.started", assignment_id, json.dumps({"ticket_id": task["id"], "assignment_id": assignment_id}), "pending", stamp))
+            return task
+
+    def heartbeat(self, task_id, assignment_id, output_bytes=0, force_progress=False):
+        self.store.record_progress(assignment_id, output_bytes=output_bytes, force_progress=force_progress)

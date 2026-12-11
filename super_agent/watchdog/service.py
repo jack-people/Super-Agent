@@ -1,0 +1,535 @@
+"""Independent Watchdog for heartbeats, progress stalls, semantic soft loops, goal drift, and gentle nudges."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import threading
+import time
+import uuid
+
+from ..adapters.models import HttpJsonModelGateway, _extract_json_object
+from ..application.context_builder import redact_sensitive_text
+from ..domain.clock import now
+from ..ports.repositories import Repository
+
+_VOLATILE_SIG_RE = re.compile(r"(?:\b0x[0-9a-fA-F]+\b|\b[0-9a-f]{12,}\b|\d{4}-\d{2}-\d{2}[T ][0-9:.+-Z]+|\b\d+\b)")
+
+
+def normalize_error_signature(error_text: str | None) -> str:
+    """Collapse volatile timestamps, PIDs, and hex IDs to compare root failure signatures."""
+    if not error_text:
+        return ""
+    cleaned = _VOLATILE_SIG_RE.sub("#", str(error_text).strip().lower())
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:240]
+
+
+def _read_file_tail_lines(log_path: Path, max_bytes: int = 32_768) -> list[str]:
+    if not log_path.is_file():
+        return []
+    try:
+        size = log_path.stat().st_size
+        if size == 0:
+            return []
+        with log_path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return [raw.strip() for raw in tail.splitlines() if len(raw.strip()) >= 6]
+
+
+def _read_tail_lines(workspace_dir: str | Path | None, max_bytes: int = 32_768) -> list[tuple[str, str]]:
+    if not workspace_dir:
+        return []
+    base = Path(workspace_dir)
+    if not base.exists() or not base.is_dir():
+        return []
+    collected: list[tuple[str, str]] = []
+    for log_name in ("executor.stdout.log", "executor.stderr.log"):
+        for line in _read_file_tail_lines(base / log_name, max_bytes=max_bytes):
+            collected.append((log_name, line))
+    return collected
+
+
+def detect_repetitive_log_loop(workspace_dir: str | Path | None, threshold: int = 8) -> str | None:
+    """Detect consecutive identical lines or 2-line alternating cycles in live executor logs."""
+    if not workspace_dir or threshold < 3:
+        return None
+    base = Path(workspace_dir)
+    if not base.exists() or not base.is_dir():
+        return None
+
+    for log_name in ("executor.stdout.log", "executor.stderr.log"):
+        lines = _read_file_tail_lines(base / log_name)
+        if len(lines) < threshold:
+            continue
+
+        # 1. Consecutive identical line streak
+        streak = 1
+        for idx in range(1, len(lines)):
+            if lines[idx] == lines[idx - 1]:
+                streak += 1
+                if streak >= threshold:
+                    return f"repetitive log loop in {log_name} ({streak}x): {lines[idx][:120]}"
+            else:
+                streak = 1
+
+        # 2. Alternating 2-line cycle (A, B, A, B, ...)
+        if len(lines) >= threshold * 2:
+            tail_window = lines[-(threshold * 2):]
+            a, b = tail_window[0], tail_window[1]
+            if a != b and all(tail_window[i] == (a if i % 2 == 0 else b) for i in range(len(tail_window))):
+                return f"alternating 2-line loop in {log_name} ({threshold} cycles): {a[:80]} / {b[:80]}"
+
+    return None
+
+
+def detect_semantic_soft_loop(workspace_dir: str | Path | None, threshold: int = 5) -> str | None:
+    """Detect non-consecutive or timestamp-varying normalized log/error repetition in recent output."""
+    if not workspace_dir or threshold < 3:
+        return None
+    entries = _read_tail_lines(workspace_dir)
+    if len(entries) < threshold:
+        return None
+
+    recent = entries[-40:]
+    counts: Counter[str] = Counter()
+    samples: dict[str, tuple[str, str]] = {}
+    for log_name, line in recent:
+        sig = normalize_error_signature(line)
+        if len(sig) < 12:
+            continue
+        counts[sig] += 1
+        samples.setdefault(sig, (log_name, line))
+
+    if not counts:
+        return None
+    top_sig, top_count = counts.most_common(1)[0]
+    if top_count >= threshold:
+        log_name, raw_sample = samples[top_sig]
+        return f"semantic soft loop in {log_name} ({top_count}x normalized pattern): {raw_sample[:120]}"
+    return None
+
+
+class Watchdog:
+    def __init__(
+        self,
+        store: Repository,
+        config,
+        workers=None,
+        *,
+        engine=None,
+        event_bus=None,
+        model_gateway=None,
+    ):
+        self.store = store
+        self.config = config
+        self.workers = workers
+        self.engine = engine
+        self.event_bus = event_bus
+        self.model_gateway = model_gateway
+        self.stop_event = threading.Event()
+        self.thread = None
+        self._last_semantic_check: dict[str, float] = {}
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(target=self._loop, name="super-agent-watchdog", daemon=False)
+        self.thread.start()
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=max(2.0, self.config.watchdog_interval + 1))
+
+    def _loop(self):
+        while not self.stop_event.wait(self.config.watchdog_interval):
+            try:
+                self.inspect_once()
+            except Exception:
+                # Watchdog failure is isolated; the host log/monitor can report it later.
+                continue
+
+    def _resolve_workspace_dir(self, assignment: dict) -> Path | None:
+        ws = assignment.get("workspace")
+        if ws:
+            return Path(ws)
+        if self.workers is not None and hasattr(self.workers, "directory"):
+            return Path(self.workers.directory) / assignment["ticket_id"] / f"attempt-{assignment['attempt_no']}"
+        return None
+
+    def _is_worker_alive(self, worker_id: str, heartbeat_cutoff: str) -> bool:
+        if self.workers and self.workers.worker_alive(worker_id):
+            return True
+        if hasattr(self.store, "is_worker_node_alive"):
+            try:
+                return bool(self.store.is_worker_node_alive(worker_id, heartbeat_cutoff))
+            except Exception:
+                return False
+        return False
+
+    def _has_repeated_failure_deadlock(self, db, ticket_id: str, candidate_error: str) -> str | None:
+        threshold = int(getattr(self.config, "repeated_failure_threshold", 2))
+        if threshold < 2:
+            return None
+        rows = db.execute(
+            "SELECT error FROM assignments WHERE ticket_id=? AND status IN ('failed','interrupted') "
+            "AND error IS NOT NULL ORDER BY attempt_no DESC, created_at DESC LIMIT ?",
+            (ticket_id, threshold - 1),
+        ).fetchall()
+        if len(rows) < threshold - 1:
+            return None
+        target_sig = normalize_error_signature(candidate_error)
+        if not target_sig:
+            return None
+        if all(normalize_error_signature(r["error"]) == target_sig for r in rows):
+            return target_sig
+        return None
+
+    def _semantic_gateway(self):
+        if not getattr(self.config, "watchdog_semantic_enabled", True):
+            return None
+        if self.model_gateway is not None and callable(getattr(self.model_gateway, "complete_text", None)):
+            return self.model_gateway
+        if (
+            getattr(self.config, "evaluator_mode", "rules") == "model_gateway"
+            and (getattr(self.config, "evaluator_endpoint", "") or "").strip()
+        ):
+            return HttpJsonModelGateway(self.config)
+        return None
+
+    def _run_llm_semantic_check(self, assignment: dict, ws_dir: Path | None) -> dict | None:
+        gw = self._semantic_gateway()
+        if gw is None:
+            return None
+        aid = assignment["id"]
+        interval = float(getattr(self.config, "watchdog_semantic_interval", 30.0))
+        now_mono = time.monotonic()
+        last = self._last_semantic_check.get(aid)
+        if last is not None and (now_mono - last) < interval:
+            return None
+        self._last_semantic_check[aid] = now_mono
+
+        try:
+            bundle = self.store.task(assignment["ticket_id"])
+            task = bundle.get("task") or {}
+        except Exception:
+            return None
+
+        tail_entries = _read_tail_lines(ws_dir)[-30:]
+        log_excerpt = "\n".join(f"[{name}] {ln}" for name, ln in tail_entries)
+        log_excerpt = redact_sensitive_text(log_excerpt, max_chars=1500) if log_excerpt else "(no executor output yet)"
+
+        sys_prompt = (
+            "You are the Semantic Watchdog for an autonomous coding agent. "
+            "Inspect the active task goal vs recent execution output and decide whether execution is healthy.\n"
+            "Return ONLY a JSON object with keys:\n"
+            '- "verdict": "ok" | "nudge" | "escalate"\n'
+            '- "category": "ok" | "soft_loop" | "goal_drift" | "stall"\n'
+            '- "reason": concise diagnosis (<200 chars)\n'
+            '- "nudge_message": short corrective guidance if verdict is "nudge"'
+        )
+        usr_prompt = json.dumps({
+            "task_title": redact_sensitive_text(str(task.get("title") or ""), max_chars=160),
+            "task_goal": redact_sensitive_text(str(task.get("text") or ""), max_chars=600),
+            "attempt": assignment.get("attempt_no"),
+            "nudge_count": assignment.get("nudge_count", 0),
+            "recent_output": log_excerpt,
+        }, ensure_ascii=False, indent=2)
+
+        try:
+            raw = gw.complete_text(sys_prompt, usr_prompt, max_tokens=220)
+            parsed = _extract_json_object(raw)
+        except Exception:
+            return None
+
+        verdict = str(parsed.get("verdict") or "").lower().strip()
+        if verdict not in ("nudge", "escalate"):
+            return None
+        return {
+            "verdict": verdict,
+            "category": str(parsed.get("category") or "goal_drift")[:40],
+            "reason": redact_sensitive_text(str(parsed.get("reason") or "semantic anomaly detected"), max_chars=240),
+            "nudge_message": redact_sensitive_text(str(parsed.get("nudge_message") or ""), max_chars=400),
+        }
+
+    @staticmethod
+    def _build_nudge_message(diag: str, llm_diag: dict | None, next_nudge: int, max_nudges: int) -> str:
+        if llm_diag and llm_diag.get("nudge_message"):
+            guidance = llm_diag["nudge_message"]
+            detail = llm_diag.get("reason") or diag
+        else:
+            detail = diag
+            guidance = (
+                "请立即停止当前重复操作，不要再重试完全相同的步骤；"
+                "先只读核查上下文与报错根因，切换最小可行排查路径或总结当前卡点。"
+            )
+        return f"[Watchdog 轻纠偏 {next_nudge}/{max_nudges}] 检测到异常（{detail}）。\n纠偏建议：{guidance}"
+
+    def _in_nudge_cooldown(self, assignment: dict, now_dt: datetime) -> bool:
+        last_nudge = assignment.get("last_nudge_at")
+        if not last_nudge:
+            return False
+        cooldown = float(getattr(self.config, "watchdog_nudge_cooldown", 15.0))
+        try:
+            last_dt = datetime.fromisoformat(str(last_nudge))
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            return (now_dt - last_dt).total_seconds() < cooldown
+        except ValueError:
+            return False
+
+    def inspect_once(self):
+        now_dt = datetime.now(timezone.utc)
+        heartbeat_cutoff = (now_dt - timedelta(seconds=self.config.heartbeat_timeout)).isoformat(timespec="milliseconds")
+        progress_timeout = float(getattr(self.config, "progress_timeout", 0.0) or 0.0)
+        progress_cutoff = (
+            (now_dt - timedelta(seconds=progress_timeout)).isoformat(timespec="milliseconds")
+            if progress_timeout > 0
+            else None
+        )
+        loop_threshold = int(getattr(self.config, "loop_repeat_threshold", 8))
+        soft_threshold = max(3, loop_threshold)
+        semantic_enabled = bool(getattr(self.config, "watchdog_semantic_enabled", True))
+        max_nudges = int(getattr(self.config, "watchdog_max_nudges", 1))
+
+        if hasattr(self.store, "running_assignments"):
+            candidates = self.store.running_assignments()
+        else:
+            candidates = self.store.stale_assignments(heartbeat_cutoff)
+
+        actions = []
+        for assignment in candidates:
+            is_hb_stale = assignment["heartbeat_at"] < heartbeat_cutoff
+            prog_ts = assignment.get("progress_at") or assignment["heartbeat_at"]
+            is_prog_stalled = bool(progress_cutoff and prog_ts < progress_cutoff)
+            ws_dir = self._resolve_workspace_dir(assignment)
+            loop_diag = detect_repetitive_log_loop(ws_dir, threshold=loop_threshold)
+            soft_loop_diag = (
+                detect_semantic_soft_loop(ws_dir, threshold=soft_threshold)
+                if (semantic_enabled and not loop_diag)
+                else None
+            )
+            llm_diag = None
+            if not (is_hb_stale or is_prog_stalled or loop_diag or soft_loop_diag):
+                llm_diag = self._run_llm_semantic_check(assignment, ws_dir)
+
+            has_anomaly = bool(is_hb_stale or is_prog_stalled or loop_diag or soft_loop_diag or llm_diag)
+            if not has_anomaly:
+                continue
+
+            # Respect active nudge cooldown for non-crash anomalies so the Worker can adjust course.
+            if not is_hb_stale and self._in_nudge_cooldown(assignment, now_dt):
+                continue
+
+            worker_alive = self._is_worker_alive(assignment["worker_id"], heartbeat_cutoff)
+            post_tx_nudge = None
+            post_tx_bus = []
+
+            with self.store.tx() as db:
+                current = db.execute(
+                    "SELECT * FROM assignments WHERE id=? AND status='running'",
+                    (assignment["id"],),
+                ).fetchone()
+                task = db.execute("SELECT * FROM tasks WHERE id=?", (assignment["ticket_id"],)).fetchone()
+                if not current or not task or task["status"] != "running":
+                    continue
+
+                stamp = now()
+                cur_dict = dict(current)
+                cur_nudges = int(cur_dict.get("nudge_count") or 0)
+                diag_text = loop_diag or soft_loop_diag or (llm_diag["reason"] if llm_diag else "progress stalled")
+
+                can_nudge = (
+                    self.engine is not None
+                    and not task["cancel_requested"]
+                    and not is_hb_stale
+                    and cur_nudges < max_nudges
+                    and (llm_diag is None or llm_diag["verdict"] == "nudge")
+                    and bool(loop_diag or soft_loop_diag or is_prog_stalled or (llm_diag and llm_diag["verdict"] == "nudge"))
+                )
+
+                ticket_row = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task["id"],)).fetchone()
+                thread_id = ticket_row["thread_id"] if ticket_row else None
+                thread_key = None
+                if thread_id:
+                    th = db.execute("SELECT external_key FROM threads WHERE id=?", (thread_id,)).fetchone()
+                    thread_key = th["external_key"] if th else None
+
+                if can_nudge:
+                    next_nudge = cur_nudges + 1
+                    nudge_msg = self._build_nudge_message(diag_text, llm_diag, next_nudge, max_nudges)
+                    db.execute(
+                        "UPDATE assignments SET nudge_count=?, last_nudge_at=?, progress_at=? WHERE id=? AND status='running'",
+                        (next_nudge, stamp, stamp, assignment["id"]),
+                    )
+                    self.store.log(
+                        db,
+                        task["id"],
+                        f"Watchdog action: NUDGE ({next_nudge}/{max_nudges}); assignment={assignment['id']}; reason={diag_text}.",
+                        "warning",
+                    )
+                    post_tx_nudge = {
+                        "external_id": f"watchdog-nudge-{assignment['id']}-{next_nudge}",
+                        "repository": task["repository"],
+                        "actor": task["actor"],
+                        "thread_key": thread_key or (f"thread:{thread_id}" if thread_id else None),
+                        "text": nudge_msg,
+                        "thread_id": thread_id,
+                        "nudge_count": next_nudge,
+                        "reason": diag_text,
+                    }
+                    actions.append({
+                        "action": "NUDGE",
+                        "ticket_id": task["id"],
+                        "assignment_id": assignment["id"],
+                        "nudge_count": next_nudge,
+                    })
+                else:
+                    if task["cancel_requested"]:
+                        action = "ESCALATE"
+                        task_status = "cancelled"
+                        assignment_status = "cancelled"
+                        assignment_err = "watchdog: cancelled task finalized"
+                        task_err = None
+                    elif loop_diag or soft_loop_diag:
+                        action = "ESCALATE_LOOP"
+                        task_status = "blocked"
+                        assignment_status = "stalled"
+                        assignment_err = f"watchdog: {loop_diag or soft_loop_diag}"
+                        task_err = assignment_err
+                    elif llm_diag and llm_diag["verdict"] == "escalate":
+                        action = "ESCALATE_DRIFT"
+                        task_status = "blocked"
+                        assignment_status = "stalled"
+                        assignment_err = f"watchdog ({llm_diag['category']}): {llm_diag['reason']}"
+                        task_err = assignment_err
+                    elif is_prog_stalled and not is_hb_stale:
+                        action = "ESCALATE_STALL"
+                        task_status = "blocked"
+                        assignment_status = "stalled"
+                        assignment_err = "watchdog: execution progress stalled beyond progress_timeout"
+                        task_err = assignment_err
+                    elif worker_alive:
+                        # Never start a second Worker while the stale process may still be executing.
+                        action = "ESCALATE"
+                        task_status = "blocked"
+                        assignment_status = "stale"
+                        assignment_err = "watchdog: heartbeat expired"
+                        task_err = "watchdog detected stale Worker heartbeat"
+                    else:
+                        candidate_err = "watchdog: heartbeat expired"
+                        deadlock_sig = self._has_repeated_failure_deadlock(db, task["id"], candidate_err)
+                        if deadlock_sig:
+                            action = "ESCALATE_DEADLOCK"
+                            task_status = "blocked"
+                            assignment_status = "interrupted"
+                            assignment_err = candidate_err
+                            task_err = f"watchdog detected repeated failure deadlock ({deadlock_sig}); human decision required"
+                        elif task["attempt"] < self.config.max_attempts:
+                            action = "RECOVER"
+                            task_status = "queued"
+                            assignment_status = "interrupted"
+                            assignment_err = candidate_err
+                            task_err = "watchdog detected stale Worker heartbeat"
+                        else:
+                            action = "ESCALATE"
+                            task_status = "failed"
+                            assignment_status = "interrupted"
+                            assignment_err = candidate_err
+                            task_err = "watchdog detected stale Worker heartbeat"
+
+                    db.execute(
+                        "UPDATE assignments SET status=?,ended_at=?,error=? WHERE id=?",
+                        (assignment_status, stamp, assignment_err, assignment["id"]),
+                    )
+                    db.execute(
+                        "UPDATE assignment_attempts SET status=?,ended_at=?,error=? WHERE assignment_id=? AND status='running'",
+                        (assignment_status, stamp, assignment_err, assignment["id"]),
+                    )
+                    db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (assignment["id"],))
+                    db.execute(
+                        "UPDATE tasks SET status=?,error=?,updated_at=? WHERE id=?",
+                        (task_status, task_err, stamp, task["id"]),
+                    )
+                    db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (task_status, stamp, task["id"]))
+                    if thread_id:
+                        next_th_status = "active" if task_status == "queued" else task_status
+                        db.execute("UPDATE threads SET status=?, updated_at=? WHERE id=?", (next_th_status, stamp, thread_id))
+
+                    self.store.log(
+                        db,
+                        task["id"],
+                        f"Watchdog action: {action}; assignment={assignment['id']}; worker_alive={worker_alive}; reason={assignment_err}.",
+                        "warning",
+                    )
+                    db.execute(
+                        "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
+                        (
+                            uuid.uuid4().hex,
+                            "watchdog.action",
+                            task["id"],
+                            json.dumps({
+                                "action": action,
+                                "task_status": task_status,
+                                "ticket_id": task["id"],
+                                "thread_id": thread_id,
+                                "thread_key": thread_key,
+                                "assignment_id": assignment["id"],
+                                "attempt": task["attempt"],
+                                "repository": task["repository"],
+                                "title": task["title"],
+                                "error": task_err,
+                            }, ensure_ascii=False),
+                            "pending",
+                            stamp,
+                        ),
+                    )
+                    actions.append({"action": action, "ticket_id": task["id"], "assignment_id": assignment["id"]})
+                    if thread_id:
+                        post_tx_bus.append((thread_id, "watchdog.action", {
+                            "action": action,
+                            "task_id": task["id"],
+                            "task_status": task_status,
+                            "reason": assignment_err,
+                        }))
+                        post_tx_bus.append((thread_id, "task.status", {
+                            "task_id": task["id"],
+                            "status": task_status,
+                            "error": task_err,
+                        }))
+
+            # Perform external event injection & event bus notifications strictly outside DB transaction.
+            if post_tx_nudge and self.engine is not None and post_tx_nudge.get("thread_key"):
+                try:
+                    self.engine.receive({
+                        "source": "manual",
+                        "external_id": post_tx_nudge["external_id"],
+                        "repository": post_tx_nudge["repository"],
+                        "actor": post_tx_nudge["actor"],
+                        "kind": "comment",
+                        "thread_key": post_tx_nudge["thread_key"],
+                        "text": post_tx_nudge["text"],
+                        "addressed": True,
+                    })
+                except Exception:
+                    pass
+                if self.event_bus is not None and post_tx_nudge.get("thread_id"):
+                    self.event_bus.publish(post_tx_nudge["thread_id"], "watchdog.action", {
+                        "action": "NUDGE",
+                        "task_id": assignment["ticket_id"],
+                        "nudge_count": post_tx_nudge["nudge_count"],
+                        "reason": post_tx_nudge["reason"],
+                    })
+
+            if self.event_bus is not None:
+                for th_id, ev_type, ev_payload in post_tx_bus:
+                    self.event_bus.publish(th_id, ev_type, ev_payload)
+
+        return actions

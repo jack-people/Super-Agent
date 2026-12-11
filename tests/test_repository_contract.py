@@ -1,0 +1,382 @@
+"""Repository contract tests for SQLite and PostgreSQL.
+
+SQLite runs offline by default. PostgreSQL tests are opt-in and MUST use a
+separate database whose name ends in ``_test``; tests truncate that database.
+
+Run SQLite contracts:
+    python -m unittest tests.test_repository_contract -v
+
+Run both backends (PowerShell):
+    $env:SUPER_AGENT_TEST_DATABASE_URL = "postgresql://super_agent_app@127.0.0.1:8001/super_agent_test"
+    python -m unittest tests.test_repository_contract -v
+
+Use PostgreSQL password handling already approved for the local environment
+(e.g. an interactive/local libpq credential mechanism). Never commit credentials.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import json
+import os
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from super_agent.adapters.models import CallableModelGateway
+from super_agent.application.dispatcher import Dispatcher
+from super_agent.application.engine import Engine
+from super_agent.application.evaluation import EvaluationPipeline
+from super_agent.config import Config
+from super_agent.infrastructure.sqlite_store import Store as SQLiteStore
+
+
+class RepositoryContractMixin:
+    def create_store_pair(self):
+        raise NotImplementedError
+
+    def setUp(self):
+        self.store1, self.store2 = self.create_store_pair()
+        self.config = Config(step_delay=0, max_attempts=3)
+        self.engine = Engine(self.store1, self.config)
+
+    def tearDown(self):
+        for store in (getattr(self, "store2", None), getattr(self, "store1", None)):
+            if store is not None:
+                store.close()
+
+    def event(self, external_id="contract-event"):
+        return {
+            "source": "manual",
+            "external_id": external_id,
+            "repository": "example/demo",
+            "actor": "local-user",
+            "kind": "issue",
+            "text": "Repository contract test request",
+            "addressed": True,
+        }
+
+    def test_event_duplicate_is_idempotent(self):
+        first = self.engine.receive(self.event())
+        second = self.engine.receive(self.event())
+        self.assertFalse(first["duplicate"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(first["task_id"], second["task_id"])
+        self.assertEqual(len(self.store1.events()), 1)
+        self.assertEqual(len(self.store1.tasks()), 1)
+
+    def test_concurrent_duplicate_event_is_idempotent_across_connections(self):
+        engines = [Engine(self.store1, self.config), Engine(self.store2, self.config)]
+        barrier = threading.Barrier(2)
+
+        def receive(engine):
+            barrier.wait(timeout=10)
+            return engine.receive(self.event("cross-connection-duplicate"))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(receive, engines))
+
+        self.assertEqual(sum(not item["duplicate"] for item in results), 1)
+        self.assertEqual(sum(item["duplicate"] for item in results), 1)
+        self.assertEqual(len({item["task_id"] for item in results}), 1)
+        self.assertEqual(len(self.store1.events()), 1)
+        self.assertEqual(len(self.store1.tasks()), 1)
+
+    def test_slow_evaluation_releases_store_and_rechecks_thread_created_during_wait(self):
+        model_started = threading.Event()
+        release_model = threading.Event()
+        contexts = []
+
+        def evaluate(_prompt, slow_input):
+            contexts.append(slow_input.thread_context)
+            if len(contexts) == 1:
+                model_started.set()
+                if not release_model.wait(timeout=10):
+                    raise TimeoutError("test did not release routing model")
+            return {"decision": "accepted", "reason": "test model accepted request"}
+
+        config = Config(evaluator_fallback_to_rules=False)
+        pending_engine = Engine(self.store1, config, evaluator=EvaluationPipeline(model_gateway=CallableModelGateway(evaluate)))
+        other_engine = Engine(self.store2, self.config)
+        pending_event = dict(self.event("slow-event"), thread_key="contract:shared")
+        first_event = dict(self.event("first-event"), thread_key=pending_event["thread_key"])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(pending_engine.receive, pending_event)
+            try:
+                self.assertTrue(model_started.wait(timeout=5))
+                first = pool.submit(other_engine.receive, first_event).result(timeout=5)
+                claimed = pool.submit(self.engine.claim).result(timeout=5)
+                self.assertEqual(claimed["id"], first["task_id"])
+            finally:
+                release_model.set()
+            followup = pending.result(timeout=5)
+
+        self.assertEqual(len(contexts), 1)
+        self.assertIsNone(contexts[0])
+        self.assertEqual(followup["decision"], "continued")
+        self.assertEqual(followup["task_id"], first["task_id"])
+        self.assertEqual(len(self.store1.tasks()), 1)
+
+    def test_slow_rolling_summary_does_not_block_admission_or_replace_newer_context(self):
+        summary_started = threading.Event()
+        release_summary = threading.Event()
+
+        class SummarizingGateway:
+            def evaluate_trigger(self, _prompt, _slow_input):
+                return {"decision": "accepted", "reason": "test model accepted request"}
+
+            def complete_text(self, _system_prompt, _user_prompt, *, max_tokens):
+                summary_started.set()
+                release_summary.wait(timeout=10)
+                return "summary of the first four events"
+
+        config = Config(memory_thread_summary_threshold=4)
+        slow_engine = Engine(self.store1, config, evaluator=EvaluationPipeline(model_gateway=SummarizingGateway()))
+        first = self.engine.receive(dict(self.event("summary-first"), thread_key="contract:summary"))
+        events = slow_engine.event_bus.subscribe(first["thread_id"])
+        for external_id in ("summary-second", "summary-third"):
+            self.engine.receive(dict(self.event(external_id), thread_key="contract:summary"))
+        fourth = dict(self.event("summary-fourth"), thread_key="contract:summary")
+        fifth = dict(self.event("summary-fifth"), thread_key="contract:summary")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(slow_engine.receive, fourth)
+            try:
+                self.assertTrue(summary_started.wait(timeout=5))
+                self.assertEqual(events.get_nowait()["type"], "thread.event")
+                fifth_result = pool.submit(self.engine.receive, fifth).result(timeout=5)
+                self.assertEqual(fifth_result["task_id"], first["task_id"])
+            finally:
+                release_summary.set()
+            self.assertEqual(pending.result(timeout=5)["decision"], "continued")
+
+        thread = self.store1.thread(first["thread_id"])
+        self.assertEqual(len(thread["events"]), 5)
+        self.assertFalse(thread["thread"]["summary"])
+
+    def test_subscription_bypasses_model_memory_and_model_summary_but_delivers_to_worker(self):
+        gateway = Mock()
+        gateway.model_name = "test-router"
+        gateway.evaluate_trigger.return_value = {"decision": "accepted", "reason": "initial request"}
+        config = Config(memory_thread_summary_threshold=4, evaluator_fallback_to_rules=False)
+        engine = Engine(self.store1, config, evaluator=EvaluationPipeline(model_gateway=gateway))
+        first = engine.receive(dict(self.event("sub-first"), thread_key="contract:sub"))
+        claimed = engine.claim()
+        gateway.evaluate_trigger.reset_mock(side_effect=True)
+        gateway.evaluate_trigger.side_effect = AssertionError("routing model must not run")
+        gateway.complete_text.side_effect = AssertionError("summary model must not run")
+        memory = Mock()
+        engine.router.memory = memory
+        bus = engine.event_bus.subscribe(first["thread_id"])
+        engine.wake.clear()
+        for index in range(3):
+            followup = engine.receive(dict(self.event(f"sub-followup-{index}"), thread_key="contract:sub", kind="comment"))
+        self.assertEqual(followup["decision"], "continued")
+        self.assertEqual(followup["task_id"], first["task_id"])
+        gateway.evaluate_trigger.assert_not_called()
+        gateway.complete_text.assert_not_called()
+        memory.recall.assert_not_called()
+        self.assertEqual(bus.get_nowait()["type"], "thread.event")
+        self.assertTrue(engine.wake.is_set())
+        polled = self.store2.poll_assignment_events(claimed["assignment_id"])
+        self.assertEqual([json.loads(item["payload"])["external_id"] for item in polled],
+                         [f"sub-followup-{index}" for index in range(3)])
+        self.assertEqual(self.store2.poll_assignment_events(claimed["assignment_id"]), [])
+        self.assertEqual(len(self.store1.tasks()), 1)
+        self.assertTrue(self.store1.thread(first["thread_id"])["thread"]["summary"])
+        evaluation = self.store1.db.execute("SELECT model FROM evaluations WHERE decision='continued'").fetchone()
+        self.assertEqual(evaluation["model"], "subscription-fast-path")
+
+    def test_unsubscribed_or_invalid_subscription_keeps_model_evaluation(self):
+        cases = ("queued", "closed", "assignment", "attempt", "filter", "cancelled", "finished")
+        for index, case in enumerate(cases):
+            with self.subTest(case=case):
+                model = Mock(return_value={"decision": "accepted", "reason": "normal semantic routing"})
+                engine = Engine(self.store1, self.config, evaluator=EvaluationPipeline(model_gateway=CallableModelGateway(model)))
+                key = "contract:invalid:" + case
+                first = engine.receive(dict(self.event(f"invalid-{index}-first"), thread_key=key))
+                if case == "queued":
+                    # No subscription exists before claim. Leave this task terminal
+                    # after the assertion so the next iteration claims its own task.
+                    claimed = None
+                else:
+                    claimed = engine.claim()
+                    self.assertEqual(claimed["id"], first["task_id"])
+                    with self.store1.tx() as db:
+                        if case == "closed":
+                            db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (claimed["assignment_id"],))
+                        elif case == "assignment":
+                            db.execute("UPDATE assignments SET status='interrupted' WHERE id=?", (claimed["assignment_id"],))
+                        elif case == "attempt":
+                            db.execute("UPDATE assignments SET attempt_no=99 WHERE id=?", (claimed["assignment_id"],))
+                        elif case == "filter":
+                            db.execute("UPDATE subscriptions SET event_filter='ci' WHERE assignment_id=?", (claimed["assignment_id"],))
+                        elif case == "cancelled":
+                            db.execute("UPDATE tasks SET cancel_requested=1 WHERE id=?", (first["task_id"],))
+                    if case == "finished":
+                        engine.finish(first["task_id"], "ready_for_review")
+                engine.receive(dict(self.event(f"invalid-{index}-followup"), thread_key=key, kind="comment"))
+                self.assertEqual(model.call_count, 2)
+                with self.store1.tx() as db:
+                    db.execute("UPDATE tasks SET status='cancelled' WHERE status IN ('queued','running')")
+
+    def test_direct_subscription_rejects_unauthorized_events_before_private_reads(self):
+        first = self.engine.receive(dict(self.event("gate-first"), thread_key="contract:gate"))
+        self.engine.claim()
+        with patch.object(self.engine.router, "_subscription_target", wraps=self.engine.router._subscription_target) as target:
+            for index, change in enumerate(({"actor": "outsider"}, {"repository": "other/repo"}, {"untrusted_fork": True})):
+                result = self.engine.receive(dict(self.event(f"gate-denied-{index}"), thread_key="contract:gate", **change))
+                self.assertEqual(result["decision"], "rejected")
+                self.assertIsNone(result["thread_id"])
+            target.assert_not_called()
+        self.assertEqual(len(self.store1.thread(first["thread_id"])["events"]), 1)
+
+    def test_subscription_closed_or_task_finished_between_snapshot_and_write_reroutes(self):
+        for finish in (False, True):
+            with self.subTest(finish=finish):
+                model = Mock(return_value={"decision": "accepted", "reason": "normal rerouting"})
+                engine = Engine(self.store1, self.config, evaluator=EvaluationPipeline(model_gateway=CallableModelGateway(model)))
+                key = f"contract:race:{finish}"
+                first = engine.receive(dict(self.event(key + ":first"), thread_key=key))
+                claimed = engine.claim()
+                ready, release = threading.Event(), threading.Event()
+                admit = engine.router._admit
+
+                def gated_admit(*args, **kwargs):
+                    if kwargs.get("target") is not None and not ready.is_set():
+                        ready.set()
+                        if not release.wait(timeout=10):
+                            raise TimeoutError("test did not release subscription admission")
+                    return admit(*args, **kwargs)
+
+                with patch.object(engine.router, "_admit", side_effect=gated_admit), ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(engine.receive, dict(self.event(key + ":followup"), thread_key=key))
+                    try:
+                        self.assertTrue(ready.wait(timeout=5))
+                        if finish:
+                            Engine(self.store2, self.config).finish(first["task_id"], "ready_for_review")
+                        else:
+                            with self.store2.tx() as db:
+                                db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (claimed["assignment_id"],))
+                    finally:
+                        release.set()
+                    result = pending.result(timeout=5)
+                self.assertEqual(model.call_count, 2)
+                if finish:
+                    self.assertEqual(result["decision"], "accepted")
+                    self.assertNotEqual(result["task_id"], first["task_id"])
+                with self.store1.tx() as db:
+                    db.execute("UPDATE tasks SET status='cancelled' WHERE status IN ('queued','running')")
+
+    def test_concurrent_direct_duplicate_delivers_once_without_model(self):
+        first = self.engine.receive(dict(self.event("direct-dupe-first"), thread_key="contract:direct-dupe"))
+        claimed = self.engine.claim()
+        model = Mock(side_effect=AssertionError("subscribed event must not call model"))
+        cfg = Config(evaluator_fallback_to_rules=False)
+        engines = [Engine(store, cfg, evaluator=EvaluationPipeline(model_gateway=CallableModelGateway(model)))
+                   for store in (self.store1, self.store2)]
+        barrier = threading.Barrier(2)
+
+        def receive(engine):
+            barrier.wait(timeout=5)
+            return engine.receive(dict(self.event("direct-dupe-followup"), thread_key="contract:direct-dupe"))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(receive, engines))
+        model.assert_not_called()
+        self.assertEqual(sum(result["duplicate"] for result in results), 1)
+        self.assertEqual({result["task_id"] for result in results}, {first["task_id"]})
+        self.assertEqual(len(self.store1.events()), 2)
+        self.assertEqual(len(self.store1.poll_assignment_events(claimed["assignment_id"])), 1)
+        self.assertEqual(self.store2.poll_assignment_events(claimed["assignment_id"]), [])
+
+    def test_transaction_rolls_back_all_writes(self):
+        with self.assertRaisesRegex(RuntimeError, "force rollback"):
+            with self.store1.tx() as db:
+                db.execute(
+                    "INSERT INTO events(id,source,external_id,repository,payload,decision,reason,task_id,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    ("rollback-event", "test", "rollback-1", "example/demo", "{}", "ignored", "test", None, "2026-01-01T00:00:00Z"),
+                )
+                raise RuntimeError("force rollback")
+        row = self.store1.db.execute(
+            "SELECT COUNT(*) AS count FROM events WHERE id=?", ("rollback-event",)
+        ).fetchone()
+        self.assertEqual(int(row["count"]), 0)
+
+    def test_database_enforces_event_idempotency_constraint(self):
+        self.engine.receive(self.event())
+        with self.assertRaises(Exception):
+            with self.store1.tx() as db:
+                db.execute(
+                    "INSERT INTO events(id,source,external_id,repository,payload,decision,reason,task_id,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    ("duplicate-id", "manual", "contract-event", "example/demo", "{}", "ignored", "test", None, "2026-01-01T00:00:00Z"),
+                )
+        self.assertEqual(len(self.store1.events()), 1)
+
+    def test_two_independent_connections_cannot_claim_same_task(self):
+        created = self.engine.receive(self.event("concurrent-claim"))
+        barrier = threading.Barrier(2)
+        dispatchers = [Dispatcher(self.store1, self.config), Dispatcher(self.store2, self.config)]
+
+        def claim(dispatcher):
+            barrier.wait(timeout=10)
+            return dispatcher.claim()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(claim, dispatchers))
+
+        owners = [item for item in results if item is not None]
+        self.assertEqual(len(owners), 1, f"expected one claim owner, got {results!r}")
+        self.assertEqual(owners[0]["id"], created["task_id"])
+        assignments = self.store1.assignments(created["task_id"])
+        self.assertEqual(len(assignments), 1)
+        self.assertEqual(assignments[0]["status"], "running")
+
+
+class SQLiteRepositoryContractTests(RepositoryContractMixin, unittest.TestCase):
+    def create_store_pair(self):
+        self._temporary = tempfile.TemporaryDirectory(prefix="super-agent-contract-")
+        path = Path(self._temporary.name) / "contract.sqlite"
+        self.addCleanup(self._temporary.cleanup)
+        return SQLiteStore(path), SQLiteStore(path)
+
+
+class PostgreSQLRepositoryContractTests(RepositoryContractMixin, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dsn = os.environ.get("SUPER_AGENT_TEST_DATABASE_URL", "").strip()
+        if not cls.dsn:
+            raise unittest.SkipTest("set SUPER_AGENT_TEST_DATABASE_URL to a dedicated *_test database")
+        try:
+            import psycopg
+            from psycopg.conninfo import conninfo_to_dict
+        except ImportError as exc:
+            raise unittest.SkipTest("PostgreSQL contract tests require psycopg 3") from exc
+        params = conninfo_to_dict(cls.dsn)
+        dbname = params.get("dbname") or params.get("database") or ""
+        if not dbname.lower().endswith("_test"):
+            raise unittest.SkipTest(
+                "safety guard: PostgreSQL contract tests only run against a database ending in _test"
+            )
+        cls.PostgresStore = __import__(
+            "super_agent.infrastructure.postgres_store", fromlist=["PostgresStore"]
+        ).PostgresStore
+
+    def create_store_pair(self):
+        store1 = self.PostgresStore(self.dsn)
+        try:
+            # The dedicated *_test database is disposable. Clear only its tables.
+            store1.db.execute(
+                "TRUNCATE TABLE assignment_attempts, subscriptions, assignments, artifacts, "
+                "mandates, tickets, thread_events, threads, evaluations, outbox, logs, tasks, events, "
+                "rsi_metrics, rsi_experiments RESTART IDENTITY CASCADE"
+            )
+            store2 = self.PostgresStore(self.dsn)
+            return store1, store2
+        except BaseException:
+            store1.close()
+            raise
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,28 @@
+{
+  "repository": "example/demo",
+  "allowed_actors": [
+    "local-user"
+  ],
+  "workers": 1,
+  "auto_accept": false,
+  "proactive_kinds": [
+    "issue"
+  ],
+  "max_attempts": 2,
+  "task_timeout": 300.0,
+  "executor_mode": "opensandbox",
+  "executor_command": [
+    "python",
+    "-c",
+    "print('replace with container coding agent command')"
+  ],
+  "workspace_root": "",
+  "executor_env_passthrough": [],
+  "opensandbox_domain": "http://127.0.0.1:8080",
+  "opensandbox_api_key_env": "OPEN_SANDBOX_API_KEY",
+  "opensandbox_image": "python:3.12-slim",
+  "opensandbox_network_policy": "deny_all",
+  "opensandbox_timeout_seconds": 300,
+  "watchdog_interval": 2.0,
+  "heartbeat_timeout": 30.0
+}

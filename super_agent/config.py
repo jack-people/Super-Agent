@@ -1,0 +1,276 @@
+from dataclasses import dataclass
+import math
+import re
+from .domain.errors import UserError
+from .domain.mandates import KNOWN_PERMISSIONS
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_KNOWN_CHANNELS = ("local_sink", "github", "feishu", "feishu_app", "webhook", "webhook_template", "github_stub", "feishu_stub")
+_KNOWN_GITHUB_POLL_EVENTS = ("issues", "comments", "ci", "pulls")
+_KNOWN_EVALUATOR_PROVIDERS = ("openai_compatible", "anthropic", "gemini")
+_KNOWN_SANDBOX_NETWORK_POLICIES = ("deny_all", "allow_llm_only", "unrestricted")
+
+
+@dataclass(frozen=True)
+class Config:
+    repository: str = "example/demo"
+    allowed_actors: tuple[str, ...] = ("local-user",)
+    workers: int = 2
+    auto_accept: bool = False
+    proactive_kinds: tuple[str, ...] = ("issue",)
+    max_attempts: int = 3
+    step_delay: float = 0.6
+    task_timeout: float = 30.0
+    executor_mode: str = "simulation"
+    executor_command: tuple[str, ...] = ()
+    workspace_root: str = ""
+    executor_model: str = ""
+    executor_effort: str = ""
+    executor_sandbox: bool = True
+    executor_env_passthrough: tuple[str, ...] = ()
+    executor_resume_session: bool = True
+    executor_stream_json: bool = False
+    watchdog_interval: float = 2.0
+    heartbeat_timeout: float = 20.0
+    # V0.3 Mandate boundaries
+    mandate_permissions: tuple[str, ...] = ()
+    mandate_ttl_seconds: int = 0
+    # V0.3 Slow Path / Router LLM evaluation scaffolding
+    evaluator_mode: str = "rules"
+    evaluator_provider: str = "openai_compatible"
+    evaluator_model: str = ""
+    evaluator_endpoint: str = ""
+    evaluator_api_key_env: str = "SUPER_AGENT_LLM_API_KEY"
+    evaluator_timeout: float = 15.0
+    evaluator_max_tokens: int = 1024
+    evaluator_json_mode: bool = True
+    evaluator_fallback_to_rules: bool = True
+    # V0.3 Continuous Thread / Subscription follow-up waves
+    max_followup_waves: int = 2
+    # V0.3 Restrained Proactive Outbox channels
+    outbound_channels: tuple[str, ...] = ("local_sink",)
+    outbox_max_attempts: int = 3
+    outbox_retry_base_seconds: float = 5.0
+    outbound_request_timeout: float = 10.0
+    # V0.3 GitHub Inbound Poller & REST API settings
+    github_polling_enabled: bool = False
+    github_poll_interval: float = 30.0
+    github_api_base: str = "https://api.github.com"
+    github_token_env: str = "SUPER_AGENT_GITHUB_TOKEN"
+    github_poll_events: tuple[str, ...] = ("issues", "comments", "ci")
+    github_request_timeout: float = 10.0
+    # Optional Feishu application bot, using the official WebSocket SDK.
+    feishu_enabled: bool = False
+    feishu_allowed_chats: tuple[str, ...] = ()
+    feishu_bot_open_id: str = ""
+    # V0.3 Semantic & progress Watchdog
+    progress_timeout: float = 0.0
+    loop_repeat_threshold: int = 8
+    repeated_failure_threshold: int = 2
+    # V0.6 Semantic Watchdog & In-Flight Nudge
+    watchdog_max_nudges: int = 1
+    watchdog_nudge_cooldown: float = 15.0
+    watchdog_semantic_enabled: bool = True
+    watchdog_semantic_interval: float = 30.0
+    # V0.4 Cross-Thread Global Project Memory
+    memory_enabled: bool = True
+    memory_max_items: int = 3
+    memory_markdown_max_chars: int = 3000
+    memory_thread_summary_threshold: int = 8
+    # V0.4.1 Section 3.3 Context Organization & Token Budgeting
+    router_context_token_budget: int = 3200
+    worker_context_token_budget: int = 6000
+    context_spill_threshold_chars: int = 2400
+    semantic_thread_summary_enabled: bool = True
+    # V0.5 Section 5 Separation of Compute, State, and Environment
+    runtime_role: str = "all"
+    artifact_store_dir: str = ""
+    cross_process_event_poll_interval: float = 0.5
+    # V0.4 OpenSandbox Container Isolation
+    opensandbox_domain: str = "http://127.0.0.1:8080"
+    opensandbox_api_key_env: str = "OPEN_SANDBOX_API_KEY"
+    opensandbox_image: str = "python:3.12-slim"
+    opensandbox_network_policy: str = "deny_all"
+    opensandbox_timeout_seconds: int = 300
+
+    def __post_init__(self):
+        if type(self.feishu_enabled) is not bool:
+            raise UserError("feishu_enabled must be boolean")
+        if not isinstance(self.feishu_allowed_chats, (list, tuple)) or any(
+            not isinstance(chat, str) or not re.fullmatch(r"oc_[A-Za-z0-9_-]{1,120}", chat)
+            for chat in self.feishu_allowed_chats
+        ):
+            raise UserError("feishu_allowed_chats must contain Feishu chat IDs")
+        object.__setattr__(self, "feishu_allowed_chats", tuple(self.feishu_allowed_chats))
+        if not isinstance(self.feishu_bot_open_id, str) or (
+            self.feishu_bot_open_id and not re.fullmatch(r"ou_[A-Za-z0-9_-]{1,120}", self.feishu_bot_open_id)
+        ):
+            raise UserError("feishu_bot_open_id must be a Feishu open_id")
+        feishu_actors = self.allowed_actors if isinstance(self.allowed_actors, (list, tuple)) else ()
+        has_feishu_user = any(
+            isinstance(actor, str) and re.fullmatch(r"feishu:ou_[A-Za-z0-9_-]{1,120}", actor)
+            for actor in feishu_actors
+        )
+        if self.feishu_enabled and (not self.feishu_allowed_chats or not has_feishu_user):
+            raise UserError("Feishu requires allowed chats and allowed_actors entries in the form feishu:ou_xxx")
+        if self.feishu_enabled and (
+            not isinstance(self.outbound_channels, (list, tuple))
+            or not any(channel in self.outbound_channels for channel in ("feishu", "feishu_app"))
+        ):
+            raise UserError("feishu_enabled requires a feishu or feishu_app outbound channel")
+        if not isinstance(self.repository, str) or len(self.repository.split("/")) != 2 or any(not s or not all(c.isalnum() or c in "-_." for c in s) for s in self.repository.split("/")):
+            raise UserError("repository must be owner/repo")
+        if not isinstance(self.allowed_actors, (list, tuple)) or not self.allowed_actors or any(not isinstance(a, str) or not a.strip() or len(a) > 200 for a in self.allowed_actors):
+            raise UserError("allowed_actors must be a list of non-empty names (at most 200 characters)")
+        object.__setattr__(self, "allowed_actors", tuple(self.allowed_actors))
+        if type(self.workers) is not int or not 1 <= self.workers <= 8:
+            raise UserError("workers must be between 1 and 8")
+        if type(self.auto_accept) is not bool:
+            raise UserError("auto_accept must be boolean")
+        if not isinstance(self.proactive_kinds, (list, tuple)) or any(k not in ("issue", "comment", "ci") for k in self.proactive_kinds):
+            raise UserError("proactive_kinds must be a list of supported event kinds")
+        object.__setattr__(self, "proactive_kinds", tuple(self.proactive_kinds))
+        if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 10:
+            raise UserError("max_attempts must be between 1 and 10")
+        if isinstance(self.step_delay, bool) or not isinstance(self.step_delay, (int, float)) or not 0 <= self.step_delay <= 5:
+            raise UserError("step_delay must be between 0 and 5 seconds")
+        if isinstance(self.task_timeout, bool) or not isinstance(self.task_timeout, (int, float)) or not 1 <= self.task_timeout <= 3600:
+            raise UserError("task_timeout must be between 1 and 3600 seconds")
+        if self.executor_mode not in ("simulation", "local_process", "agy_cli", "opensandbox"):
+            raise UserError("executor_mode must be simulation, local_process, agy_cli, or opensandbox")
+        if not isinstance(self.executor_command, (list, tuple)) or any(not isinstance(x, str) or not x or len(x) > 2000 or "\x00" in x for x in self.executor_command) or len(self.executor_command) > 40:
+            raise UserError("executor_command must be a list of at most 40 bounded non-empty strings")
+        object.__setattr__(self, "executor_command", tuple(self.executor_command))
+        if self.workspace_root and not isinstance(self.workspace_root, str):
+            raise UserError("workspace_root must be a path string")
+        if self.executor_mode == "local_process" and (not self.executor_command or not self.workspace_root.strip()):
+            raise UserError("local_process requires executor_command and workspace_root; it remains opt-in")
+        if self.executor_mode == "agy_cli" and not self.workspace_root.strip():
+            raise UserError("agy_cli requires workspace_root; it remains opt-in")
+        if self.executor_mode == "opensandbox" and (not self.executor_command or not self.workspace_root.strip()):
+            raise UserError("opensandbox requires executor_command and workspace_root; it remains opt-in")
+        if not isinstance(self.executor_model, str) or len(self.executor_model) > 120 or "\x00" in self.executor_model:
+            raise UserError("executor_model must be a string of at most 120 characters")
+        if not isinstance(self.executor_effort, str) or self.executor_effort not in ("", "low", "medium", "high", "xhigh", "max"):
+            raise UserError("executor_effort must be empty or one of low, medium, high, xhigh, max")
+        if type(self.executor_sandbox) is not bool:
+            raise UserError("executor_sandbox must be boolean")
+        if (
+            not isinstance(self.executor_env_passthrough, (list, tuple))
+            or len(self.executor_env_passthrough) > 32
+            or any(not isinstance(k, str) or not _ENV_NAME_RE.match(k) or len(k) > 128 for k in self.executor_env_passthrough)
+        ):
+            raise UserError("executor_env_passthrough must be a list of at most 32 valid environment variable names")
+        object.__setattr__(self, "executor_env_passthrough", tuple(self.executor_env_passthrough))
+        if type(self.executor_resume_session) is not bool:
+            raise UserError("executor_resume_session must be boolean")
+        if type(self.executor_stream_json) is not bool:
+            raise UserError("executor_stream_json must be boolean")
+        if isinstance(self.watchdog_interval, bool) or not isinstance(self.watchdog_interval, (int, float)) or not 0.5 <= self.watchdog_interval <= 60:
+            raise UserError("watchdog_interval must be between 0.5 and 60 seconds")
+        if isinstance(self.heartbeat_timeout, bool) or not isinstance(self.heartbeat_timeout, (int, float)) or not 2 <= self.heartbeat_timeout <= 3600:
+            raise UserError("heartbeat_timeout must be between 2 and 3600 seconds")
+
+        # Validate V0.3 Mandate options
+        if not isinstance(self.mandate_permissions, (list, tuple)) or any(not isinstance(p, str) or p not in KNOWN_PERMISSIONS for p in self.mandate_permissions):
+            raise UserError("mandate_permissions must be a list of known permission identifiers")
+        object.__setattr__(self, "mandate_permissions", tuple(dict.fromkeys(self.mandate_permissions)))
+        if self.mandate_permissions:
+            if self.executor_mode == "simulation" and "simulation.execute" not in self.mandate_permissions:
+                raise UserError("simulation mode mandate_permissions must include simulation.execute")
+            if self.executor_mode != "simulation" and "workspace.read" not in self.mandate_permissions:
+                raise UserError("real executor mandate_permissions must include workspace.read")
+        if type(self.mandate_ttl_seconds) is not int or not 0 <= self.mandate_ttl_seconds <= 604800:
+            raise UserError("mandate_ttl_seconds must be an integer between 0 and 604800")
+
+        # Validate V0.3 Evaluator options
+        if self.evaluator_mode not in ("rules", "model_gateway"):
+            raise UserError("evaluator_mode must be rules or model_gateway")
+        if self.evaluator_provider not in _KNOWN_EVALUATOR_PROVIDERS:
+            raise UserError("evaluator_provider must be openai_compatible, anthropic, or gemini")
+        if not isinstance(self.evaluator_model, str) or len(self.evaluator_model) > 120 or "\x00" in self.evaluator_model:
+            raise UserError("evaluator_model must be a string of at most 120 characters")
+        if not isinstance(self.evaluator_endpoint, str) or len(self.evaluator_endpoint) > 500 or "\x00" in self.evaluator_endpoint:
+            raise UserError("evaluator_endpoint must be a URL string of at most 500 characters")
+        if not isinstance(self.evaluator_api_key_env, str) or not _ENV_NAME_RE.match(self.evaluator_api_key_env) or len(self.evaluator_api_key_env) > 128:
+            raise UserError("evaluator_api_key_env must be a valid environment variable name")
+        if isinstance(self.evaluator_timeout, bool) or not isinstance(self.evaluator_timeout, (int, float)) or not 1 <= self.evaluator_timeout <= 120:
+            raise UserError("evaluator_timeout must be between 1 and 120 seconds")
+        if type(self.evaluator_max_tokens) is not int or not 128 <= self.evaluator_max_tokens <= 8192:
+            raise UserError("evaluator_max_tokens must be between 128 and 8192")
+        if type(self.evaluator_json_mode) is not bool:
+            raise UserError("evaluator_json_mode must be boolean")
+        if type(self.evaluator_fallback_to_rules) is not bool:
+            raise UserError("evaluator_fallback_to_rules must be boolean")
+
+        # Validate V0.3 Continuous / Outbox / Watchdog options
+        if type(self.max_followup_waves) is not int or not 0 <= self.max_followup_waves <= 5:
+            raise UserError("max_followup_waves must be between 0 and 5")
+        if not isinstance(self.outbound_channels, (list, tuple)) or any(not isinstance(c, str) or c not in _KNOWN_CHANNELS for c in self.outbound_channels):
+            raise UserError("outbound_channels must be a list of known channel names")
+        object.__setattr__(self, "outbound_channels", tuple(dict.fromkeys(self.outbound_channels)))
+        if type(self.outbox_max_attempts) is not int or not 1 <= self.outbox_max_attempts <= 10:
+            raise UserError("outbox_max_attempts must be between 1 and 10")
+        if isinstance(self.outbox_retry_base_seconds, bool) or not isinstance(self.outbox_retry_base_seconds, (int, float)) or math.isnan(self.outbox_retry_base_seconds) or not 0.1 <= self.outbox_retry_base_seconds <= 3600:
+            raise UserError("outbox_retry_base_seconds must be between 0.1 and 3600 seconds")
+        if isinstance(self.outbound_request_timeout, bool) or not isinstance(self.outbound_request_timeout, (int, float)) or math.isnan(self.outbound_request_timeout) or not 1 <= self.outbound_request_timeout <= 60:
+            raise UserError("outbound_request_timeout must be between 1 and 60 seconds")
+        if type(self.github_polling_enabled) is not bool:
+            raise UserError("github_polling_enabled must be boolean")
+        if isinstance(self.github_poll_interval, bool) or not isinstance(self.github_poll_interval, (int, float)) or math.isnan(self.github_poll_interval) or not 2 <= self.github_poll_interval <= 3600:
+            raise UserError("github_poll_interval must be between 2 and 3600 seconds")
+        if not isinstance(self.github_api_base, str) or not self.github_api_base.startswith(("http://", "https://")) or len(self.github_api_base) > 300:
+            raise UserError("github_api_base must be an http(s) URL of at most 300 characters")
+        if not isinstance(self.github_token_env, str) or not _ENV_NAME_RE.match(self.github_token_env) or len(self.github_token_env) > 128:
+            raise UserError("github_token_env must be a valid environment variable name")
+        if not isinstance(self.github_poll_events, (list, tuple)) or any(not isinstance(e, str) or e not in _KNOWN_GITHUB_POLL_EVENTS for e in self.github_poll_events):
+            raise UserError("github_poll_events must be a list of issues, comments, ci, or pulls")
+        object.__setattr__(self, "github_poll_events", tuple(dict.fromkeys(self.github_poll_events)))
+        if isinstance(self.github_request_timeout, bool) or not isinstance(self.github_request_timeout, (int, float)) or math.isnan(self.github_request_timeout) or not 1 <= self.github_request_timeout <= 60:
+            raise UserError("github_request_timeout must be between 1 and 60 seconds")
+        if isinstance(self.progress_timeout, bool) or not isinstance(self.progress_timeout, (int, float)) or math.isnan(self.progress_timeout) or not (self.progress_timeout == 0 or 1 <= self.progress_timeout <= 3600):
+            raise UserError("progress_timeout must be 0 (disabled) or between 1 and 3600 seconds")
+        if type(self.loop_repeat_threshold) is not int or not 3 <= self.loop_repeat_threshold <= 100:
+            raise UserError("loop_repeat_threshold must be between 3 and 100")
+        if type(self.repeated_failure_threshold) is not int or not 2 <= self.repeated_failure_threshold <= 10:
+            raise UserError("repeated_failure_threshold must be between 2 and 10")
+        if type(self.watchdog_max_nudges) is not int or not 0 <= self.watchdog_max_nudges <= 5:
+            raise UserError("watchdog_max_nudges must be between 0 and 5")
+        if isinstance(self.watchdog_nudge_cooldown, bool) or not isinstance(self.watchdog_nudge_cooldown, (int, float)) or math.isnan(self.watchdog_nudge_cooldown) or not 0.5 <= self.watchdog_nudge_cooldown <= 600.0:
+            raise UserError("watchdog_nudge_cooldown must be between 0.5 and 600.0 seconds")
+        if type(self.watchdog_semantic_enabled) is not bool:
+            raise UserError("watchdog_semantic_enabled must be boolean")
+        if isinstance(self.watchdog_semantic_interval, bool) or not isinstance(self.watchdog_semantic_interval, (int, float)) or math.isnan(self.watchdog_semantic_interval) or not 1.0 <= self.watchdog_semantic_interval <= 600.0:
+            raise UserError("watchdog_semantic_interval must be between 1.0 and 600.0 seconds")
+        if type(self.memory_enabled) is not bool:
+            raise UserError("memory_enabled must be boolean")
+        if type(self.memory_max_items) is not int or not 0 <= self.memory_max_items <= 20:
+            raise UserError("memory_max_items must be between 0 and 20")
+        if type(self.memory_markdown_max_chars) is not int or not 200 <= self.memory_markdown_max_chars <= 20000:
+            raise UserError("memory_markdown_max_chars must be between 200 and 20000")
+        if type(self.memory_thread_summary_threshold) is not int or not 4 <= self.memory_thread_summary_threshold <= 100:
+            raise UserError("memory_thread_summary_threshold must be between 4 and 100")
+        if type(self.router_context_token_budget) is not int or not 512 <= self.router_context_token_budget <= 64000:
+            raise UserError("router_context_token_budget must be between 512 and 64000")
+        if type(self.worker_context_token_budget) is not int or not 1024 <= self.worker_context_token_budget <= 128000:
+            raise UserError("worker_context_token_budget must be between 1024 and 128000")
+        if type(self.context_spill_threshold_chars) is not int or not 400 <= self.context_spill_threshold_chars <= 50000:
+            raise UserError("context_spill_threshold_chars must be between 400 and 50000")
+        if type(self.semantic_thread_summary_enabled) is not bool:
+            raise UserError("semantic_thread_summary_enabled must be boolean")
+        if self.runtime_role not in ("all", "control-plane", "worker"):
+            raise UserError("runtime_role must be all, control-plane, or worker")
+        if not isinstance(self.artifact_store_dir, str) or len(self.artifact_store_dir) > 500 or "\x00" in self.artifact_store_dir:
+            raise UserError("artifact_store_dir must be a path string of at most 500 characters")
+        if isinstance(self.cross_process_event_poll_interval, bool) or not isinstance(self.cross_process_event_poll_interval, (int, float)) or math.isnan(self.cross_process_event_poll_interval) or not 0.05 <= self.cross_process_event_poll_interval <= 30.0:
+            raise UserError("cross_process_event_poll_interval must be between 0.05 and 30.0 seconds")
+        if not isinstance(self.opensandbox_domain, str) or not self.opensandbox_domain.startswith(("http://", "https://")) or len(self.opensandbox_domain) > 300:
+            raise UserError("opensandbox_domain must be an http(s) URL of at most 300 characters")
+        if not isinstance(self.opensandbox_api_key_env, str) or not _ENV_NAME_RE.match(self.opensandbox_api_key_env) or len(self.opensandbox_api_key_env) > 128:
+            raise UserError("opensandbox_api_key_env must be a valid environment variable name")
+        if not isinstance(self.opensandbox_image, str) or not self.opensandbox_image.strip() or len(self.opensandbox_image) > 200:
+            raise UserError("opensandbox_image must be a non-empty image string of at most 200 characters")
+        if self.opensandbox_network_policy not in _KNOWN_SANDBOX_NETWORK_POLICIES:
+            raise UserError("opensandbox_network_policy must be deny_all, allow_llm_only, or unrestricted")
+        if type(self.opensandbox_timeout_seconds) is not int or not 10 <= self.opensandbox_timeout_seconds <= 3600:
+            raise UserError("opensandbox_timeout_seconds must be between 10 and 3600")

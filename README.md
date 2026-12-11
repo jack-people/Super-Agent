@@ -1,0 +1,90 @@
+# Super-Agent
+
+[![CI](https://github.com/jack-people/Super-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/jack-people/Super-Agent/actions/workflows/ci.yml)
+[![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A local Python runtime for persistent engineering tasks, isolated execution, and human review.
+
+Super-Agent connects a browser conversation dashboard to a task queue, workers, and durable state. Follow-up messages stay with their task, workers produce reviewable artifacts, and interrupted work can recover after restart.
+
+**Development status** — Version 0.6.0 is an early-stage release. Simulation is the default. Real execution requires an external coding agent and a configured workspace.
+
+[中文指南](docs/quickstart.zh-CN.md) · [Architecture](docs/architecture/CURRENT_ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Known limitations](Pending.md)
+
+## Features
+
+- Submit engineering tasks and follow up in the local conversation dashboard.
+- Execute through simulation, a configured CLI, or OpenSandbox.
+- Store conversations, task attempts, and review artifacts in SQLite or PostgreSQL.
+- Receive GitHub events and optionally connect Feishu notifications.
+- Review generated changes in isolated workspaces.
+
+## Quick start
+
+Requires Python 3.10 or later. The default simulation uses the Python standard library.
+
+```sh
+git clone https://github.com/jack-people/Super-Agent.git
+cd Super-Agent
+python -m super_agent --config config.example.json
+```
+
+Open the Dashboard link printed in the terminal. It signs your browser into a local session. Send a task using the default `local-user` actor.
+
+The server listens on `127.0.0.1:8765`. Stop it with Ctrl+C. Windows users can also run `.\run.ps1` from PowerShell.
+
+## Real execution
+
+Copy a matching `config.*.example.json` to `config.local.json`. Configure `repository`, `allowed_actors`, `workspace_root`, and the agent command for your environment.
+
+Start `python -m super_agent` and use **系统状态与设置 → 执行模式** in the dashboard. Select your configured executor and click **切换模式**. Login is required.
+
+Single-process services offer simulation and the real executor specified by the local configuration. The selection persists in the state directory. Queued tasks, running tasks, and background jobs must finish before switching.
+
+| Integration | Requirements |
+| --- | --- |
+| PostgreSQL | Install `requirements-postgres.txt` and set `SUPER_AGENT_DATABASE_URL` |
+| Feishu | Install `requirements-feishu.txt` and configure credentials in environment variables |
+| OpenSandbox | Install the `opensandbox` Python SDK and configure an OpenSandbox service and execution image |
+| Local CLI | Install your coding agent and configure a target Git repository |
+
+The PostgreSQL PowerShell utilities default to port `8001` and `D:\PostgreSQL\19\bin`. Adjust these for your installation. Keep tokens in environment variables and local settings in `config.local.json`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Input[Dashboard and integrations] --> Router[Authorization and routing]
+    Router --> State[(SQLite or PostgreSQL)]
+    State --> Workers[Worker pool]
+    Workers --> Execution[Worktree or OpenSandbox]
+    Execution --> Review[Artifacts for human review]
+```
+
+See the [architecture guide](docs/architecture/CURRENT_ARCHITECTURE.md) for permissions, subscriptions, and recovery.
+
+## Development
+
+Use Python and Node.js to run the checks.
+
+```sh
+python -B -m unittest discover -s tests
+node tests/test_dashboard.cjs
+```
+
+PostgreSQL integration tests require a dedicated database ending in `_test`. Setup instructions are in `tests/test_repository_contract.py`.
+
+## Layout
+
+| Directory | Contents |
+| --- | --- |
+| `super_agent/` | Application services, executors, adapters, and storage |
+| `web/` | Browser dashboard |
+| `tests/` | Python regression and dashboard contract tests |
+| `scripts/` | Backup, migration, and integration verification |
+| `docs/` | Setup, architecture, and design decisions |
+| `docker/` | Example coding-agent container image |
+
+## License
+
+[MIT](LICENSE) © 2026 jack-people.

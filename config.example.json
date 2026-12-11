@@ -1,0 +1,19 @@
+{
+  "repository": "example/demo",
+  "allowed_actors": [
+    "local-user"
+  ],
+  "workers": 2,
+  "auto_accept": false,
+  "proactive_kinds": [
+    "issue"
+  ],
+  "max_attempts": 3,
+  "step_delay": 0.6,
+  "task_timeout": 30.0,
+  "executor_mode": "simulation",
+  "executor_command": [],
+  "workspace_root": "",
+  "watchdog_interval": 2.0,
+  "heartbeat_timeout": 20.0
+}

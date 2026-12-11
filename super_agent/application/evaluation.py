@@ -1,0 +1,184 @@
+"""Two-stage event evaluation: deterministic Fast Path plus replaceable Slow Path."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..adapters.models import HttpJsonModelGateway, parse_slow_path_output
+from ..domain.mandates import clamp_permissions, effective_permission_ceiling
+from ..ports.models import ModelGateway, SlowPathInput
+from .context_builder import ThreadContextBuilder
+
+
+@dataclass(frozen=True)
+class EventDecision:
+    decision: str
+    reason: str
+    model: str = "rule-based-fast-slow-pipeline"
+    confidence: float = 1.0
+    requested_permissions: tuple[str, ...] = ()
+    clarification_prompt: str = ""
+    structured_plan: str = ""
+    final_answer: str = ""
+
+
+class FastPathEvaluator:
+    """Deterministic admission boundary. Rejections here are final and never wake an LLM."""
+
+    def evaluate(self, event: dict, config) -> EventDecision:
+        if event.get("untrusted_fork"):
+            return EventDecision("rejected", "untrusted cross-repository fork event is not authorized", model="fast-path-gate")
+        if event["repository"] != config.repository:
+            return EventDecision("rejected", "repository is outside the authorized scope", model="fast-path-gate")
+        if event["actor"] not in config.allowed_actors:
+            return EventDecision("rejected", "actor is not authorized", model="fast-path-gate")
+        return EventDecision("defer", "deterministic checks passed; semantic intent requires evaluation", model="fast-path-gate")
+
+
+class SemanticEvaluator:
+    """Deterministic Slow Path rules; also acts as safe fallback when LLM is offline."""
+
+    def evaluate(self, event: dict, config, thread_context: dict | None = None) -> EventDecision:
+        requested_perms = ("workspace.read",) if event.get("read_only") else ()
+        clamped_perms = clamp_permissions(requested_perms, config)
+
+        latest_ticket = (thread_context or {}).get("latest_ticket") if isinstance(thread_context, dict) else None
+        latest_status = (latest_ticket or {}).get("status")
+
+        # Follow-up on an active queued/running ticket continues the active thread.
+        if latest_status in ("queued", "running"):
+            if event["addressed"] or (config.auto_accept and event["kind"] in config.proactive_kinds) or event["kind"] in ("comment", "ci"):
+                return EventDecision(
+                    "continued",
+                    "event attached to an active Thread; available to its subscribed Worker",
+                    requested_permissions=clamped_perms,
+                )
+
+        # Follow-up on a review-pending or blocked thread reopens/iterates the thread when actionable.
+        if latest_status in ("ready_for_review", "blocked"):
+            if event["addressed"] or event.get("review_changes_requested") or (config.auto_accept and event["kind"] in config.proactive_kinds):
+                return EventDecision(
+                    "reopened",
+                    f"follow-up on {latest_status} Thread triggers a continuous iteration",
+                    requested_permissions=clamped_perms,
+                )
+
+        if event["addressed"]:
+            return EventDecision(
+                "accepted",
+                "explicit request from an authorized actor",
+                requested_permissions=clamped_perms,
+            )
+        if config.auto_accept and event["kind"] in config.proactive_kinds:
+            mode_note = "simulation only" if config.executor_mode == "simulation" else config.executor_mode
+            return EventDecision(
+                "accepted",
+                f"configured proactive rule matched ({mode_note})",
+                requested_permissions=clamped_perms,
+            )
+        return EventDecision(
+            "ignored",
+            "no explicit request; proactive acceptance is disabled or rule did not match",
+        )
+
+
+class ModelBackedSemanticEvaluator:
+    """Invokes a pluggable ModelGateway with Thread context and clamps permissions deterministically."""
+
+    def __init__(self, gateway: ModelGateway, fallback_evaluator: SemanticEvaluator | None = None):
+        self.gateway = gateway
+        self.fallback = fallback_evaluator or SemanticEvaluator()
+
+    def evaluate(
+        self,
+        event: dict,
+        config,
+        thread_context: dict | None = None,
+        project_memory: dict | None = None,
+    ) -> EventDecision:
+        ceiling = effective_permission_ceiling(config)
+        slow_input = SlowPathInput(
+            event=event,
+            thread_context=thread_context,
+            permission_ceiling=ceiling,
+            auto_accept=config.auto_accept,
+            proactive_kinds=config.proactive_kinds,
+            project_memory=project_memory,
+        )
+        prompt_bundle = ThreadContextBuilder.build_router_prompt_bundle(
+            slow_input,
+            token_budget=int(getattr(config, "router_context_token_budget", 3200)),
+        )
+        try:
+            raw_output = self.gateway.evaluate_trigger(prompt_bundle, slow_input)
+            parsed = parse_slow_path_output(raw_output, default_model=getattr(self.gateway, "model_name", "model-gateway"))
+        except Exception as exc:
+            if not getattr(config, "evaluator_fallback_to_rules", True):
+                raise
+            fb = self.fallback.evaluate(event, config, thread_context=thread_context)
+            return EventDecision(
+                decision=fb.decision,
+                reason=f"{fb.reason} (LLM fallback: {type(exc).__name__})",
+                model=f"{fb.model}[fallback]",
+                confidence=fb.confidence,
+                requested_permissions=fb.requested_permissions,
+                clarification_prompt=fb.clarification_prompt,
+                structured_plan=fb.structured_plan,
+            )
+
+        # Deterministic permission ceiling clamp: LLM can restrict permissions, never expand them.
+        clamped_perms = clamp_permissions(parsed.requested_permissions, config)
+        latest_ticket = (thread_context or {}).get("latest_ticket") if isinstance(thread_context, dict) else None
+        latest_status = (latest_ticket or {}).get("status")
+
+        decision = parsed.decision
+        if decision == "answered" and not event["addressed"]:
+            return EventDecision("ignored", "direct answers require an explicitly addressed request", model=parsed.model)
+        # Guardrail: prevent `continued` if no active queued/running ticket actually exists;
+        # normalize to `reopened` (if prior ticket exists) or `accepted`.
+        if decision == "continued" and latest_status not in ("queued", "running"):
+            decision = "reopened" if latest_status in ("ready_for_review", "blocked") else "accepted"
+        elif decision == "reopened" and not thread_context:
+            decision = "accepted"
+
+        clarification = parsed.clarification_prompt
+        if decision == "clarify" and not clarification:
+            clarification = "请补充复现步骤或期望行为，以便安全启动任务。"
+
+        return EventDecision(
+            decision=decision,
+            reason=parsed.reason,
+            model=parsed.model,
+            confidence=parsed.confidence,
+            requested_permissions=() if decision == "answered" else clamped_perms,
+            clarification_prompt=clarification,
+            structured_plan=parsed.structured_plan,
+            final_answer=parsed.final_answer if decision == "answered" else "",
+        )
+
+
+class EvaluationPipeline:
+    def __init__(self, fast_path=None, semantic_path=None, model_gateway: ModelGateway | None = None):
+        self.fast_path = fast_path or FastPathEvaluator()
+        self.rules_path = semantic_path or SemanticEvaluator()
+        self.model_gateway = model_gateway
+
+    def evaluate(
+        self,
+        event,
+        config,
+        thread_context: dict | None = None,
+        project_memory: dict | None = None,
+    ) -> EventDecision:
+        fast = self.fast_path.evaluate(event, config)
+        if fast.decision != "defer":
+            return fast
+        if self.model_gateway is not None or getattr(config, "evaluator_mode", "rules") == "model_gateway":
+            gateway = self.model_gateway or HttpJsonModelGateway(config)
+            model_eval = ModelBackedSemanticEvaluator(gateway, fallback_evaluator=self.rules_path)
+            return model_eval.evaluate(
+                event,
+                config,
+                thread_context=thread_context,
+                project_memory=project_memory,
+            )
+        return self.rules_path.evaluate(event, config, thread_context=thread_context)

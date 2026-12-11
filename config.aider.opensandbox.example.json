@@ -1,0 +1,51 @@
+{
+  "repository": "example/demo",
+  "allowed_actors": [
+    "local-user"
+  ],
+  "workers": 1,
+  "auto_accept": false,
+  "proactive_kinds": [
+    "issue"
+  ],
+  "max_attempts": 2,
+  "step_delay": 0.6,
+  "task_timeout": 600.0,
+  "evaluator_mode": "model_gateway",
+  "evaluator_provider": "openai_compatible",
+  "evaluator_endpoint": "https://api.deepseek.com",
+  "evaluator_model": "deepseek-v4-flash",
+  "evaluator_api_key_env": "SUPER_AGENT_LLM_API_KEY",
+  "evaluator_timeout": 15.0,
+  "evaluator_max_tokens": 1024,
+  "evaluator_json_mode": true,
+  "evaluator_fallback_to_rules": true,
+  "executor_mode": "opensandbox",
+  "executor_command": [
+    "aider",
+    "--model",
+    "openai/deepseek-v4-flash",
+    "--edit-format",
+    "patch",
+    "--no-auto-commits",
+    "--no-git",
+    "--yes-always",
+    "--no-check-update",
+    "--no-show-release-notes",
+    "--no-show-model-warnings",
+    "--message",
+    "{prompt}"
+  ],
+  "executor_env_passthrough": [
+    "OPENAI_API_KEY",
+    "OPENAI_API_BASE"
+  ],
+  "workspace_root": "",
+  "opensandbox_domain": "http://127.0.0.1:8080",
+  "opensandbox_api_key_env": "OPEN_SANDBOX_API_KEY",
+  "opensandbox_image": "super-agent-aider:0.86.2",
+  "opensandbox_network_policy": "allow_llm_only",
+  "opensandbox_timeout_seconds": 600,
+  "watchdog_interval": 2.0,
+  "heartbeat_timeout": 60.0
+}

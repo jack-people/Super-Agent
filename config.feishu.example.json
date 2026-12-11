@@ -1,0 +1,16 @@
+{
+  "repository": "example/demo",
+  "allowed_actors": [
+    "local-user"
+  ],
+  "executor_mode": "simulation",
+  "feishu_enabled": true,
+  "feishu_allowed_chats": [
+    "oc_REPLACE_WITH_CHAT_ID"
+  ],
+  "feishu_bot_open_id": "ou_REPLACE_WITH_BOT_OPEN_ID",
+  "outbound_channels": [
+    "local_sink",
+    "feishu_app"
+  ]
+}

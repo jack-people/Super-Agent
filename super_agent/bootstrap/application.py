@@ -1,0 +1,154 @@
+from dataclasses import replace
+import os
+from pathlib import Path
+import uuid
+from ..adapters.github_poller import GitHubPoller
+from ..application.engine import Engine
+from ..application.evaluation import EvaluationPipeline
+from ..application.event_bus import ThreadEventBus
+from ..application.memory import MemoryService
+from ..application.outbox import OutboxDispatcher
+from ..application.thread_manager import ThreadManager
+from ..config import Config
+from ..domain.errors import UserError
+from ..infrastructure.process_lock import StateLock
+from ..infrastructure.store_factory import create_store
+from ..rsi.engine import RSIEngine
+from ..runtime.jobs import BackgroundJobManager
+from ..runtime.workers import Workers
+from ..watchdog.service import Watchdog
+
+
+class Application:
+    def __init__(
+        self,
+        state_dir: Path,
+        config: Config = Config(),
+        database_url: str | None = None,
+        *,
+        evaluator=None,
+        model_gateway=None,
+        channels=None,
+        github_client=None,
+        start_in_simulation=False,
+    ):
+        self.state_dir = state_dir.resolve()
+        role = getattr(config, "runtime_role", "all")
+        if role == "control-plane":
+            lock_name = "control-plane.lock"
+        elif role == "worker":
+            lock_name = f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}.lock"
+        else:
+            lock_name = "host.lock"
+        self.lock = StateLock(self.state_dir, lock_name=lock_name)
+        try:
+            self._executor_configs = {config.executor_mode: config}
+            self._executor_mode_file = self.state_dir / "executor-mode"
+            if role == "all" and config.executor_mode != "simulation":
+                self._executor_configs["simulation"] = replace(
+                    config, executor_mode="simulation", evaluator_mode="rules", mandate_permissions=(),
+                )
+                try:
+                    saved_mode = self._executor_mode_file.read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    saved_mode = ""
+                default_mode = "simulation" if start_in_simulation else config.executor_mode
+                config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
+            self.store = create_store(self.state_dir, database_url)
+            resolved_evaluator = evaluator
+            if resolved_evaluator is None and model_gateway is not None:
+                resolved_evaluator = EvaluationPipeline(model_gateway=model_gateway)
+            self.event_bus = ThreadEventBus(
+                store=self.store,
+                poll_interval=getattr(config, "cross_process_event_poll_interval", 0.5),
+            )
+            self.memory = MemoryService(self.store, config, self.state_dir)
+            self.engine = Engine(self.store, config, evaluator=resolved_evaluator, memory=self.memory, event_bus=self.event_bus)
+            self.jobs = BackgroundJobManager(self.engine, config, self.state_dir, self.event_bus)
+            art_dir = (getattr(config, "artifact_store_dir", "") or "").strip()
+            snapshot_dir = Path(art_dir).expanduser().resolve() if art_dir else (self.state_dir / "snapshots")
+            self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir)
+            self._executors = {config.executor_mode: self.workers.executor}
+            self.thread_manager = ThreadManager(self.store)
+            self.watchdog = Watchdog(
+                self.store,
+                config,
+                self.workers,
+                engine=self.engine,
+                event_bus=self.event_bus,
+                model_gateway=model_gateway,
+            )
+            self.rsi = RSIEngine(self.store)
+            self.outbox = OutboxDispatcher(
+                self.store,
+                notify=lambda _event: self.engine.wake.set(),
+                config=config,
+                channels=channels,
+                state_dir=self.state_dir,
+            )
+            self.github_poller = GitHubPoller(self.engine, config, client=github_client)
+        except BaseException:
+            self.lock.close()
+            raise
+
+    @property
+    def executor_modes(self):
+        if len(self._executor_configs) < 2:
+            return ()
+        return tuple(sorted(self._executor_configs))
+
+    def set_executor_mode(self, mode: str) -> str:
+        if not isinstance(mode, str) or mode not in self.executor_modes:
+            raise UserError("此模式未配置，或当前服务角色不支持网页切换。")
+        with self.engine.execution_mode_change():
+            if mode == self.engine.config.executor_mode:
+                return mode
+            with self.store.tx(write=False) as db:
+                active_task = db.execute("SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1").fetchone()
+                active_job = db.execute("SELECT 1 FROM background_jobs WHERE status='running' LIMIT 1").fetchone()
+            if active_task or active_job or self.jobs.has_active_jobs():
+                raise UserError("请等待排队、运行中的任务和后台作业结束后再切换模式。")
+            config = self._executor_configs[mode]
+            if mode not in self._executors:
+                try:
+                    self._executors[mode] = self.workers.build_executor(config)
+                except RuntimeError as exc:
+                    raise UserError("执行器初始化失败，请检查运行环境依赖与本地配置。") from exc
+            pending = self._executor_mode_file.with_suffix(".tmp")
+            try:
+                pending.write_text(mode + "\n", encoding="utf-8")
+                pending.replace(self._executor_mode_file)
+            except OSError as exc:
+                raise UserError("保存执行模式失败，请检查状态目录的写入权限。") from exc
+            self.workers.executor = self._executors[mode]
+            for service in (self.engine.router, self.engine.dispatcher, self.jobs, self.watchdog):
+                service.config = config
+            self.engine.config = config
+            return mode
+
+    def start(self):
+        role = getattr(self.engine.config, "runtime_role", "all")
+        if role in ("all", "control-plane"):
+            self.jobs.recover_interrupted()
+        if role == "all":
+            self.workers.start()
+            self.outbox.start()
+            self.watchdog.start()
+            self.github_poller.start()
+        elif role == "control-plane":
+            self.event_bus.start_cross_process_sync()
+            self.outbox.start()
+            self.watchdog.start()
+            self.github_poller.start()
+        elif role == "worker":
+            self.workers.start()
+
+    def close(self):
+        self.github_poller.close()
+        self.watchdog.close()
+        self.outbox.close()
+        self.jobs.close()
+        self.event_bus.close()
+        self.workers.close()
+        self.store.close()
+        self.lock.close()

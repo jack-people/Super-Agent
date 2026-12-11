@@ -1,0 +1,265 @@
+"""Feishu application bot transport and durable WebSocket inbox.
+
+Run by the main CLI when feishu_enabled is configured. Credentials are read
+from environment variables and are never included in local HTTP payloads.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+from ..config import Config
+from ..domain.errors import UserError
+from ..ports.channels import DeliveryReceipt
+
+_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
+FEISHU_THREAD_RE = re.compile(r"^feishu:(oc_[A-Za-z0-9_-]+):(om_[A-Za-z0-9_-]+)$")
+
+
+def normalize_message(data, config):
+    """Admit only allowlisted humans, chats, text and explicit bot mentions."""
+    if not isinstance(data, dict) or not isinstance(data.get("header"), dict) or data["header"].get("event_type") != "im.message.receive_v1":
+        return None
+    event = data.get("event") or {}
+    if not isinstance(event, dict):
+        return None
+    sender = event.get("sender") or {}
+    message = event.get("message") or {}
+    if not isinstance(sender, dict) or not isinstance(message, dict):
+        return None
+    actor = "feishu:" + str((sender.get("sender_id") or {}).get("open_id") or "")
+    chat = message.get("chat_id")
+    if sender.get("sender_type") != "user" or actor not in config.allowed_actors or chat not in config.feishu_allowed_chats:
+        return None
+    if message.get("message_type") != "text":
+        return None
+    mid = message.get("message_id")
+    root = message.get("root_id") or mid
+    if not all(isinstance(value, str) and _ID.fullmatch(value) for value in (mid, root)):
+        return None
+    if not mid.startswith("om_") or not root.startswith("om_"):
+        return None
+    chat_type = message.get("chat_type")
+    mentions = message.get("mentions") or []
+    bot_mentions = [
+        mention for mention in mentions
+        if isinstance(mention, dict) and config.feishu_bot_open_id
+        and (mention.get("id") or {}).get("open_id") == config.feishu_bot_open_id
+    ]
+    if chat_type != "p2p" and (chat_type != "group" or not bot_mentions):
+        return None
+    try:
+        body = json.loads(message.get("content") or "{}")
+    except (TypeError, ValueError):
+        return None
+    text = body.get("text") if isinstance(body, dict) else None
+    if not isinstance(text, str):
+        return None
+    for mention in bot_mentions:
+        key = mention.get("key")
+        if isinstance(key, str) and key:
+            text = text.replace(key, "")
+    text = text.strip()
+    if not text or len(text) > 12000:
+        return None
+    return {
+        "source": "feishu", "external_id": mid, "repository": config.repository,
+        "actor": actor, "kind": "comment" if root != mid else "issue",
+        "thread_key": f"feishu:{chat}:{root}", "text": text, "addressed": True,
+    }
+
+
+class FeishuAppClient:
+    """Minimal tenant-token and message-reply API client."""
+    def __init__(self):
+        self.app_id = os.environ.get("SUPER_AGENT_FEISHU_APP_ID", "").strip()
+        self.secret = os.environ.get("SUPER_AGENT_FEISHU_APP_SECRET", "").strip()
+        self.token = ""
+        self.expires = 0
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _post(path, payload, token=""):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        request = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/" + path,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                data = json.load(response)
+        except urllib.error.HTTPError as error:
+            status = error.code
+            error.close()
+            raise RuntimeError(f"Feishu HTTP {status}") from None
+        if not isinstance(data, dict) or data.get("code") != 0:
+            code = data.get("code") if isinstance(data, dict) else "invalid_response"
+            raise RuntimeError(f"Feishu API code {code}")
+        return data
+
+    def reply(self, message_id, card, dedupe_key):
+        with self.lock:
+            if time.monotonic() >= self.expires:
+                if not self.app_id or not self.secret:
+                    raise UserError("Feishu application credentials are missing")
+                result = self._post("auth/v3/tenant_access_token/internal", {
+                    "app_id": self.app_id, "app_secret": self.secret,
+                })
+                self.token = result["tenant_access_token"]
+                self.expires = time.monotonic() + max(0, int(result["expire"]) - 120)
+            try:
+                return self._post(f"im/v1/messages/{message_id}/reply", {
+                    "msg_type": "interactive",
+                    "content": json.dumps(card, ensure_ascii=False),
+                    "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, dedupe_key)),
+                    "reply_in_thread": True,
+                }, self.token)
+            except RuntimeError:
+                self.expires = 0
+                raise
+
+
+class FeishuAppChannel:
+    name = "feishu_app"
+
+    def __init__(self, client=None):
+        self.client = client or FeishuAppClient()
+
+    def deliver(self, delivery):
+        payload = json.loads(delivery.get("payload_json") or "{}")
+        target = FEISHU_THREAD_RE.fullmatch(str(payload.get("thread_key") or ""))
+        if target is None:
+            return DeliveryReceipt(delivered=True, detail="event belongs to another channel")
+        response = self.client.reply(
+            target.group(2), payload["feishu_card"], delivery["dedupe_key"],
+        )
+        return DeliveryReceipt(
+            delivered=True, external_ref=response.get("data", {}).get("message_id", ""),
+        )
+
+
+class FeishuInbox:
+    """Persist before acknowledging the platform, replaying safely after restarts."""
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY,payload TEXT NOT NULL,"
+            "status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,"
+            "retry_at REAL NOT NULL DEFAULT 0,last_error TEXT)"
+        )
+        self.db.commit()
+
+    def put(self, event):
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO inbox(id,payload) VALUES(?,?)", (
+                event["external_id"], json.dumps(event, ensure_ascii=False),
+            ))
+            self.db.commit()
+
+    def dispatch_once(self, send):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT id,payload,attempts FROM inbox WHERE status='pending' AND retry_at<=? ORDER BY rowid LIMIT 1",
+                (time.time(),),
+            ).fetchone()
+        if row is None:
+            return False
+        try:
+            send(json.loads(row[1]))
+        except Exception as error:
+            # Preserve the pending event across network and server failures.
+            with self.lock:
+                self.db.execute(
+                    "UPDATE inbox SET attempts=attempts+1,retry_at=?,last_error=? WHERE id=?",
+                    (time.time() + min(60, 2 ** min(row[2], 6)), type(error).__name__, row[0]),
+                )
+                self.db.commit()
+            return False
+        with self.lock:
+            self.db.execute("UPDATE inbox SET status='delivered',last_error=NULL WHERE id=?", (row[0],))
+            self.db.commit()
+        return True
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+
+
+def check_dependencies():
+    if not all(os.environ.get(name, "").strip() for name in (
+        "SUPER_AGENT_FEISHU_APP_ID", "SUPER_AGENT_FEISHU_APP_SECRET",
+    )):
+        raise UserError("Configure SUPER_AGENT_FEISHU_APP_ID and SUPER_AGENT_FEISHU_APP_SECRET")
+    try:
+        import lark_oapi  # noqa: F401
+    except ImportError:
+        raise UserError("Install requirements-feishu.txt to enable Feishu input") from None
+
+
+def main():
+    check_dependencies()
+    import lark_oapi as lark
+
+    config = Config(**json.loads(os.environ["SUPER_AGENT_FEISHU_CONFIG"]))
+    state = Path(os.environ["SUPER_AGENT_FEISHU_STATE_DIR"])
+    state.mkdir(parents=True, exist_ok=True)
+    # A second receiver must not dispatch the same durable inbox concurrently.
+    from ..infrastructure.process_lock import StateLock
+    state_lock = StateLock(state, lock_name="feishu.lock")
+    inbox = FeishuInbox(state / "feishu-inbox.sqlite")
+
+    def receive(data):
+        event = normalize_message(json.loads(lark.JSON.marshal(data)), config)
+        if event is not None:
+            inbox.put(event)
+
+    def send(event):
+        # Recheck authorization when replaying entries saved under an older config.
+        chat = event["thread_key"].split(":")[1]
+        if event["actor"] not in config.allowed_actors or chat not in config.feishu_allowed_chats:
+            return
+        request = urllib.request.Request(
+            os.environ["SUPER_AGENT_FEISHU_LOCAL_URL"] + "/api/feishu/events",
+            data=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "X-Super-Agent-Token": os.environ["SUPER_AGENT_TOKEN"]},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=180) as response:
+            result = json.load(response)
+            if result.get("decision") not in ("accepted", "reopened", "continued", "clarify", "ignored", "rejected", "answered"):
+                raise RuntimeError("Local event admission returned an invalid response")
+
+    def drain():
+        while True:
+            inbox.dispatch_once(send)
+            time.sleep(0.2)
+
+    worker = threading.Thread(target=drain, name="feishu-inbox", daemon=True)
+    worker.start()
+    handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(receive).build()
+    client = lark.ws.Client(
+        os.environ["SUPER_AGENT_FEISHU_APP_ID"], os.environ["SUPER_AGENT_FEISHU_APP_SECRET"],
+        event_handler=handler, log_level=lark.LogLevel.ERROR,
+    )
+    try:
+        client.start()
+    finally:
+        state_lock.close()
+
+
+if __name__ == "__main__":
+    main()

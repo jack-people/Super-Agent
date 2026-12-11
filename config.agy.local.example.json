@@ -1,0 +1,28 @@
+{
+  "repository": "example/demo",
+  "allowed_actors": [
+    "local-user"
+  ],
+  "workers": 1,
+  "auto_accept": false,
+  "proactive_kinds": [
+    "issue"
+  ],
+  "max_attempts": 2,
+  "step_delay": 0.6,
+  "task_timeout": 300.0,
+  "evaluator_mode": "rules",
+  "executor_mode": "agy_cli",
+  "executor_command": [
+    "agy"
+  ],
+  "workspace_root": "",
+  "executor_sandbox": true,
+  "executor_resume_session": true,
+  "executor_stream_json": false,
+  "executor_model": "",
+  "executor_effort": "",
+  "executor_env_passthrough": [],
+  "watchdog_interval": 2.0,
+  "heartbeat_timeout": 30.0
+}

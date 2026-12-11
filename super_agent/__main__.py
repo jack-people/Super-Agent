@@ -1,0 +1,115 @@
+"""Run with python -m super_agent, then open the printed local URL."""
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+
+from . import __version__
+from .core import Application, Config, UserError
+from .server import make_server
+
+
+def main():
+    product = f"Super-Agent {__version__}"
+    parser = argparse.ArgumentParser(description=f"{product} — local Agent runtime")
+    parser.add_argument("--version", action="version", version=product)
+    parser.add_argument("--config", type=Path, help="optional JSON config")
+    parser.add_argument("--state-dir", type=Path, default=Path("data"))
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--role", choices=("all", "control-plane", "worker"), default=None, help="runtime role: all (default), control-plane, or worker")
+    parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
+    args = parser.parse_args()
+    app = server = feishu_process = None
+    stopping = threading.Event()
+    try:
+        config_path = args.config
+        local_config = Path("config.local.json")
+        if config_path is None and local_config.is_file():
+            config_path = local_config
+        values = json.loads(config_path.read_text(encoding="utf-8-sig")) if config_path else {}
+        if not isinstance(values, dict):
+            raise UserError("config must be a JSON object")
+        if args.role:
+            values["runtime_role"] = args.role
+        config = Config(**values)
+        if config.feishu_enabled and config.runtime_role != "worker":
+            from .adapters.feishu import check_dependencies
+            check_dependencies()
+        if not 0 <= args.port <= 65535:
+            raise UserError("port must be between 0 and 65535")
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stopping.set())
+        app = Application(args.state_dir, config, database_url=args.database_url, start_in_simulation=args.config is None)
+        config = app.engine.config
+        if config.executor_mode == "simulation":
+            mode_label = "SIMULATION ONLY"
+        elif config.executor_mode == "agy_cli":
+            mode_label = "AGY CLI (SANDBOXED)" if config.executor_sandbox else "AGY CLI (UNSANDBOXED)"
+        elif config.executor_mode == "opensandbox":
+            mode_label = f"OPENSANDBOX ({config.opensandbox_network_policy})"
+        else:
+            mode_label = "LOCAL PROCESS (UNSANDBOXED)"
+
+        if config.runtime_role == "worker":
+            app.start()
+            print(f"{product} | WORKER ({mode_label}) | role=worker", flush=True)
+            print(f"Repository: {config.repository} | Workers: {config.workers} | Backend: {app.store.backend}", flush=True)
+            print(f"State directory: {app.state_dir}", flush=True)
+            print("Worker pool active (detached compute mode). Ctrl+C to stop.", flush=True)
+            while not stopping.wait(0.5):
+                pass
+        else:
+            token = os.environ.get("SUPER_AGENT_TOKEN") or secrets.token_urlsafe(32)
+            if len(token) < 16 or len(token) > 256 or not token.isascii() or not all(c.isalnum() or c in "-_" for c in token):
+                raise UserError("SUPER_AGENT_TOKEN must contain 16-256 ASCII letters, digits, - or _")
+            server = make_server(app, args.port, token, os.environ.get("SUPER_AGENT_WEBHOOK_SECRET", ""))
+            app.start()
+            if config.feishu_enabled:
+                environment = dict(os.environ)
+                environment.update({
+                    "SUPER_AGENT_TOKEN": token,
+                    "SUPER_AGENT_FEISHU_CONFIG": json.dumps(asdict(config)),
+                    "SUPER_AGENT_FEISHU_STATE_DIR": str(app.state_dir),
+                    "SUPER_AGENT_FEISHU_LOCAL_URL": f"http://127.0.0.1:{server.server_port}",
+                })
+                feishu_process = subprocess.Popen(
+                    [sys.executable, "-B", "-m", "super_agent.adapters.feishu"],
+                    env=environment, stdin=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            print(f"{product} | {mode_label} | http://127.0.0.1:{server.server_port}", flush=True)
+            print(f"Repository: {config.repository} | Role: {config.runtime_role} | Workers: {config.workers} | Channels: {', '.join(config.outbound_channels)}", flush=True)
+            if config.github_polling_enabled:
+                print(f"GitHub Poller: ENABLED ({', '.join(config.github_poll_events)}, every {config.github_poll_interval}s)", flush=True)
+            print(f"State directory: {app.state_dir}", flush=True)
+            print(f"Dashboard (auto-login): http://127.0.0.1:{server.server_port}/?token={token}", flush=True)
+            print(f"Local API token (API / fallback): {token}", flush=True)
+            print("Simulation is default. Local process execution is opt-in and is not a security sandbox. Ctrl+C to stop.", flush=True)
+            while not stopping.is_set():
+                if feishu_process is not None and feishu_process.poll() is not None:
+                    raise UserError("Feishu receiver exited; check application credentials and event permissions")
+                server.handle_request()
+    except (OSError, ValueError, TypeError) as exc:
+        parser.exit(1, f"Startup error: {exc}\n")
+    finally:
+        if feishu_process is not None and feishu_process.poll() is None:
+            feishu_process.terminate()
+            try:
+                feishu_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                feishu_process.kill()
+                feishu_process.wait()
+        if server:
+            server.server_close()
+        if app:
+            app.close()
+
+
+if __name__ == "__main__":
+    main()

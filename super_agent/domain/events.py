@@ -1,0 +1,42 @@
+import json
+
+from .errors import UserError
+
+
+def clarification_from_plan(plan_json, reason):
+    try:
+        plan = json.loads(plan_json or "{}")
+    except (TypeError, ValueError):
+        return reason
+    prompt = plan.get("clarification_prompt") if isinstance(plan, dict) else None
+    return prompt if isinstance(prompt, str) and prompt.strip() else reason
+
+
+def validate_event(data):
+    if not isinstance(data, dict):
+        raise UserError("event must be a JSON object")
+    for key in ("source", "external_id", "repository", "actor", "kind", "text"):
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise UserError(f"{key} must be a non-empty string")
+        limit = 12000 if key == "text" else 200
+        if len(value) > limit:
+            raise UserError(f"{key} exceeds {limit} characters")
+    if data["source"] not in ("manual", "github", "feishu"):
+        raise UserError("unsupported source")
+    if data["kind"] not in ("issue", "comment", "ci"):
+        raise UserError("unsupported event kind")
+    if type(data.get("addressed")) is not bool:
+        raise UserError("addressed must be boolean")
+    result = {key: data[key] for key in ("source", "external_id", "repository", "actor", "kind", "text", "addressed")}
+    thread_key = data.get("thread_key")
+    if thread_key is not None:
+        if not isinstance(thread_key, str) or not thread_key.strip() or len(thread_key) > 300:
+            raise UserError("thread_key must be a non-empty string of at most 300 characters")
+        result["thread_key"] = thread_key.strip()
+    for optional_bool in ("read_only", "untrusted_fork", "review_changes_requested"):
+        if optional_bool in data and data[optional_bool] is not None:
+            if type(data[optional_bool]) is not bool:
+                raise UserError(f"{optional_bool} must be boolean")
+            result[optional_bool] = data[optional_bool]
+    return result

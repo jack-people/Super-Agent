@@ -1,0 +1,275 @@
+"""Restrained Proactive Reporting ("克制的主动汇报"): filter noise and format structured deliverables.
+
+Design principle ("把注意力留给决策"):
+- Routine background transitions (`ticket.created`, `ticket.reopened`, `assignment.started`,
+  `thread.event`, bounded Watchdog `RECOVER`, human-initiated `cancelled`) are SUPPRESSED.
+- Humans are notified ONLY when:
+  1. Work is ready for acceptance (`ready_for_review`)
+  2. Execution is blocked or needs clarification (`blocked`, `clarify`)
+  3. Execution failed terminally (`failed`)
+  4. An explicitly addressed ordinary question has a final answer (`answered`)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from typing import Any
+
+from .context_builder import redact_sensitive_text
+
+
+@dataclass(frozen=True)
+class ReportingDecision:
+    should_notify: bool
+    milestone: str
+    severity: str
+    dedupe_scope: str
+    ticket_id: str | None
+    thread_id: str | None
+    reason: str
+
+
+class RestrainedReportingPolicy:
+    """Determines whether an internal Outbox event warrants disturbing a human."""
+
+    SILENT_TOPICS = frozenset({
+        "ticket.created",
+        "ticket.reopened",
+        "assignment.started",
+        "thread.event",
+    })
+
+    def evaluate(self, outbox_event: dict[str, Any], payload: dict[str, Any]) -> ReportingDecision:
+        topic = outbox_event.get("topic") or "unknown"
+        outbox_id = outbox_event.get("id") or "unknown"
+        ticket_id = payload.get("ticket_id") or (outbox_event.get("aggregate_id") if topic.startswith("ticket.") else None)
+        thread_id = payload.get("thread_id") or (outbox_event.get("aggregate_id") if topic.startswith("thread.") else None)
+
+        if topic in self.SILENT_TOPICS:
+            return ReportingDecision(
+                should_notify=False,
+                milestone=f"suppressed:{topic}",
+                severity="silent",
+                dedupe_scope=f"silent:{topic}:{outbox_id}",
+                ticket_id=ticket_id,
+                thread_id=thread_id,
+                reason="routine background lifecycle event suppressed to protect human attention",
+            )
+
+        if topic == "thread.clarification_needed":
+            return ReportingDecision(
+                should_notify=True,
+                milestone="clarify",
+                severity="warning",
+                dedupe_scope=f"thread:{thread_id}:clarify:{outbox_id}",
+                ticket_id=None,
+                thread_id=thread_id,
+                reason="router requires human clarification before starting execution",
+            )
+
+        if topic == "thread.answered":
+            return ReportingDecision(
+                should_notify=True, milestone="answered", severity="info",
+                dedupe_scope=f"thread:{thread_id}:answered:{outbox_id}",
+                ticket_id=None, thread_id=thread_id,
+                reason="router answered an explicitly addressed ordinary question",
+            )
+
+        if topic == "watchdog.action":
+            action = str(payload.get("action") or "")
+            task_status = str(payload.get("task_status") or "")
+            assignment_id = str(payload.get("assignment_id") or outbox_id)
+            if action in ("RECOVER", "NUDGE"):
+                return ReportingDecision(
+                    should_notify=False,
+                    milestone=f"suppressed:watchdog.{action.lower()}",
+                    severity="silent",
+                    dedupe_scope=f"silent:watchdog.{action.lower()}:{assignment_id}",
+                    ticket_id=ticket_id,
+                    thread_id=thread_id,
+                    reason="automatic watchdog recovery or gentle in-flight nudge handled without disturbing human",
+                )
+            milestone = "blocked" if task_status == "blocked" or action.startswith("ESCALATE") else "failed"
+            if task_status == "cancelled":
+                return ReportingDecision(
+                    should_notify=False,
+                    milestone="suppressed:watchdog.cancelled",
+                    severity="silent",
+                    dedupe_scope=f"silent:watchdog.cancelled:{assignment_id}",
+                    ticket_id=ticket_id,
+                    thread_id=thread_id,
+                    reason="cancelled task escalation suppressed",
+                )
+            attempt_tag = payload.get("attempt") or assignment_id
+            return ReportingDecision(
+                should_notify=True,
+                milestone=milestone,
+                severity="warning" if milestone == "blocked" else "critical",
+                dedupe_scope=f"ticket:{ticket_id}:{milestone}:attempt-{attempt_tag}",
+                ticket_id=ticket_id,
+                thread_id=thread_id,
+                reason=f"watchdog escalated ({action}) requiring human intervention",
+            )
+
+        if topic == "ticket.status_changed":
+            status = str(payload.get("status") or "")
+            attempt = payload.get("attempt", 0)
+            if status == "ready_for_review":
+                return ReportingDecision(
+                    should_notify=True,
+                    milestone="ready_for_review",
+                    severity="info",
+                    dedupe_scope=f"ticket:{ticket_id}:ready_for_review:attempt-{attempt}",
+                    ticket_id=ticket_id,
+                    thread_id=thread_id,
+                    reason="deliverable is ready for human acceptance review",
+                )
+            if status == "blocked":
+                return ReportingDecision(
+                    should_notify=True,
+                    milestone="blocked",
+                    severity="warning",
+                    dedupe_scope=f"ticket:{ticket_id}:blocked:attempt-{attempt}",
+                    ticket_id=ticket_id,
+                    thread_id=thread_id,
+                    reason="execution is blocked on policy boundary or runtime stall",
+                )
+            if status == "failed":
+                return ReportingDecision(
+                    should_notify=True,
+                    milestone="failed",
+                    severity="critical",
+                    dedupe_scope=f"ticket:{ticket_id}:failed:attempt-{attempt}",
+                    ticket_id=ticket_id,
+                    thread_id=thread_id,
+                    reason="execution attempt failed and requires operator review or retry",
+                )
+            return ReportingDecision(
+                should_notify=False,
+                milestone=f"suppressed:status.{status}",
+                severity="silent",
+                dedupe_scope=f"silent:status.{status}:{outbox_id}",
+                ticket_id=ticket_id,
+                thread_id=thread_id,
+                reason=f"status {status!r} does not require proactive external alert",
+            )
+
+        return ReportingDecision(
+            should_notify=False,
+            milestone=f"suppressed:{topic}",
+            severity="silent",
+            dedupe_scope=f"silent:{topic}:{outbox_id}",
+            ticket_id=ticket_id,
+            thread_id=thread_id,
+            reason="unclassified internal topic suppressed by default",
+        )
+
+
+class ReportFormatter:
+    """Formats structured payloads and channel-ready Markdown/Card templates."""
+
+    _BADGES = {
+        "answered": "[答复]",
+        "ready_for_review": "[待人工验收]",
+        "blocked": "[需人工介入/已阻断]",
+        "clarify": "[需补充澄清]",
+        "failed": "[执行失败]",
+    }
+
+    @classmethod
+    def format_notification(
+        cls,
+        decision: ReportingDecision,
+        outbox_event: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        badge = cls._BADGES.get(decision.milestone, "[系统记录]")
+        title = redact_sensitive_text(payload.get("title") or payload.get("question") or outbox_event.get("topic") or "Super-agent update", max_chars=160)
+        repo = str(payload.get("repository") or "")
+        thread_key = str(payload.get("thread_key") or "")
+        summary = redact_sensitive_text(
+            payload.get("final_answer") if decision.milestone == "answered" else
+            (payload.get("summary") or payload.get("question") or payload.get("error") or decision.reason),
+            max_chars=2000 if decision.milestone == "answered" else 1000,
+        )
+        error_text = redact_sensitive_text(payload.get("error") or "", max_chars=600)
+        branch = str(payload.get("branch") or "")
+        changed_files = [str(f) for f in (payload.get("changed_files") or [])[:30]]
+
+        if decision.milestone == "ready_for_review":
+            action_required = "请检查独立 Worktree 中的代码差异与执行报告，确认后合并或回复评审修改意见。"
+        elif decision.milestone == "clarify":
+            action_required = "请在同一会话（Thread）回复上述澄清问题以启动执行。"
+        elif decision.milestone == "blocked":
+            action_required = "任务因安全边界或进展停滞已暂停，请检查原因并在授权范围内决定下一步。"
+        elif decision.milestone == "failed":
+            action_required = "请检查错误日志，修复环境或确认预算后决定是否重试。"
+        else:
+            action_required = ""
+
+        md_lines = [
+            f"### {badge} {title}",
+            f"- **里程碑**：`{decision.milestone}`（严重度：`{decision.severity}`）",
+        ]
+        if repo:
+            md_lines.append(f"- **仓库**：`{repo}`")
+        if decision.ticket_id:
+            md_lines.append(f"- **Ticket ID**：`{decision.ticket_id}`（第 `{payload.get('attempt', 1)}` 次尝试）")
+        if thread_key:
+            md_lines.append(f"- **Thread**：`{thread_key}`")
+        if branch:
+            md_lines.append(f"- **隔离分支**：`{branch}`")
+        if changed_files:
+            preview = ", ".join(f"`{f}`" for f in changed_files[:10])
+            md_lines.append(f"- **变更文件（{len(changed_files)}）**：{preview}")
+        if summary:
+            md_lines.append(f"- **摘要**：{summary}")
+        if error_text and error_text != summary:
+            md_lines.append(f"- **错误详情**：`{error_text}`")
+        if action_required:
+            md_lines.append(f"\n> **下一步建议**：{action_required}")
+
+        rendered_markdown = "\n".join(md_lines)
+        if decision.milestone == "answered":
+            rendered_markdown = summary
+
+        feishu_header_color = {
+            "info": "green",
+            "warning": "orange",
+            "critical": "red",
+        }.get(decision.severity, "grey")
+
+        feishu_card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "template": feishu_header_color,
+                "title": {"tag": "plain_text", "content": f"{badge} {title}"},
+            },
+            "elements": [
+                {"tag": "markdown", "content": rendered_markdown},
+            ],
+        }
+
+        envelope = {
+            "milestone": decision.milestone,
+            "severity": decision.severity,
+            "should_notify": decision.should_notify,
+            "policy_reason": decision.reason,
+            "repository": repo,
+            "ticket_id": decision.ticket_id,
+            "thread_id": decision.thread_id,
+            "thread_key": thread_key,
+            "title": title,
+            "attempt": payload.get("attempt"),
+            "summary": summary,
+            "error": error_text,
+            "branch": branch,
+            "worktree": payload.get("worktree"),
+            "changed_files": changed_files,
+            "conversation_id": payload.get("conversation_id"),
+            "artifact": payload.get("artifact"),
+            "action_required": action_required,
+            "github_markdown": rendered_markdown,
+            "feishu_card": feishu_card,
+        }
+        return envelope, rendered_markdown

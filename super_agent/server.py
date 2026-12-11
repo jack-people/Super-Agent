@@ -1,0 +1,439 @@
+"""Loopback-only HTTP API. POSTs require a token; GitHub intake requires HMAC."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import queue
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from .adapters.github import github_event
+from .core import Application, UserError
+
+MAX_BODY = 65536
+WEB_FILE = Path(__file__).resolve().parent.parent / "web" / "index.html"
+
+
+def make_server(app: Application, port: int, token: str, webhook_secret: str = ""):
+    session_cookie = hmac.new(b"super-agent-session-v1", token.encode(), hashlib.sha256).hexdigest()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, fmt, *args):
+            # Do not echo user-controlled URLs or credentials to logs.
+            pass
+
+        def send(self, status, value, content_type="application/json; charset=utf-8", extra_headers=None):
+            body = json.dumps(value, ensure_ascii=False).encode("utf-8") if isinstance(value, dict) else value
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            for name, header_value in (extra_headers or ()):
+                self.send_header(name, header_value)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def parse_cookies(self) -> dict[str, str]:
+            raw_cookie = self.headers.get("Cookie", "")
+            if not raw_cookie:
+                return {}
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except CookieError:
+                return {}
+            return {name: morsel.value for name, morsel in jar.items()}
+
+        def is_cookie_authenticated(self) -> bool:
+            cookie_val = self.parse_cookies().get("super_agent_session", "")
+            return bool(cookie_val) and hmac.compare_digest(cookie_val.encode(), session_cookie.encode())
+
+        def is_header_authenticated(self) -> bool:
+            header_val = self.headers.get("X-Super-Agent-Token", "")
+            return bool(header_val) and hmac.compare_digest(header_val.encode(), token.encode())
+
+        def is_authenticated(self) -> bool:
+            return self.is_header_authenticated() or self.is_cookie_authenticated()
+
+        def session_cookie_header(self, clear: bool = False) -> str:
+            if clear:
+                return "super_agent_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            return f"super_agent_session={session_cookie}; HttpOnly; SameSite=Strict; Path=/"
+
+        def boundary(self):
+            expected = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+            host = self.headers.get("Host", "").lower()
+            if host not in expected:
+                self.send(403, {"error": "invalid Host; loopback access only"})
+                return False
+            origin = self.headers.get("Origin")
+            if origin and origin not in {f"http://{h}" for h in expected}:
+                self.send(403, {"error": "cross-origin request refused"})
+                return False
+            sec_fetch_site = self.headers.get("Sec-Fetch-Site")
+            if sec_fetch_site and sec_fetch_site.strip().lower() not in {"same-origin", "none"}:
+                self.send(403, {"error": "cross-site request refused"})
+                return False
+            return True
+
+        def serve_sse(self, thread_id: str, query: dict):
+            snapshot = app.thread_manager.get(thread_id)
+            snapshot["jobs"] = app.jobs.list_jobs(thread_id=thread_id)
+            once = query.get("once", ["0"])[0] in ("1", "true", "yes")
+            max_events_raw = query.get("max_events", [None])[0]
+            max_events = int(max_events_raw) if (max_events_raw and max_events_raw.isdigit()) else None
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def _emit(event_name: str, data_obj: dict) -> None:
+                payload = f"event: {event_name}\ndata: {json.dumps(data_obj, ensure_ascii=False)}\n\n"
+                self.wfile.write(payload.encode("utf-8"))
+                self.wfile.flush()
+
+            sub_q = app.event_bus.subscribe(thread_id)
+            try:
+                _emit("snapshot", snapshot)
+                if once or (max_events is not None and max_events == 0):
+                    return
+                delivered = 0
+                last_ping = time.monotonic()
+                while not app.event_bus.is_closed:
+                    try:
+                        ev = sub_q.get(timeout=0.5)
+                    except queue.Empty:
+                        if time.monotonic() - last_ping >= 10.0:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            last_ping = time.monotonic()
+                        continue
+                    if ev is None:
+                        break
+                    _emit(ev.get("type", "message"), ev)
+                    last_ping = time.monotonic()
+                    delivered += 1
+                    if max_events is not None and delivered >= max_events:
+                        break
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                app.event_bus.unsubscribe(thread_id, sub_q)
+
+        def do_GET(self):
+            if not self.boundary():
+                return
+            path = urlsplit(self.path).path
+            try:
+                if path == "/":
+                    query = parse_qs(urlsplit(self.path).query)
+                    if "token" in query:
+                        provided = query["token"][0]
+                        extra = [("Location", "/")]
+                        if hmac.compare_digest(provided.encode(), token.encode()):
+                            extra.append(("Set-Cookie", self.session_cookie_header(clear=False)))
+                        self.send(302, b"", "text/plain; charset=utf-8", extra_headers=extra)
+                        return
+                    self.send(200, WEB_FILE.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/api/status":
+                    config = app.engine.config
+                    self.send(200, {"mode": config.executor_mode, "runtime_role": getattr(config, "runtime_role", "all"), "database_backend": app.store.backend, "repository": config.repository,
+                                    "executor_modes": app.executor_modes,
+                                    "allowed_actors": list(config.allowed_actors), "workers": config.workers,
+                                    "auto_accept": config.auto_accept, "max_attempts": config.max_attempts,
+                                    "evaluator_mode": config.evaluator_mode, "evaluator_provider": config.evaluator_provider,
+                                    "evaluator_model": config.evaluator_model, "outbound_channels": list(config.outbound_channels),
+                                    "github_webhook_enabled": bool(webhook_secret),
+                                    "github_polling_enabled": bool(config.github_polling_enabled),
+                                    "feishu_enabled": config.feishu_enabled,
+                                    "github_poller": app.github_poller.status(),
+                                    "worker_nodes": app.store.list_worker_nodes(),
+                                    "authenticated": self.is_authenticated()})
+                elif path == "/api/notifications":
+                    query = parse_qs(urlsplit(self.path).query)
+                    status_filter = query.get("status", [None])[0]
+                    self.send(200, {"notifications": app.store.notifications(status=status_filter)})
+                elif path == "/api/memory":
+                    query = parse_qs(urlsplit(self.path).query)
+                    status_filter = query.get("status", [None])[0]
+                    q = query.get("q", [None])[0]
+                    self.send(200, {"memories": app.memory.list(status=status_filter, query=q)})
+                elif path == "/api/tasks":
+                    self.send(200, {"tasks": app.store.tasks()})
+                elif path == "/api/events":
+                    self.send(200, {"events": app.store.events()})
+                elif path == "/api/threads":
+                    self.send(200, {"threads": app.thread_manager.list()})
+                elif path.startswith("/api/threads/") and path.endswith("/jobs"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    app.thread_manager.get(parts[2])
+                    self.send(200, {"jobs": app.jobs.list_jobs(thread_id=parts[2])})
+                elif path.startswith("/api/threads/") and path.endswith("/stream"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.serve_sse(parts[2], parse_qs(urlsplit(self.path).query))
+                elif path.startswith("/api/threads/") and len(path.split("/")) == 4:
+                    self.send(200, app.thread_manager.get(path.split("/")[3]))
+                elif path.startswith("/api/tasks/") and path.endswith("/stream"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    task_bundle = app.store.task(parts[2])
+                    th = task_bundle.get("thread")
+                    if not th:
+                        raise KeyError(parts[2])
+                    self.serve_sse(th["id"], parse_qs(urlsplit(self.path).query))
+                elif path == "/api/assignments":
+                    self.send(200, {"assignments": app.store.assignments()})
+                elif path.startswith("/api/assignments/") and path.endswith("/events"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.send(200, {"events": app.thread_manager.poll_assignment(parts[2])})
+                elif path == "/api/metrics":
+                    self.send(200, app.rsi.snapshot())
+                elif path == "/api/metrics/history":
+                    self.send(200, {"history": app.rsi.history()})
+                elif path == "/api/rsi/experiments":
+                    self.send(200, {"experiments": app.rsi.experiments()})
+                elif path.startswith("/api/tasks/") and len(path.split("/")) == 4:
+                    self.send(200, app.store.task(path.split("/")[3]))
+                else:
+                    self.send(404, {"error": "not found"})
+            except KeyError:
+                self.send(404, {"error": "task not found"})
+            except Exception:
+                self.send(500, {"error": "internal server error"})
+
+        def body(self):
+            if self.headers.get("Transfer-Encoding"):
+                raise UserError("Transfer-Encoding is not supported")
+            try:
+                size = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                raise UserError("invalid Content-Length") from None
+            if size < 0 or size > MAX_BODY:
+                raise UserError("Content-Length must be between 0 and 65536")
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                raise UserError("Content-Type must be application/json")
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise UserError("incomplete request body")
+            return raw
+
+        def do_POST(self):
+            if not self.boundary():
+                return
+            path = urlsplit(self.path).path
+            webhook = path == "/api/github/webhook"
+            auth_session = path == "/api/auth/session"
+            if webhook:
+                if not webhook_secret:
+                    self.send(404, {"error": "GitHub webhook disabled"})
+                    return
+            elif not auth_session and not self.is_authenticated():
+                self.send(401, {"error": "valid session or X-Super-Agent-Token required"})
+                return
+            try:
+                raw = self.body()
+                if webhook:
+                    expected = "sha256=" + hmac.new(webhook_secret.encode(), raw, hashlib.sha256).hexdigest()
+                    if not hmac.compare_digest(self.headers.get("X-Hub-Signature-256", "").encode(), expected.encode()):
+                        self.send(401, {"error": "invalid GitHub signature"})
+                        return
+                try:
+                    data = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    raise UserError("invalid JSON body") from None
+                if not isinstance(data, dict):
+                    raise UserError("JSON body must be an object")
+                if path == "/api/auth/session":
+                    provided = data.get("token")
+                    if not isinstance(provided, str) or not hmac.compare_digest(provided.encode(), token.encode()):
+                        self.send(401, {"error": "invalid token"})
+                        return
+                    self.send(200, {"authenticated": True}, extra_headers=[("Set-Cookie", self.session_cookie_header(clear=False))])
+                    return
+                if path == "/api/auth/logout":
+                    self.send(200, {"authenticated": False}, extra_headers=[("Set-Cookie", self.session_cookie_header(clear=True))])
+                    return
+                if path == "/api/settings/executor-mode":
+                    self.send(200, {"mode": app.set_executor_mode(data.get("mode"))})
+                elif path == "/api/events":
+                    if data.get("source") != "manual":
+                        raise UserError("manual endpoint only accepts source=manual; GitHub requires signed webhook")
+                    self.send(200, app.engine.receive(data))
+                elif path == "/api/feishu/events":
+                    from .adapters.feishu import FEISHU_THREAD_RE
+                    cfg = app.engine.config
+                    if not cfg.feishu_enabled:
+                        self.send(404, {"error": "Feishu input disabled"})
+                        return
+                    if data.get("source") != "feishu":
+                        raise UserError("Feishu endpoint only accepts source=feishu")
+                    target = FEISHU_THREAD_RE.fullmatch(str(data.get("thread_key") or ""))
+                    if target is None or target.group(1) not in cfg.feishu_allowed_chats:
+                        raise UserError("Feishu chat is outside the authorized scope")
+                    self.send(200, app.engine.receive(data))
+                elif path == "/api/github/poll":
+                    self.send(200, app.github_poller.poll_once())
+                elif path == "/api/evaluator/test":
+                    from .domain.events import validate_event
+                    cfg = app.engine.config
+                    sample = validate_event({
+                        "source": data.get("source", "manual"),
+                        "external_id": data.get("external_id", "dry-run-probe"),
+                        "repository": data.get("repository", cfg.repository),
+                        "actor": data.get("actor", cfg.allowed_actors[0]),
+                        "kind": data.get("kind", "issue"),
+                        "text": data.get("text", "Dry-run router evaluation probe"),
+                        "addressed": data.get("addressed", True),
+                    })
+                    ev_dec = app.engine.router.evaluator.evaluate(sample, cfg, thread_context=None)
+                    self.send(200, {
+                        "dry_run": True,
+                        "decision": ev_dec.decision,
+                        "reason": ev_dec.reason,
+                        "model": getattr(ev_dec, "model", ""),
+                        "confidence": getattr(ev_dec, "confidence", 1.0),
+                        "requested_permissions": list(getattr(ev_dec, "requested_permissions", ())),
+                        "clarification_prompt": getattr(ev_dec, "clarification_prompt", ""),
+                        "final_answer": getattr(ev_dec, "final_answer", ""),
+                        "structured_plan": getattr(ev_dec, "structured_plan", ""),
+                    })
+                elif path == "/api/notifications/dispatch":
+                    processed = app.outbox.dispatch_once()
+                    self.send(200, {
+                        "ok": True,
+                        "processed_outbox": processed,
+                        "delivered_count": len(app.store.notifications(status="delivered")),
+                        "pending_count": len(app.store.notifications(status="pending")),
+                        "dead_letter_count": len(app.store.notifications(status="dead_letter")),
+                    })
+                elif path.startswith("/api/notifications/") and path.endswith("/retry"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    requeued = app.store.requeue_outbound_delivery(parts[2])
+                    app.outbox.dispatch_once()
+                    self.send(200, requeued)
+                elif path == "/api/metrics/capture":
+                    self.send(201, app.rsi.capture())
+                elif path == "/api/memory":
+                    res = app.memory.propose(
+                        repository=data.get("repository"),
+                        kind=data.get("kind", "lesson"),
+                        title=data.get("title"),
+                        content=data.get("content"),
+                        tags=data.get("tags", ""),
+                        source_ticket_id=data.get("source_ticket_id"),
+                        source_thread_id=data.get("source_thread_id"),
+                        approve=bool(data.get("approve", False)),
+                    )
+                    self.send(201, res)
+                elif path.startswith("/api/memory/") and path.endswith("/approve"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.send(200, app.memory.approve(parts[2]))
+                elif path.startswith("/api/memory/") and path.endswith("/archive"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.send(200, app.memory.archive(parts[2]))
+                elif path == "/api/rsi/experiments":
+                    experiment_id = app.rsi.propose(
+                        data.get("name"), data.get("hypothesis"),
+                        data.get("baseline_version", "v0.1"), data.get("variant", {}),
+                    )
+                    self.send(201, {"id": experiment_id, "status": "proposed", "automatic_rollout": False})
+                elif path.startswith("/api/rsi/experiments/") and path.endswith("/evaluate"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 5:
+                        self.send(404, {"error": "not found"})
+                        return
+                    result = app.rsi.evaluate(parts[3], data.get("baseline_metrics"), data.get("variant_metrics"), data.get("notes", ""))
+                    self.send(200, result)
+                elif webhook:
+                    delivery = self.headers.get("X-GitHub-Delivery", "")
+                    if not delivery or len(delivery) > 200:
+                        raise UserError("valid X-GitHub-Delivery required")
+                    normalized = github_event(data, delivery, self.headers.get("X-GitHub-Event", ""))
+                    self.send(200, app.engine.receive(normalized) if normalized else {"decision": "ignored", "reason": "unsupported action, event or bot sender"})
+                elif path.startswith("/api/threads/") and path.endswith("/jobs"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    raw_cmd = data.get("command") or ()
+                    if not isinstance(raw_cmd, (list, tuple)):
+                        raise UserError("command must be a list of strings")
+                    with app.engine.execution_operation():
+                        job = app.jobs.start_job(
+                            parts[2],
+                            label=data.get("label") or "",
+                            command=raw_cmd,
+                            cwd=data.get("cwd"),
+                            timeout=data.get("timeout", 60.0),
+                            simulated_steps=data.get("simulated_steps"),
+                            notify_thread=bool(data.get("notify_thread", True)),
+                            task_id=data.get("task_id"),
+                        )
+                    self.send(202, job)
+                elif path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.send(200, app.jobs.cancel_job(parts[2]))
+                elif path.startswith("/api/tasks/") and len(path.split("/")) == 5:
+                    _, _, _, task_id, action = path.split("/")
+                    if action == "cancel":
+                        self.send(200, app.engine.cancel(task_id))
+                    elif action == "retry":
+                        self.send(200, app.engine.retry(task_id))
+                    else:
+                        self.send(404, {"error": "not found"})
+                else:
+                    self.send(404, {"error": "not found"})
+            except UserError as exc:
+                self.send(400, {"error": str(exc)})
+            except KeyError:
+                self.send(404, {"error": "task not found"})
+            except (TypeError, AttributeError):
+                self.send(400, {"error": "malformed event payload"})
+            except Exception:
+                self.send(500, {"error": "internal server error"})
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(5)
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    server.timeout = 0.5
+    return server

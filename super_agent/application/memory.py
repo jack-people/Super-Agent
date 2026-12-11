@@ -1,0 +1,183 @@
+"""Lightweight cross-Thread global project memory (`PROJECT_MEMORY.md` + DB/FTS5 recall).
+
+Design:
+- Human-curated conventions & architectural decisions live in `PROJECT_MEMORY.md`
+  (workspace repo read-only + `<state_dir>/PROJECT_MEMORY.md` synced from approved entries).
+- Past ticket summaries can be proposed automatically as `pending_review` and only enter
+  long-term active memory after human approval (`POST /api/memory/{id}/approve`).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from ..domain.errors import UserError
+from ..ports.repositories import Repository
+from .context_builder import redact_sensitive_text
+
+KNOWN_MEMORY_KINDS: frozenset[str] = frozenset({
+    "convention",
+    "decision",
+    "lesson",
+    "ticket_summary",
+})
+
+
+class MemoryService:
+    def __init__(self, store: Repository, config, state_dir: Path):
+        self.store = store
+        self.config = config
+        self.state_dir = Path(state_dir)
+
+    @property
+    def state_memory_file(self) -> Path:
+        return self.state_dir / "PROJECT_MEMORY.md"
+
+    def read_markdown_memory(self) -> str:
+        if not getattr(self.config, "memory_enabled", True):
+            return ""
+        chunks: list[str] = []
+        ws_root = (getattr(self.config, "workspace_root", "") or "").strip()
+        if ws_root:
+            repo_md = Path(ws_root).expanduser() / "PROJECT_MEMORY.md"
+            if repo_md.is_file():
+                try:
+                    content = repo_md.read_text(encoding="utf-8", errors="replace").strip()
+                    if content:
+                        chunks.append(content)
+                except OSError:
+                    pass
+        if self.state_memory_file.is_file():
+            try:
+                content = self.state_memory_file.read_text(encoding="utf-8", errors="replace").strip()
+                if content:
+                    chunks.append(content)
+            except OSError:
+                pass
+        if not chunks:
+            return ""
+        max_chars = int(getattr(self.config, "memory_markdown_max_chars", 3000))
+        combined = "\n\n---\n\n".join(chunks)
+        return redact_sensitive_text(combined, max_chars=max_chars)
+
+    def sync_markdown_file(self) -> Path:
+        entries = self.store.list_memory_entries(
+            repository=self.config.repository,
+            status="approved",
+            limit=100,
+        )
+        lines = [
+            f"# Project Memory ({self.config.repository})",
+            "",
+            "> Approved long-term project conventions, architectural decisions, and verified lessons.",
+            "",
+        ]
+        if not entries:
+            lines.append("_No approved memory entries yet._")
+        else:
+            for item in entries:
+                tag_suffix = f" `[{item['tags']}]`" if item.get("tags") else ""
+                lines.append(f"## [{item['kind']}] {item['title']}{tag_suffix}")
+                lines.append(item["content"].strip())
+                lines.append("")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_memory_file.with_suffix(".md.tmp")
+        tmp.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+        tmp.replace(self.state_memory_file)
+        return self.state_memory_file
+
+    def propose(
+        self,
+        *,
+        repository: str | None = None,
+        kind: str = "lesson",
+        title: str,
+        content: str,
+        tags: str = "",
+        source_ticket_id: str | None = None,
+        source_thread_id: str | None = None,
+        approve: bool = False,
+    ) -> dict[str, Any]:
+        if kind not in KNOWN_MEMORY_KINDS:
+            raise UserError(f"memory kind must be one of {sorted(KNOWN_MEMORY_KINDS)}")
+        if not isinstance(title, str) or not title.strip() or len(title) > 200:
+            raise UserError("memory title must be a 1-200 character string")
+        if not isinstance(content, str) or not content.strip() or len(content) > 4000:
+            raise UserError("memory content must be a 1-4000 character string")
+        if not isinstance(tags, str) or len(tags) > 500:
+            raise UserError("memory tags must be a string of at most 500 characters")
+
+        repo = (repository or self.config.repository).strip()
+        status = "approved" if approve else "pending_review"
+        clean_title = redact_sensitive_text(title.strip(), max_chars=200)
+        clean_content = redact_sensitive_text(content.strip(), max_chars=4000)
+        entry_id = self.store.create_memory_entry(
+            repository=repo,
+            kind=kind,
+            title=clean_title,
+            content=clean_content,
+            tags=tags.strip(),
+            source_ticket_id=source_ticket_id,
+            source_thread_id=source_thread_id,
+            status=status,
+        )
+        if approve:
+            self.sync_markdown_file()
+        return {"id": entry_id, "status": status, "repository": repo}
+
+    def approve(self, entry_id: str) -> dict[str, Any]:
+        item = self.store.update_memory_status(entry_id, "approved")
+        self.sync_markdown_file()
+        return item
+
+    def archive(self, entry_id: str) -> dict[str, Any]:
+        item = self.store.update_memory_status(entry_id, "archived")
+        self.sync_markdown_file()
+        return item
+
+    def list(self, *, repository: str | None = None, status: str | None = None, query: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        if query:
+            repo = repository or self.config.repository
+            return self.store.search_memory_entries(repo, query, status=status or "approved", limit=limit)
+        return self.store.list_memory_entries(repository=repository, status=status, limit=limit)
+
+    def recall(
+        self,
+        repository: str,
+        query_text: str,
+        *,
+        exclude_thread_id: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any] | None:
+        if not getattr(self.config, "memory_enabled", True):
+            return None
+        max_items = int(limit if limit is not None else getattr(self.config, "memory_max_items", 3))
+        if max_items <= 0:
+            return None
+
+        memories = self.store.search_memory_entries(repository, query_text, status="approved", limit=max_items)
+        related_tickets = self.store.search_related_tickets(
+            repository,
+            query_text,
+            exclude_thread_id=exclude_thread_id,
+            limit=max_items,
+        )
+        markdown_excerpt = self.read_markdown_memory()
+
+        if not memories and not related_tickets and not markdown_excerpt:
+            return None
+
+        return {
+            "markdown_excerpt": markdown_excerpt,
+            "memories": [
+                {
+                    "id": m["id"],
+                    "kind": m["kind"],
+                    "title": m["title"],
+                    "content": redact_sensitive_text(m["content"], max_chars=800),
+                    "tags": m.get("tags", ""),
+                }
+                for m in memories
+            ],
+            "related_tickets": related_tickets,
+        }

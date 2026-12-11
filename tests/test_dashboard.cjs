@@ -1,0 +1,213 @@
+'use strict';
+// Headless DOM/API contract smoke test; not a real-browser visual test.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const html = fs.readFileSync(path.join(__dirname, '..', 'web', 'index.html'), 'utf8');
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+class Element {
+  constructor(tag = 'div') {
+    this.tag = tag;
+    this.children = [];
+    this.events = {};
+    this._value = '';
+    this.textContent = '';
+    this.disabled = false;
+    this.hidden = false;
+    this.open = false;
+    this.style = {};
+    this.className = '';
+    this.scrollTop = 0;
+    this.scrollHeight = 24;
+    this.clientHeight = 0;
+  }
+  get value() { return this.tag === 'select' && !this._value ? (this.children[0]?.value || '') : this._value; }
+  set value(value) { this._value = value; }
+  get options() { return this.children; }
+  append(...children) { for (const child of children) { if (child.tag === 'fragment') this.children.push(...child.children); else this.children.push(child); } }
+  replaceChildren(...children) { this.children = []; this.append(...children); }
+  addEventListener(name, fn) { this.events[name] = fn; }
+  querySelector(selector) { for (const child of this.children) { if (child.className.split(' ').includes(selector.slice(1))) return child; const found = child.querySelector(selector); if (found) return found; } return null; }
+  focus() {}
+  async fire(name) { if (this.events[name]) await this.events[name]({ preventDefault() {}, key: '' }); }
+  click() { return this.fire('click'); }
+}
+
+function mountDashboard(initialAuthed, clarifyFirst = false) {
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+  const elements = new Map(ids.map(id => [id, new Element(['actor', 'executor-mode'].includes(id) ? 'select' : 'div')]));
+  const document = { getElementById: id => elements.get(id), createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment') };
+  const status = { repository: 'example/demo', allowed_actors: ['local-user'], mode: 'simulation', executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2, auto_accept: false, max_attempts: 5, authenticated: initialAuthed };
+  const posts = [];
+  let tasks = [], threads = [], loseFirstResponse = true, randomId = 0;
+  const question = '请补充需要测试的功能和预期结果。';
+  const clarification = { seq: 1, kind: 'issue', actor: 'local-user', decision: 'clarify', text: '测试', clarification_prompt: question };
+  const result = (data, code = 200) => ({ ok: code < 400, status: code, text: async () => JSON.stringify(data) });
+  async function fetch(url, options) {
+    if (options.method === 'POST') {
+      const payload = JSON.parse(options.body);
+      posts.push({ url, payload, headers: options.headers });
+      if (url === '/api/auth/session') {
+        if (payload.token !== 'local-test-token-123456') return result({ error: 'invalid token' }, 401);
+        status.authenticated = true;
+        return result({ authenticated: true });
+      }
+      if (url === '/api/auth/logout') {
+        status.authenticated = false;
+        return result({ authenticated: false });
+      }
+      if (!status.authenticated && options.headers['X-Super-Agent-Token'] !== 'local-test-token-123456') {
+        return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
+      }
+      if (url === '/api/settings/executor-mode') {
+        status.mode = payload.mode;
+        return result({ mode: status.mode });
+      }
+      if (url === '/api/events') {
+        if (clarifyFirst && payload.kind === 'issue') {
+          if (loseFirstResponse) {
+            loseFirstResponse = false;
+            threads = [{ id: 'th-clarify', external_key: payload.thread_key, title: payload.text, status: 'awaiting_clarification', has_tasks: false }];
+            throw new Error('lost clarification response');
+          }
+          return result({ decision: 'clarify', duplicate: true, thread_id: 'th-clarify', task_id: null, clarification_prompt: question });
+        }
+        if (clarifyFirst) {
+          threads[0].status = 'active';
+          threads[0].has_tasks = true;
+          tasks = [{ id: 'task-1', title: payload.text, status: 'queued' }];
+          return result({ decision: 'accepted', task_id: 'task-1' });
+        }
+        if (loseFirstResponse) {
+          loseFirstResponse = false;
+          tasks = [{ id: 'task-1', title: '<img src=x onerror=alert(1)>', actor: 'local-user', status: 'failed', attempt: 4, result: null }];
+          throw new Error('lost response after server accepted');
+        }
+        return result({ decision: 'accepted', duplicate: true, task_id: 'task-1' });
+      }
+      return result({ ok: true });
+    }
+    if (url === '/api/status') return result(status);
+    if (url === '/api/tasks') return result({ tasks });
+    if (url === '/api/threads') return result({ threads });
+    if (url === '/api/threads/th-clarify') return result({ thread: threads[0], events: [clarification], tickets: tasks });
+    if (url === '/api/tasks/task-1') return result({
+      task: tasks[0],
+      thread: threads[0] || { id: 'th-1', external_key: 'web:task-1' },
+      thread_events: clarifyFirst ? [clarification] : [
+        { seq: 1, kind: 'issue', actor: 'local-user', decision: 'accepted', received_at: null, text: '<script>bad()</script>' }
+      ],
+      logs: [{ at: null, level: 'info', message: '<script>bad()</script>' }]
+    });
+    throw new Error('Unexpected API path: ' + url);
+  }
+  const sandbox = { document, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout, clearTimeout, setInterval: () => 0, console };
+  vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
+  return { elements, posts };
+}
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  const settings = mountDashboard(true);
+  await flush(); await flush();
+  settings.elements.get('executor-mode').value = 'opensandbox';
+  await settings.elements.get('executor-mode').fire('change');
+  assert.equal(settings.elements.get('apply-executor-mode').disabled, false);
+  await settings.elements.get('apply-executor-mode').fire('click');
+  assert.equal(settings.posts[0].url, '/api/settings/executor-mode');
+  assert.equal(settings.elements.get('mode').textContent, 'OpenSandbox');
+  assert.equal(settings.elements.get('database-backend').textContent, 'PostgreSQL');
+
+  // 1. Unauthenticated flow -> fallback sidebar token login -> submit idempotency -> logout
+  const manual = mountDashboard(false);
+  await flush(); await flush();
+  assert.equal(manual.elements.get('repository').textContent, 'example/demo');
+  assert.equal(manual.elements.get('submit-task').disabled, true);
+  assert.equal(manual.elements.get('executor-mode').disabled, false);
+  assert.deepEqual(manual.elements.get('executor-mode').options.map(option => option.textContent), ['OpenSandbox', '模拟执行']);
+  assert.equal(manual.elements.get('executor-mode-auth').hidden, false);
+  manual.elements.get('executor-mode').value = 'opensandbox';
+  await manual.elements.get('executor-mode').fire('change');
+  assert.equal(manual.elements.get('apply-executor-mode').disabled, true);
+  assert.equal(manual.elements.get('auth-manual-view').hidden, false);
+  assert.equal(manual.elements.get('auth-cookie-view').hidden, true);
+  manual.elements.get('token').value = 'local-test-token-123456';
+  await manual.elements.get('save-token').fire('click');
+  assert.equal(manual.elements.get('token').value, '');
+  assert.equal(manual.posts[0].url, '/api/auth/session');
+  assert.equal(manual.elements.get('auth-cookie-view').hidden, false);
+  assert.equal(manual.elements.get('auth-manual-view').hidden, true);
+  manual.elements.get('task-text').value = 'test reproduction';
+  await manual.elements.get('task-text').fire('input');
+  assert.equal(manual.elements.get('submit-task').disabled, false);
+  await manual.elements.get('new-task-form').fire('submit');
+  assert.match(manual.elements.get('submit-error').textContent, /lost response/);
+  assert.equal(manual.elements.get('task-text').value, 'test reproduction');
+  await manual.elements.get('new-task-form').fire('submit');
+  assert.equal(manual.posts.length, 3);
+  assert.equal(manual.posts[1].payload.external_id, manual.posts[2].payload.external_id, 'resubmit after ambiguous failure must retain idempotency key');
+  assert.equal(manual.posts[1].headers['X-Super-Agent-Token'], undefined, 'cookie-authenticated submits must not expose token header');
+  assert.equal(manual.elements.get('task-text').value, '');
+  assert.equal(manual.elements.get('retry-task').disabled, false, 'configured max_attempts=5 permits attempt 4 retry');
+  assert.equal(manual.elements.get('cancel-task').disabled, true);
+  assert.ok(manual.elements.get('detail-body').children.some(child => child.textContent === '<img src=x onerror=alert(1)>'), 'untrusted titles must remain plain text');
+  assert.ok(!/innerHTML|localStorage|sessionStorage/.test(script));
+  await manual.elements.get('clear-token').fire('click');
+  assert.equal(manual.posts[3].url, '/api/auth/logout');
+  assert.equal(manual.elements.get('retry-task').disabled, true);
+
+  // 2. Auto-authenticated launch URL cookie flow (zero token interaction)
+  const auto = mountDashboard(true);
+  await flush(); await flush();
+  assert.equal(auto.elements.get('auth-cookie-view').hidden, false);
+  assert.equal(auto.elements.get('auth-manual-view').hidden, true);
+  auto.elements.get('task-text').value = 'cookie auth chat prompt';
+  await auto.elements.get('task-text').fire('input');
+  assert.equal(auto.elements.get('submit-task').disabled, false);
+  await auto.elements.get('new-task-form').fire('submit');
+  await auto.elements.get('new-task-form').fire('submit');
+  assert.equal(auto.posts.length, 2);
+  assert.equal(auto.posts[0].url, '/api/events');
+  assert.equal(auto.posts[0].payload.kind, 'issue');
+  assert.ok(auto.posts[0].payload.thread_key.startsWith('web:'));
+
+  // 3. Selecting an active conversation routes follow-up to the same thread_key with kind='comment'
+  auto.elements.get('task-text').value = 'follow-up in active thread';
+  await auto.elements.get('task-text').fire('input');
+  await auto.elements.get('new-task-form').fire('submit');
+  assert.equal(auto.posts.length, 3);
+  assert.equal(auto.posts[2].payload.kind, 'comment');
+  assert.equal(auto.posts[2].payload.thread_key, 'web:task-1');
+
+  const clarify = mountDashboard(true, true);
+  await flush(); await flush();
+  const field = clarify.elements.get('task-text');
+  const form = clarify.elements.get('new-task-form');
+  field.value = '测试';
+  await field.fire('input');
+  await form.fire('submit');
+  assert.match(clarify.elements.get('submit-error').textContent, /lost clarification response/);
+  await form.fire('submit');
+  assert.equal(clarify.posts[0].payload.external_id, clarify.posts[1].payload.external_id);
+  assert.equal(clarify.elements.get('submit-error').hidden, true);
+  assert.equal(clarify.elements.get('chat-status').textContent, '待补充');
+  assert.equal(clarify.elements.get('cancel-task').disabled, true);
+  assert.equal(field.value, '');
+  const contains = (element, value) => element.textContent === value || element.children.some(child => contains(child, value));
+  assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
+  await clarify.elements.get('new-chat-btn').click();
+  await clarify.elements.get('task-list').children[0].click();
+  assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
+  field.value = '请测试 CSV 导出。';
+  await field.fire('input');
+  await form.fire('submit');
+  assert.equal(clarify.posts[2].payload.kind, 'comment');
+  assert.equal(clarify.posts[2].payload.thread_key, clarify.posts[0].payload.thread_key);
+  assert.equal(clarify.elements.get('chat-status').textContent, '排队中');
+  assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
+  assert.equal(clarify.elements.get('task-list').children.length, 1);
+
+  console.log('PASS dashboard: API contract, HttpOnly cookie auth, same-thread follow-up, clarification, safe text, retry limit, idempotency');
+})().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,32 @@
+{
+  "repository": "example/demo",
+  "allowed_actors": [
+    "local-user"
+  ],
+  "workers": 2,
+  "auto_accept": false,
+  "proactive_kinds": [
+    "issue",
+    "ci"
+  ],
+  "max_attempts": 3,
+  "task_timeout": 300.0,
+  "executor_mode": "simulation",
+  "github_polling_enabled": true,
+  "github_poll_interval": 30.0,
+  "github_api_base": "https://api.github.com",
+  "github_token_env": "SUPER_AGENT_GITHUB_TOKEN",
+  "github_poll_events": [
+    "issues",
+    "comments",
+    "ci"
+  ],
+  "outbound_channels": [
+    "local_sink",
+    "github"
+  ],
+  "outbox_max_attempts": 3,
+  "outbox_retry_base_seconds": 5.0,
+  "watchdog_interval": 2.0,
+  "heartbeat_timeout": 30.0
+}

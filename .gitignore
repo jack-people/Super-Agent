@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+data/
+config.local.json
+.env
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+host.lock
+.env.local
+*.log
+
+# Backups and database export artifacts must never be committed.
+backups/
+*.dump
+*.archive-list.txt
+*.manifest.json
