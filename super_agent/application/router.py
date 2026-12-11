@@ -9,6 +9,7 @@ from ..domain.mandates import clamp_permissions, compute_expiry
 from ..ports.repositories import Repository
 from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
+from .progress import progress_answer, progress_subject
 
 
 class Router:
@@ -139,25 +140,29 @@ class Router:
                 needs_context = fast_decision is None or fast_decision.decision == "defer"
                 thread = self._find_thread(db, thread_key) if needs_context else None
                 revision = self._thread_revision(db, thread)
-                target = self._subscription_target(db, thread, event) if needs_context else None
-                bundle = self._load_thread_bundle(db, thread) if target is None else None
+                subject = progress_subject(event["text"]) if needs_context and event["addressed"] and event["source"] in ("manual", "feishu") else None
+                target = self._subscription_target(db, thread, event) if needs_context and subject is None else None
+                bundle = self._load_thread_bundle(db, thread) if target is None and subject is None else None
 
             evaluated = (
+                EventDecision("answered", "explicit task progress request", model="task-progress")
+                if subject is not None else
                 EventDecision("continued", "event routed directly through an active Worker subscription", model="subscription-fast-path")
                 if target is not None else
                 (self._evaluate(event, thread, bundle) if needs_context else fast_decision)
             )
-            result = self._admit(event, payload, event_id, evaluated, needs_context, revision, target=target)
+            result = self._admit(event, payload, event_id, evaluated, needs_context, revision, target=target, subject=subject)
             if result is not None:
                 break
 
         if on_admitted is not None:
             on_admitted(result)
         if result.get("thread_id") and not result["duplicate"]:
-            self._refresh_summary(result["thread_id"], event_id, allow_model=target is None)
+            if subject is None:
+                self._refresh_summary(result["thread_id"], event_id, allow_model=target is None)
         return result
 
-    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None):
+    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None, subject=None):
         thread_key = event.get("thread_key")
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
@@ -194,7 +199,7 @@ class Router:
             # An active queued/running Ticket on the same Thread receives follow-ups as `continued`.
             if target is not None:
                 task_id = target[2]
-            elif thread is not None and decision != "rejected":
+            elif thread is not None and decision != "rejected" and subject is None:
                 active = db.execute(
                     "SELECT tk.id FROM tickets tk JOIN tasks t ON t.id=tk.id "
                     "WHERE tk.thread_id=? AND t.status IN ('queued','running') ORDER BY tk.created_at DESC,tk.id DESC LIMIT 1",
@@ -293,7 +298,8 @@ class Router:
 
             final_answer = ""
             if decision == "answered" and thread_id:
-                final_answer = redact_sensitive_text(evaluated.final_answer, max_chars=2000)
+                answer = progress_answer(db, event, thread, subject) if subject is not None else evaluated.final_answer
+                final_answer = redact_sensitive_text(answer, max_chars=2000)
                 db.execute(
                     "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                     (uuid.uuid4().hex, "thread.answered", thread_id, json.dumps({

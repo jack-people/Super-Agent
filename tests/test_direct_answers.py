@@ -141,6 +141,39 @@ class DirectAnswerTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_progress_reads_same_chat_task_without_dispatch_or_model(self):
+        calls = []
+
+        def evaluate(_prompt, slow_input):
+            calls.append(slow_input.event["external_id"])
+            return {"decision": "accepted", "reason": "work requested"}
+
+        with TemporaryDirectory() as tmp:
+            app = Application(Path(tmp), self.config(), model_gateway=CallableModelGateway(evaluate), channels=[])
+            try:
+                created = app.engine.receive(dict(event("om_code"), text="开发一个象棋游戏"))
+                app.engine.claim()
+                check = dict(event("om_status"), text="给我当前象棋开发进度", thread_key="feishu:oc_team:om_status")
+                result = app.engine.receive(check)
+                self.assertEqual(result["decision"], "answered")
+                self.assertIsNone(result["task_id"])
+                self.assertIn("执行中", result["final_answer"])
+                self.assertIn(created["task_id"], result["final_answer"])
+                self.assertTrue(app.engine.receive(check)["duplicate"])
+                same_thread = app.engine.receive(dict(event("om_same"), text="进度怎么样了？"))
+                self.assertEqual(same_thread["decision"], "answered")
+                self.assertIn("执行中", same_thread["final_answer"])
+                other_chat = app.engine.receive(dict(check, external_id="om_other", thread_key="feishu:oc_other:om_other"))
+                self.assertNotIn(created["task_id"], other_chat["final_answer"])
+                app.engine.finish(created["task_id"], "ready_for_review", result=json.dumps({"changed_files": []}))
+                updated = app.engine.receive(dict(check, external_id="om_updated"))
+                self.assertIn("未产生文件变更", updated["final_answer"])
+                self.assertNotIn("待验收", updated["final_answer"])
+                self.assertEqual(calls, ["om_code"])
+                self.assertEqual(len(app.store.tasks()), 1)
+            finally:
+                app.close()
+
     def test_final_answer_validation_and_redaction(self):
         for answer in (None, "", " " * 5, 2, "x" * 2001, "<think>unfinished", "<analysis>private</analysis>"):
             with self.subTest(answer=repr(answer)[:30]), self.assertRaises(ValueError):
