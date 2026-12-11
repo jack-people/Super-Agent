@@ -166,10 +166,18 @@ class OpenSandboxSdkClient:
         self._instances: dict[str, Any] = {}
 
         self._loop = asyncio.new_event_loop()
+        ready = threading.Event()
+        self._loop.call_soon(ready.set)
         self._loop_thread = threading.Thread(
             target=self._run_loop, name="opensandbox-sdk-loop", daemon=True
         )
         self._loop_thread.start()
+        if not ready.wait(timeout=5):
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._loop_thread.join(timeout=5)
+            if not self._loop_thread.is_alive():
+                self._loop.close()
+            raise RuntimeError("OpenSandbox SDK background loop failed to start")
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
