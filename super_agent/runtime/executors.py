@@ -271,7 +271,7 @@ class ConfiguredProcessExecutor:
             rel_dir = cur_dir.relative_to(src_root)
             for fname in files:
                 src_file = cur_dir / fname
-                if src_file.is_symlink():
+                if fname.casefold() == ".git" or src_file.is_symlink():
                     continue
                 rel_path = rel_dir / fname
                 dst_file = (dst_root / rel_path).resolve()

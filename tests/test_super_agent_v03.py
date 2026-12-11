@@ -324,6 +324,7 @@ class V03SuperAgentTests(unittest.TestCase):
                 self.assertEqual(report2["parent_conversation_id"], "conv-iter-1")
                 self.assertEqual(report2["conversation_id"], "conv-iter-2")
                 wt2 = Path(report2["worktree"])
+                self.assertNotEqual((wt1 / ".git").read_text(), (wt2 / ".git").read_text())
                 self.assertTrue((wt2 / "STEP1.txt").exists())
                 self.assertTrue((wt2 / "STEP2.txt").exists())
                 # Iteration 1 snapshot and main repo remain untouched
