@@ -35,6 +35,10 @@ jobs:
         run: |
           git config --get superagent.python
           python -c "import subprocess; subprocess.run(['git','hook','run','pre-push'], input=b'', check=True)"
+      - name: Windows service startup regression
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\test_start_services.ps1
       - name: Install test dependencies
         run: python -m pip install -r requirements-dev.txt
       - run: python -B -m unittest discover -s tests

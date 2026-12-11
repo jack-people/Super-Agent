@@ -41,6 +41,25 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 
 安装可选依赖可运行 sh install.sh postgres,opensandbox。普通模拟运行只需要 Python。
 
+## Windows 启动时自动准备配套服务
+
+运行 run.ps1 或 run-postgres.ps1 时，启动脚本会按所选配置准备依赖，并在应用启动前等待服务就绪。
+
+- PostgreSQL 使用本机连接地址且端口尚未监听时，尝试启动指定的 Windows 服务，再等待端口就绪。run-postgres.ps1 继续验证数据库账号和密码。
+- 本机 OpenSandbox 配置会检查 Docker Engine，必要时启动已安装的 Docker Desktop 并等待。
+- OpenSandbox Server 尚未运行时，使用现有 ~/.sandbox.toml 隐藏启动，等待带认证的 /sandboxes 接口返回正常。
+- 已运行的服务直接复用；模拟配置与 SQLite 不会额外启动相应服务。远程地址进行连接检查，远端服务由对应主机管理。
+- 服务启动失败、认证失败或等待超时，会在应用接收任务前报错。OpenSandbox 启动日志保存在状态目录的 service-logs 下。
+
+首次使用需已安装并配置对应服务。沙箱运行时优先使用本机独立的 Super-Agent/opensandbox-server 虚拟环境，也可通过 SandboxPython 参数指定；若未找到独立运行时，会尝试项目 Python。该运行时需安装 opensandbox-server==1.3.0。
+
+```powershell
+.\run-postgres.ps1 -ServiceTimeout 180
+.\run.ps1 -Config config.local.json -SandboxPython 'C:\path\to\server-env\Scripts\python.exe'
+```
+
+PostgresService 参数默认 postgresql-x64-19，可按实际服务名修改。启动 Windows 数据库服务需要对应权限；权限不足时，在有服务管理权限的终端运行启动脚本。
+
 ## Python 安装包
 
 源码目录内可以运行 python -m pip install .，安装后使用 super-agent 命令启动。离线分发时，在联网构建环境运行下面的命令生成 wheel。
