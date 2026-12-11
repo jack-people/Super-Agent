@@ -711,6 +711,9 @@ class OpenSandboxSdkClientTests(unittest.TestCase):
                     return [
                         type("I", (), {"path": "/workspace/app.py", "entry_type": "file"})(),
                         type("I", (), {"path": "/workspace/pkg", "entry_type": "directory"})(),
+                        *([type("I", (), {"path": "/workspace/pkg/nested/new.py", "entry_type": "file"})()]
+                          if (entry.depth or 1) >= 3 else []),
+                        type("I", (), {"path": "/workspace/.git/config", "entry_type": "file"})(),
                         type("I", (), {"path": "/workspace/../escape", "entry_type": "file"})(),
                     ]
 
@@ -760,7 +763,8 @@ class OpenSandboxSdkClientTests(unittest.TestCase):
 
             changes = client.download_changes(sid)
             self.assertEqual(changes["deleted"], [])
-            self.assertEqual(list(changes["files"].keys()), ["app.py"])
+            self.assertEqual(list(changes["files"].keys()), ["app.py", "pkg/nested/new.py"])
+            self.assertEqual(calls["read"], ["/workspace/app.py", "/workspace/pkg/nested/new.py"])
 
             client.delete_sandbox(sid)
             self.assertTrue(calls.get("destroy"))

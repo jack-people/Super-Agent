@@ -29,6 +29,7 @@ from .workspace_snapshot import safe_relative_posix_path
 _USER_AGENT = f"Super-Agent/{__version__}"
 _MAX_UPLOAD_FILES = 2000
 _MAX_UPLOAD_BYTES = 20_000_000
+_WORKSPACE_LIST_DEPTH = 64
 
 
 class OpenSandboxClient(Protocol):
@@ -239,27 +240,32 @@ class OpenSandboxSdkClient:
         """
         sb = self._instances[sandbox_id]
         listing = self._call(
-            sb.files.list_directory(self._DirectoryListEntry(path=self._WORKSPACE, depth=None))
+            # An omitted depth lists immediate children on OpenSandbox 1.3.
+            sb.files.list_directory(self._DirectoryListEntry(
+                path=self._WORKSPACE, depth=_WORKSPACE_LIST_DEPTH,
+            ))
         )
         files: dict[str, str] = {}
         total_bytes = 0
         for info in listing or []:
-            entry_type = str(getattr(info, "entry_type", "")).lower()
-            if "dir" in entry_type or "directory" in entry_type:
-                continue
             raw_path = str(getattr(info, "path", "") or "")
             if not raw_path.startswith(self._WORKSPACE + "/"):
                 continue
             rel = raw_path[len(self._WORKSPACE) + 1 :]
             safe_rel = safe_relative_posix_path(rel)
-            if safe_rel is None:
+            if safe_rel is None or any(part.casefold() == ".git" for part in safe_rel.parts):
+                continue
+            entry_type = str(getattr(info, "entry_type", "")).lower()
+            if entry_type == "directory" and len(safe_rel.parts) >= _WORKSPACE_LIST_DEPTH:
+                raise RuntimeError("OpenSandbox workspace exceeds download depth limit")
+            if entry_type != "file":
                 continue
             data = self._call(sb.files.read_bytes(raw_path))
             if not isinstance(data, (bytes, bytearray)):
                 continue
             total_bytes += len(data)
             if total_bytes > _MAX_UPLOAD_BYTES or len(files) >= _MAX_UPLOAD_FILES:
-                break
+                raise RuntimeError("OpenSandbox workspace exceeds download file or byte limit")
             files[safe_rel.as_posix()] = base64.b64encode(bytes(data)).decode("ascii")
         return {"files": files, "deleted": []}
 
