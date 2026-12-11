@@ -121,6 +121,21 @@ class PushGuardTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertNotIn(secret.encode(), result.stderr + result.stdout)
 
+    def test_commit_message_and_filename_are_checked_and_redacted(self):
+        with TemporaryDirectory(prefix="sa-guard-metadata-") as tmp:
+            repo, _, _ = self.prepare(Path(tmp))
+            secret = "sk-" + "T8v" * 12
+            self.run_git(repo, "commit", "--allow-empty", "-m", secret)
+            (repo / (secret + ".txt")).write_text("empty credential content")
+            self.run_git(repo, "add", ".")
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/check_secrets.py"), "--repo", str(repo),
+            ], capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"<commit-metadata>", result.stderr)
+            self.assertIn(b"path-api-key", result.stderr)
+            self.assertNotIn(secret.encode(), result.stderr + result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

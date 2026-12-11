@@ -130,8 +130,12 @@ def scan(repo, revisions, staged=False, secrets_dir=None):
     secrets_dir = secrets_dir.resolve(strict=True)
     known = local_values(secrets_dir)
     objects = {}
+    for revision in revisions:
+        oid = git(repo, "rev-parse", "--verify", revision).decode().strip()
+        objects.setdefault(oid, set()).add("<revision-metadata>")
     # Inspect every tree so reused blobs retain all historical filenames.
     for commit in git(repo, "rev-list", *revisions).splitlines():
+        objects.setdefault(commit.decode(), set()).add("<commit-metadata>")
         for record in git(repo, "ls-tree", "-rz", "--full-tree", commit.decode()).split(b"\0"):
             if not record:
                 continue
@@ -164,11 +168,13 @@ def scan(repo, revisions, staged=False, secrets_dir=None):
             content = process.stdout.read(size)
             if len(content) != size or process.stdout.read(1) != b"\n":
                 raise RuntimeError("Incomplete Git object read.")
-            if header[1] != b"blob":
+            if header[1] not in (b"blob", b"commit", b"tag"):
                 continue
             for path in sorted(paths):
                 for line, kind in inspect_content(path, content, known):
                     findings.append({"file": safe_path(path, known), "line": line, "kind": kind, "object": oid[:12]})
+                for _, kind in inspect_content(path, path.encode("utf-8", errors="surrogateescape"), known):
+                    findings.append({"file": safe_path(path, known), "line": 0, "kind": "path-" + kind, "object": oid[:12]})
     finally:
         process.stdin.close()
         process.stdout.close()
