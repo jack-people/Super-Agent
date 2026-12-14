@@ -7,6 +7,11 @@ _SUBJECT = r"(?P<subject>[^，,。！？?!；;\n]{0,80}?)"
 _REQUEST = re.compile(r"(?:请)?(?:给我|告诉我|汇报|查询|查看|看一下|同步一下)(?:一下)?(?:当前|目前)?" + _SUBJECT + r"的?" + _LABEL)
 _QUESTION = re.compile(r"(?:当前|目前)?" + _SUBJECT + r"的?" + _LABEL + r"(?:怎么样了?|如何|到哪(?:一步|里)?了?|是什么)")
 _MILESTONE = re.compile(_SUBJECT + r"(?:开发到哪(?:一步|里)?了?|做到哪(?:一步|里)?了?|上次交付了什么|有结果了吗)")
+_STATUS_PHRASE = re.compile(r"(?:当前|目前|最新|现在的?)?\s*" + _SUBJECT + r"的?\s*" + _LABEL)
+_ACTION_PREFIX = re.compile(
+    r"^(?:请\s*)?(?:帮我\s*)?(?:新增|添加|增加|开发|新建|实现|修复|修改|改进|更新|优化|重构|"
+    r"补充|继续|恢复|检查|排查|复现|审查|定位|取消|暂停|停止|调整|删除|支持|完善|从头|设计|写|做|接入|展示|显示|需要)"
+)
 _TASK_ID = re.compile(r"[0-9a-f]{32}", re.I)
 
 
@@ -15,6 +20,8 @@ def progress_subject(text):
     if re.fullmatch(r"(?:当前|目前)?" + _LABEL, text):
         return ""
     match = _REQUEST.fullmatch(text) or _QUESTION.fullmatch(text) or _MILESTONE.fullmatch(text)
+    if not match and not _ACTION_PREFIX.match(text):
+        match = _STATUS_PHRASE.fullmatch(text)
     if not match or re.search(r"并(?:且|完成|实现|修复|修改|提交|开发)|然后", match["subject"]):
         return None
     return match["subject"].strip()

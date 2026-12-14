@@ -161,6 +161,11 @@ class DirectAnswerTests(unittest.TestCase):
                 self.assertIn("执行中", result["final_answer"])
                 self.assertIn(created["task_id"], result["final_answer"])
                 self.assertTrue(app.engine.receive(check)["duplicate"])
+                for index, phrase in enumerate(("当前象棋开发进度", "象棋开发进度", "最新象棋的任务状态")):
+                    short_query = app.engine.receive(dict(check, external_id=f"om_short_{index}", text=phrase))
+                    self.assertEqual(short_query["decision"], "answered")
+                    self.assertIsNone(short_query["task_id"])
+                    self.assertIn(created["task_id"], short_query["final_answer"])
                 same_thread = app.engine.receive(dict(event("om_same"), text="进度怎么样了？"))
                 self.assertEqual(same_thread["decision"], "answered")
                 self.assertIn("执行中", same_thread["final_answer"])
@@ -173,6 +178,14 @@ class DirectAnswerTests(unittest.TestCase):
                 self.assertNotIn("待验收", updated["final_answer"])
                 self.assertEqual(calls, ["om_code"])
                 self.assertEqual(len(app.store.tasks()), 1)
+                change = app.engine.receive(dict(check, external_id="om_status_feature", text="新增象棋开发进度展示的任务状态"))
+                self.assertEqual(change["decision"], "accepted")
+                # A ticket mistakenly created by an older router must not hide the real task.
+                with app.store.tx() as db:
+                    db.execute("UPDATE tasks SET title=? WHERE id=?", ("当前象棋开发进度", change["task_id"]))
+                after_legacy = app.engine.receive(dict(check, external_id="om_after_legacy", text="当前象棋开发进度"))
+                self.assertIn(created["task_id"], after_legacy["final_answer"])
+                self.assertNotIn(change["task_id"], after_legacy["final_answer"])
             finally:
                 app.close()
 
