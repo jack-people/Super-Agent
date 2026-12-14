@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import threading
 from pathlib import Path
@@ -61,15 +62,31 @@ class Workers:
         worker_id = threading.current_thread().name
         self._touch_worker_node(worker_id, status="alive")
         idle_ticks = 0
+        retry_delay = 1
         try:
             while not self.stop.is_set():
                 with self.engine.execution_operation():
-                    task = self.engine.claim(worker_id=worker_id)
+                    try:
+                        task = self.engine.claim(worker_id=worker_id)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning(
+                            "%s claim failed (%s), retrying in %ds", worker_id, type(exc).__name__, retry_delay
+                        )
+                        task = None
+                        failed = True
+                    else:
+                        failed = False
                     if task is not None:
                         try:
                             self.execute(task)
                         except Exception as exc:
                             self.engine.finish(task["id"], "failed", error=f"{type(exc).__name__}: {exc}"[:1000])
+                if failed:
+                    self.stop.wait(retry_delay)
+                    retry_delay = min(5, retry_delay * 2)
+                    self._touch_worker_node(worker_id)
+                    continue
+                retry_delay = 1
                 if task is None:
                     self.engine.wake.wait(0.3)
                     self.engine.wake.clear()

@@ -11,6 +11,8 @@ Clients (both implement `OpenSandboxClient`):
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import logging
 import base64
 import json
 import os
@@ -404,6 +406,28 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
                     dst_file.unlink()
         return rejected
 
+    @contextmanager
+    def _command_heartbeat(self, heartbeat):
+        # Synchronous SDK calls can outlast the watchdog's heartbeat window.
+        done = threading.Event()
+        interval = min(10.0, self.config.heartbeat_timeout / 3)
+        deadline = time.monotonic() + self.config.task_timeout
+
+        def pulse():
+            while not done.wait(interval) and time.monotonic() < deadline:
+                try:
+                    heartbeat()
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Sandbox heartbeat failed (%s)", type(exc).__name__)
+
+        thread = threading.Thread(target=pulse, name="sandbox-command-heartbeat", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+
     def execute(self, task, workspace: Path, *, heartbeat, cancelled, stopping, poll_inbox=None):
         self._effective_permissions(task)
         repo_worktree, branch = self._prepare_worktree(task, workspace)
@@ -448,7 +472,8 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
 
             if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
                 return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
-            cmd_res = self.client.run_command(sandbox_id, argv, "/workspace", float(self.config.task_timeout))
+            with self._command_heartbeat(heartbeat):
+                cmd_res = self.client.run_command(sandbox_id, argv, "/workspace", float(self.config.task_timeout))
             returncode = int(cmd_res.get("exit_code", 0) or 0)
             stdout = str(cmd_res.get("stdout") or "")[-self.OUTPUT_LIMIT:]
             stderr = str(cmd_res.get("stderr") or "")[-self.OUTPUT_LIMIT:]

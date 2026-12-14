@@ -429,7 +429,20 @@ class V04UpgradeTests(unittest.TestCase):
                 self.assertTrue(any("CSV export encoding rule" in m["title"] for m in last_slow_input.project_memory["memories"]))
                 self.assertTrue(any(pt["ticket_id"] == t_a["task_id"] for pt in last_slow_input.project_memory["related_tickets"]))
 
-                claimed_b = app.engine.claim(worker_id="w-mem")
+                # Recall starts independent read transactions. SQLite otherwise
+                # silently loses the chain and PostgreSQL aborts the claim.
+                from unittest.mock import patch
+                memory = app.engine.dispatcher.memory
+                recall = memory.recall
+                transaction_states = []
+
+                def observe_recall(*args, **kwargs):
+                    transaction_states.append(app.store.db.in_transaction)
+                    return recall(*args, **kwargs)
+
+                with patch.object(memory, "recall", side_effect=observe_recall):
+                    claimed_b = app.engine.claim(worker_id="w-mem")
+                self.assertEqual(transaction_states, [False])
                 self.assertIsNotNone(claimed_b["project_memory"])
 
                 # 4. Long Thread (>8 events) builds earlier_events_summary & persists threads.summary

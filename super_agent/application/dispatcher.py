@@ -178,20 +178,19 @@ class Dispatcher:
                 router_plan = (router_plan + goal
                                + "\nPrior user instructions (history only):\n" + "\n".join(notes)).strip()
             task["router_plan"] = router_plan
-            if self.memory is not None:
-                try:
-                    task["project_memory"] = self.memory.recall(
-                        task["repository"],
-                        task["text"],
-                        exclude_thread_id=ticket["thread_id"],
-                    )
-                except Exception:
-                    task["project_memory"] = None
-
             self.store.log(db, task["id"], f"Worker claimed attempt {task['attempt']} as Assignment {assignment_id} (permissions={list(mandate_check.permissions)}).")
             db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                        (uuid.uuid4().hex, "assignment.started", assignment_id, json.dumps({"ticket_id": task["id"], "assignment_id": assignment_id}), "pending", stamp))
-            return task
+
+        # Chain recall opens its own read transactions on the store connection.
+        if self.memory is not None:
+            try:
+                task["project_memory"] = self.memory.recall(
+                    task["repository"], task["text"], exclude_thread_id=task["thread_id"],
+                )
+            except Exception:
+                task["project_memory"] = None
+        return task
 
     def heartbeat(self, task_id, assignment_id, output_bytes=0, force_progress=False):
         self.store.record_progress(assignment_id, output_bytes=output_bytes, force_progress=force_progress)
