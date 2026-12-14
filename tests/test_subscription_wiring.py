@@ -173,11 +173,16 @@ class RouterSingleTargetTests(unittest.TestCase):
     def test_write_instruction_reaches_exactly_one_of_several_running_workers(self):
         first = self.send("开发象棋", "a")
         second = self.send("开发棋盘", "b")
+        # Establish the fixture's ordering even when both inserts share a millisecond.
+        with self.store.tx() as db:
+            db.execute("UPDATE tasks SET created_at=? WHERE id=?", ("2000-01-01T00:00:00.000+00:00", first["task_id"]))
         older = self.engine.claim(worker_id="w-old")
         newer = self.engine.claim(worker_id="w-new")
         self.assertEqual((older["id"], newer["id"]), (first["task_id"], second["task_id"]))
         # Model two Workers working in the same Thread (e.g. after an explicit merge).
         with self.store.tx() as db:
+            db.execute("UPDATE assignments SET created_at=? WHERE id=?",
+                       ("2000-01-01T00:00:00.000+00:00", older["assignment_id"]))
             db.execute("UPDATE tickets SET thread_id=? WHERE id=?", (first["thread_id"], second["task_id"]))
             db.execute("UPDATE subscriptions SET thread_id=? WHERE assignment_id=?", (first["thread_id"], newer["assignment_id"]))
 
