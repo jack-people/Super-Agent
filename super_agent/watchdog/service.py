@@ -307,7 +307,13 @@ class Watchdog:
         actions = []
         for assignment in candidates:
             is_hb_stale = assignment["heartbeat_at"] < heartbeat_cutoff
-            prog_ts = assignment.get("progress_at") or assignment["heartbeat_at"]
+            # Phase 4: prefer effective progress. A heartbeat or a repeated log
+            # line advances progress_at/heartbeat_at but is not real progress.
+            prog_ts = (
+                assignment.get("effective_progress_at")
+                or assignment.get("progress_at")
+                or assignment["heartbeat_at"]
+            )
             is_prog_stalled = bool(progress_cutoff and prog_ts < progress_cutoff)
             ws_dir = self._resolve_workspace_dir(assignment)
             loop_diag = detect_repetitive_log_loop(ws_dir, threshold=loop_threshold)

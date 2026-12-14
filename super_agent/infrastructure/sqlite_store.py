@@ -180,11 +180,15 @@ class Store(StoreQueries):
         self._ensure_column("assignments", "parent_conversation_id", "TEXT")
         self._ensure_column("assignments", "nudge_count", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("assignments", "last_nudge_at", "TEXT")
+        # Phase 4: verifiable progress — keep liveness/output/effective progress distinct.
+        self._ensure_column("assignments", "effective_progress_at", "TEXT")
+        self._ensure_column("assignments", "progress_evidence", "TEXT")
         self._ensure_column("evaluations", "confidence", "REAL")
         self._ensure_column("evaluations", "plan_json", "TEXT")
         # Backfill legacy tasks into the new Thread/Ticket model without changing legacy IDs/statuses.
         with self.tx() as db:
             db.execute("UPDATE assignments SET progress_at = heartbeat_at WHERE progress_at IS NULL")
+            db.execute("UPDATE assignments SET effective_progress_at = progress_at WHERE effective_progress_at IS NULL")
             rows = db.execute("SELECT t.*,e.source,e.external_id FROM tasks t JOIN events e ON e.id=t.event_id").fetchall()
             for row in rows:
                 ticket = db.execute("SELECT id FROM tickets WHERE id=?", (row["id"],)).fetchone()

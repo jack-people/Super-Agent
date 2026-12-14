@@ -121,9 +121,13 @@ class PostgresStore(StoreQueries):
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS parent_conversation_id TEXT",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS nudge_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS last_nudge_at TEXT",
+            # Phase 4: verifiable progress — liveness/output/effective progress are distinct.
+            "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS effective_progress_at TEXT",
+            "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS progress_evidence TEXT",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS confidence DOUBLE PRECISION",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS plan_json TEXT",
             "UPDATE assignments SET progress_at = heartbeat_at WHERE progress_at IS NULL",
+            "UPDATE assignments SET effective_progress_at = progress_at WHERE effective_progress_at IS NULL",
             "CREATE TABLE IF NOT EXISTS super_agent_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
         ]
         with self.lock:

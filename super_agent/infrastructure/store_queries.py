@@ -172,10 +172,21 @@ class StoreQueries:
             prev_bytes = int(row["last_output_bytes"] or 0)
             new_bytes = max(prev_bytes, int(output_bytes or 0))
             if force_progress or new_bytes > prev_bytes or not row["progress_at"]:
-                db.execute(
-                    "UPDATE assignments SET heartbeat_at=?, progress_at=?, last_output_bytes=? WHERE id=? AND status='running'",
-                    (stamp, stamp, new_bytes, assignment_id),
-                )
+                # progress_at tracks *output* progress and remains backward compatible.
+                if force_progress:
+                    # Only an acknowledged progress point (command boundary, injected
+                    # follow-up, simulation step) advances *effective* progress. Plain
+                    # byte growth from a repeated log line must not.
+                    db.execute(
+                        "UPDATE assignments SET heartbeat_at=?, progress_at=?, last_output_bytes=?, "
+                        "effective_progress_at=COALESCE(?,effective_progress_at) WHERE id=? AND status='running'",
+                        (stamp, stamp, new_bytes, stamp, assignment_id),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE assignments SET heartbeat_at=?, progress_at=?, last_output_bytes=? WHERE id=? AND status='running'",
+                        (stamp, stamp, new_bytes, assignment_id),
+                    )
             else:
                 db.execute(
                     "UPDATE assignments SET heartbeat_at=? WHERE id=? AND status='running'",

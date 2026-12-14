@@ -8,6 +8,7 @@ from ..domain.clock import now
 from ..domain.errors import UserError
 
 from ..ports.repositories import Repository
+from .progress_evidence import classify_progress_evidence, evidence_signature
 
 
 class TicketManager:
@@ -212,9 +213,36 @@ class TicketManager:
                                     (task_id, prior_state)).fetchone()
             if assignment:
                 assignment_status = "succeeded" if status in ("ready_for_review", "inspection_completed") else status
+                # Phase 4: record verifiable progress distinct from liveness/output.
+                evidence = classify_progress_evidence(
+                    result_obj,
+                    row["decision"] if "decision" in row.keys() else None,
+                    error=error,
+                    block_reason=result_obj.get("block_reason"),
+                )
+                signature = evidence_signature(evidence)
+                prior_evidence = db.execute(
+                    "SELECT progress_evidence FROM assignments WHERE ticket_id=? AND id<>? AND progress_evidence IS NOT NULL "
+                    "ORDER BY created_at DESC,id DESC",
+                    (task_id, assignment["id"]),
+                ).fetchall()
+                repeat = 0
+                for prior in prior_evidence:
+                    try:
+                        prior_obj = json.loads(prior["progress_evidence"])
+                    except (ValueError, TypeError):
+                        break
+                    if not isinstance(prior_obj, dict) or evidence_signature(prior_obj) != signature:
+                        break
+                    repeat += 1
+                evidence["repeat_count"] = repeat
+                effective_at = stamp if evidence["effective"] else None
                 db.execute(
-                    "UPDATE assignments SET status=?,ended_at=?,heartbeat_at=?,error=?,worktree_branch=COALESCE(?,worktree_branch),session_id=COALESCE(?,session_id) WHERE id=?",
-                    (assignment_status, stamp, stamp, error, branch, conv_id, assignment["id"]),
+                    "UPDATE assignments SET status=?,ended_at=?,heartbeat_at=?,error=?,"
+                    "worktree_branch=COALESCE(?,worktree_branch),session_id=COALESCE(?,session_id),"
+                    "progress_evidence=?,effective_progress_at=COALESCE(?,effective_progress_at) WHERE id=?",
+                    (assignment_status, stamp, stamp, error, branch, conv_id,
+                     json.dumps(evidence, ensure_ascii=False), effective_at, assignment["id"]),
                 )
                 db.execute("UPDATE assignment_attempts SET status=?,ended_at=?,error=? WHERE assignment_id=? AND status=?",
                            (assignment_status, stamp, error, assignment["id"], prior_state))

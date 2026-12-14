@@ -77,10 +77,18 @@ def report(db, task_id):
         "SELECT t.id,t.title,t.status,t.attempt,t.updated_at FROM tasks t JOIN work_tickets l ON l.ticket_id=t.id "
         "WHERE l.work_id=? ORDER BY t.created_at DESC,t.id DESC", (row["work_id"],),
     )]
-    latest = db.execute(
-        "SELECT progress_at,heartbeat_at FROM assignments WHERE ticket_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
+    try:
+        latest = db.execute(
+            "SELECT progress_at,heartbeat_at,effective_progress_at,progress_evidence "
+            "FROM assignments WHERE ticket_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    except (Exception,):
+        # Defensive: older stores created before Phase 4 columns.
+        latest = db.execute(
+            "SELECT progress_at,heartbeat_at FROM assignments WHERE ticket_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
     state = row["status"]
     label, next_action = STATES.get(state, (state, "请查看执行记录。"))
     try:
@@ -103,6 +111,37 @@ def report(db, task_id):
         evidence.append("已记录工作区快照。")
     if result.get("artifact"):
         evidence.append("已有执行报告。")
+
+    # Phase 4: surface verifiable, structured evidence when available.
+    evidence_obj = None
+    if latest is not None:
+        try:
+            raw_evidence = latest["progress_evidence"] if "progress_evidence" in latest.keys() else None
+            if raw_evidence:
+                parsed_evidence = json.loads(raw_evidence)
+                if isinstance(parsed_evidence, dict):
+                    evidence_obj = parsed_evidence
+        except (ValueError, TypeError, KeyError):
+            evidence_obj = None
+    if evidence_obj:
+        _EVIDENCE_LABEL = {
+            "code_changes": "可核验的代码变更",
+            "test_results": "测试结果变化",
+            "snapshot": "可恢复的工作区快照",
+            "conclusion": "只读检查结论",
+            "none": "无可核验进展证据",
+        }
+        label_evidence = _EVIDENCE_LABEL.get(evidence_obj.get("evidence_type"), "进展证据")
+        if evidence_obj.get("effective"):
+            evidence.append(f"有效进展证据：{label_evidence}。")
+        else:
+            evidence.append(f"未记录有效进展证据（{label_evidence}）。")
+        if evidence_obj.get("current_step"):
+            evidence.append(f"最近步骤：{evidence_obj['current_step']}。")
+        repeat_count = int(evidence_obj.get("repeat_count") or 0)
+        if repeat_count > 0:
+            evidence.append(f"相同结果已连续出现 {repeat_count + 1} 次。")
+
     if state == "paused" and row["outcome"] not in (None, "queued"):
         next_action = "发送「恢复任务」处理已保存的结果，不会重复执行。"
         if row["outcome"] == "failed":
@@ -117,6 +156,8 @@ def report(db, task_id):
         "evidence": evidence, "next_action": next_action,
         "blocker": blocker(row["error"], result.get("block_reason")) if state in ("failed", "blocked") else "",
         "last_progress_at": latest["progress_at"] if latest else None,
+        "effective_progress_at": (latest["effective_progress_at"] if latest and "effective_progress_at" in latest.keys() else None),
+        "progress_evidence": evidence_obj if evidence_obj else None,
         "heartbeat_at": latest["heartbeat_at"] if latest else None,
         "updated_at": row["updated_at"],
     }
