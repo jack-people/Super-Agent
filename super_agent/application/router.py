@@ -1,6 +1,8 @@
 """Router: deterministic event admission, Slow Path orchestration, and Thread continuity."""
 import json
 import uuid
+from time import perf_counter
+from .route_trace import RouteTraceCollector
 from ..config import Config
 from ..domain.clock import now
 from ..domain.errors import UserError
@@ -17,11 +19,16 @@ from .subscription_policy import SubscriptionView, eligible_subscribers
 from .ticket_manager import TicketManager
 
 
+_DECISIONS = {"rejected", "ignored", "answered", "progress", "accepted", "continued",
+              "reopened", "inspect", "clarify", "cancel"}
+
+
 class Router:
     def __init__(self, store: Repository, config: Config, evaluator=None, memory=None):
         self.store, self.config = store, config
         self.evaluator = evaluator or EvaluationPipeline()
         self.memory = memory
+        self.traces = RouteTraceCollector()
 
     @staticmethod
     def _find_thread(db, thread_key):
@@ -201,6 +208,8 @@ class Router:
         return "找不到唯一可取消的任务。请在原任务话题操作，或提供你发起的任务 ID。"
 
     def receive(self, data, *, on_admitted=None):
+        started = perf_counter()
+        model_calls = 0
         event = validate_event(data)
         payload = json.dumps(event, ensure_ascii=False, sort_keys=True)
         event_id = uuid.uuid4().hex
@@ -222,24 +231,51 @@ class Router:
                 subscription_intent = (intent == "resume" and not argument
                                        or intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
-            target, subscription_candidates = self._subscription_route(db, thread, event) if needs_context and subscription_intent else (None, 0)
-            bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and target is None else None
+                target, subscription_candidates = self._subscription_route(db, thread, event) if needs_context and subscription_intent else (None, 0)
+                bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and target is None else None
 
+            paths = ["gate"]
+            if needs_context and subscription_intent:
+                paths.append("subscription")
             if target is not None:
                 ambiguity = f"; {subscription_candidates} active subscriptions, latest selected" if subscription_candidates > 1 else ""
                 evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
             elif direct:
+                paths.append("interaction")
                 decision = {"progress": "progress", "cancel": "cancel", "pause": "answered", "release": "answered",
                             "resume": "reopened", "restart": "accepted", "mixed": "progress", "manage": "answered"}[intent]
                 evaluated = EventDecision(decision, "explicit interaction intent", model="interaction-fast-path",
                                           subject=argument or "")
+            elif needs_context:
+                evaluated = self._evaluate(event, thread, bundle)
+                if getattr(evaluated, "model_evaluated", False):
+                    model_calls += 1
+                    paths.append("model")
+                else:
+                    paths.append("rules" if isinstance(self.evaluator, EvaluationPipeline) else "custom")
             else:
-                evaluated = self._evaluate(event, thread, bundle) if needs_context else fast_decision
+                evaluated = fast_decision
             result = self._admit(event, payload, event_id, evaluated, needs_context, revision,
                                  target=target, intent=intent)
             if result is not None:
                 break
 
+        # Never copy event text, evaluator reasoning or model-provided names.
+        duplicate = result["duplicate"]
+        if duplicate:
+            paths = ["duplicate"]
+        fallback = "" if duplicate else getattr(evaluated, "fallback_code", "")
+        if fallback in ("rules_fallback", "ambiguous"):
+            paths.append("rules")
+        self.traces.record(
+            event_id=event["source"] + ":" + event["external_id"], intent=intent,
+            candidates=paths, matched_rule=paths[-1],
+            decision=result["decision"] if result["decision"] in _DECISIONS else "other",
+            proposed="" if duplicate or evaluated.decision not in _DECISIONS else evaluated.decision,
+            subscription_count=0 if duplicate else subscription_candidates,
+            fallback_reason=fallback if fallback in ("rules_fallback", "ambiguous", "invalid_response", "unavailable") else "",
+            decision_ms=(perf_counter() - started) * 1000, model_calls=model_calls,
+        )
         if on_admitted is not None:
             on_admitted(result)
         if result.get("thread_id") and not result["duplicate"]:

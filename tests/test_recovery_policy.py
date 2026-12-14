@@ -146,6 +146,32 @@ class RecoveryIntegrationTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_backoff_survives_restart_and_dispatches_once_when_due(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = Config(step_delay=0, heartbeat_timeout=5, watchdog_interval=60.0,
+                            recovery_retry_base_seconds=60, recovery_retry_max_seconds=120)
+            app = Application(root, config)
+            try:
+                app.watchdog.dependency_probe = lambda category: False
+                task_id, previous = self._stall_assignment(app, "restart-backoff")
+                self.assertEqual(app.watchdog.inspect_once()[0]["action"], ACTION_BACKOFF)
+            finally:
+                app.close()
+
+            app = Application(root, config)
+            try:
+                self.assertIsNone(app.engine.claim(worker_id="early"))
+                expired = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(timespec="milliseconds")
+                with app.store.tx() as db:
+                    db.execute("UPDATE tasks SET next_retry_at=? WHERE id=?", (expired, task_id))
+                retry = app.engine.claim(worker_id="recovered")
+                self.assertEqual(retry["id"], task_id)
+                self.assertNotEqual(retry["assignment_id"], previous)
+                self.assertIsNone(app.engine.claim(worker_id="another"))
+            finally:
+                app.close()
+
     def test_transient_dependency_recovered_requeues_immediately(self):
         with TemporaryDirectory(prefix="sa-rec-ok-") as tmp:
             app = Application(Path(tmp) / "state", Config(step_delay=0, heartbeat_timeout=5, watchdog_interval=60.0))

@@ -153,6 +153,15 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         self.send(302, b"", "text/plain; charset=utf-8", extra_headers=extra)
                         return
                     self.send(200, WEB_FILE.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/api/route-traces":
+                    if not self.is_authenticated():
+                        self.send(401, {"error": "authentication required"})
+                        return
+                    traces = app.engine.router.traces.snapshot()
+                    for trace in traces:
+                        # Receipt delivery is asynchronous and not measured here.
+                        trace.pop("receipt_ms", None)
+                    self.send(200, {"traces": traces[::-1]})
                 elif path == "/api/status":
                     config = app.engine.config
                     self.send(200, {"mode": config.executor_mode, "runtime_role": getattr(config, "runtime_role", "all"), "database_backend": app.store.backend, "repository": config.repository,

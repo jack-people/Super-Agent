@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from threading import Lock
 
 from .context_builder import redact_sensitive_text
 
@@ -25,6 +27,9 @@ class RouteTrace:
     decision_ms: float
     receipt_ms: float
     model_calls: int
+    recorded_at: str = ""
+    proposed: str = ""
+    subscription_count: int = 0
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -43,6 +48,7 @@ class RouteTraceCollector:
     def __init__(self, max_records: int = 200):
         if max_records < 1:
             raise ValueError("max_records must be >= 1")
+        self._lock = Lock()
         self.max_records = max_records
         self._records: deque[RouteTrace] = deque(maxlen=max_records)
 
@@ -63,8 +69,13 @@ class RouteTraceCollector:
         decision_ms: float = 0.0,
         receipt_ms: float = 0.0,
         model_calls: int = 0,
+        proposed: str = "",
+        subscription_count: int = 0,
     ) -> RouteTrace:
         trace = RouteTrace(
+            recorded_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            proposed=self._safe(proposed, 40),
+            subscription_count=max(0, int(subscription_count)),
             event_key=self.hash_event_id(event_id),
             intent=self._safe(intent, 40),
             candidates=tuple(self._safe(c, 40) for c in (candidates or ()))[:12],
@@ -75,7 +86,8 @@ class RouteTraceCollector:
             receipt_ms=round(float(receipt_ms), 3),
             model_calls=max(0, int(model_calls)),
         )
-        self._records.append(trace)
+        with self._lock:
+            self._records.append(trace)
         return trace
 
     @staticmethod
@@ -85,10 +97,14 @@ class RouteTraceCollector:
         return redact_sensitive_text(str(value), max_chars=max_chars)
 
     def snapshot(self) -> list[dict]:
-        return [t.to_dict() for t in self._records]
+        with self._lock:
+            records = tuple(self._records)
+        return [t.to_dict() for t in records]
 
     def clear(self) -> None:
-        self._records.clear()
+        with self._lock:
+            self._records.clear()
 
     def __len__(self) -> int:
-        return len(self._records)
+        with self._lock:
+            return len(self._records)

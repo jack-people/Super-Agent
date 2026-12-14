@@ -305,6 +305,9 @@ button,input,textarea,select{font:inherit}
   gap:8px;
   font-size:12px;
 }
+#trace-list{max-height:32vh;overflow:auto;overflow-wrap:anywhere}
+#trace-list article{padding:8px 0;border-bottom:1px solid var(--line);line-height:1.6}
+#trace-list article div{opacity:.8}
 .kv-grid{
   display:grid;
   grid-template-columns:68px minmax(0,1fr);
@@ -803,6 +806,13 @@ button,input,textarea,select{font:inherit}
     </div>
 
     <div class="sidebar-footer">
+      <details id="trace-panel" class="side-panel">
+        <summary>路由追踪<span class="badge neutral">最近 200 条</span></summary>
+        <div class="side-panel-body">
+          <div>仅当前进程 · 耗时截至决策入库 · 重启清空</div>
+          <div id="trace-list">展开后读取</div>
+        </div>
+      </details>
       <details id="system-panel" class="side-panel">
         <summary>
           <span>系统状态与设置</span>
@@ -923,6 +933,7 @@ button,input,textarea,select{font:inherit}
 
   async function api(path, body, opts = {}) {
     const options = { method:body === undefined ? 'GET' : 'POST', cache:'no-store', credentials:'same-origin', headers:{ Accept:'application/json' } };
+    if (path === '/api/route-traces' && state.token) options.headers['X-Super-Agent-Token'] = state.token;
     if (body !== undefined) {
       if (!opts.skipAuthCheck && !isAuthed()) throw new Error('请先通过启动链接登录，或在侧边栏「会话认证」完成认证。');
       options.headers['Content-Type'] = 'application/json';
@@ -996,6 +1007,44 @@ button,input,textarea,select{font:inherit}
     }
     renderAuthUI();
   }
+
+  const traceLabels = new Map(Object.entries({
+    gate:'权限检查', interaction:'交互指令', subscription:'订阅', rules:'规则', model:'模型', custom:'自定义', duplicate:'重复事件',
+    work:'开发', fresh:'新任务', inspect:'检查', progress:'进度查询', mixed:'组合指令', update:'补充', question:'提问',
+    pause:'暂停', release:'恢复', resume:'继续', restart:'重做', cancel:'取消', manage:'任务管理',
+    answered:'已回答', accepted:'已受理', rejected:'已拒绝', ignored:'已忽略', clarify:'需澄清', continued:'已续接', reopened:'已重开',
+    invalid_response:'模型输出无效', unavailable:'模型不可用', ambiguous:'回退后意图不明', rules_fallback:'模型不可用，采用规则'
+  }));
+  const traceLabel = code => traceLabels.get(code) || code || '未分类';
+  let traceSequence = 0;
+  async function refreshTraces() {
+    const seq = ++traceSequence;
+    const list = $('trace-list');
+    if (!isAuthed() || !$('trace-panel').open) {
+      list.replaceChildren(node('div', isAuthed() ? '展开后读取' : '请先认证后查看'));
+      return;
+    }
+    try {
+      const { traces } = await api('/api/route-traces');
+      if (seq !== traceSequence || !isAuthed()) return;
+      const rows = traces.map(t => {
+        const row = node('article');
+        const stamp = new Date(t.recorded_at).toLocaleTimeString('zh-CN', { hour12:false });
+        row.append(node('strong', traceLabel(t.intent) + ' → ' + traceLabel(t.decision)),
+                   node('div', stamp + ' · ' + t.decision_ms + ' ms · ' + t.event_key),
+                   node('div', t.candidates.map(traceLabel).join(' → ')));
+        if (t.proposed && t.proposed !== t.decision) row.append(node('div', '初判为' + traceLabel(t.proposed)));
+        if (t.subscription_count) row.append(node('div', '候选订阅 ' + t.subscription_count));
+        if (t.model_calls) row.append(node('div', '模型评估 ' + t.model_calls + ' 次（可合批）'));
+        if (t.fallback_reason) row.append(node('div', traceLabel(t.fallback_reason)));
+        return row;
+      });
+      list.replaceChildren(...(rows.length ? rows : [node('div', '暂无路由记录')]));
+    } catch (_) {
+      if (seq === traceSequence) list.replaceChildren(node('div', '读取失败，请检查认证与连接'));
+    }
+  }
+  $('trace-panel').addEventListener('toggle', refreshTraces);
 
   function renderStatus() {
     const status = state.status;
@@ -1410,7 +1459,7 @@ button,input,textarea,select{font:inherit}
         .map(thread => ({ ...thread, id:'thread:' + thread.id }));
       state.status = status;
       state.tasks = list.tasks.concat(awaiting).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
-      renderStatus(); renderTasks();
+      renderStatus(); renderTasks(); refreshTraces();
       if (state.selectedId) { const id = state.selectedId; const sequence = state.sequence; await loadDetail(id, sequence); }
       error('poll-error', '');
       $('connection').textContent = '已连接';
@@ -1438,6 +1487,7 @@ button,input,textarea,select{font:inherit}
       const data = await api('/api/auth/session', { token }, { skipAuthCheck: true });
       if (!data || !data.authenticated) throw new Error('Token 认证未通过。');
       state.cookieAuth = true; state.token = ''; $('token').value = '';
+      refreshTraces();
       $('token-feedback').textContent = '会话已登录（HttpOnly Cookie）';
       $('token-feedback').className = 'feedback ok';
       if ($('auth-panel')) $('auth-panel').open = false;
@@ -1454,6 +1504,7 @@ button,input,textarea,select{font:inherit}
     $('clear-token').disabled = true;
     try { await api('/api/auth/logout', {}, { skipAuthCheck: true }); } catch (_) {}
     state.cookieAuth = false; state.token = ''; $('token').value = '';
+    refreshTraces();
     $('token-feedback').textContent = '已退出会话 · 写操作已禁用';
     $('token-feedback').className = 'feedback';
     if (!state.selectedId) renderWelcome();

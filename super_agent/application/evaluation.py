@@ -1,7 +1,7 @@
 """Two-stage event evaluation: deterministic Fast Path plus replaceable Slow Path."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..adapters.models import HttpJsonModelGateway, parse_slow_path_output
 from ..domain.mandates import clamp_permissions, effective_permission_ceiling
@@ -22,6 +22,8 @@ class EventDecision:
     structured_plan: str = ""
     final_answer: str = ""
     subject: str = ""
+    fallback_code: str = ""
+    model_evaluated: bool = False
 
 
 class FastPathEvaluator:
@@ -126,11 +128,11 @@ class ModelBackedSemanticEvaluator:
         except Exception as exc:
             if raw_output is not None:
                 return EventDecision("clarify" if event["addressed"] else "ignored",
-                                     "inconsistent model response", clarification_prompt="请确认要操作的任务及动作。")
+                                     "inconsistent model response", fallback_code="invalid_response", clarification_prompt="请确认要操作的任务及动作。")
             if not getattr(config, "evaluator_fallback_to_rules", True):
                 return EventDecision(
                     "clarify" if event["addressed"] else "ignored",
-                    f"semantic evaluation unavailable ({type(exc).__name__})",
+                    f"semantic evaluation unavailable ({type(exc).__name__})", fallback_code="unavailable",
                     clarification_prompt="暂时无法判断这条消息的意图。请明确是查进度、检查代码，还是发起开发任务。",
                 )
             fb = self.fallback.evaluate(event, config, thread_context=thread_context)
@@ -139,11 +141,11 @@ class ModelBackedSemanticEvaluator:
                 or event["text"].rstrip().endswith(("?", "？", "吗"))
             ):
                 return EventDecision("clarify" if event["addressed"] else "ignored",
-                                     "ambiguous fallback", clarification_prompt="请确认是否要执行项目操作。")
+                                     "ambiguous fallback", fallback_code="ambiguous", clarification_prompt="请确认是否要执行项目操作。")
             return EventDecision(
                 decision=fb.decision,
                 reason=f"{fb.reason} (LLM fallback: {type(exc).__name__})",
-                model=f"{fb.model}[fallback]",
+                model=f"{fb.model}[fallback]", fallback_code="rules_fallback",
                 confidence=fb.confidence,
                 requested_permissions=fb.requested_permissions,
                 clarification_prompt=fb.clarification_prompt,
@@ -217,10 +219,11 @@ class EvaluationPipeline:
         if self.model_gateway is not None or getattr(config, "evaluator_mode", "rules") == "model_gateway":
             gateway = self._batched_gateway(self.model_gateway or HttpJsonModelGateway(config), config)
             model_eval = ModelBackedSemanticEvaluator(gateway, fallback_evaluator=self.rules_path)
-            return model_eval.evaluate(
+            proposal = model_eval.evaluate(
                 event,
                 config,
                 thread_context=thread_context,
                 project_memory=project_memory,
             )
+            return replace(proposal, model_evaluated=True)
         return self.rules_path.evaluate(event, config, thread_context=thread_context)

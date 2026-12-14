@@ -93,6 +93,10 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
       }
       return result({ ok: true });
     }
+    if (url === '/api/route-traces') return result({ traces:[{
+      recorded_at:new Date().toISOString(), event_key:'abcdef123456', intent:'progress', decision:'answered',
+      candidates:['gate','interaction'], proposed:'progress', decision_ms:3
+    }] });
     if (url === '/api/status') return result(status);
     if (url === '/api/tasks') return result({ tasks });
     if (url === '/api/threads') return result({ threads });
@@ -118,6 +122,13 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 (async () => {
   const settings = mountDashboard(true);
   await flush(); await flush();
+  const panel = settings.elements.get('trace-panel');
+  panel.open = true;
+  await panel.fire('toggle');
+  const trace = settings.elements.get('trace-list').children[0];
+  assert.equal(trace.children[0].textContent, '进度查询 → 已回答');
+  assert.equal(trace.children[2].textContent, '权限检查 → 交互指令');
+  assert.equal(trace.children[3].textContent, '初判为进度查询');
   settings.elements.get('executor-mode').value = 'opensandbox';
   await settings.elements.get('executor-mode').fire('change');
   assert.equal(settings.elements.get('apply-executor-mode').disabled, false);
@@ -160,7 +171,10 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(manual.elements.get('cancel-task').disabled, true);
   assert.ok(manual.elements.get('detail-body').children.some(child => child.textContent === '<img src=x onerror=alert(1)>'), 'untrusted titles must remain plain text');
   assert.ok(!/innerHTML|localStorage|sessionStorage/.test(script));
+  manual.elements.get('trace-panel').open = true;
+  await manual.elements.get('trace-panel').fire('toggle');
   await manual.elements.get('clear-token').fire('click');
+  assert.equal(manual.elements.get('trace-list').children[0].textContent, '请先认证后查看');
   assert.equal(manual.posts[3].url, '/api/auth/logout');
   assert.equal(manual.elements.get('retry-task').disabled, true);
 
