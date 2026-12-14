@@ -27,6 +27,7 @@ from super_agent.evaluation import (
     run_baseline,
     run_batching_experiment,
     run_fanout_experiment,
+    run_recall_experiment,
 )
 from super_agent.evaluation.baseline import CountingGateway
 
@@ -58,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--case", action="append", dest="cases", help="Limit to a case_id (repeatable).")
     parser.add_argument("--batching", action="store_true", help="Report Slow-Path batching call savings instead of a replay baseline.")
     parser.add_argument("--fanout", action="store_true", help="Report many-to-many subscription fan-out invariants.")
+    parser.add_argument("--recall", action="store_true", help="Report bounded chain-of-recall behavior.")
     args = parser.parse_args(argv)
 
     if args.batching:
@@ -67,6 +69,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.fanout:
         experiment = run_fanout_experiment()
+        print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    if args.recall:
+        experiment = run_recall_experiment()
         print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
