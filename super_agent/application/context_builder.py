@@ -518,7 +518,7 @@ class ThreadContextBuilder:
     def build_router_prompt_bundle(cls, slow_input: SlowPathInput, token_budget: int = 3200) -> dict[str, Any]:
         system_prompt = (
             "Classify the requested action before considering thread state. "
-            "Use progress for status or deliverables, with the given title or ID in subject, or empty for the current thread. "
+            "Use progress only for status queries, with the given title or ID in subject, or empty for the current thread. "
             "Use question with final_answer for ordinary questions or advice. Use inspect only when "
             "repository access is requested, develop for implementation, update for an explicit amendment, "
             "resume for unfinished work. Extract subject literally without polite fillers. "

@@ -9,6 +9,7 @@ from ..ports.models import ModelGateway, SlowPathInput
 from .batch_collector import BatchCollector, BatchingPolicy
 from .context_builder import ThreadContextBuilder
 from .intent import local_intent
+from .planning import plan_with_tools
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,8 @@ class EventDecision:
     subject: str = ""
     fallback_code: str = ""
     model_evaluated: bool = False
+    model_calls: int = 0
+    tool_calls: tuple = ()
 
 
 class FastPathEvaluator:
@@ -107,6 +110,7 @@ class ModelBackedSemanticEvaluator:
         config,
         thread_context: dict | None = None,
         project_memory: dict | None = None,
+        session=None,
     ) -> EventDecision:
         ceiling = effective_permission_ceiling(config)
         slow_input = SlowPathInput(
@@ -123,10 +127,13 @@ class ModelBackedSemanticEvaluator:
         )
         raw_output = None
         try:
-            raw_output = self.gateway.evaluate_trigger(prompt_bundle, slow_input)
+            if session is None:
+                raw_output = self.gateway.evaluate_trigger(prompt_bundle, slow_input)
+            else:
+                raw_output = plan_with_tools(self.gateway, prompt_bundle, slow_input, session)
             parsed = parse_slow_path_output(raw_output, default_model=getattr(self.gateway, "model_name", "model-gateway"))
         except Exception as exc:
-            if raw_output is not None:
+            if raw_output is not None or session and (session.audit or isinstance(exc, (ValueError, KeyError, TypeError))):
                 return EventDecision("clarify" if event["addressed"] else "ignored",
                                      "inconsistent model response", fallback_code="invalid_response", clarification_prompt="请确认要操作的任务及动作。")
             if not getattr(config, "evaluator_fallback_to_rules", True):
@@ -212,6 +219,7 @@ class EvaluationPipeline:
         config,
         thread_context: dict | None = None,
         project_memory: dict | None = None,
+        session=None,
     ) -> EventDecision:
         fast = self.fast_path.evaluate(event, config)
         if fast.decision != "defer":
@@ -224,6 +232,8 @@ class EvaluationPipeline:
                 config,
                 thread_context=thread_context,
                 project_memory=project_memory,
+                session=session,
             )
-            return replace(proposal, model_evaluated=True)
+            return replace(proposal, model_evaluated=True, model_calls=session.calls if session else 1,
+                           tool_calls=tuple(session.audit) if session else ())
         return self.rules_path.evaluate(event, config, thread_context=thread_context)

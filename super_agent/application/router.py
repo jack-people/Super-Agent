@@ -17,6 +17,7 @@ from .decision import decide, resolve_dispatch
 from .intent import local_intent
 from .subscription_policy import SubscriptionView, eligible_subscribers
 from .ticket_manager import TicketManager
+from .tool_session import ToolSession
 
 
 _DECISIONS = {"rejected", "ignored", "answered", "progress", "accepted", "continued",
@@ -29,6 +30,7 @@ class Router:
         self.evaluator = evaluator or EvaluationPipeline()
         self.memory = memory
         self.traces = RouteTraceCollector()
+        self.artifacts = None
 
     @staticmethod
     def _find_thread(db, thread_key):
@@ -163,7 +165,7 @@ class Router:
                 result["final_answer"] = answer
         return result
 
-    def _evaluate(self, event, thread, bundle):
+    def _evaluate(self, event, thread, bundle, *, session=None):
         router_budget = int(getattr(self.config, "router_context_token_budget", 3200))
         snapshot = ThreadContextBuilder.build_thread_snapshot(bundle, token_budget=max(250, int(router_budget * 0.45)))
         if event["source"] == "feishu" and event["addressed"] and event.get("thread_key"):
@@ -184,6 +186,9 @@ class Router:
                 )
             except Exception:
                 project_memory = None
+        if session is not None:
+            return self.evaluator.evaluate(event, self.config, thread_context=snapshot,
+                                           project_memory=project_memory, session=session)
         try:
             return self.evaluator.evaluate(event, self.config, thread_context=snapshot, project_memory=project_memory)
         except TypeError:
@@ -215,6 +220,7 @@ class Router:
         event_id = uuid.uuid4().hex
         thread_key = event.get("thread_key")
         intent, argument = local_intent(event)
+        session = None
         while True:
             with self.store.tx(write=False) as db:
                 duplicate = self._duplicate(db, event, payload)
@@ -247,9 +253,18 @@ class Router:
                 evaluated = EventDecision(decision, "explicit interaction intent", model="interaction-fast-path",
                                           subject=argument or "")
             elif needs_context:
-                evaluated = self._evaluate(event, thread, bundle)
+                if (isinstance(self.evaluator, EvaluationPipeline) and event["addressed"]
+                        and self.config.evaluator_mode == "model_gateway"):
+                    if session is None:
+                        session = ToolSession(self.store, self.config, event, thread, self.artifacts)
+                    else:
+                        # Re-plan from the new revision, retaining the original call and time limits.
+                        session.thread, session.subject = thread, ""
+                    evaluated = self._evaluate(event, thread, bundle, session=session)
+                else:
+                    evaluated = self._evaluate(event, thread, bundle)
                 if getattr(evaluated, "model_evaluated", False):
-                    model_calls += 1
+                    model_calls = session.calls if session else model_calls + 1
                     paths.append("model")
                 else:
                     paths.append("rules" if isinstance(self.evaluator, EvaluationPipeline) else "custom")
@@ -267,9 +282,12 @@ class Router:
         fallback = "" if duplicate else getattr(evaluated, "fallback_code", "")
         if fallback in ("rules_fallback", "ambiguous"):
             paths.append("rules")
+        matched_rule = paths[-1]
+        if session and not duplicate:
+            paths.extend("tool." + item["tool"] + ("" if item["ok"] else ".failed") for item in session.audit)
         self.traces.record(
             event_id=event["source"] + ":" + event["external_id"], intent=intent,
-            candidates=paths, matched_rule=paths[-1],
+            candidates=paths, matched_rule=matched_rule,
             decision=result["decision"] if result["decision"] in _DECISIONS else "other",
             proposed="" if duplicate or evaluated.decision not in _DECISIONS else evaluated.decision,
             subscription_count=0 if duplicate else subscription_candidates,
@@ -485,6 +503,9 @@ class Router:
             eval_model = getattr(evaluated, "model", "rule-based-fast-slow-pipeline")
             eval_conf = getattr(evaluated, "confidence", 1.0)
             plan_obj = {"intent": intent or evaluated.decision, "proposal": evaluated.decision}
+            if getattr(evaluated, "tool_calls", ()):
+                plan_obj["tools"] = evaluated.tool_calls
+                plan_obj["model_calls"] = evaluated.model_calls
             if action.condition:
                 plan_obj["condition"] = action.condition
             if work_id:

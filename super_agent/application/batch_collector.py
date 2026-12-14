@@ -231,7 +231,8 @@ class BatchCollector:
         # Imported lazily: batching.py imports this package's evaluation module.
         from .batching import SEMANTIC_INTENTS
 
-        eligible = policy.active and payload is not None and local_intent(event)[0] in SEMANTIC_INTENTS
+        eligible = (policy.active and payload is not None and "observations" not in payload
+                    and local_intent(event)[0] in SEMANTIC_INTENTS)
         with self._lock:
             self._metrics["events"] += 1
             self._sequence += 1
@@ -241,7 +242,7 @@ class BatchCollector:
                 slow_input=slow_input,
                 payload=payload or {},
                 tokens=estimate_tokens(str(prompt_bundle.get("user_prompt") or "")),
-                boundary=(event.get("repository"), tuple(slow_input.permission_ceiling)),
+                boundary=(event.get("repository"), tuple(slow_input.permission_ceiling), event.get("actor")),
                 thread_key=event.get("thread_key"),
             )
         if not eligible:

@@ -69,6 +69,8 @@ class Application:
             art_dir = (getattr(config, "artifact_store_dir", "") or "").strip()
             snapshot_dir = Path(art_dir).expanduser().resolve() if art_dir else (self.state_dir / "snapshots")
             self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir)
+            from ..runtime.tool_artifacts import ToolArtifacts
+            self.engine.router.artifacts = ToolArtifacts(snapshot_dir, lambda: self.workers.executor)
             self._executors = {config.executor_mode: self.workers.executor}
             self.thread_manager = ThreadManager(self.store)
             self.dependency_probe = DependencyProbe(config, database_url=database_url)

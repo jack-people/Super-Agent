@@ -1015,7 +1015,15 @@ button,input,textarea,select{font:inherit}
     answered:'已回答', accepted:'已受理', rejected:'已拒绝', ignored:'已忽略', clarify:'需澄清', continued:'已续接', reopened:'已重开',
     invalid_response:'模型输出无效', unavailable:'模型不可用', ambiguous:'回退后意图不明', rules_fallback:'模型不可用，采用规则'
   }));
-  const traceLabel = code => traceLabels.get(code) || code || '未分类';
+  const toolLabels = new Map(Object.entries({tasks:'查找任务', status:'核对状态', files:'列出文件',
+    read:'读取文件', run:'沙箱试运行', unknown:'未提供的工具'}));
+  const traceLabel = code => {
+    if (typeof code === 'string' && code.startsWith('tool.')) {
+      const [, name, outcome] = code.split('.');
+      return (toolLabels.get(name) || name) + (outcome === 'failed' ? '（失败）' : '');
+    }
+    return traceLabels.get(code) || code || '未分类';
+  };
   let traceSequence = 0;
   async function refreshTraces() {
     const seq = ++traceSequence;
