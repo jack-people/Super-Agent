@@ -80,7 +80,7 @@ class RestrainedReportingPolicy:
             action = str(payload.get("action") or "")
             task_status = str(payload.get("task_status") or "")
             assignment_id = str(payload.get("assignment_id") or outbox_id)
-            if action in ("RECOVER", "NUDGE"):
+            if action in ("RECOVER", "RECOVER_BACKOFF", "NUDGE"):
                 return ReportingDecision(
                     should_notify=False,
                     milestone=f"suppressed:watchdog.{action.lower()}",
@@ -102,11 +102,17 @@ class RestrainedReportingPolicy:
                     reason="cancelled task escalation suppressed",
                 )
             attempt_tag = payload.get("attempt") or assignment_id
+            # Phase 4 item 4: dedupe identical anomalies within one attempt, but
+            # allow re-notification after recovery (a new attempt) or a different anomaly.
+            dedupe_token = str(payload.get("dedupe_token") or "").strip()
+            scope = f"ticket:{ticket_id}:{milestone}:attempt-{attempt_tag}"
+            if dedupe_token:
+                scope = f"{scope}:{dedupe_token}"
             return ReportingDecision(
                 should_notify=True,
                 milestone=milestone,
                 severity="warning" if milestone == "blocked" else "critical",
-                dedupe_scope=f"ticket:{ticket_id}:{milestone}:attempt-{attempt_tag}",
+                dedupe_scope=scope,
                 ticket_id=ticket_id,
                 thread_id=thread_id,
                 reason=f"watchdog escalated ({action}) requiring human intervention",
@@ -247,6 +253,16 @@ class ReportFormatter:
             md_lines.append(f"- **摘要**：{summary}")
         if error_text and error_text != summary:
             md_lines.append(f"- **错误详情**：`{error_text}`")
+        # Phase 4 item 4: transparent escalation diagnosis (redacted upstream).
+        actions_taken = redact_sensitive_text(str(payload.get("actions_taken") or ""), max_chars=240)
+        next_step = redact_sensitive_text(str(payload.get("next_step") or ""), max_chars=240)
+        public_reason = redact_sensitive_text(str(payload.get("reason") or ""), max_chars=240)
+        if public_reason:
+            md_lines.append(f"- **诊断原因**：{public_reason}")
+        if actions_taken:
+            md_lines.append(f"- **已采取动作**：{actions_taken}")
+        if next_step:
+            md_lines.append(f"- **下一步**：{next_step}")
         if action_required:
             md_lines.append(f"\n> **下一步建议**：{action_required}")
 
@@ -268,6 +284,15 @@ class ReportFormatter:
             compact = "已保存当前进度。发送「恢复任务」继续，或在网页查看本轮记录。"
         elif decision.milestone in ("failed", "blocked"):
             compact = blocker(payload.get("error"), payload.get("block_reason"))
+            # Phase 4 item 4: a concise, low-distruption IM card with cause,
+            # action already taken and next step — never raw errors or internals.
+            if payload.get("actions_taken") or payload.get("next_step"):
+                detail_lines = []
+                if payload.get("actions_taken"):
+                    detail_lines.append(f"已处理：{actions_taken}")
+                if payload.get("next_step"):
+                    detail_lines.append(f"下一步：{next_step}")
+                compact = "\n".join([compact] + detail_lines)
         elif decision.milestone == "ready_for_review":
             if payload.get("mode") == "simulation":
                 compact = "模拟流程已结束，没有执行真实开发或测试。"

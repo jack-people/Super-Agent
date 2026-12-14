@@ -29,6 +29,37 @@ def normalize_error_signature(error_text: str | None) -> str:
     return cleaned[:240]
 
 
+def describe_watchdog_action(action: str, retry_after_seconds: float = 0) -> tuple[str, str]:
+    """Return (actions_taken, next_step) in operator-facing, non-sensitive language."""
+    actions_taken = {
+        "RECOVER": "已确认依赖恢复正常，重新排队执行。",
+        "RECOVER_BACKOFF": f"临时故障，已安排约 {int(retry_after_seconds)} 秒后重试，未增加尝试次数。",
+        "NUDGE": "已向执行中的任务发送一次纠偏提示。",
+        "ESCALATE": "已停止自动恢复。",
+        "ESCALATE_LOOP": "检测到重复输出，已停止任务。",
+        "ESCALATE_DRIFT": "检测到执行偏离目标，已停止任务。",
+        "ESCALATE_STALL": "检测到长时间无有效进展，已停止任务。",
+        "ESCALATE_DEADLOCK": "检测到重复失败，已停止任务。",
+        "ESCALATE_AUTH": "执行授权已失效，未自动重跑。",
+        "ESCALATE_CANCEL": "任务已取消，已停止执行。",
+        "ESCALATE_CONCURRENT": "执行器仍在运行，为避免重复执行已停止干预。",
+    }.get(action, "已记录异常并停止自动处理。")
+    next_step = {
+        "RECOVER": "无需操作，任务将自动继续。",
+        "RECOVER_BACKOFF": "无需操作，系统将在依赖恢复后继续。",
+        "NUDGE": "无需操作，任务仍在运行。",
+        "ESCALATE": "请在网页核对原因后决定是否重试。",
+        "ESCALATE_LOOP": "请核对卡点并在原话题补充要求后再继续。",
+        "ESCALATE_DRIFT": "请确认目标方向，再决定是否继续。",
+        "ESCALATE_STALL": "请查看执行记录，确认是否继续或调整需求。",
+        "ESCALATE_DEADLOCK": "相同失败已重复，请人工介入排查根因。",
+        "ESCALATE_AUTH": "请重新发起任务以刷新授权。",
+        "ESCALATE_CANCEL": "如需继续，请重新发起任务。",
+        "ESCALATE_CONCURRENT": "等待当前执行结束后将自动处理，无需操作。",
+    }.get(action, "请在网页查看执行详情。")
+    return actions_taken, next_step
+
+
 def _read_file_tail_lines(log_path: Path, max_bytes: int = 32_768) -> list[str]:
     if not log_path.is_file():
         return []
@@ -527,6 +558,9 @@ class Watchdog:
                         f"Watchdog action: {action}; assignment={assignment['id']}; worker_alive={worker_alive}; reason={assignment_err}.",
                         "warning",
                     )
+                    actions_taken, next_step = describe_watchdog_action(action, retry_after_seconds)
+                    public_reason = redact_sensitive_text(str(task_err or assignment_err or ""), max_chars=240)
+                    dedupe_token = normalize_error_signature(f"{failure_category}:{assignment_err}")[:120]
                     db.execute(
                         "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                         (
@@ -546,6 +580,10 @@ class Watchdog:
                                 "error": task_err,
                                 "failure_category": failure_category,
                                 "retry_after_seconds": retry_after_seconds,
+                                "reason": public_reason,
+                                "actions_taken": actions_taken,
+                                "next_step": next_step,
+                                "dedupe_token": dedupe_token,
                             }, ensure_ascii=False),
                             "pending",
                             stamp,
