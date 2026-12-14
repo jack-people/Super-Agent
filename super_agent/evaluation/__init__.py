@@ -15,6 +15,7 @@ from .baseline import (
     percentile_ms,
     run_baseline,
 )
+from .batching_experiment import BatchExperiment, run_batching_experiment
 
 __all__ = [
     "SYNTHETIC_CASES",
@@ -25,4 +26,6 @@ __all__ = [
     "run_baseline",
     "compare_reports",
     "percentile_ms",
+    "BatchExperiment",
+    "run_batching_experiment",
 ]

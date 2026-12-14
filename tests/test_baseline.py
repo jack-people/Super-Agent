@@ -15,6 +15,7 @@ from super_agent.evaluation import (
     run_baseline,
 )
 from super_agent.evaluation.baseline import CountingGateway
+from super_agent.evaluation.batching_experiment import run_batching_experiment
 
 REPO = "eval/replay"
 ACTORS = ("eval-user", "eval-user-2", "eval-ci")
@@ -196,6 +197,24 @@ class ReportSerializationTests(unittest.TestCase):
         self.assertIn("platform", report.environment)
         self.assertIn("executor_mode", report.config_snapshot)
         self.assertTrue(report.generated_at)
+
+
+class BatchingExperimentTests(unittest.TestCase):
+    def test_batch_saves_model_calls(self):
+        exp = run_batching_experiment()
+        self.assertGreater(exp.eligible_count, 0)
+        self.assertEqual(exp.naive_calls, exp.eligible_count)
+        self.assertLess(exp.batched_calls, exp.naive_calls)
+        self.assertEqual(exp.calls_saved, exp.naive_calls - exp.batched_calls)
+        self.assertEqual(exp.batch_count, exp.batched_calls)
+        self.assertEqual(exp.degraded, 0)
+
+    def test_experiment_serializable(self):
+        exp = run_batching_experiment()
+        data = exp.to_dict()
+        self.assertIn("calls_saved", data)
+        self.assertIn("note", data)
+        self.assertEqual(data["sample_count"], len(SYNTHETIC_CASES))
 
 
 class CliTests(unittest.TestCase):

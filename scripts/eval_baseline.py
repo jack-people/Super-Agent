@@ -25,6 +25,7 @@ from super_agent.evaluation import (
     BaselineReport,
     compare_reports,
     run_baseline,
+    run_batching_experiment,
 )
 from super_agent.evaluation.baseline import CountingGateway
 
@@ -54,7 +55,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-path", action="store_true", help="Exercise the Slow Path with a counting mock gateway.")
     parser.add_argument("--unit-price", type=float, default=0.0, help="Cost per token for the estimate basis.")
     parser.add_argument("--case", action="append", dest="cases", help="Limit to a case_id (repeatable).")
+    parser.add_argument("--batching", action="store_true", help="Report Slow-Path batching call savings instead of a replay baseline.")
     args = parser.parse_args(argv)
+
+    if args.batching:
+        experiment = run_batching_experiment(config_factory=lambda: _config(args.model_path))
+        print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
 
     cfg = _config(args.model_path)
     gateway_factory = (lambda: CountingGateway(tokens_per_call=120)) if args.model_path else None
