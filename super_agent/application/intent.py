@@ -2,6 +2,7 @@
 import re
 
 from .progress import progress_subject
+from .work_items import LINK, MERGE
 
 _ID = r"[0-9a-f]{32}"
 _CANCEL = re.compile(r"(?:请)?(?:取消|停止|cancel|stop)\s*(?:当前|这个|本|the current\s+)?(?:任务|task)?\s*(?:ID[:：]?\s*)?(`?" + _ID + r"`?)?", re.I)
@@ -11,7 +12,7 @@ _RESUME = re.compile(r"^(?:请)?(?:继续|接着|续接|恢复|resume\b|continue
 _UPDATE = re.compile(r"^(?:请)?(?:补充[：:]|补充说明|另外[，,：:]|also\b|(?:follow-up|additional)\s+[^\n:：]{1,40}[:：])", re.I)
 _INSPECT = re.compile(r"^(?:请)?(?:检查|排查|复现|审查|定位|inspect\b|investigate\b|diagnose\b|review\b|verify\b|check\b)", re.I)
 _WORK = re.compile(r"^(?:请|帮我\s*)?(?:开发|从头|新建|新增|实现|添加|修改|修复|更新|重构|删除|写一|调整|add\b|build\b|create\b|develop\b|execute\b|fix\b|implement\b|update\b|change\b|write\b|apply\b|refactor\b|run\b|remove\b|persist\b)", re.I)
-_MIXED = re.compile(r"^先(.+?)[，,。；;]\s*(?:然后|再)\s*(.+)$", re.S)
+_MIXED = re.compile(r"^先?(.+?)[，,。；;？?]\s*(?:然后|再|如果|若)\s*(.+)$", re.S)
 
 
 def followup_action(text):
@@ -22,11 +23,11 @@ def followup_action(text):
 def local_intent(event):
     text = event["text"].strip().rstrip("。！!？?")
     text = re.sub(r"^@super-agent\s+", "", text, flags=re.I)
-    if _UPDATE.match(text):
-        return "update", None
     if not event["addressed"]:
-        return None, None
-    if event["source"] in ("manual", "feishu"):
+        return ("update", None) if _UPDATE.match(text) else (None, None)
+    if LINK.fullmatch(event["text"].strip()) or MERGE.fullmatch(event["text"].strip()):
+        return "manage", None
+    if event["source"] in ("manual", "feishu", "github") and event["kind"] != "ci":
         mixed = _MIXED.fullmatch(text)
         if mixed and progress_subject(mixed[1]) is not None:
             return "mixed", progress_subject(mixed[1])
@@ -38,9 +39,21 @@ def local_intent(event):
             return "pause", None
         if (subject := progress_subject(text)) is not None:
             return "progress", subject
+    if re.search(r"怎么实现|如何实现|怎么做|为什么|只(?:给|要)方案|先别改|不要改代码|不要修改", text):
+        if not _INSPECT.match(text):
+            return "question", None
+    if re.search(r"[?？]$|吗$|如何|怎么样", event["text"]) and not _INSPECT.match(text):
+        return "question", None
+    if _UPDATE.match(text):
+        return "update", None
+    if match := re.fullmatch(r"(?:那就|请)?(?:按原需求)?重新开始(?:开发)?(?:\s+(" + _ID + r"))?(?:[，,].+)?", text, re.I):
+        return "restart", match[1] or ""
     if _RESUME.match(text):
         task_id = re.search(r"\b" + _ID + r"\b", text, re.I)
-        return "resume", task_id[0].lower() if task_id else ""
+        if task_id:
+            return "resume", task_id[0].lower()
+        name = re.sub(r"^(?:[，, ]|上次的?|之前的?|那个|未完成的?|开发|完成|实现|这个|当前|任务|项目)+", "", _RESUME.sub("", text))
+        return "resume", name.strip()
     if re.match(r"^(?:请)?(?:从头(?:开始)?|重新从头|start from scratch\b)", text, re.I):
         return "fresh", None
     if event.get("read_only") or _INSPECT.match(text):

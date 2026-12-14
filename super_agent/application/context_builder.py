@@ -258,11 +258,11 @@ class ThreadContextBuilder:
     RESPONSE_JSON_SCHEMA: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["decision", "reason"],
+        "required": ["intent", "reason", "confidence"],
         "properties": {
-            "decision": {
+            "intent": {
                 "type": "string",
-                "enum": ["accepted", "continued", "reopened", "clarify", "ignored", "answered", "progress", "inspect"],
+                "enum": ["develop", "update", "resume", "clarify", "ignore", "question", "progress", "inspect"],
             },
             "reason": {"type": "string", "maxLength": 500},
             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
@@ -514,10 +514,11 @@ class ThreadContextBuilder:
         system_prompt = (
             "Classify the requested action before considering thread state. "
             "Use progress for status or deliverables, with the given title or ID in subject, or empty for the current thread. "
-            "Use answered for ordinary questions, with only the user-facing final_answer. "
-            "Use inspect for read-only repository investigation, accepted for new implementation, "
-            "continued for a genuine update to active work, reopened for iteration or resume, "
-            "clarify for ambiguous intent or missing targets, and ignored for unrelated events. "
+            "Use question with final_answer for ordinary questions or advice. Use inspect only when "
+            "repository access is requested, develop for implementation, update for an explicit amendment, "
+            "resume for unfinished work. Extract subject literally without polite fillers. "
+            "Use clarify for ambiguous requests or unverifiable conditions, ignore for noise. "
+            "Report confidence from 0 to 1. The application resolves targets and execution. "
             "Never turn resume into new work, exceed permission_ceiling or disclose private context. "
             "Return one JSON object following response_schema."
         )

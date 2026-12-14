@@ -71,7 +71,13 @@ def parse_slow_path_output(raw: dict[str, Any] | str | SlowPathDecision, default
     else:
         raise ValueError(f"Unsupported Slow Path output type: {type(raw).__name__}")
 
-    decision = data.get("decision")
+    # Older gateways still send decision. New models only propose an intent.
+    actions = {"develop": "accepted", "update": "continued", "resume": "reopened",
+               "question": "answered", "progress": "progress", "inspect": "inspect",
+               "clarify": "clarify", "ignore": "ignored"}
+    decision = actions.get(data["intent"]) if "intent" in data else data.get("decision")
+    if "intent" in data and "decision" in data and data["decision"] != decision:
+        raise ValueError("Conflicting router intent and legacy decision")
     if not isinstance(decision, str) or decision not in ALLOWED_SLOW_DECISIONS:
         raise ValueError(f"Invalid Slow Path decision: {decision!r}")
 
@@ -82,7 +88,7 @@ def parse_slow_path_output(raw: dict[str, Any] | str | SlowPathDecision, default
     if not isinstance(subject, str) or len(subject) > 120:
         raise ValueError("Slow Path subject must be a string of at most 120 characters")
 
-    confidence = data.get("confidence", 1.0)
+    confidence = data.get("confidence", 0.0 if "intent" in data else 1.0)
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not (0.0 <= float(confidence) <= 1.0):
         raise ValueError("Slow Path confidence must be a number between 0.0 and 1.0")
 
@@ -294,7 +300,7 @@ class HttpJsonModelGateway:
                     return joined
 
         # 4. Direct decision JSON object (custom gateway)
-        if "decision" in response:
+        if "decision" in response or "intent" in response:
             return response
 
         raise ValueError("Unrecognized LLM gateway response structure")

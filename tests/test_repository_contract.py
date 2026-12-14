@@ -55,6 +55,40 @@ class RepositoryContractMixin:
             "addressed": True,
         }
 
+    def test_work_item_survives_multiple_threads_and_restarts(self):
+        import json
+        from super_agent.infrastructure.work_items import migrate_work_items
+
+        def send(key, text):
+            return self.engine.receive(dict(self.event(key), source="feishu", text=text,
+                                            thread_key="feishu:oc_test:" + key))
+
+        first = send("start", "开发象棋游戏")
+        self.engine.claim()
+        self.engine.finish(first["task_id"], "blocked", result=json.dumps({"snapshot_id": "s1"}))
+        link = send("bind", "确认关联任务 " + first["task_id"] + " 别名 棋盘")
+        self.assertEqual(link["work_id"], first["task_id"])
+        second = send("second", "继续棋盘")
+        self.assertEqual(second["decision"], "reopened")
+        self.assertEqual(second["work_id"], first["task_id"])
+        self.assertEqual(self.engine.claim()["previous_snapshot_id"], "s1")
+        self.engine.finish(second["task_id"], "blocked", result=json.dumps({"snapshot_id": "s2"}))
+        third = send("third", "先告诉我象棋进度，再继续开发")
+        self.assertEqual(third["decision"], "reopened")
+        self.assertIn(second["task_id"], third["final_answer"])
+        task = self.engine.claim()
+        self.assertEqual(task["previous_snapshot_id"], "s2")
+        self.assertIn("开发象棋游戏", task["router_plan"])
+        self.assertEqual(task["work_id"], first["task_id"])
+        with self.store1.tx() as db:
+            db.execute("DELETE FROM work_tickets WHERE ticket_id=?", (third["task_id"],))
+            migrate_work_items(db)
+            migrate_work_items(db)
+        self.assertEqual(send("query", "棋盘进度")["work_id"], first["task_id"])
+        count = self.store2.db.execute("SELECT count(*) AS n FROM work_tickets WHERE work_id=?",
+                                       (first["task_id"],)).fetchone()["n"]
+        self.assertEqual(count, 3)
+
     def test_event_duplicate_is_idempotent(self):
         first = self.engine.receive(self.event())
         second = self.engine.receive(self.event())

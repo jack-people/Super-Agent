@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import uuid
 from .store_queries import StoreQueries
+from .work_items import migrate_work_items
 from ..domain.clock import now
 from ..domain.errors import UserError
 
@@ -198,6 +199,7 @@ class Store(StoreQueries):
                            (thread_id, row["event_id"], "issue", row["created_at"]))
                 db.execute("INSERT INTO mandates(id,ticket_id,scope,permissions_json,created_at) VALUES(?,?,?,?,?)",
                            (uuid.uuid4().hex, row["id"], row["repository"], '["simulation.execute"]', row["created_at"]))
+            migrate_work_items(db)
             self.db.execute("PRAGMA user_version=6")
 
     def _sync_fts_entry(self, db, entry_id: str, title: str, content: str, tags: str, status: str) -> None:

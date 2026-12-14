@@ -1,0 +1,110 @@
+"""Resolve durable work within an authorized conversation before dispatch."""
+import re
+
+from .progress import progress_subject, _format_progress
+
+ID = r"[a-f0-9]{32}"
+LINK = re.compile(rf"确认关联任务\s*({ID})(?:\s+别名\s+([^\n]{{1,60}}))?", re.I)
+MERGE = re.compile(rf"确认合并任务\s*({ID})\s*到\s*({ID})", re.I)
+
+
+def focus(db, thread_id, actor, work_id):
+    db.execute("INSERT INTO work_focus(thread_id,actor,work_id) VALUES(?,?,?) "
+               "ON CONFLICT(thread_id,actor) DO UPDATE SET work_id=excluded.work_id",
+               (thread_id, actor, work_id))
+
+
+def candidates(db, event, thread, subject="", *, github_login=None, linking=False):
+    """IDs address one ticket. Names and context address the latest iteration."""
+    actor = event["actor"]
+    tid = thread["id"] if thread else ""
+    key = event.get("thread_key", "")
+    exact = bool(re.fullmatch(ID, subject, re.I))
+    params = [actor, tid, event["repository"], actor, tid]
+    scope = ["k.thread_id=?", "f.work_id IS NOT NULL"]
+    if event["source"] == "feishu" and key.startswith("feishu:oc_") and key.count(":") >= 2:
+        prefix = key.rpartition(":")[0] + ":"
+        scope.append("substr(h.external_key,1,?)=?")
+        params.extend((len(prefix), prefix))
+    elif exact and event["source"] != "feishu":
+        scope.append("1=1")
+    access = "(t.actor=? AND (" + " OR ".join(scope) + "))"
+    if github_login:
+        access += " OR (e.source='github' AND t.actor=? AND " + ("1=1" if linking and exact else "f.work_id IS NOT NULL") + ")"
+        params.append(github_login)
+    sql = (
+        "SELECT t.id,t.title,t.status,t.cancel_requested,k.thread_id,l.work_id,w.goal,"
+        "f.work_id AS focused,t.actor,e.decision FROM tasks t JOIN tickets k ON k.id=t.id "
+        "JOIN events e ON e.id=t.event_id JOIN threads h ON h.id=k.thread_id "
+        "JOIN work_tickets l ON l.ticket_id=t.id JOIN work_items w ON w.id=l.work_id "
+        "LEFT JOIN work_focus f ON f.work_id=l.work_id AND f.actor=? AND f.thread_id=? "
+        "WHERE t.repository=? AND (" + access + ")"
+    )
+    if exact:
+        sql += " AND t.id=?"
+        params.append(subject.lower())
+    elif subject:
+        pattern = "%" + subject.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        sql += (" AND (LOWER(w.goal) LIKE ? ESCAPE '!' OR EXISTS "
+                "(SELECT 1 FROM work_aliases a WHERE a.work_id=w.id AND a.alias=?))")
+        params.extend((pattern, subject.lower()))
+    items = {}
+    for row in db.execute(sql + " ORDER BY t.created_at DESC,t.id DESC", tuple(params)):
+        if not exact and (progress_subject(row["title"]) is not None or row["decision"] == "inspect"):
+            continue
+        items.setdefault(row["work_id"], dict(row))
+    matches = list(items.values())
+    preferred = [r for r in matches if r["focused"]]
+    local = [r for r in matches if r["thread_id"] == tid]
+    return preferred or local or matches
+
+
+def choices(matches):
+    if not matches:
+        return "没有找到对应任务，请说明任务名称或提供任务 ID。"
+    return "找到多个对应任务，请指定任务 ID：" + "；".join(
+        f"「{r['title']}」 {r['id']}" for r in matches[:5])
+
+
+def progress(db, matches):
+    if len(matches) != 1:
+        return choices(matches)
+    row = matches[0]
+    task = dict(db.execute("SELECT id,title,status,result FROM tasks WHERE id=?", (row["id"],)).fetchone())
+    task["title"] = row["goal"].splitlines()[0][:120]
+    return _format_progress(task)
+
+
+def manage(db, event, thread, github_login):
+    text = event["text"].strip()
+    link = LINK.fullmatch(text)
+    if link:
+        matches = candidates(db, event, thread, link[1], github_login=github_login, linking=True)
+        if not matches:
+            return "未找到可关联的任务。", None
+        item = matches[0]
+        if link[2]:
+            if item["actor"] != event["actor"]:
+                return "跨渠道关联只允许查看进度。", None
+            db.execute("INSERT INTO work_aliases(work_id,alias) VALUES(?,?) ON CONFLICT DO NOTHING",
+                       (item["work_id"], link[2].strip().lower()))
+        return "已关联该任务，后续可在此话题查询进度。", item["work_id"]
+    merge = MERGE.fullmatch(text)
+    if not merge:
+        return "请提供需要关联的任务 ID。", None
+    pair = [candidates(db, event, thread, key) for key in merge.groups()]
+    if not all(pair):
+        return "未找到可合并的任务。", None
+    src, dst = (rows[0]["work_id"] for rows in pair)
+    if src == dst:
+        return "两个工单已经属于同一任务。", dst
+    if db.execute("SELECT 1 FROM work_tickets l JOIN tasks t ON t.id=l.ticket_id "
+                  "WHERE l.work_id IN (?,?) AND t.status IN ('queued','running')", (src, dst)).fetchone():
+        return "请等待任务结束后再合并。", None
+    db.execute("INSERT INTO work_aliases(work_id,alias) SELECT ?,alias FROM work_aliases "
+               "WHERE work_id=? ON CONFLICT DO NOTHING", (dst, src))
+    db.execute("DELETE FROM work_aliases WHERE work_id=?", (src,))
+    db.execute("UPDATE work_focus SET work_id=? WHERE work_id=?", (dst, src))
+    db.execute("UPDATE work_tickets SET work_id=? WHERE work_id=?", (dst, src))
+    db.execute("DELETE FROM work_items WHERE id=?", (src,))
+    return "已合并历史工单，原工单和执行记录已保留。", dst

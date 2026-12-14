@@ -116,10 +116,14 @@ class ModelBackedSemanticEvaluator:
             slow_input,
             token_budget=int(getattr(config, "router_context_token_budget", 3200)),
         )
+        raw_output = None
         try:
             raw_output = self.gateway.evaluate_trigger(prompt_bundle, slow_input)
             parsed = parse_slow_path_output(raw_output, default_model=getattr(self.gateway, "model_name", "model-gateway"))
         except Exception as exc:
+            if raw_output is not None:
+                return EventDecision("clarify" if event["addressed"] else "ignored",
+                                     "inconsistent model response", clarification_prompt="请确认要操作的任务及动作。")
             if not getattr(config, "evaluator_fallback_to_rules", True):
                 return EventDecision(
                     "clarify" if event["addressed"] else "ignored",
@@ -127,6 +131,12 @@ class ModelBackedSemanticEvaluator:
                     clarification_prompt="暂时无法判断这条消息的意图。请明确是查进度、检查代码，还是发起开发任务。",
                 )
             fb = self.fallback.evaluate(event, config, thread_context=thread_context)
+            if fb.decision in ("accepted", "continued", "reopened", "inspect") and (
+                not event["addressed"] or local_intent(event)[0] not in ("work", "fresh", "inspect", "update")
+                or event["text"].rstrip().endswith(("?", "？", "吗"))
+            ):
+                return EventDecision("clarify" if event["addressed"] else "ignored",
+                                     "ambiguous fallback", clarification_prompt="请确认是否要执行项目操作。")
             return EventDecision(
                 decision=fb.decision,
                 reason=f"{fb.reason} (LLM fallback: {type(exc).__name__})",
@@ -140,6 +150,8 @@ class ModelBackedSemanticEvaluator:
         # Deterministic permission ceiling clamp: LLM can restrict permissions, never expand them.
         clamped_perms = clamp_permissions(parsed.requested_permissions, config)
         decision = parsed.decision
+        if decision in ("continued", "reopened") and parsed.subject and parsed.subject not in event["text"]:
+            return EventDecision("clarify", "unverified target", clarification_prompt="请指定要继续的任务。")
         if decision in ("answered", "progress") and not event["addressed"]:
             return EventDecision("ignored", "direct answers require an explicitly addressed request", model=parsed.model)
         if decision == "inspect":

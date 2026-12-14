@@ -1,0 +1,43 @@
+"""Additive schema shared by SQLite, PostgreSQL and legacy imports."""
+import json
+
+
+def migrate_work_items(db):
+    for statement in (
+        "CREATE TABLE IF NOT EXISTS work_items (id TEXT PRIMARY KEY REFERENCES tickets(id), "
+        "repository TEXT NOT NULL, owner TEXT NOT NULL, goal TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS work_tickets (ticket_id TEXT PRIMARY KEY REFERENCES tickets(id), "
+        "work_id TEXT NOT NULL REFERENCES work_items(id))",
+        "CREATE INDEX IF NOT EXISTS work_history ON work_tickets(work_id)",
+        "CREATE INDEX IF NOT EXISTS work_owner ON work_items(repository,owner)",
+        "CREATE TABLE IF NOT EXISTS work_aliases (work_id TEXT REFERENCES work_items(id), "
+        "alias TEXT NOT NULL, PRIMARY KEY(work_id,alias))",
+        "CREATE TABLE IF NOT EXISTS work_focus (thread_id TEXT REFERENCES threads(id), actor TEXT NOT NULL, "
+        "work_id TEXT NOT NULL REFERENCES work_items(id), PRIMARY KEY(thread_id,actor))",
+    ):
+        db.execute(statement)
+    rows = db.execute(
+        "SELECT t.id,t.repository,t.actor,v.plan_json FROM tasks t JOIN tickets k ON k.id=t.id "
+        "LEFT JOIN evaluations v ON v.trigger_id=t.event_id LEFT JOIN work_tickets l ON l.ticket_id=t.id "
+        "WHERE l.ticket_id IS NULL ORDER BY t.created_at,t.id"
+    ).fetchall()
+    for row in rows:
+        try:
+            plan = json.loads(row["plan_json"] or "{}")
+        except ValueError:
+            plan = {}
+        source = plan.get("resume_source") if isinstance(plan, dict) else None
+        link = db.execute(
+            "SELECT l.work_id FROM work_tickets l JOIN tasks t ON t.id=l.ticket_id "
+            "WHERE t.id=? AND t.repository=? AND t.actor=?",
+            (source, row["repository"], row["actor"]),
+        ).fetchone() if isinstance(source, str) else None
+        attach(db, row["id"], link["work_id"] if link else None)
+
+
+def attach(db, ticket_id, work_id):
+    if not work_id:
+        db.execute("INSERT INTO work_items(id,repository,owner,goal) "
+                   "SELECT id,repository,actor,text FROM tasks WHERE id=? ON CONFLICT DO NOTHING", (ticket_id,))
+    db.execute("INSERT INTO work_tickets(ticket_id,work_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+               (ticket_id, work_id or ticket_id))

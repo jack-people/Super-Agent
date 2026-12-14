@@ -12,11 +12,14 @@ _ACTION_PREFIX = re.compile(
     r"^(?:请\s*)?(?:帮我\s*)?(?:新增|添加|增加|开发|新建|实现|修复|修改|改进|更新|优化|重构|"
     r"补充|继续|恢复|检查|排查|复现|审查|定位|取消|暂停|停止|调整|删除|支持|完善|从头|设计|写|做|接入|展示|显示|需要)"
 )
-_TASK_ID = re.compile(r"[0-9a-f]{32}", re.I)
+_FILLER = re.compile(r"^(?:另外[，, ]*|请|帮我|给我|看看|看下|检查一下|上次的?|之前的?|那个|现在|当前|目前)+")
 
 
 def progress_subject(text):
     text = text.strip().rstrip("。！!？?")
+    text = _FILLER.sub("", text)
+    if match := re.fullmatch(_SUBJECT + r"(?:现在)?(?:能玩了吗|可以体验了吗|搞得怎么样了|有消息了吗|做完了吗|做完没有)", text):
+        return match["subject"].strip()
     if re.fullmatch(r"(?:当前|目前)?" + _LABEL, text):
         return ""
     match = _REQUEST.fullmatch(text) or _QUESTION.fullmatch(text) or _MILESTONE.fullmatch(text)
@@ -25,46 +28,6 @@ def progress_subject(text):
     if not match or re.search(r"并(?:且|完成|实现|修复|修改|提交|开发)|然后", match["subject"]):
         return None
     return match["subject"].strip()
-
-
-def progress_answer(db, event, thread, subject):
-    if _TASK_ID.fullmatch(subject):
-        task = db.execute(
-            "SELECT id,title,status,result FROM tasks WHERE id=? AND repository=? AND actor=?",
-            (subject.lower(), event["repository"], event["actor"]),
-        ).fetchone()
-        return _format_progress(task) if task else "没有找到你发起的对应任务。请核对任务 ID。"
-    scope, params = [], []
-    if thread:
-        scope.append("tk.thread_id=?")
-        params.append(thread["id"])
-    if subject and event["source"] == "feishu":
-        chat_prefix = (event.get("thread_key") or "").rpartition(":")[0] + ":"
-        if chat_prefix.startswith("feishu:oc_"):
-            scope.append("substr(th.external_key,1,?)=?")
-            params.extend((len(chat_prefix), chat_prefix))
-    if scope:
-        pattern = subject.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
-        rows = db.execute(
-            "SELECT t.id,t.title,t.status,t.result,tk.thread_id FROM tasks t JOIN tickets tk ON tk.id=t.id "
-            "JOIN threads th ON th.id=tk.thread_id WHERE t.repository=? AND t.actor=? "
-            "AND (" + " OR ".join(scope) + ") AND LOWER(t.title) LIKE ? ESCAPE '!' "
-            "ORDER BY t.created_at DESC,t.id DESC",
-            (event["repository"], event["actor"], *params, "%" + pattern + "%"),
-        )
-        matches = {}
-        for task in rows:
-            # Older versions sometimes turned these queries into development tickets.
-            if progress_subject(task["title"]) is None:
-                matches.setdefault(task["thread_id"], task)
-        if thread and thread["id"] in matches:
-            return _format_progress(matches[thread["id"]])
-        if len(matches) == 1:
-            return _format_progress(next(iter(matches.values())))
-        if matches:
-            choices = "；".join(f"「{t['title']}」 `{t['id']}`" for t in list(matches.values())[:5])
-            return f"找到多个对应任务。请提供任务 ID：{choices}。"
-    return "当前话题或同一飞书会话里没有找到你发起的对应任务。请在原任务话题查询，或给出任务名称。"
 
 
 def _format_progress(task):

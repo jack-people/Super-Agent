@@ -92,6 +92,7 @@ class Config:
     opensandbox_image: str = "python:3.12-slim"
     opensandbox_network_policy: str = "deny_all"
     opensandbox_timeout_seconds: int = 300
+    github_identities: dict[str, str] | None = None
 
     def __post_init__(self):
         if type(self.feishu_enabled) is not bool:
@@ -123,6 +124,14 @@ class Config:
         if not isinstance(self.allowed_actors, (list, tuple)) or not self.allowed_actors or any(not isinstance(a, str) or not a.strip() or len(a) > 200 for a in self.allowed_actors):
             raise UserError("allowed_actors must be a list of non-empty names (at most 200 characters)")
         object.__setattr__(self, "allowed_actors", tuple(self.allowed_actors))
+        if self.github_identities is not None:
+            if not isinstance(self.github_identities, dict) or any(
+                not isinstance(user, str) or not isinstance(login, str)
+                or not user.startswith("feishu:ou_") or user not in self.allowed_actors
+                or login not in self.allowed_actors or not re.fullmatch(r"[A-Za-z0-9-]+", login)
+                for user, login in self.github_identities.items()
+            ):
+                raise UserError("github_identities must map allowed Feishu actors to allowed GitHub logins")
         if type(self.workers) is not int or not 1 <= self.workers <= 8:
             raise UserError("workers must be between 1 and 8")
         if type(self.auto_accept) is not bool:

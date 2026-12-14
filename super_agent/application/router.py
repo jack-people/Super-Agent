@@ -1,6 +1,5 @@
 """Router: deterministic event admission, Slow Path orchestration, and Thread continuity."""
 import json
-from pathlib import Path
 import uuid
 from ..config import Config
 from ..domain.clock import now
@@ -10,8 +9,10 @@ from ..domain.mandates import clamp_permissions, compute_expiry
 from ..ports.repositories import Repository
 from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
-from .progress import progress_answer
-from .intent import followup_action, local_intent
+from ..infrastructure.work_items import attach
+from . import work_items
+from .decision import decide, resolve_dispatch
+from .intent import local_intent
 from .ticket_manager import TicketManager
 
 
@@ -74,6 +75,15 @@ class Router:
         ).fetchone()
         if row is None or row["actor"] not in self.config.allowed_actors:
             return None
+        if row["actor"] != event["actor"] and event["kind"] != "ci":
+            return None
+        if event["kind"] != "ci":
+            selected = db.execute(
+                "SELECT f.work_id,l.work_id AS running FROM work_focus f JOIN work_tickets l ON l.ticket_id=? "
+                "WHERE f.thread_id=? AND f.actor=?", (row["task_id"], thread["id"], event["actor"]),
+            ).fetchone()
+            if selected and selected["work_id"] != selected["running"]:
+                return None
         return (row["subscription_id"], row["assignment_id"], row["task_id"])
 
     @staticmethod
@@ -98,9 +108,13 @@ class Router:
             ).fetchone()
         if evaluation:
             result["thread_id"] = evaluation["thread_id"]
+            plan = json.loads(evaluation["plan_json"] or "{}")
+            work_id = plan.get("work_id")
+            if work_id:
+                result["work_id"] = work_id
             if existing["decision"] == "clarify":
                 result["clarification_prompt"] = clarification_from_plan(evaluation["plan_json"], existing["reason"])
-            answer = json.loads(evaluation["plan_json"] or "{}").get("final_answer")
+            answer = plan.get("final_answer")
             if answer:
                 result["final_answer"] = answer
         return result
@@ -108,6 +122,15 @@ class Router:
     def _evaluate(self, event, thread, bundle):
         router_budget = int(getattr(self.config, "router_context_token_budget", 3200))
         snapshot = ThreadContextBuilder.build_thread_snapshot(bundle, token_budget=max(250, int(router_budget * 0.45)))
+        if event["source"] == "feishu" and event["addressed"] and event.get("thread_key"):
+            with self.store.tx(write=False) as db:
+                items = work_items.candidates(db, event, thread)
+            if items:
+                snapshot = dict(snapshot or {})
+                snapshot["related_work"] = [
+                    {"title": redact_sensitive_text(row["goal"], max_chars=80), "status": row["status"]}
+                    for row in items[:4]
+                ]
         project_memory = None
         if self.memory is not None:
             try:
@@ -124,44 +147,6 @@ class Router:
             except TypeError:
                 # Compatibility with custom 2-argument evaluators.
                 return self.evaluator.evaluate(event, self.config)
-
-    @staticmethod
-    def _resolve_work(db, event, thread, decision, intent, clarification, resume_source):
-        """Bind updates to an eligible Ticket. A missing target never creates work."""
-        latest = None
-        if thread or resume_source:
-            scope = "t.id=?" if resume_source else "tk.thread_id=?"
-            latest = db.execute(
-                "SELECT t.id,t.status,t.result,t.cancel_requested,tk.thread_id "
-                "FROM tickets tk JOIN tasks t ON t.id=tk.id WHERE " + scope +
-                " AND t.repository=? AND t.actor=? ORDER BY tk.created_at DESC,tk.id DESC LIMIT 1",
-                (resume_source or thread["id"], event["repository"], event["actor"]),
-            ).fetchone()
-        active = latest and latest["status"] in ("queued", "running") and not latest["cancel_requested"]
-        if active and (decision == "continued" or intent in ("resume", "update")):
-            if thread and latest["thread_id"] == thread["id"]:
-                return "continued", latest["id"], "", None
-            return "clarify", None, "该任务仍在运行或排队。请回到原任务话题继续。", None
-        if active:
-            return "clarify", None, "当前话题已有运行中或排队中的任务。请明确补充现有任务，或在新话题发送新的开发指令。", None
-        if intent == "resume" or (decision == "reopened" and intent not in ("work", "update")
-                                  and not event.get("review_changes_requested")):
-            try:
-                result = json.loads(latest["result"] or "{}") if latest else {}
-            except (TypeError, ValueError):
-                result = {}
-            if isinstance(result, dict):
-                worktree = result.get("worktree")
-                recoverable = bool(result.get("snapshot_id") or result.get("changed_files")
-                                   and isinstance(worktree, str) and Path(worktree).is_dir())
-                if latest and latest["status"] in ("ready_for_review", "blocked", "failed", "accepted") and not latest["cancel_requested"] and recoverable:
-                    return "reopened", None, "", latest["id"]
-            return "clarify", None, "没有找到可恢复的任务产物。请回到原任务话题、提供任务 ID，或明确从头开始并说明目标。", None
-        if decision == "reopened" and latest and not active and not latest["cancel_requested"]:
-            return "reopened", None, "", None
-        if decision in ("continued", "reopened") or intent == "update":
-            return "clarify", None, "没有找到可接收这条更新的任务。请回到原任务话题并说明要继续的内容。", None
-        return decision, None, clarification, None
 
     def _cancel_task(self, db, event, thread, task_id):
         scope = "t.id=?" if task_id else "tk.thread_id=?"
@@ -183,9 +168,6 @@ class Router:
         event_id = uuid.uuid4().hex
         thread_key = event.get("thread_key")
         intent, argument = local_intent(event)
-        action_text = followup_action(event["text"]) if intent == "mixed" else None
-        action_intent, _ = local_intent(dict(event, text=action_text)) if action_text else (None, None)
-
         while True:
             with self.store.tx(write=False) as db:
                 duplicate = self._duplicate(db, event, payload)
@@ -198,7 +180,7 @@ class Router:
                 needs_context = fast_decision is None or fast_decision.decision == "defer"
                 thread = self._find_thread(db, thread_key) if needs_context else None
                 revision = self._thread_revision(db, thread)
-                direct = intent in ("progress", "cancel", "pause", "mixed", "resume") and needs_context
+                direct = intent in ("progress", "cancel", "pause", "mixed", "resume", "restart", "manage") and needs_context
                 subscription_intent = (intent == "resume" and not argument or intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
                 target = self._subscription_target(db, thread, event) if needs_context and subscription_intent else None
@@ -207,9 +189,8 @@ class Router:
             if target is not None:
                 evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription", model="subscription-fast-path")
             elif direct:
-                decision = {"progress": "progress", "cancel": "cancel", "pause": "answered", "resume": "reopened", "mixed": {
-                    "work": "accepted", "fresh": "accepted", "inspect": "inspect",
-                }.get(action_intent, "clarify")}[intent]
+                decision = {"progress": "progress", "cancel": "cancel", "pause": "answered",
+                            "resume": "reopened", "restart": "accepted", "mixed": "progress", "manage": "answered"}[intent]
                 evaluated = EventDecision(decision, "explicit interaction intent", model="interaction-fast-path",
                                           subject=argument or "", final_answer=(
                                               "当前支持取消运行中的任务。若要取消，请发送「取消当前任务」。"
@@ -217,18 +198,18 @@ class Router:
             else:
                 evaluated = self._evaluate(event, thread, bundle) if needs_context else fast_decision
             result = self._admit(event, payload, event_id, evaluated, needs_context, revision,
-                                 target=target, intent=intent, action_text=action_text)
+                                 target=target, intent=intent)
             if result is not None:
                 break
 
         if on_admitted is not None:
             on_admitted(result)
         if result.get("thread_id") and not result["duplicate"]:
-            if intent not in ("progress", "cancel", "pause", "mixed") and evaluated.decision != "progress":
+            if intent not in ("progress", "cancel", "pause", "mixed", "manage") and evaluated.decision != "progress":
                 self._refresh_summary(result["thread_id"], event_id, allow_model=target is None)
         return result
 
-    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None, intent=None, action_text=None):
+    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None, intent=None):
         thread_key = event.get("thread_key")
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
@@ -236,6 +217,9 @@ class Router:
             if duplicate is not None:
                 return duplicate
 
+            if needs_context:
+                # Serialize cross-thread resumes and explicit merges for this owner.
+                self.store.lock_thread_key(db, "owner:" + event["repository"] + ":" + event["actor"])
             if target is not None:
                 # Freeze subscription closure before locking the Thread. Finish
                 # and Watchdog close subscriptions before updating that Thread.
@@ -254,35 +238,44 @@ class Router:
                 if target is not None and self._subscription_target(db, thread, event) != target:
                     return None
 
-            decision, reason = evaluated.decision, evaluated.reason
-            if decision == "accepted" and intent == "inspect":
-                decision = "inspect"
-            elif intent == "fresh" and decision in ("accepted", "reopened", "continued"):
-                decision = "accepted"
+            action = decide(event, intent, evaluated)
+            decision, reason = action.decision, evaluated.reason
+            action_text = action.text
             stamp = now()
             final_answer = ""
-            clarification = evaluated.clarification_prompt
-
-            # Rejected events are never allowed to attach to an existing Thread.
+            clarification = action.question or evaluated.clarification_prompt
+            work_id = task_id = resume_source = None
+            login = (self.config.github_identities or {}).get(event["actor"]) if event["source"] == "feishu" else None
+            matches = []
             if decision == "rejected":
                 thread = None
-
-            if decision == "cancel":
+            elif intent == "manage":
+                final_answer, work_id = work_items.manage(db, event, thread, login)
+            elif decision == "cancel":
                 final_answer = self._cancel_task(db, event, thread, evaluated.subject)
                 decision = "answered"
-            elif decision == "progress" or intent == "mixed" and decision != "rejected":
-                final_answer = progress_answer(db, event, thread, evaluated.subject)
+            elif decision == "progress" or intent == "mixed":
+                matches = work_items.candidates(db, event, thread, evaluated.subject, github_login=login)
+                final_answer = work_items.progress(db, matches)
+                if len(matches) == 1:
+                    work_id = matches[0]["work_id"]
                 if decision == "progress":
                     decision = "answered"
+                elif len(matches) != 1 or matches[0]["actor"] != event["actor"]:
+                    decision, clarification = "clarify", "请先确认本渠道中唯一可操作的任务。"
+                elif action.condition and matches[0]["status"] != action.condition:
+                    decision = "answered"
+                    final_answer += " 条件未满足，未执行后续操作。"
 
-            task_id = None
-            resume_source = None
-            if target is not None:
+            if target is not None and decision == "continued":
                 task_id = target[2]
-            elif decision in ("accepted", "continued", "reopened") or intent == "resume" and decision == "clarify":
-                decision, task_id, clarification, resume_source = self._resolve_work(
-                    db, event, thread, decision, intent, clarification, evaluated.subject if intent == "resume" else "",
+            elif decision in ("accepted", "continued", "reopened"):
+                decision, task_id, clarification, resume_source, work_id = resolve_dispatch(
+                    db, event, thread, action, evaluated.subject, matches, work_id, intent == "mixed",
                 )
+            if task_id:
+                link = db.execute("SELECT work_id FROM work_tickets WHERE ticket_id=?", (task_id,)).fetchone()
+                work_id = link["work_id"] if link else None
 
             creates_ticket = decision in ("accepted", "reopened", "inspect")
 
@@ -333,6 +326,10 @@ class Router:
                     "INSERT INTO tickets(id,thread_id,status,created_at,updated_at) VALUES(?,?,?,?,?)",
                     (task_id, thread_id, "queued", stamp, stamp),
                 )
+                if decision == "inspect" or action.intent == "fresh":
+                    work_id = None
+                attach(db, task_id, work_id)
+                work_id = work_id or task_id
                 req_perms = getattr(evaluated, "requested_permissions", ())
                 if decision == "inspect" or event.get("read_only"):
                     req_perms = ("workspace.read", "checks.run") if "checks.run" in req_perms else ("workspace.read",)
@@ -387,9 +384,16 @@ class Router:
                     }, ensure_ascii=False), "pending", stamp),
                 )
 
+            if work_id and thread_id and decision in ("accepted", "reopened", "answered", "continued", "clarify"):
+                work_items.focus(db, thread_id, event["actor"], work_id)
+
             eval_model = getattr(evaluated, "model", "rule-based-fast-slow-pipeline")
             eval_conf = getattr(evaluated, "confidence", 1.0)
-            plan_obj = {}
+            plan_obj = {"intent": intent or evaluated.decision, "proposal": evaluated.decision}
+            if action.condition:
+                plan_obj["condition"] = action.condition
+            if work_id:
+                plan_obj["work_id"] = work_id
             if getattr(evaluated, "structured_plan", ""):
                 plan_obj["structured_plan"] = evaluated.structured_plan
             if decision == "clarify":
@@ -411,6 +415,8 @@ class Router:
             "task_id": task_id,
             "thread_id": thread_id,
         }
+        if work_id:
+            out["work_id"] = work_id
         if decision == "clarify":
             out["clarification_prompt"] = clarification or question
         if final_answer:

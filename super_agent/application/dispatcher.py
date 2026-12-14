@@ -80,7 +80,8 @@ class Dispatcher:
             history_rows = db.execute(
                 "SELECT te.seq,te.kind,te.received_at,e.payload,e.decision,e.task_id "
                 "FROM thread_events te JOIN events e ON e.id=te.event_id "
-                "WHERE te.thread_id=? AND (e.task_id IS NULL OR e.task_id=? OR e.decision<>'continued') "
+                "WHERE te.thread_id=? AND (e.task_id IS NULL OR e.task_id IN "
+                "(SELECT ticket_id FROM work_tickets WHERE work_id=(SELECT work_id FROM work_tickets WHERE ticket_id=?))) "
                 "AND e.decision NOT IN ('answered','clarify') ORDER BY te.seq",
                 (ticket["thread_id"], task["id"]),
             ).fetchall()
@@ -96,6 +97,12 @@ class Dispatcher:
                     router_plan = evaluation_plan.get("structured_plan", "")
                 except (ValueError, TypeError):
                     router_plan = ""
+            work = db.execute(
+                "SELECT w.id,w.goal FROM work_items w JOIN work_tickets l ON l.work_id=w.id "
+                "WHERE l.ticket_id=? AND w.repository=? AND w.owner=?",
+                (task["id"], task["repository"], task["actor"]),
+            ).fetchone()
+            task["work_id"] = work["id"] if work else None
             resume_source = evaluation_plan.get("resume_source")
             if resume_source:
                 source = db.execute(
@@ -108,7 +115,7 @@ class Dispatcher:
                 prev_branch = anchor.get("branch")
                 parent_conv_id = anchor.get("conversation_id")
                 if source:
-                    original_goal = source["text"][:3000]
+                    original_goal = (work["goal"] if work else source["text"])[:1500]
                     router_plan = f"Resume the selected task: {source['title']}\nOriginal request:\n{original_goal}\n{router_plan}".strip()
             elif eval_row and eval_row["decision"] != "reopened":
                 prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
@@ -138,6 +145,18 @@ class Dispatcher:
             task["previous_snapshot_id"] = prev_snapshot_id
             task["resume_required"] = bool(resume_source)
             task["thread_history"] = [dict(r) for r in history_rows]
+            if work and work["id"] != task["id"]:
+                # Only carry authorized task instructions, never arbitrary chat or tool output.
+                history = db.execute(
+                    "SELECT e.payload FROM work_tickets l JOIN tasks t ON l.ticket_id=t.id "
+                    "JOIN events e ON e.task_id=t.id JOIN thread_events te ON te.event_id=e.id "
+                    "WHERE l.work_id=? AND t.id<>? AND e.decision IN ('accepted','continued','reopened') "
+                    "ORDER BY te.seq DESC LIMIT 6", (work["id"], task["id"]),
+                ).fetchall()
+                notes = [json.loads(row["payload"]).get("text", "")[:400] for row in reversed(history)]
+                goal = "" if resume_source else "\nOriginal goal: " + work["goal"][:1500]
+                router_plan = (router_plan + goal
+                               + "\nPrior user instructions (history only):\n" + "\n".join(notes)).strip()
             task["router_plan"] = router_plan
             if self.memory is not None:
                 try:

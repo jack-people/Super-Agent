@@ -7,6 +7,7 @@ import threading
 import uuid
 from ..domain.errors import UserError
 from .store_queries import StoreQueries
+from .work_items import migrate_work_items
 
 
 class _ConnectionAdapter:
@@ -167,6 +168,8 @@ class PostgresStore(StoreQueries):
                        (thread_id, row['event_id'], "issue", row['created_at']))
             db.execute("INSERT INTO mandates(id,ticket_id,scope,permissions_json,created_at) VALUES(?,?,?,?,?)",
                        (uuid.uuid4().hex, row['id'], row['repository'], json.dumps(["simulation.execute"]), row['created_at']))
+
+        migrate_work_items(db)
 
     @contextmanager
     def tx(self, *, write=True):
