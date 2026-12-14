@@ -44,7 +44,9 @@ class StoreQueries:
     def tasks(self):
         with self.lock:
             return [dict(row) for row in self.db.execute(
-                "SELECT * FROM tasks ORDER BY created_at DESC, id DESC LIMIT 200"
+                "SELECT t.*,l.work_id,substr(w.goal,1,120) AS work_goal FROM tasks t "
+                "LEFT JOIN work_tickets l ON l.ticket_id=t.id LEFT JOIN work_items w ON w.id=l.work_id "
+                "ORDER BY t.created_at DESC,t.id DESC LIMIT 200"
             )]
 
     def task(self, task_id):

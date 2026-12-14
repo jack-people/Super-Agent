@@ -81,6 +81,15 @@ class Engine:
             })
         return result
 
+    def control(self, task_id, action):
+        with self.execution_operation():
+            result = self.tickets.control(task_id, action)
+        self.wake.set()
+        thread_id = self._task_thread_id(task_id)
+        if thread_id:
+            self.event_bus.publish(thread_id, "task.status", {"task_id": task_id, "status": result["status"]})
+        return result
+
     def retry(self, task_id):
         with self.execution_operation():
             result = self.tickets.retry(task_id)
@@ -108,8 +117,8 @@ class Engine:
             })
         return task
 
-    def finish(self, task_id, status, result=None, error=None, workspace=None):
-        out = self.tickets.finish(task_id, status, result, error, workspace)
+    def finish(self, task_id, status, result=None, error=None, workspace=None, *, cursor_seq=0, stage=0):
+        out = self.tickets.finish(task_id, status, result, error, workspace, cursor_seq=cursor_seq, stage=stage)
         thread_id = self._task_thread_id(task_id)
         if thread_id:
             self.event_bus.publish(thread_id, "task.status", {

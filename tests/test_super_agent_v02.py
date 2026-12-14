@@ -155,6 +155,12 @@ class V02Tests(unittest.TestCase):
                     conn.close()
             status, accepted = request("POST", "/api/events", self.event(thread_key="api-thread"))
             self.assertEqual(status, 200)
+            endpoint = "/api/tasks/" + accepted["task_id"]
+            self.assertEqual(request("POST", endpoint + "/pause", {})[1]["status"], "paused")
+            summary = request("GET", endpoint)[1]["progress"]
+            self.assertEqual(summary["status"], "已暂停")
+            self.assertEqual(summary["history"][0]["id"], accepted["task_id"])
+            self.assertEqual(request("POST", endpoint + "/resume", {})[1]["status"], "queued")
             status, listing = request("GET", "/api/threads")
             self.assertEqual(status, 200)
             self.assertEqual(len(listing["threads"]), 1)

@@ -237,8 +237,13 @@ def main():
 
     def acknowledge(event):
         if authorized(event):
+            from ..application.intent import local_intent
+            intent, _ = local_intent(event)
+            message = {"progress": "收到，正在查询任务记录。", "pause": "收到，正在核对暂停请求。",
+                       "release": "收到，正在检查恢复条件。", "resume": "收到，正在核对已有进度。", "update": "收到，正在核对补充要求。",
+                       "cancel": "收到，正在核对取消请求。"}.get(intent, "已收到，正在处理。")
             receipt_client.reply(event["external_id"], {
-                "elements": [{"tag": "markdown", "content": "已收到，正在处理。"}],
+                "elements": [{"tag": "markdown", "content": message}],
             }, "feishu:receipt:" + event["external_id"])
 
     def send(event):

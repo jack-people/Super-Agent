@@ -16,6 +16,7 @@ import json
 from typing import Any
 
 from .context_builder import redact_sensitive_text
+from .progress import blocker
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,12 @@ class RestrainedReportingPolicy:
         if topic == "ticket.status_changed":
             status = str(payload.get("status") or "")
             attempt = payload.get("attempt", 0)
+            if status == "paused":
+                return ReportingDecision(
+                    should_notify=True, milestone="paused", severity="info",
+                    dedupe_scope=f"ticket:{ticket_id}:paused:{outbox_id}", ticket_id=ticket_id,
+                    thread_id=thread_id, reason="已到达安全暂停点。",
+                )
             if status == "ready_for_review":
                 return ReportingDecision(
                     should_notify=True,
@@ -176,6 +183,7 @@ class ReportFormatter:
 
     _BADGES = {
         "answered": "[答复]",
+        "paused": "[已暂停]",
         "ready_for_review": "[待人工验收]",
         "inspection_completed": "[检查完成]",
         "blocked": "[需人工介入/已阻断]",
@@ -252,14 +260,32 @@ class ReportFormatter:
             "critical": "red",
         }.get(decision.severity, "grey")
 
+        # Keep operational identifiers, raw errors and local paths out of IM cards.
+        compact = summary
+        if decision.milestone == "answered" and payload.get("progress_query"):
+            compact = summary.split("\n任务 ID：", 1)[0] if summary.startswith("「") else summary
+        elif decision.milestone == "paused":
+            compact = "已保存当前进度。发送「恢复任务」继续，或在网页查看本轮记录。"
+        elif decision.milestone in ("failed", "blocked"):
+            compact = blocker(payload.get("error"), payload.get("block_reason"))
+        elif decision.milestone == "ready_for_review":
+            if payload.get("mode") == "simulation":
+                compact = "模拟流程已结束，没有执行真实开发或测试。"
+            elif changed_files:
+                compact = f"本轮有 {len(payload['changed_files'])} 项文件变更。请在网页核对执行报告和代码差异。"
+            else:
+                compact = "本轮已结束，未记录文件变更。请在网页核对执行报告。"
+        elif decision.milestone == "inspection_completed":
+            compact = "只读检查已完成，请在网页查看检查报告。"
+        card_title = badge if decision.milestone in ("answered", "clarify") else f"{badge} {title[:56]}"
         feishu_card = {
             "config": {"wide_screen_mode": True},
             "header": {
                 "template": feishu_header_color,
-                "title": {"tag": "plain_text", "content": f"{badge} {title}"},
+                "title": {"tag": "plain_text", "content": card_title},
             },
             "elements": [
-                {"tag": "markdown", "content": rendered_markdown},
+                {"tag": "markdown", "content": compact},
             ],
         }
 

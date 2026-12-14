@@ -155,7 +155,7 @@ class Router:
             rows = db.execute(
                 "SELECT t.id FROM tasks t JOIN tickets tk ON t.id=tk.id "
                 "WHERE " + scope + " AND t.actor=? AND t.repository=? "
-                "AND t.status IN ('queued','running') AND t.cancel_requested=0 LIMIT 2",
+                "AND t.status IN ('queued','running','pausing','paused') AND t.cancel_requested=0 LIMIT 2",
                 (key, event["actor"], event["repository"]),
             ).fetchall()
             if len(rows) == 1 and TicketManager.request_cancel(db, self.store, rows[0]["id"]):
@@ -180,8 +180,9 @@ class Router:
                 needs_context = fast_decision is None or fast_decision.decision == "defer"
                 thread = self._find_thread(db, thread_key) if needs_context else None
                 revision = self._thread_revision(db, thread)
-                direct = intent in ("progress", "cancel", "pause", "mixed", "resume", "restart", "manage") and needs_context
-                subscription_intent = (intent == "resume" and not argument or intent == "update"
+                direct = intent in ("progress", "cancel", "pause", "release", "mixed", "resume", "restart", "manage") and needs_context
+                subscription_intent = (intent == "resume" and not argument
+                                       or intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
                 target = self._subscription_target(db, thread, event) if needs_context and subscription_intent else None
                 bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and target is None else None
@@ -189,12 +190,10 @@ class Router:
             if target is not None:
                 evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription", model="subscription-fast-path")
             elif direct:
-                decision = {"progress": "progress", "cancel": "cancel", "pause": "answered",
+                decision = {"progress": "progress", "cancel": "cancel", "pause": "answered", "release": "answered",
                             "resume": "reopened", "restart": "accepted", "mixed": "progress", "manage": "answered"}[intent]
                 evaluated = EventDecision(decision, "explicit interaction intent", model="interaction-fast-path",
-                                          subject=argument or "", final_answer=(
-                                              "当前支持取消运行中的任务。若要取消，请发送「取消当前任务」。"
-                                              if intent == "pause" else ""))
+                                          subject=argument or "")
             else:
                 evaluated = self._evaluate(event, thread, bundle) if needs_context else fast_decision
             result = self._admit(event, payload, event_id, evaluated, needs_context, revision,
@@ -205,7 +204,7 @@ class Router:
         if on_admitted is not None:
             on_admitted(result)
         if result.get("thread_id") and not result["duplicate"]:
-            if intent not in ("progress", "cancel", "pause", "mixed", "manage") and evaluated.decision != "progress":
+            if intent not in ("progress", "cancel", "pause", "release", "mixed", "manage") and evaluated.decision != "progress":
                 self._refresh_summary(result["thread_id"], event_id, allow_model=target is None)
         return result
 
@@ -229,7 +228,7 @@ class Router:
             if needs_context and thread_key:
                 self.store.lock_thread_key(db, thread_key)
                 thread = self._find_thread(db, thread_key)
-                if thread is not None and evaluated.decision != "cancel":
+                if thread is not None and evaluated.decision != "cancel" and intent not in ("pause", "release", "resume"):
                     self.store.lock_thread(db, thread["id"])
                     thread = self._find_thread(db, thread_key)
                 # Re-evaluate outside the transaction if the Thread changed while we waited.
@@ -249,6 +248,27 @@ class Router:
             matches = []
             if decision == "rejected":
                 thread = None
+            elif intent in ("pause", "release", "resume") and target is None:
+                matches = work_items.candidates(db, event, thread, evaluated.subject, include_inspections=True)
+                if len(matches) != 1:
+                    decision, clarification = "clarify", work_items.choices(matches)
+                elif intent == "release" and matches[0]["status"] not in ("paused", "pausing"):
+                    decision, final_answer = "answered", "该任务未暂停，无需恢复。要继续开发，请发送「继续」并指定目标。"
+                elif intent == "pause" or matches[0]["status"] in ("paused", "pausing"):
+                    selected = matches[0]
+                    work_id = selected["work_id"]
+                    decision = "answered"
+                    try:
+                        state = TicketManager(self.store, self.config).control(
+                            selected["id"], "pause" if intent == "pause" else "resume", transaction=db,
+                        )["status"]
+                        final_answer = {
+                            "pausing": "已请求暂停。当前命令结束并保存结果后会通知你。",
+                            "paused": "任务已暂停。发送「恢复任务」可继续。",
+                            "queued": "任务已恢复排队，保留原需求和已保存的进度。",
+                        }.get(state, "已恢复并处理暂停前保存的执行结果，未重复运行命令。")
+                    except UserError as exc:
+                        final_answer = str(exc)
             elif intent == "manage":
                 final_answer, work_id = work_items.manage(db, event, thread, login)
             elif decision == "cancel":
@@ -293,7 +313,7 @@ class Router:
                     db.execute("UPDATE threads SET status='active', updated_at=? WHERE id=?", (stamp, thread_id))
                 elif decision == "clarify" and not db.execute(
                     "SELECT 1 FROM tickets tk JOIN tasks t ON t.id=tk.id WHERE tk.thread_id=? "
-                    "AND t.status IN ('queued','running')", (thread_id,),
+                    "AND t.status IN ('queued','running','pausing','paused')", (thread_id,),
                 ).fetchone():
                     db.execute("UPDATE threads SET status='awaiting_clarification', updated_at=? WHERE id=?", (stamp, thread_id))
                 else:
@@ -380,7 +400,7 @@ class Router:
                     (uuid.uuid4().hex, "thread.answered", thread_id, json.dumps({
                         "thread_id": thread_id, "thread_key": thread_key,
                         "repository": event["repository"], "title": event["text"].splitlines()[0][:120],
-                        "final_answer": final_answer,
+                        "final_answer": final_answer, "progress_query": evaluated.decision == "progress",
                     }, ensure_ascii=False), "pending", stamp),
                 )
 

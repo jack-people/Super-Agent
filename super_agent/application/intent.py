@@ -6,10 +6,11 @@ from .work_items import LINK, MERGE
 
 _ID = r"[0-9a-f]{32}"
 _CANCEL = re.compile(r"(?:请)?(?:取消|停止|cancel|stop)\s*(?:当前|这个|本|the current\s+)?(?:任务|task)?\s*(?:ID[:：]?\s*)?(`?" + _ID + r"`?)?", re.I)
-_PAUSE = re.compile(r"(?:请)?暂停(?:当前|这个|本)?任务")
+_PAUSE = re.compile(r"(?:请)?(?:暂停(?:一下)?|pause)\s*(?:当前|这个|本)?(?:任务)?\s*(?:ID[:：]?\s*)?(" + _ID + r")?", re.I)
+_RELEASE = re.compile(r"(?:请)?(?:恢复|继续)(?:当前|这个|本)?任务\s*(?:ID[:：]?\s*)?(" + _ID + r")?", re.I)
 _PROGRESS_ID = re.compile(r"(?:请)?(?:查询|查看|给我)\s*(?:任务\s*)?(?:ID[:：]?\s*)?`?(" + _ID + r")`?\s*(?:状态|进度)", re.I)
 _RESUME = re.compile(r"^(?:请)?(?:继续|接着|续接|恢复|resume\b|continue\b)", re.I)
-_UPDATE = re.compile(r"^(?:请)?(?:补充[：:]|补充说明|另外[，,：:]|also\b|(?:follow-up|additional)\s+[^\n:：]{1,40}[:：])", re.I)
+_UPDATE = re.compile(r"^(?:请)?(?:补充[：:]|补充说明|(?:调整|修改|补充)要求[：:]|另外[，,：:]|also\b|(?:follow-up|additional)\s+[^\n:：]{1,40}[:：])", re.I)
 _INSPECT = re.compile(r"^(?:请)?(?:检查|排查|复现|审查|定位|inspect\b|investigate\b|diagnose\b|review\b|verify\b|check\b)", re.I)
 _WORK = re.compile(r"^(?:请|帮我\s*)?(?:开发|从头|新建|新增|实现|添加|修改|修复|更新|重构|删除|写一|调整|add\b|build\b|create\b|develop\b|execute\b|fix\b|implement\b|update\b|change\b|write\b|apply\b|refactor\b|run\b|remove\b|persist\b)", re.I)
 _MIXED = re.compile(r"^先?(.+?)[，,。；;？?]\s*(?:然后|再|如果|若)\s*(.+)$", re.S)
@@ -35,8 +36,10 @@ def local_intent(event):
             return "progress", match[1].lower()
         if match := _CANCEL.fullmatch(text):
             return "cancel", (match[1] or "").strip("`").lower()
-        if _PAUSE.fullmatch(text):
-            return "pause", None
+        if match := _PAUSE.fullmatch(text):
+            return "pause", (match[1] or "").lower()
+        if match := _RELEASE.fullmatch(text):
+            return ("release" if "恢复" in text else "resume"), (match[1] or "").lower()
         if (subject := progress_subject(text)) is not None:
             return "progress", subject
     if re.search(r"怎么实现|如何实现|怎么做|为什么|只(?:给|要)方案|先别改|不要改代码|不要修改", text):

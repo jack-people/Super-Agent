@@ -1,7 +1,7 @@
 """Resolve durable work within an authorized conversation before dispatch."""
 import re
 
-from .progress import progress_subject, _format_progress
+from .progress import progress_subject, format_progress, report
 
 ID = r"[a-f0-9]{32}"
 LINK = re.compile(rf"确认关联任务\s*({ID})(?:\s+别名\s+([^\n]{{1,60}}))?", re.I)
@@ -14,7 +14,7 @@ def focus(db, thread_id, actor, work_id):
                (thread_id, actor, work_id))
 
 
-def candidates(db, event, thread, subject="", *, github_login=None, linking=False):
+def candidates(db, event, thread, subject="", *, github_login=None, linking=False, include_inspections=False):
     """IDs address one ticket. Names and context address the latest iteration."""
     actor = event["actor"]
     tid = thread["id"] if thread else ""
@@ -50,7 +50,7 @@ def candidates(db, event, thread, subject="", *, github_login=None, linking=Fals
         params.extend((pattern, subject.lower()))
     items = {}
     for row in db.execute(sql + " ORDER BY t.created_at DESC,t.id DESC", tuple(params)):
-        if not exact and (progress_subject(row["title"]) is not None or row["decision"] == "inspect"):
+        if not exact and (progress_subject(row["title"]) is not None or (not include_inspections and row["decision"] == "inspect" and row["status"] not in ("paused", "pausing"))):
             continue
         items.setdefault(row["work_id"], dict(row))
     matches = list(items.values())
@@ -69,10 +69,8 @@ def choices(matches):
 def progress(db, matches):
     if len(matches) != 1:
         return choices(matches)
-    row = matches[0]
-    task = dict(db.execute("SELECT id,title,status,result FROM tasks WHERE id=?", (row["id"],)).fetchone())
-    task["title"] = row["goal"].splitlines()[0][:120]
-    return _format_progress(task)
+    ticket_id = matches[0]["id"]
+    return format_progress(report(db, ticket_id), ticket_id)
 
 
 def manage(db, event, thread, github_login):
@@ -99,7 +97,7 @@ def manage(db, event, thread, github_login):
     if src == dst:
         return "两个工单已经属于同一任务。", dst
     if db.execute("SELECT 1 FROM work_tickets l JOIN tasks t ON t.id=l.ticket_id "
-                  "WHERE l.work_id IN (?,?) AND t.status IN ('queued','running')", (src, dst)).fetchone():
+                  "WHERE l.work_id IN (?,?) AND t.status IN ('queued','running','pausing','paused')", (src, dst)).fetchone():
         return "请等待任务结束后再合并。", None
     db.execute("INSERT INTO work_aliases(work_id,alias) SELECT ?,alias FROM work_aliases "
                "WHERE work_id=? ON CONFLICT DO NOTHING", (dst, src))

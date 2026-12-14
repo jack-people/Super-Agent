@@ -96,6 +96,11 @@ class Workers:
     def execute(self, task):
         directory = self.directory / task["id"] / f"attempt-{task['attempt']}"
         assignment_id = task.get("assignment_id")
+        if "checkpoint_stage" in task:
+            directory = directory.with_name("r-" + assignment_id[:8])
+            with self.engine.store.tx() as db:
+                db.execute("UPDATE tasks SET workspace=? WHERE id=? AND status IN ('running','pausing')",
+                           (str(directory), task["id"]))
         inbox_events: list[dict] = []
         consumed_seqs: set[int] = set()
         flushed_seqs: set[int] = set()
@@ -133,7 +138,13 @@ class Workers:
 
         def cancelled():
             row = self.engine.store.task(task["id"])["task"]
-            return bool(row["cancel_requested"] or row["status"] != "running")
+            return bool(row["cancel_requested"] or row["status"] not in ("running", "pausing"))
+
+        def pausing():
+            with self.engine.store.tx(write=False) as db:
+                return db.execute("SELECT status FROM tasks WHERE id=?", (task["id"],)).fetchone()["status"] == "pausing"
+
+        cancelled.pausing = pausing
 
         def poll_inbox() -> list[dict]:
             drain_subscription()
@@ -184,7 +195,7 @@ class Workers:
         drain_subscription()
         if inbox_events:
             task = dict(task)
-            task["follow_up_events"] = list(inbox_events)
+            task["follow_up_events"] = task.get("follow_up_events", []) + list(inbox_events)
             for ev in inbox_events:
                 consumed_seqs.add(ev["seq"])
 
@@ -193,6 +204,9 @@ class Workers:
         result = {"status": "failed", "error": "executor produced no result"}
 
         while True:
+            if wave == 0 and pausing():
+                result = {"status": "queued", "result": task.get("result"), "workspace": task.get("workspace")}
+                break
             result = _invoke_executor(task)
             # Flush any events pulled before workspace existed
             unflushed = [ev for ev in inbox_events if ev["seq"] not in flushed_seqs]
@@ -206,7 +220,7 @@ class Workers:
 
             drain_subscription()
             unconsumed = [ev for ev in inbox_events if ev["seq"] not in consumed_seqs]
-            if not unconsumed or wave >= max_waves:
+            if not unconsumed or wave >= max_waves or pausing():
                 break
 
             wave += 1
@@ -234,4 +248,6 @@ class Workers:
             task["id"], result.get("status", "failed"),
             result=result.get("result"), error=result.get("error"),
             workspace=result.get("workspace"),
+            cursor_seq=max(consumed_seqs, default=task.get("start_seq", 0)),
+            stage=result.get("stage", task.get("checkpoint_stage", 0)),
         )

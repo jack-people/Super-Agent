@@ -31,6 +31,39 @@ def _init_git_repo(repo_dir: Path) -> None:
 
 
 class FullDuplexTests(unittest.TestCase):
+    def test_simulation_resumes_at_next_stage_after_restart(self):
+        with TemporaryDirectory(prefix="sa-checkpoint-") as tmp:
+            cfg = Config(step_delay=0, max_attempts=1)
+            app = Application(Path(tmp), cfg)
+            try:
+                item = app.engine.receive(dict(source="manual", external_id="pause-sim", thread_key="web:sim",
+                    repository="example/demo", actor="local-user", kind="issue", text="Fix export", addressed=True))
+                task_id = item["task_id"]
+                original = app.engine.heartbeat
+
+                def first_stage(*args, **kwargs):
+                    original(*args, **kwargs)
+                    app.engine.control(task_id, "pause")
+
+                with patch.object(app.engine, "heartbeat", side_effect=first_stage):
+                    app.workers.execute(app.engine.claim())
+                self.assertEqual(app.store.task(task_id)["task"]["status"], "paused")
+            finally:
+                app.close()
+            app = Application(Path(tmp), cfg)
+            try:
+                app.engine.recover()
+                self.assertIsNone(app.engine.claim())
+                app.engine.control(task_id, "resume")
+                task = app.engine.claim()
+                self.assertEqual(task["checkpoint_stage"], 1)
+                with patch.object(app.engine, "heartbeat", wraps=app.engine.heartbeat) as heartbeats:
+                    app.workers.execute(task)
+                    self.assertEqual(heartbeats.call_count, 2)
+                self.assertEqual(app.store.task(task_id)["task"]["status"], "ready_for_review")
+            finally:
+                app.close()
+
     def test_simulated_worker_absorbs_live_followup_mid_execution_and_emits_bus_events(self):
         with TemporaryDirectory(prefix="sa-fd-live-") as tmp:
             root = Path(tmp)

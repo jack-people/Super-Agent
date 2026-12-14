@@ -2,6 +2,8 @@
 import json
 import re
 
+from .context_builder import redact_sensitive_text
+
 _LABEL = r"(?:开发进度|任务进度|任务状态|进度|进展)"
 _SUBJECT = r"(?P<subject>[^，,。！？?!；;\n]{0,80}?)"
 _REQUEST = re.compile(r"(?:请)?(?:给我|告诉我|汇报|查询|查看|看一下|同步一下)(?:一下)?(?:当前|目前)?" + _SUBJECT + r"的?" + _LABEL)
@@ -18,6 +20,8 @@ _FILLER = re.compile(r"^(?:另外[，, ]*|请|帮我|给我|看看|看下|检查
 def progress_subject(text):
     text = text.strip().rstrip("。！!？?")
     text = _FILLER.sub("", text)
+    if match := re.fullmatch(_SUBJECT + r"(?:为什么失败了?|为何被阻断|卡在哪里了?|有什么阻塞|失败原因|阻断原因)", text):
+        return match["subject"].removesuffix("的").strip()
     if match := re.fullmatch(_SUBJECT + r"(?:现在)?(?:能玩了吗|可以体验了吗|搞得怎么样了|有消息了吗|做完了吗|做完没有)", text):
         return match["subject"].strip()
     if re.fullmatch(r"(?:当前|目前)?" + _LABEL, text):
@@ -30,24 +34,101 @@ def progress_subject(text):
     return match["subject"].strip()
 
 
-def _format_progress(task):
-    statuses = {
-        "queued": "排队中", "running": "执行中", "ready_for_review": "待验收",
-        "blocked": "已阻断", "failed": "执行失败", "cancelled": "已取消", "accepted": "已验收",
-        "inspection_completed": "检查已完成",
-    }
+STATES = {
+    "queued": ("排队中", "等待执行，可补充需求或暂停。"),
+    "running": ("执行中", "可发送「补充：…」调整需求，或发送「暂停任务」。"),
+    "pausing": ("暂停中", "等待当前操作结束并保存结果。"),
+    "paused": ("已暂停", "发送「恢复任务」继续。"),
+    "ready_for_review": ("待验收", "请核对变更和测试记录后再验收。"),
+    "blocked": ("已阻断", "请核对阻塞原因后再决定是否继续。"),
+    "failed": ("执行失败", "请核对失败原因和重试次数。"),
+    "cancelled": ("已取消", "如需继续，请重新授权发起任务。"),
+    "accepted": ("已验收", "本次任务已结束。"),
+    "inspection_completed": ("检查已完成", "请在网页查看检查报告。"),
+}
+
+
+def blocker(error, reason=None):
+    """Only publish known failure categories. Tracebacks stay in authenticated diagnostics."""
+    text = str(error or "").lower()
+    if reason == "no_file_changes":
+        return "本轮没有产生可验收的代码变更。"
+    if "connection" in text or "network" in text:
+        return "服务连接失败，请检查沙箱与依赖服务。"
+    if "timeout" in text or "timed out" in text:
+        return "执行超时。"
+    if "mandate" in text or "authorization" in text:
+        return "执行授权无效或已过期。"
+    if "attempt" in text and ("max" in text or "limit" in text):
+        return "已达到执行次数上限。"
+    return "请在网页的执行详情中核对原因。"
+
+
+def report(db, task_id):
+    row = db.execute(
+        "SELECT t.status,t.result,t.error,t.attempt,t.updated_at,t.cancel_requested,w.goal,w.id AS work_id,"
+        "p.outcome FROM tasks t JOIN work_tickets l ON l.ticket_id=t.id "
+        "JOIN work_items w ON w.id=l.work_id LEFT JOIN task_pauses p ON p.ticket_id=t.id WHERE t.id=?",
+        (task_id,),
+    ).fetchone()
+    if not row:
+        return None
+    history = [dict(r) for r in db.execute(
+        "SELECT t.id,t.title,t.status,t.attempt,t.updated_at FROM tasks t JOIN work_tickets l ON l.ticket_id=t.id "
+        "WHERE l.work_id=? ORDER BY t.created_at DESC,t.id DESC", (row["work_id"],),
+    )]
+    latest = db.execute(
+        "SELECT progress_at,heartbeat_at FROM assignments WHERE ticket_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    state = row["status"]
+    label, next_action = STATES.get(state, (state, "请查看执行记录。"))
     try:
-        result = json.loads(task["result"] or "{}")
+        result = json.loads(row["result"] or "{}")
     except (TypeError, ValueError):
         result = {}
-    changed = result.get("changed_files") if isinstance(result, dict) else None
-    status = statuses.get(task["status"], task["status"])
-    detail = ""
+    result = result if isinstance(result, dict) else {}
+    changed = result.get("changed_files")
+    evidence = []
+    if result.get("mode") == "simulation":
+        evidence.append("仅模拟调度，未执行真实开发或测试。")
     if isinstance(changed, list):
         if changed:
-            detail = f"。记录中有 {len(changed)} 项文件变更"
+            evidence.append(f"记录中有 {len(changed)} 项文件变更。")
         else:
-            detail = "。本轮未产生文件变更"
-            if task["status"] == "ready_for_review":
-                status = "执行已结束"
-    return f"「{task['title']}」{status}{detail}。任务 ID：`{task['id']}`。"
+            evidence.append("本轮未产生文件变更。")
+            if state == "ready_for_review":
+                label, next_action = "执行已结束", "请核对报告，本轮没有可确认的代码交付。"
+    if result.get("snapshot_id"):
+        evidence.append("已记录工作区快照。")
+    if result.get("artifact"):
+        evidence.append("已有执行报告。")
+    if state == "paused" and row["outcome"] not in (None, "queued"):
+        next_action = "发送「恢复任务」处理已保存的结果，不会重复执行。"
+        if row["outcome"] == "failed":
+            next_action = "本轮执行未成功。恢复后会记录失败，可再检查是否重试。"
+    if row["cancel_requested"] and state in ("running", "pausing"):
+        label, next_action = "取消中", "等待执行器停止。"
+    if not evidence and state in ("running", "pausing"):
+        evidence.append("已领取任务，尚无可核验的交付记录。")
+    return {
+        "work_id": row["work_id"], "goal": redact_sensitive_text(row["goal"], max_chars=240),
+        "status": label, "attempt": row["attempt"], "history": history,
+        "evidence": evidence, "next_action": next_action,
+        "blocker": blocker(row["error"], result.get("block_reason")) if state in ("failed", "blocked") else "",
+        "last_progress_at": latest["progress_at"] if latest else None,
+        "heartbeat_at": latest["heartbeat_at"] if latest else None,
+        "updated_at": row["updated_at"],
+    }
+
+
+def format_progress(info, ticket_id):
+    lines = [f"「{info['goal'].splitlines()[0][:60]}」{info['status']}"]
+    if len(info["history"]) > 1:
+        lines.append(f"关联 {len(info['history'])} 轮执行记录。")
+    lines.extend(info["evidence"])
+    if info["blocker"]:
+        lines.append(info["blocker"])
+    lines.append(info["next_action"])
+    lines.append(f"任务 ID：`{ticket_id}`。")
+    return "\n".join(lines)

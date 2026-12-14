@@ -222,7 +222,12 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 elif path == "/api/rsi/experiments":
                     self.send(200, {"experiments": app.rsi.experiments()})
                 elif path.startswith("/api/tasks/") and len(path.split("/")) == 4:
-                    self.send(200, app.store.task(path.split("/")[3]))
+                    from .application.progress import report
+                    task_id = path.split("/")[3]
+                    with app.store.tx(write=False) as db:
+                        bundle = app.store.task(task_id)
+                        bundle["progress"] = report(db, task_id)
+                    self.send(200, bundle)
                 else:
                     self.send(404, {"error": "not found"})
             except KeyError:
@@ -418,6 +423,8 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     _, _, _, task_id, action = path.split("/")
                     if action == "cancel":
                         self.send(200, app.engine.cancel(task_id))
+                    elif action in ("pause", "resume"):
+                        self.send(200, app.engine.control(task_id, action))
                     elif action == "retry":
                         self.send(200, app.engine.retry(task_id))
                     else:

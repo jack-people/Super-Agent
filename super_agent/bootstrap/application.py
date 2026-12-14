@@ -104,7 +104,7 @@ class Application:
             if mode == self.engine.config.executor_mode:
                 return mode
             with self.store.tx(write=False) as db:
-                active_task = db.execute("SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1").fetchone()
+                active_task = db.execute("SELECT 1 FROM tasks WHERE status IN ('queued','running','pausing','paused') LIMIT 1").fetchone()
                 active_job = db.execute("SELECT 1 FROM background_jobs WHERE status='running' LIMIT 1").fetchone()
             if active_task or active_job or self.jobs.has_active_jobs():
                 raise UserError("请等待排队、运行中的任务和后台作业结束后再切换模式。")

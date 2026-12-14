@@ -4,6 +4,8 @@ import json
 
 def migrate_work_items(db):
     for statement in (
+        "CREATE TABLE IF NOT EXISTS task_pauses (ticket_id TEXT PRIMARY KEY REFERENCES tickets(id), "
+        "outcome TEXT NOT NULL, cursor_seq BIGINT NOT NULL, stage INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS work_items (id TEXT PRIMARY KEY REFERENCES tickets(id), "
         "repository TEXT NOT NULL, owner TEXT NOT NULL, goal TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS work_tickets (ticket_id TEXT PRIMARY KEY REFERENCES tickets(id), "

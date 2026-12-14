@@ -59,6 +59,21 @@ class FeishuTests(unittest.TestCase):
         direct["event"]["message"]["mentions"] = []
         self.assertIsNotNone(normalize_message(direct, self.config))
 
+    def test_compact_card_does_not_expose_operational_details(self):
+        from super_agent.application.reporting import ReportFormatter, RestrainedReportingPolicy
+        for state in ("failed", "paused", "blocked", "ready_for_review", "inspection_completed"):
+            event = {"topic": "ticket.status_changed", "id": "evt"}
+            payload = {"status": state, "ticket_id": "private-id", "thread_key": "private-thread",
+                       "title": "棋盘开发", "branch": "internal-branch", "error": "connection failed /private",
+                       "changed_files": ["private-file"], "summary": "private summary"}
+            decision = RestrainedReportingPolicy().evaluate(event, payload)
+            self.assertTrue(decision.should_notify)
+            envelope, _ = ReportFormatter.format_notification(decision, event, payload)
+            content = envelope["feishu_card"]["elements"][0]["content"]
+            self.assertNotIn("private", content)
+            self.assertNotIn("internal-branch", content)
+            self.assertTrue(content)
+
     def test_durable_inbox_replay_and_duplicate(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "inbox.sqlite"

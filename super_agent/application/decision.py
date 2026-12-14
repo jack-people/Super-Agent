@@ -66,6 +66,8 @@ def _resolve_work(db, event, thread, decision, intent, clarification, resume_sou
             " AND t.repository=? AND t.actor=? ORDER BY tk.created_at DESC,tk.id DESC LIMIT 1",
             (resume_source or thread["id"], event["repository"], event["actor"]),
         ).fetchone()
+    if latest and latest["status"] in ("pausing", "paused"):
+        return "clarify", None, "任务已请求暂停，请先恢复任务再补充需求。", None
     active = latest and latest["status"] in ("queued", "running") and not latest["cancel_requested"]
     if active and (decision == "continued" or intent in ("resume", "update")):
         if thread and latest["thread_id"] == thread["id"]:
@@ -111,10 +113,10 @@ def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed
             work_id = matches[0]["work_id"]
             active = db.execute(
                 "SELECT t.id FROM work_tickets l JOIN tasks t ON t.id=l.ticket_id "
-                "WHERE l.work_id=? AND t.status IN ('queued','running') AND t.id<>?",
+                "WHERE l.work_id=? AND t.status IN ('queued','running','pausing','paused') AND t.id<>?",
                 (work_id, source),
             ).fetchone()
-            if active or (action.intent == "restart" and matches[0]["status"] in ("queued", "running")):
+            if active or (action.intent == "restart" and matches[0]["status"] in ("queued", "running", "paused", "pausing")):
                 decision, clarification = "clarify", "该任务已有执行中的迭代，请等待完成。"
     if decision != "clarify":
         decision, task_id, clarification, resume_source = _resolve_work(

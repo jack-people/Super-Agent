@@ -65,6 +65,10 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
         status.mode = payload.mode;
         return result({ mode: status.mode });
       }
+      if (['/api/tasks/task-1/pause','/api/tasks/task-1/resume'].includes(url)) {
+        tasks[0].status = url.endsWith('/pause') ? 'paused' : 'queued';
+        return result({status:tasks[0].status});
+      }
       if (url === '/api/events') {
         if (clarifyFirst && payload.kind === 'issue') {
           if (loseFirstResponse) {
@@ -95,6 +99,8 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
     if (url === '/api/threads/th-clarify') return result({ thread: threads[0], events: [clarification], tickets: tasks });
     if (url === '/api/tasks/task-1') return result({
       task: tasks[0],
+      progress: {goal:'跨轮目标', status:tasks[0].status, history:[tasks[0],{id:'prior',status:'blocked'}],
+                 evidence:['已保存进度。'], next_action:'请核对结果。'},
       thread: threads[0] || { id: 'th-1', external_key: 'web:task-1' },
       thread_events: clarifyFirst ? [clarification] : [
         { seq: 1, kind: 'issue', actor: 'local-user', decision: 'accepted', received_at: null, text: '<script>bad()</script>' }
@@ -208,6 +214,18 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(clarify.elements.get('chat-status').textContent, '排队中');
   assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
   assert.equal(clarify.elements.get('task-list').children.length, 1);
+
+  assert.ok(contains(clarify.elements.get('detail-body'), '跨轮目标'));
+  assert.ok(contains(clarify.elements.get('detail-body'), '第 1 轮 · 已阻断'));
+  assert.equal(clarify.elements.get('pause-task').disabled, false);
+  await clarify.elements.get('amend-task').click();
+  assert.equal(clarify.elements.get('task-text').value, '补充：');
+  await clarify.elements.get('pause-task').click();
+  assert.equal(clarify.posts.at(-1).url, '/api/tasks/task-1/pause');
+  assert.equal(clarify.elements.get('resume-task').disabled, false);
+  await clarify.elements.get('resume-task').click();
+  assert.equal(clarify.posts.at(-1).url, '/api/tasks/task-1/resume');
+  assert.equal(clarify.elements.get('chat-status').textContent, '排队中');
 
   console.log('PASS dashboard: API contract, HttpOnly cookie auth, same-thread follow-up, clarification, safe text, retry limit, idempotency');
 })().catch(error => { console.error(error); process.exitCode = 1; });

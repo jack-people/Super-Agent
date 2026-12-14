@@ -446,6 +446,8 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             if cancelled() or stopping.is_set():
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
 
+            if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
+                return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
             cmd_res = self.client.run_command(sandbox_id, argv, "/workspace", float(self.config.task_timeout))
             returncode = int(cmd_res.get("exit_code", 0) or 0)
             stdout = str(cmd_res.get("stdout") or "")[-self.OUTPUT_LIMIT:]

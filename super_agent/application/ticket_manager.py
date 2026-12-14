@@ -1,6 +1,8 @@
 """Ticket lifecycle: cancellation, bounded retry, recovery, Thread anchor writeback, and finalization."""
 import json
 import uuid
+from contextlib import nullcontext
+from ..domain.mandates import verify_mandate
 from ..config import Config
 from ..domain.clock import now
 from ..domain.errors import UserError
@@ -19,7 +21,7 @@ class TicketManager:
                 raise KeyError(task_id)
             if row["status"] == "cancelled" or row["cancel_requested"]:
                 return {"ok": True}
-            if row["status"] not in ("queued", "running"):
+            if row["status"] not in ("queued", "running", "paused", "pausing"):
                 raise UserError("only queued or running tasks can be cancelled")
             if not self.request_cancel(db, self.store, task_id):
                 current = db.execute("SELECT cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -31,16 +33,64 @@ class TicketManager:
     def request_cancel(db, store, task_id):
         stamp = now()
         row = db.execute(
-            "UPDATE tasks SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,"
-            "cancel_requested=1,updated_at=? WHERE id=? AND status IN ('queued','running') "
+            "UPDATE tasks SET status=CASE WHEN status IN ('queued','paused') THEN 'cancelled' ELSE status END,"
+            "cancel_requested=1,updated_at=? WHERE id=? AND status IN ('queued','running','paused','pausing') "
             "AND cancel_requested=0 RETURNING status", (stamp, task_id),
         ).fetchone()
         if row is None:
             return False
+        db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task_id,))
         if row["status"] == "cancelled":
+            db.execute("UPDATE threads SET status='cancelled',updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)", (stamp, task_id))
             db.execute("UPDATE tickets SET status='cancelled',updated_at=? WHERE id=?", (stamp, task_id))
         store.log(db, task_id, "Human cancellation requested; future execution is blocked.", "warning")
         return True
+
+    def control(self, task_id, action, *, transaction=None):
+        """Pause at a safe boundary. A completed command is never rerun on release."""
+        with (nullcontext(transaction) if transaction is not None else self.store.tx()) as db:
+            self.store.lock_task(db, task_id)
+            task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task:
+                raise KeyError(task_id)
+            if task["repository"] != self.config.repository or task["actor"] not in self.config.allowed_actors:
+                raise UserError("任务授权已变更。")
+            if task["cancel_requested"]:
+                raise UserError("已取消或正在取消，无法暂停或恢复。")
+            status = task["status"]
+            stamp = now()
+            if action == "pause":
+                if status in ("pausing", "paused"):
+                    return {"ok": True, "status": status}
+                if status not in ("queued", "running"):
+                    raise UserError("只能暂停排队或运行中的任务。")
+                state = "paused" if status == "queued" else "pausing"
+            elif action == "resume":
+                if status != "paused":
+                    raise UserError("请等任务进入已暂停状态后再恢复。")
+                mandate = db.execute("SELECT * FROM mandates WHERE ticket_id=? ORDER BY created_at DESC LIMIT 1",
+                                     (task_id,)).fetchone()
+                check = verify_mandate(dict(mandate) if mandate else None, repository=self.config.repository,
+                                       executor_mode=self.config.executor_mode)
+                if not check.valid:
+                    raise UserError("执行授权失效，无法恢复。")
+                hold = db.execute("SELECT * FROM task_pauses WHERE ticket_id=?", (task_id,)).fetchone()
+                if not hold and task["attempt"] >= self.config.max_attempts:
+                    raise UserError("执行次数已达上限，请确认后重新发起任务。")
+                if hold and hold["outcome"] != "queued":
+                    # Resume finalization from the persisted result, without invoking an executor.
+                    released = self.finish(task_id, hold["outcome"], task["result"], task["error"],
+                                           task["workspace"], transaction=db)
+                    return {"ok": True, "status": released}
+                state = "queued"
+            else:
+                raise UserError("未知的任务控制指令。")
+            db.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?", (state, stamp, task_id))
+            db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, stamp, task_id))
+            db.execute("UPDATE threads SET status=?,updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)",
+                       ("active" if state == "queued" else state, stamp, task_id))
+            self.store.log(db, task_id, f"Human {action}: {state}.")
+            return {"ok": True, "status": state}
 
     def retry(self, task_id):
         with self.store.tx() as db:
@@ -53,6 +103,7 @@ class TicketManager:
                 raise UserError("maximum attempts reached")
             if row["repository"] != self.config.repository or row["actor"] not in self.config.allowed_actors:
                 raise UserError("task authorization no longer holds")
+            db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task_id,))
             db.execute("UPDATE tasks SET status='queued',cancel_requested=0,result=NULL,error=NULL,workspace=NULL,updated_at=? WHERE id=?", (now(), task_id))
             stamp = now()
             db.execute("UPDATE tickets SET status='queued',updated_at=? WHERE id=?", (stamp, task_id))
@@ -62,12 +113,18 @@ class TicketManager:
 
     def recover(self):
         with self.store.tx() as db:
-            for row in db.execute("SELECT * FROM tasks WHERE status IN ('running','queued')").fetchall():
+            for row in db.execute("SELECT * FROM tasks WHERE status IN ('running','queued','pausing')").fetchall():
                 if row["cancel_requested"]:
                     state, error = "cancelled", None
+                elif row["status"] == "pausing":
+                    state, error = "paused", "暂停期间服务中断，未确认的执行结果不会标为成功。"
+                    db.execute("INSERT INTO task_pauses(ticket_id,outcome,cursor_seq) VALUES(?,?,?) "
+                               "ON CONFLICT DO NOTHING", (row["id"], "failed", 0))
                 elif row["repository"] != self.config.repository or row["actor"] not in self.config.allowed_actors:
                     state, error = "failed", "authorization changed while offline"
-                elif row["attempt"] >= self.config.max_attempts:
+                elif row["attempt"] >= self.config.max_attempts and not db.execute(
+                    "SELECT 1 FROM task_pauses WHERE ticket_id=?", (row["id"],)
+                ).fetchone():
                     state, error = "failed", "maximum attempts reached during recovery"
                 else:
                     state, error = "queued", None
@@ -75,6 +132,9 @@ class TicketManager:
                     stamp = now()
                     db.execute("UPDATE tasks SET status=?,error=?,updated_at=? WHERE id=?", (state, error, stamp, row["id"]))
                     db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, stamp, row["id"]))
+                    if state == "paused":
+                        db.execute("UPDATE threads SET status=?,updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)",
+                                   (state, stamp, row["id"]))
                     db.execute("UPDATE assignments SET status='interrupted',ended_at=?,error='process restarted' WHERE ticket_id=? AND status='running'", (stamp, row["id"]))
                     db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id IN (SELECT id FROM assignments WHERE ticket_id=?)", (row["id"],))
                     db.execute("UPDATE assignment_attempts SET status='interrupted',ended_at=?,error='process restarted' WHERE assignment_id IN (SELECT id FROM assignments WHERE ticket_id=?) AND status='running'", (stamp, row["id"]))
@@ -101,17 +161,29 @@ class TicketManager:
                             ),
                         )
 
-    def finish(self, task_id, status, result=None, error=None, workspace=None):
-        with self.store.tx() as db:
+    def finish(self, task_id, status, result=None, error=None, workspace=None, *,
+               transaction=None, cursor_seq=0, stage=0):
+        releasing = transaction is not None
+        with (nullcontext(transaction) if releasing else self.store.tx()) as db:
             self.store.lock_task(db, task_id)
             row = db.execute(
                 "SELECT t.*,e.decision FROM tasks t JOIN events e ON e.id=t.event_id WHERE t.id=?",
                 (task_id,),
             ).fetchone()
-            if row is None or row["status"] != "running":
+            if row is None or row["status"] not in (("paused",) if releasing else ("running", "pausing")):
                 return
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
+            elif row["status"] == "pausing":
+                # A pending amendment needs a continuation wave from the saved worktree.
+                if status == "ready_for_review" and db.execute(
+                    "SELECT 1 FROM events e JOIN thread_events te ON te.event_id=e.id "
+                    "WHERE e.task_id=? AND e.decision='continued' AND te.seq>? LIMIT 1", (task_id, cursor_seq)
+                ).fetchone():
+                    status = "queued"
+                db.execute("INSERT INTO task_pauses(ticket_id,outcome,cursor_seq,stage) VALUES(?,?,?,?)",
+                           (task_id, status, cursor_seq, stage))
+                status = "paused"
             elif status == "ready_for_review" and row["decision"] == "inspect":
                 status = "inspection_completed"
             stamp = now()
@@ -133,15 +205,19 @@ class TicketManager:
             snapshot_uri = result_obj.get("snapshot_uri")
             snapshot_sha = result_obj.get("snapshot_sha256")
 
-            assignment = db.execute("SELECT id FROM assignments WHERE ticket_id=? AND status='running' ORDER BY created_at DESC LIMIT 1", (task_id,)).fetchone()
+            if releasing:
+                db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task_id,))
+            prior_state = "paused" if releasing else "running"
+            assignment = db.execute("SELECT id FROM assignments WHERE ticket_id=? AND status=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                                    (task_id, prior_state)).fetchone()
             if assignment:
                 assignment_status = "succeeded" if status in ("ready_for_review", "inspection_completed") else status
                 db.execute(
                     "UPDATE assignments SET status=?,ended_at=?,heartbeat_at=?,error=?,worktree_branch=COALESCE(?,worktree_branch),session_id=COALESCE(?,session_id) WHERE id=?",
                     (assignment_status, stamp, stamp, error, branch, conv_id, assignment["id"]),
                 )
-                db.execute("UPDATE assignment_attempts SET status=?,ended_at=?,error=? WHERE assignment_id=? AND status='running'",
-                           (assignment_status, stamp, error, assignment["id"]))
+                db.execute("UPDATE assignment_attempts SET status=?,ended_at=?,error=? WHERE assignment_id=? AND status=?",
+                           (assignment_status, stamp, error, assignment["id"], prior_state))
                 db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (assignment["id"],))
 
             ticket_row = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task_id,)).fetchone()
@@ -161,7 +237,7 @@ class TicketManager:
                 else:
                     db.execute("UPDATE threads SET status=?, updated_at=? WHERE id=?", (next_thread_status, stamp, thread_id))
 
-            if workspace:
+            if workspace and not releasing:
                 artifact_uri = result_obj.get("artifact")
                 artifact_sha = result_obj.get("sha256")
                 if artifact_uri:
@@ -169,7 +245,7 @@ class TicketManager:
                         "INSERT INTO artifacts(id,ticket_id,assignment_id,uri,sha256,kind,created_at) VALUES(?,?,?,?,?,?,?)",
                         (uuid.uuid4().hex, task_id, assignment["id"] if assignment else None, artifact_uri, artifact_sha, "execution-report", stamp),
                     )
-            if snapshot_uri:
+            if snapshot_uri and not releasing:
                 db.execute(
                     "INSERT INTO artifacts(id,ticket_id,assignment_id,uri,sha256,kind,created_at) VALUES(?,?,?,?,?,?,?)",
                     (uuid.uuid4().hex, task_id, assignment["id"] if assignment else None, snapshot_uri, snapshot_sha, "workspace-snapshot", stamp),

@@ -475,6 +475,45 @@ class V04UpgradeTests(unittest.TestCase):
     # Phase 3: OpenSandboxExecutor Container Isolation
     # ------------------------------------------------------------------
 
+    def test_pause_during_sandbox_command_preserves_files_and_pending_amendment(self):
+        with TemporaryDirectory(prefix="sa-paused-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            client = _FakeOpenSandboxClient(mutate_files={"app.py": b"print('checkpoint')\n"})
+            cfg = Config(executor_mode="opensandbox", workspace_root=str(repo), max_attempts=1,
+                         executor_command=["python", "-c", "print('ok')"], step_delay=0)
+            app = Application(root / "state", cfg)
+            try:
+                app.workers.executor.client = client
+                item = app.engine.receive(self.event(thread_key="web:pause"))
+                task_id = item["task_id"]
+                original = client.run_command
+
+                def run(*args):
+                    updated = app.engine.receive(self.event(thread_key="web:pause", external_id="edit",
+                                                           text="补充：增加导出测试"))
+                    self.assertEqual(updated["decision"], "continued")
+                    self.assertEqual(app.engine.control(task_id, "pause")["status"], "pausing")
+                    return original(*args)
+
+                client.run_command = run
+                app.workers.execute(app.engine.claim())
+                self.assertEqual(len(client.commands_run), 1)
+                self.assertEqual(client.deleted_sandboxes, ["sb-1"])
+                self.assertEqual(app.store.task(task_id)["task"]["status"], "paused")
+                self.assertEqual(app.engine.control(task_id, "resume")["status"], "queued")
+                client.run_command = original
+                task = app.engine.claim()
+                self.assertEqual(task["attempt"], 1)
+                self.assertEqual(len(task["follow_up_events"]), 1)
+                self.assertIn("增加导出测试", json.loads(task["follow_up_events"][0]["payload"])["text"])
+                app.workers.execute(task)
+                self.assertEqual(client.uploaded_files["sb-2"]["app.py"], b"print('checkpoint')\n")
+                self.assertEqual(app.store.task(task_id)["task"]["status"], "ready_for_review")
+            finally:
+                app.close()
+
     def test_opensandbox_executor_lifecycle_env_isolation_and_path_traversal_guard(self):
         with TemporaryDirectory(prefix="sa-v04-osb-") as tmp:
             root = Path(tmp)

@@ -48,6 +48,8 @@ class SemanticEvaluator:
         latest_status = (latest_ticket or {}).get("status")
 
         # Follow-up on an active queued/running ticket continues the active thread.
+        if latest_status in ("pausing", "paused") and intent in ("update", "work"):
+            return EventDecision("clarify", "task paused", clarification_prompt="请先恢复任务，再补充需求。")
         if latest_status in ("queued", "running"):
             if intent in ("update", "resume", "work") or event["source"] == "github" and event["kind"] == "ci":
                 return EventDecision(

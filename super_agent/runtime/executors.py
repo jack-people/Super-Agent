@@ -100,10 +100,14 @@ class SimulatedExecutor:
                 )
 
         for index, stage in enumerate(stages, start=1):
+            if index <= task.get("checkpoint_stage", 0):
+                continue
             if stopping.wait(self.config.step_delay):
                 return {"status": "queued", "workspace": str(workspace)}
             if cancelled():
                 return {"status": "cancelled", "workspace": str(workspace)}
+            if getattr(cancelled, "pausing", lambda: False)():
+                return {"status": "queued", "stage": index - 1, "workspace": str(workspace)}
             if time.monotonic() - started > self.config.task_timeout:
                 raise TimeoutError("simulation task budget exceeded")
             _emit_heartbeat(heartbeat, output_bytes=index * 64, force_progress=True)
@@ -663,6 +667,8 @@ class ConfiguredProcessExecutor:
 
         with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_file, \
              stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_file:
+            if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
+                return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
             process = subprocess.Popen(argv, cwd=str(repo_worktree), stdin=subprocess.PIPE,
                                        stdout=stdout_file, stderr=stderr_file, text=True,
                                        encoding="utf-8", errors="replace", shell=False, env=env,
@@ -933,6 +939,8 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
 
         with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_file, \
              stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_file:
+            if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
+                return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
             process = subprocess.Popen(
                 argv,
                 cwd=str(repo_worktree),

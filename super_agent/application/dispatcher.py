@@ -20,7 +20,9 @@ class Dispatcher:
                 return None
             task = dict(row)
             stamp = now()
-            if task["repository"] != self.config.repository or task["actor"] not in self.config.allowed_actors or task["attempt"] >= self.config.max_attempts:
+            checkpoint = db.execute("SELECT * FROM task_pauses WHERE ticket_id=? AND outcome='queued'",
+                                    (task["id"],)).fetchone()
+            if task["repository"] != self.config.repository or task["actor"] not in self.config.allowed_actors or (not checkpoint and task["attempt"] >= self.config.max_attempts):
                 db.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", ("authorization or attempt limit prevents execution", stamp, task["id"]))
                 db.execute("UPDATE tickets SET status='failed',updated_at=? WHERE id=?", (stamp, task["id"]))
                 db.execute("UPDATE threads SET status='failed',updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)", (stamp, task["id"]))
@@ -50,7 +52,11 @@ class Dispatcher:
                            (uuid.uuid4().hex, "ticket.status_changed", task["id"], json.dumps({"ticket_id": task["id"], "status": "failed", "reason": mandate_check.reason}), "pending", stamp))
                 return None
 
-            task["attempt"] += 1
+            if checkpoint:
+                task["checkpoint_stage"] = checkpoint["stage"]
+                db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task["id"],))
+            else:
+                task["attempt"] += 1
             db.execute("UPDATE tasks SET status='running',attempt=?,updated_at=? WHERE id=?", (task["attempt"], stamp, task["id"]))
             db.execute("UPDATE tickets SET status='in_progress',updated_at=? WHERE id=?", (stamp, task["id"]))
             ticket = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task["id"],)).fetchone()
@@ -75,6 +81,14 @@ class Dispatcher:
             latest_event = db.execute("SELECT COALESCE(MAX(seq),0) AS seq FROM thread_events WHERE thread_id=?", (ticket["thread_id"],)).fetchone()["seq"]
             db.execute("INSERT INTO subscriptions(id,thread_id,assignment_id,event_filter,status,last_event_seq,created_at) VALUES(?,?,?,?,?,?,?)",
                        (uuid.uuid4().hex, ticket["thread_id"], assignment_id, "*", "active", latest_event, stamp))
+
+            task["start_seq"] = latest_event
+            if checkpoint:
+                task["follow_up_events"] = [dict(r) for r in db.execute(
+                    "SELECT te.seq,te.kind,te.received_at,e.id,e.payload FROM thread_events te "
+                    "JOIN events e ON e.id=te.event_id WHERE e.task_id=? AND e.decision='continued' "
+                    "AND te.seq>? ORDER BY te.seq", (task["id"], checkpoint["cursor_seq"]),
+                )]
 
             # Collect thread history events for multi-turn continuity
             history_rows = db.execute(
@@ -139,11 +153,17 @@ class Dispatcher:
                 "permissions": list(mandate_check.permissions),
                 "expires_at": mandate.get("expires_at"),
             }
+            if checkpoint and task["result"]:
+                anchor = json.loads(task["result"])
+                if anchor.get("worktree") or anchor.get("snapshot_id"):
+                    prev_worktree, prev_snapshot_id = anchor.get("worktree"), anchor.get("snapshot_id")
+                    prev_branch, parent_conv_id = anchor.get("branch"), anchor.get("conversation_id")
+                    task["resume_required"] = bool(anchor.get("changed_files"))
             task["parent_conversation_id"] = parent_conv_id
             task["previous_worktree"] = prev_worktree
             task["previous_branch"] = prev_branch
             task["previous_snapshot_id"] = prev_snapshot_id
-            task["resume_required"] = bool(resume_source)
+            task["resume_required"] = bool(resume_source or task.get("resume_required"))
             task["thread_history"] = [dict(r) for r in history_rows]
             if work and work["id"] != task["id"]:
                 # Only carry authorized task instructions, never arbitrary chat or tool output.

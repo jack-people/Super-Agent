@@ -89,6 +89,86 @@ class RepositoryContractMixin:
                                        (first["task_id"],)).fetchone()["n"]
         self.assertEqual(count, 3)
 
+    def test_paused_result_is_released_without_rerunning(self):
+        from super_agent.domain.errors import UserError
+        from super_agent.application.progress import report
+        def send(key, text):
+            return self.engine.receive(dict(self.event(key), thread_key="pause:test", text=text))
+
+        task = send("start", "开发棋盘")["task_id"]
+        self.assertIn("已暂停", send("pause", "暂停任务")["final_answer"])
+        other = Engine(self.store2, self.config)
+        self.assertIsNone(other.claim())
+        other.recover()
+        self.assertIn("已暂停", send("query", "当前进度")["final_answer"])
+        self.assertIn("恢复排队", send("continue", "恢复任务")["final_answer"])
+        claimed = other.claim()
+        self.assertEqual(claimed["id"], task)
+        self.assertIn("已请求暂停", send("pause-running", "暂停一下")["final_answer"])
+        self.assertEqual(self.store2.task(task)["task"]["status"], "pausing")
+        with self.assertRaises(UserError):
+            other.control(task, "resume")
+        saved = json.dumps({"snapshot_id": "sample", "changed_files": ["board.js"],
+                            "artifact": "test/report.json", "summary": "saved"})
+        self.assertEqual(other.finish(task, "ready_for_review", saved, workspace="test"), "paused")
+        self.assertIsNone(other.claim())
+        self.assertEqual(self.store1.task(task)["assignments"][0]["status"], "paused")
+        self.assertEqual(self.store1.poll_assignment_events(claimed["assignment_id"]), [])
+        with self.store2.tx(write=False) as db:
+            info = report(db, task)
+            self.assertIn("已记录工作区快照。", info["evidence"])
+        self.assertIn("未重复运行", send("release", "继续")["final_answer"])
+        self.assertTrue(send("release", "继续")["duplicate"])
+        self.assertIsNone(other.claim())
+        bundle = self.store1.task(task)
+        self.assertEqual(bundle["task"]["status"], "ready_for_review")
+        self.assertEqual(len(bundle["artifacts"]), 1)
+        self.assertEqual(bundle["task"]["attempt"], 1)
+        self.assertEqual(bundle["thread"]["last_snapshot_id"], "sample")
+        self.assertEqual(bundle["assignments"][0]["status"], "succeeded")
+
+    def test_pause_requires_valid_authority_and_recovers_conservatively(self):
+        from super_agent.domain.errors import UserError
+        item = self.engine.receive(dict(self.event("ticket"), thread_key="web:held"))
+        task = item["task_id"]
+        rejected = self.engine.receive(dict(self.event("denied"), text="暂停任务 " + task,
+                                            actor="other", thread_key="web:held"))
+        self.assertEqual(rejected["decision"], "rejected")
+        self.engine.claim()
+        self.engine.control(task, "pause")
+        other = Engine(self.store2, self.config)
+        other.recover()
+        self.assertIsNone(other.claim())
+        self.assertEqual(self.store1.task(task)["task"]["status"], "paused")
+        self.assertEqual(other.control(task, "resume")["status"], "failed")
+        self.assertIsNone(other.claim())
+        other.retry(task)
+        other.control(task, "pause")
+        with self.store2.tx() as db:
+            db.execute("UPDATE mandates SET expires_at=? WHERE ticket_id=?", ("2000-01-01T00:00:00+00:00", task))
+        with self.assertRaises(UserError):
+            self.engine.control(task, "resume")
+        self.assertIsNone(other.claim())
+        self.engine.cancel(task)
+        self.assertEqual(self.store1.task(task)["task"]["status"], "cancelled")
+
+    def test_paused_before_start_and_cancel_are_exclusive(self):
+        from super_agent.domain.errors import UserError
+        task = self.engine.receive(self.event("item"))["task_id"]
+        self.engine.claim()
+        self.engine.control(task, "pause")
+        self.engine.finish(task, "queued", stage=1)
+        self.engine.control(task, "resume")
+        resumed = self.engine.claim()
+        self.assertEqual(resumed["attempt"], 1)
+        self.assertEqual(resumed["checkpoint_stage"], 1)
+        self.engine.control(task, "pause")
+        self.engine.cancel(task)
+        self.engine.finish(task, "ready_for_review")
+        self.assertEqual(self.store1.task(task)["task"]["status"], "cancelled")
+        with self.assertRaises(UserError):
+            self.engine.control(task, "resume")
+
     def test_event_duplicate_is_idempotent(self):
         first = self.engine.receive(self.event())
         second = self.engine.receive(self.event())
