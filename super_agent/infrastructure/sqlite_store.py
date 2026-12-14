@@ -28,12 +28,50 @@ class Store(StoreQueries):
             self.db.close()
             raise UserError("unsupported database schema version")
         self._has_fts5 = False
-        self._migrate()
+        try:
+            self._migrate()
+        except BaseException:
+            self.db.close()
+            raise
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:
         cols = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
         if column not in cols:
             self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def _migrate_subscriptions_many_to_many(self) -> None:
+        """Rebuild a legacy subscriptions table keyed by assignment alone.
+
+        SQLite cannot drop a table-level UNIQUE constraint in place, so the
+        table is recreated with UNIQUE(assignment_id, thread_id); existing rows
+        and their cursors are copied unchanged.
+        """
+        row = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='subscriptions'").fetchone()
+        if not row or "UNIQUE(assignment_id)" not in " ".join(row[0].split()):
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute(
+                "CREATE TABLE subscriptions_many_to_many ("
+                "id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),"
+                "assignment_id TEXT NOT NULL REFERENCES assignments(id),"
+                "event_filter TEXT NOT NULL, status TEXT NOT NULL,"
+                "last_event_seq INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,"
+                "UNIQUE(assignment_id,thread_id))"
+            )
+            # Rows whose assignment or Thread no longer exists cannot be delivered
+            # to; dropping them is safer than failing startup on a foreign key.
+            self.db.execute(
+                "INSERT OR IGNORE INTO subscriptions_many_to_many SELECT s.* FROM subscriptions s "
+                "WHERE EXISTS(SELECT 1 FROM assignments a WHERE a.id=s.assignment_id) "
+                "AND EXISTS(SELECT 1 FROM threads t WHERE t.id=s.thread_id)"
+            )
+            self.db.execute("DROP TABLE subscriptions")
+            self.db.execute("ALTER TABLE subscriptions_many_to_many RENAME TO subscriptions")
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
 
     def _migrate(self):
         self.db.executescript("""
@@ -97,7 +135,7 @@ class Store(StoreQueries):
                 id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),
                 assignment_id TEXT NOT NULL REFERENCES assignments(id),
                 event_filter TEXT NOT NULL, status TEXT NOT NULL, last_event_seq INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL, UNIQUE(assignment_id)
+                created_at TEXT NOT NULL, UNIQUE(assignment_id,thread_id)
             );
             CREATE TABLE IF NOT EXISTS evaluations (
                 id TEXT PRIMARY KEY, trigger_id TEXT NOT NULL REFERENCES events(id),
@@ -185,6 +223,8 @@ class Store(StoreQueries):
         self._ensure_column("assignments", "progress_evidence", "TEXT")
         # Phase 4: bounded recovery — failure category and next eligible time.
         self._ensure_column("tasks", "next_retry_at", "TEXT")
+        # Phase 6: one assignment may subscribe to several related Threads.
+        self._migrate_subscriptions_many_to_many()
         self._ensure_column("tasks", "failure_category", "TEXT")
         self._ensure_column("evaluations", "confidence", "REAL")
         self._ensure_column("evaluations", "plan_json", "TEXT")

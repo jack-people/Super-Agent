@@ -97,7 +97,7 @@ class PostgresStore(StoreQueries):
             "CREATE INDEX IF NOT EXISTS assignments_ticket ON assignments(ticket_id,created_at)",
             "CREATE INDEX IF NOT EXISTS assignments_running ON assignments(status,heartbeat_at)",
             "CREATE TABLE IF NOT EXISTS assignment_attempts (id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL REFERENCES assignments(id), attempt_no INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL, error TEXT)",
-            "CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), assignment_id TEXT NOT NULL REFERENCES assignments(id), event_filter TEXT NOT NULL, status TEXT NOT NULL, last_event_seq BIGINT NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(assignment_id))",
+            "CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), assignment_id TEXT NOT NULL REFERENCES assignments(id), event_filter TEXT NOT NULL, status TEXT NOT NULL, last_event_seq BIGINT NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(assignment_id,thread_id))",
             "CREATE TABLE IF NOT EXISTS evaluations (id TEXT PRIMARY KEY, trigger_id TEXT NOT NULL REFERENCES events(id), thread_id TEXT, decision TEXT NOT NULL, reason TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, topic TEXT NOT NULL, aggregate_id TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, published_at TEXT)",
             "CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(status,created_at)",
@@ -132,6 +132,9 @@ class PostgresStore(StoreQueries):
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS failure_category TEXT",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS confidence DOUBLE PRECISION",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS plan_json TEXT",
+            # Phase 6: one assignment may subscribe to several related Threads.
+            "ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_assignment_id_key",
+            "CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_assignment_thread_unique ON subscriptions(assignment_id,thread_id)",
             "UPDATE assignments SET progress_at = heartbeat_at WHERE progress_at IS NULL",
             "UPDATE assignments SET effective_progress_at = progress_at WHERE effective_progress_at IS NULL",
             "CREATE TABLE IF NOT EXISTS super_agent_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",

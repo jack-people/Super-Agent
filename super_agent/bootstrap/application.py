@@ -134,6 +134,7 @@ class Application:
         role = getattr(self.engine.config, "runtime_role", "all")
         if role in ("all", "control-plane"):
             self.jobs.recover_interrupted()
+            self.store.expire_stale_subscriptions()
         if role == "all":
             self.workers.start()
             self.outbox.start()

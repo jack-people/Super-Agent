@@ -13,6 +13,7 @@ from ..infrastructure.work_items import attach
 from . import work_items
 from .decision import decide, resolve_dispatch
 from .intent import local_intent
+from .subscription_policy import SubscriptionView, eligible_subscribers
 from .ticket_manager import TicketManager
 
 
@@ -60,31 +61,67 @@ class Router:
         ).fetchall()]
         return {"thread": thread, "events": events, "tickets": tickets}
 
-    def _subscription_target(self, db, thread, event):
+    def _subscription_route(self, db, thread, event):
+        """Resolve the active subscription that may receive this event.
+
+        Returns ``(target, candidate_count)``. The target is always a single
+        subscription: a write instruction is never broadcast to several Workers.
+        Candidates are first filtered by the subscription policy (event filter,
+        repository scope, cross-channel identity mapping) and then by the
+        Router's own rules; among several candidates the most recently created
+        assignment is selected deterministically and the count is reported so
+        the decision reason can make the ambiguity visible.
+        """
         if thread is None:
-            return None
-        row = db.execute(
-            "SELECT s.id AS subscription_id,a.id AS assignment_id,t.id AS task_id,t.actor "
+            return None, 0
+        rows = db.execute(
+            "SELECT s.id AS subscription_id,s.last_event_seq,s.event_filter,"
+            "a.id AS assignment_id,a.worker_id,a.attempt_no,a.created_at,t.id AS task_id,t.actor "
             "FROM subscriptions s JOIN assignments a ON a.id=s.assignment_id "
             "JOIN tasks t ON t.id=a.ticket_id JOIN tickets tk ON tk.id=t.id "
             "WHERE s.thread_id=? AND tk.thread_id=s.thread_id AND s.status='active' "
             "AND (s.event_filter='*' OR s.event_filter=?) AND a.status='running' "
             "AND a.attempt_no=t.attempt AND t.status='running' AND t.cancel_requested=0 "
-            "AND t.repository=? ORDER BY a.created_at DESC,a.id DESC LIMIT 1",
+            "AND t.repository=? ORDER BY a.created_at DESC,a.id DESC",
             (thread["id"], event["kind"], event["repository"]),
-        ).fetchone()
-        if row is None or row["actor"] not in self.config.allowed_actors:
-            return None
-        if row["actor"] != event["actor"] and event["kind"] != "ci":
-            return None
-        if event["kind"] != "ci":
-            selected = db.execute(
-                "SELECT f.work_id,l.work_id AS running FROM work_focus f JOIN work_tickets l ON l.ticket_id=? "
-                "WHERE f.thread_id=? AND f.actor=?", (row["task_id"], thread["id"], event["actor"]),
-            ).fetchone()
-            if selected and selected["work_id"] != selected["running"]:
-                return None
-        return (row["subscription_id"], row["assignment_id"], row["task_id"])
+        ).fetchall()
+        if not rows:
+            return None, 0
+        views = [
+            SubscriptionView(
+                subscription_id=row["subscription_id"], thread_id=thread["id"],
+                assignment_id=row["assignment_id"], worker_id=row["worker_id"] or "",
+                actor=row["actor"], repository=event["repository"], cursor_seq=int(row["last_event_seq"] or 0),
+                status="active", event_filter=row["event_filter"], attempt_no=int(row["attempt_no"] or 0),
+                assignment_status="running",
+            )
+            for row in rows
+        ]
+        allowed = {view.subscription_id for view in eligible_subscribers(
+            views, event, identity_map=getattr(self.config, "github_identities", None) or {},
+            thread_id=thread["id"],
+        )}
+        candidates = [dict(row) for row in rows if row["subscription_id"] in allowed]
+        passing = []
+        for row in candidates:
+            if row["actor"] not in self.config.allowed_actors:
+                continue
+            if row["actor"] != event["actor"] and event["kind"] != "ci":
+                continue
+            if event["kind"] != "ci":
+                selected = db.execute(
+                    "SELECT f.work_id,l.work_id AS running FROM work_focus f JOIN work_tickets l ON l.ticket_id=? "
+                    "WHERE f.thread_id=? AND f.actor=?", (row["task_id"], thread["id"], event["actor"]),
+                ).fetchone()
+                if selected and selected["work_id"] != selected["running"]:
+                    continue
+            passing.append((row["subscription_id"], row["assignment_id"], row["task_id"]))
+        if not passing:
+            return None, 0
+        return passing[0], len(passing)
+
+    def _subscription_target(self, db, thread, event):
+        return self._subscription_route(db, thread, event)[0]
 
     @staticmethod
     def _duplicate(db, event, payload):
@@ -185,11 +222,12 @@ class Router:
                 subscription_intent = (intent == "resume" and not argument
                                        or intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
-                target = self._subscription_target(db, thread, event) if needs_context and subscription_intent else None
-                bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and target is None else None
+            target, subscription_candidates = self._subscription_route(db, thread, event) if needs_context and subscription_intent else (None, 0)
+            bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and target is None else None
 
             if target is not None:
-                evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription", model="subscription-fast-path")
+                ambiguity = f"; {subscription_candidates} active subscriptions, latest selected" if subscription_candidates > 1 else ""
+                evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
             elif direct:
                 decision = {"progress": "progress", "cancel": "cancel", "pause": "answered", "release": "answered",
                             "resume": "reopened", "restart": "accepted", "mixed": "progress", "manage": "answered"}[intent]

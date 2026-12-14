@@ -368,28 +368,79 @@ class StoreQueries:
             return items
 
     def poll_assignment_events(self, assignment_id):
-        """Return new Thread events for an active assignment and advance its cursor atomically."""
+        """Return new Thread events for an active assignment and advance its cursor atomically.
+
+        An assignment may hold several active subscriptions (one per Thread). Each
+        subscription keeps its own cursor and advances it in this same transaction,
+        so an event is delivered at most once. Only a write instruction whose
+        target is this assignment's ticket is delivered; other events in a
+        subscribed Thread merely advance the cursor and are never broadcast to
+        the Worker's inbox.
+        """
         with self.tx() as db:
-            sub = db.execute(
+            subs = db.execute(
                 "SELECT s.*,a.ticket_id FROM subscriptions s JOIN assignments a ON a.id=s.assignment_id "
-                "WHERE s.assignment_id=? AND s.status='active'", (assignment_id,)
-            ).fetchone()
-            if not sub:
-                return []
-            rows = db.execute(
-                "SELECT te.seq,te.kind,te.received_at,e.id,e.payload,e.decision,e.task_id FROM thread_events te "
-                "JOIN events e ON e.id=te.event_id WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
-                (sub["thread_id"], sub["last_event_seq"]),
+                "WHERE s.assignment_id=? AND s.status='active' ORDER BY s.created_at,s.id", (assignment_id,)
             ).fetchall()
-            if rows:
-                db.execute("UPDATE subscriptions SET last_event_seq=? WHERE id=?", (rows[-1]["seq"], sub["id"]))
             pending = []
-            for row in rows:
-                event = dict(row)
-                target = event.pop("task_id")
-                if event.pop("decision") == "continued" and target == sub["ticket_id"]:
-                    pending.append(event)
+            for sub in subs:
+                rows = db.execute(
+                    "SELECT te.seq,te.kind,te.received_at,e.id,e.payload,e.decision,e.task_id FROM thread_events te "
+                    "JOIN events e ON e.id=te.event_id WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
+                    (sub["thread_id"], sub["last_event_seq"]),
+                ).fetchall()
+                if rows:
+                    db.execute("UPDATE subscriptions SET last_event_seq=? WHERE id=?", (rows[-1]["seq"], sub["id"]))
+                for row in rows:
+                    event = dict(row)
+                    target = event.pop("task_id")
+                    if event.pop("decision") == "continued" and target == sub["ticket_id"]:
+                        pending.append(event)
+            pending.sort(key=lambda ev: ev["seq"])
             return pending
+
+    def subscribe(self, db, assignment_id, thread_id, *, event_filter="*", cursor_seq=None) -> str:
+        """Idempotently subscribe a running assignment to a Thread.
+
+        ``cursor_seq`` defaults to the Thread's current last sequence, so only
+        events that arrive after subscribing are delivered. Must run inside a
+        write transaction.
+        """
+        existing = db.execute(
+            "SELECT id,status FROM subscriptions WHERE assignment_id=? AND thread_id=?",
+            (assignment_id, thread_id),
+        ).fetchone()
+        if existing:
+            if existing["status"] != "active":
+                db.execute("UPDATE subscriptions SET status='active',event_filter=? WHERE id=?", (event_filter, existing["id"]))
+            return existing["id"]
+        if cursor_seq is None:
+            cursor_seq = db.execute("SELECT COALESCE(MAX(seq),0) AS seq FROM thread_events WHERE thread_id=?", (thread_id,)).fetchone()["seq"]
+        subscription_id = uuid.uuid4().hex
+        db.execute(
+            "INSERT INTO subscriptions(id,thread_id,assignment_id,event_filter,status,last_event_seq,created_at) VALUES(?,?,?,?,?,?,?)",
+            (subscription_id, thread_id, assignment_id, event_filter, "active", int(cursor_seq), now()),
+        )
+        return subscription_id
+
+    def unsubscribe(self, assignment_id, thread_id=None) -> int:
+        """Close this assignment's subscriptions, optionally for one Thread only."""
+        with self.tx() as db:
+            if thread_id is None:
+                cursor = db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=? AND status='active'", (assignment_id,))
+            else:
+                cursor = db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=? AND thread_id=? AND status='active'", (assignment_id, thread_id))
+            return cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+
+    def expire_stale_subscriptions(self) -> int:
+        """Close active subscriptions whose assignment is no longer running or is a stale attempt."""
+        with self.tx() as db:
+            cursor = db.execute(
+                "UPDATE subscriptions SET status='closed' WHERE status='active' AND NOT EXISTS ("
+                "SELECT 1 FROM assignments a JOIN tasks t ON t.id=a.ticket_id "
+                "WHERE a.id=subscriptions.assignment_id AND a.status='running' AND a.attempt_no=t.attempt)"
+            )
+            return cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
 
     def metrics_snapshot(self):
         with self.lock:
