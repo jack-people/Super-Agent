@@ -26,6 +26,7 @@ from super_agent.evaluation import (
     compare_reports,
     run_baseline,
     run_batching_experiment,
+    run_batching_wiring_experiment,
     run_fanout_experiment,
     run_recall_experiment,
     run_concurrency_experiment,
@@ -59,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--unit-price", type=float, default=0.0, help="Cost per token for the estimate basis.")
     parser.add_argument("--case", action="append", dest="cases", help="Limit to a case_id (repeatable).")
     parser.add_argument("--batching", action="store_true", help="Report Slow-Path batching call savings instead of a replay baseline.")
+    parser.add_argument("--batching-wiring", action="store_true", help="Compare the wired Slow Path with batching off vs on (calls and latency).")
     parser.add_argument("--fanout", action="store_true", help="Report many-to-many subscription fan-out invariants.")
     parser.add_argument("--recall", action="store_true", help="Report bounded chain-of-recall behavior.")
     parser.add_argument("--concurrency", action="store_true", help="Report simulated single vs multi-Worker concurrency comparison.")
@@ -67,6 +69,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.batching:
         experiment = run_batching_experiment(config_factory=lambda: _config(args.model_path))
+        print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    if args.batching_wiring:
+        experiment = run_batching_wiring_experiment(config_factory=lambda: _config(True))
         print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 

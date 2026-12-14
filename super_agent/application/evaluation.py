@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from ..adapters.models import HttpJsonModelGateway, parse_slow_path_output
 from ..domain.mandates import clamp_permissions, effective_permission_ceiling
 from ..ports.models import ModelGateway, SlowPathInput
+from .batch_collector import BatchCollector, BatchingPolicy
 from .context_builder import ThreadContextBuilder
 from .intent import local_intent
 
@@ -182,6 +183,26 @@ class EvaluationPipeline:
         self.fast_path = fast_path or FastPathEvaluator()
         self.rules_path = semantic_path or SemanticEvaluator()
         self.model_gateway = model_gateway
+        # Shared across concurrent requests so that independent semantic evaluations
+        # arriving together share one model call (see batch_collector.py).
+        self.batch_collector: BatchCollector | None = None
+
+    def batching_snapshot(self) -> dict:
+        """Redacted batching counters for the status API and baseline reports."""
+        collector = self.batch_collector
+        if collector is None:
+            return BatchCollector(policy=BatchingPolicy(enabled=False, wait_ms=0.0, max_batch=1, max_context_tokens=1000)).snapshot()
+        return collector.snapshot()
+
+    def _batched_gateway(self, gateway: ModelGateway, config) -> ModelGateway:
+        policy = BatchingPolicy.from_config(config)
+        if not policy.active:
+            return gateway
+        if self.batch_collector is None:
+            self.batch_collector = BatchCollector()
+        self.batch_collector.gateway = gateway
+        self.batch_collector.policy = policy
+        return self.batch_collector
 
     def evaluate(
         self,
@@ -194,7 +215,7 @@ class EvaluationPipeline:
         if fast.decision != "defer":
             return fast
         if self.model_gateway is not None or getattr(config, "evaluator_mode", "rules") == "model_gateway":
-            gateway = self.model_gateway or HttpJsonModelGateway(config)
+            gateway = self._batched_gateway(self.model_gateway or HttpJsonModelGateway(config), config)
             model_eval = ModelBackedSemanticEvaluator(gateway, fallback_evaluator=self.rules_path)
             return model_eval.evaluate(
                 event,

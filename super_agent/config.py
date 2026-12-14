@@ -83,6 +83,11 @@ class Config:
     chain_recall_token_budget: int = 600
     chain_recall_max_depth: int = 3
     chain_recall_max_nodes: int = 10
+    # Phase 6: concurrent Slow-Path batching (independent semantic events, one model call)
+    batching_enabled: bool = True
+    batching_wait_ms: float = 25.0
+    batching_max_batch: int = 4
+    batching_max_context_tokens: int = 6400
     # V0.4 Cross-Thread Global Project Memory
     memory_enabled: bool = True
     memory_max_items: int = 3
@@ -278,6 +283,14 @@ class Config:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise UserError(f"{name} must be an integer between {low} and {high}")
+        if type(self.batching_enabled) is not bool:
+            raise UserError("batching_enabled must be a boolean")
+        if isinstance(self.batching_wait_ms, bool) or not isinstance(self.batching_wait_ms, (int, float)) or math.isnan(self.batching_wait_ms) or not 0.0 <= self.batching_wait_ms <= 1000.0:
+            raise UserError("batching_wait_ms must be between 0 and 1000 milliseconds")
+        if type(self.batching_max_batch) is not int or not 1 <= self.batching_max_batch <= 16:
+            raise UserError("batching_max_batch must be between 1 and 16")
+        if type(self.batching_max_context_tokens) is not int or not 1000 <= self.batching_max_context_tokens <= 64000:
+            raise UserError("batching_max_context_tokens must be between 1000 and 64000")
         if type(self.memory_enabled) is not bool:
             raise UserError("memory_enabled must be boolean")
         if type(self.memory_max_items) is not int or not 0 <= self.memory_max_items <= 20:

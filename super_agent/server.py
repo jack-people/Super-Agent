@@ -161,6 +161,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                                     "auto_accept": config.auto_accept, "max_attempts": config.max_attempts,
                                     "evaluator_mode": config.evaluator_mode, "evaluator_provider": config.evaluator_provider,
                                     "evaluator_model": config.evaluator_model, "outbound_channels": list(config.outbound_channels),
+                                    "batching": app.engine.batching_status(),
                                     "github_webhook_enabled": bool(webhook_secret),
                                     "github_polling_enabled": bool(config.github_polling_enabled),
                                     "feishu_enabled": config.feishu_enabled,

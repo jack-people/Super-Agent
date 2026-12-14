@@ -15,7 +15,7 @@ from .baseline import (
     percentile_ms,
     run_baseline,
 )
-from .batching_experiment import BatchExperiment, run_batching_experiment
+from .batching_experiment import BatchExperiment, BatchWiringExperiment, run_batching_experiment, run_batching_wiring_experiment
 from .fanout_experiment import FanoutExperiment, run_fanout_experiment
 from .recall_experiment import RecallExperiment, run_recall_experiment
 from .concurrency_experiment import ConcurrencyExperiment, run_concurrency_experiment
@@ -31,6 +31,8 @@ __all__ = [
     "percentile_ms",
     "BatchExperiment",
     "run_batching_experiment",
+    "BatchWiringExperiment",
+    "run_batching_wiring_experiment",
     "FanoutExperiment",
     "run_fanout_experiment",
     "RecallExperiment",
