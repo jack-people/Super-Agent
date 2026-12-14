@@ -12,6 +12,8 @@ import uuid
 
 from ..adapters.models import HttpJsonModelGateway, _extract_json_object
 from ..application.context_builder import redact_sensitive_text
+from ..application.progress_evidence import FAILURE_CONNECTION, FAILURE_TIMEOUT
+from ..application.recovery_policy import decide_recovery
 from ..domain.clock import now
 from ..ports.repositories import Repository
 
@@ -126,6 +128,7 @@ class Watchdog:
         engine=None,
         event_bus=None,
         model_gateway=None,
+        dependency_probe=None,
     ):
         self.store = store
         self.config = config
@@ -133,6 +136,9 @@ class Watchdog:
         self.engine = engine
         self.event_bus = event_bus
         self.model_gateway = model_gateway
+        # Optional callable(category) -> bool: whether a transient dependency has
+        # recovered. Defaults to healthy; production wiring may probe services.
+        self.dependency_probe = dependency_probe
         self.stop_event = threading.Event()
         self.thread = None
         self._last_semantic_check: dict[str, float] = {}
@@ -173,6 +179,21 @@ class Watchdog:
             except Exception:
                 return False
         return False
+
+    @staticmethod
+    def _assignment_failure_category(assignment: dict) -> str:
+        """Read the last classified failure category from structured evidence."""
+        raw = assignment.get("progress_evidence") if isinstance(assignment, dict) else None
+        if raw:
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict) and obj.get("failure_category"):
+                    return str(obj["failure_category"])
+            except (ValueError, TypeError):
+                pass
+        # A stale heartbeat with no terminal evidence is most often a lost
+        # connection to the executor; treat it as transient by default.
+        return FAILURE_CONNECTION
 
     def _has_repeated_failure_deadlock(self, db, ticket_id: str, candidate_error: str) -> str | None:
         threshold = int(getattr(self.config, "repeated_failure_threshold", 2))
@@ -337,6 +358,9 @@ class Watchdog:
             worker_alive = self._is_worker_alive(assignment["worker_id"], heartbeat_cutoff)
             post_tx_nudge = None
             post_tx_bus = []
+            # Phase 4: recovery metadata written back to the task. Reset per candidate.
+            retry_after_seconds = 0
+            failure_category = self._assignment_failure_category(dict(assignment))
 
             with self.store.tx() as db:
                 current = db.execute(
@@ -430,26 +454,49 @@ class Watchdog:
                         assignment_err = "watchdog: heartbeat expired"
                         task_err = "watchdog detected stale Worker heartbeat"
                     else:
+                        # Phase 4 item 2-3: classify before acting. A stale heartbeat is
+                        # only auto-recoverable when it is a transient fault with healthy
+                        # dependencies, valid authorization, and no concurrent executor.
                         candidate_err = "watchdog: heartbeat expired"
                         deadlock_sig = self._has_repeated_failure_deadlock(db, task["id"], candidate_err)
+
+                        failure_category = self._assignment_failure_category(cur_dict)
+                        authorization_valid = (
+                            task["repository"] == self.config.repository
+                            and task["actor"] in self.config.allowed_actors
+                        )
+                        dependency_recovered = True
+                        if failure_category in (FAILURE_CONNECTION, FAILURE_TIMEOUT) and self.dependency_probe is not None:
+                            try:
+                                dependency_recovered = bool(self.dependency_probe(failure_category))
+                            except Exception:
+                                dependency_recovered = False
+
+                        decision = decide_recovery(
+                            failure_category=failure_category,
+                            worker_alive=worker_alive,
+                            authorization_valid=authorization_valid,
+                            cancel_requested=bool(task["cancel_requested"]),
+                            paused=False,
+                            awaiting_review=False,
+                            attempt=task["attempt"],
+                            max_attempts=self.config.max_attempts,
+                            dependency_recovered=dependency_recovered,
+                            repeated_failure_deadlock=bool(deadlock_sig),
+                            base_seconds=float(getattr(self.config, "recovery_retry_base_seconds", 5.0)),
+                            max_seconds=float(getattr(self.config, "recovery_retry_max_seconds", 60.0)),
+                        )
+                        action = decision["action"]
+                        task_status = decision["task_status"]
+                        assignment_status = "interrupted"
+                        assignment_err = candidate_err
                         if deadlock_sig:
-                            action = "ESCALATE_DEADLOCK"
-                            task_status = "blocked"
-                            assignment_status = "interrupted"
-                            assignment_err = candidate_err
                             task_err = f"watchdog detected repeated failure deadlock ({deadlock_sig}); human decision required"
-                        elif task["attempt"] < self.config.max_attempts:
-                            action = "RECOVER"
-                            task_status = "queued"
-                            assignment_status = "interrupted"
-                            assignment_err = candidate_err
-                            task_err = "watchdog detected stale Worker heartbeat"
+                        elif decision["action"] in ("RECOVER", "RECOVER_BACKOFF"):
+                            task_err = f"watchdog classified {failure_category} as recoverable ({decision['reason']})"
                         else:
-                            action = "ESCALATE"
-                            task_status = "failed"
-                            assignment_status = "interrupted"
-                            assignment_err = candidate_err
-                            task_err = "watchdog detected stale Worker heartbeat"
+                            task_err = f"watchdog recovery withheld: {decision['reason']}"
+                        retry_after_seconds = decision["retry_after_seconds"]
 
                     db.execute(
                         "UPDATE assignments SET status=?,ended_at=?,error=? WHERE id=?",
@@ -460,9 +507,14 @@ class Watchdog:
                         (assignment_status, stamp, assignment_err, assignment["id"]),
                     )
                     db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (assignment["id"],))
+                    # Phase 4: record failure category and the next eligible time.
+                    # Only a backoff recovery defers execution; everything else clears it.
+                    next_retry_at = None
+                    if action == "RECOVER_BACKOFF" and retry_after_seconds > 0:
+                        next_retry_at = (now_dt + timedelta(seconds=retry_after_seconds)).isoformat(timespec="milliseconds")
                     db.execute(
-                        "UPDATE tasks SET status=?,error=?,updated_at=? WHERE id=?",
-                        (task_status, task_err, stamp, task["id"]),
+                        "UPDATE tasks SET status=?,error=?,updated_at=?,next_retry_at=?,failure_category=? WHERE id=?",
+                        (task_status, task_err, stamp, next_retry_at, failure_category, task["id"]),
                     )
                     db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (task_status, stamp, task["id"]))
                     if thread_id:
@@ -492,12 +544,17 @@ class Watchdog:
                                 "repository": task["repository"],
                                 "title": task["title"],
                                 "error": task_err,
+                                "failure_category": failure_category,
+                                "retry_after_seconds": retry_after_seconds,
                             }, ensure_ascii=False),
                             "pending",
                             stamp,
                         ),
                     )
-                    actions.append({"action": action, "ticket_id": task["id"], "assignment_id": assignment["id"]})
+                    actions.append({
+                        "action": action, "ticket_id": task["id"], "assignment_id": assignment["id"],
+                        "failure_category": failure_category, "retry_after_seconds": retry_after_seconds,
+                    })
                     if thread_id:
                         post_tx_bus.append((thread_id, "watchdog.action", {
                             "action": action,

@@ -32,7 +32,9 @@ class StoreQueries:
         with row-level locking so independent processes cannot claim the same task.
         """
         return db.execute(
-            "SELECT * FROM tasks WHERE status='queued' ORDER BY created_at,id LIMIT 1"
+            "SELECT * FROM tasks WHERE status='queued' "
+            "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at,id LIMIT 1",
+            (now(),),
         ).fetchone()
 
     def log(self, db, task_id, message, level="info"):

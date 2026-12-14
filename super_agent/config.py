@@ -72,6 +72,9 @@ class Config:
     watchdog_nudge_cooldown: float = 15.0
     watchdog_semantic_enabled: bool = True
     watchdog_semantic_interval: float = 30.0
+    # Phase 4: bounded recovery backoff for transient failures
+    recovery_retry_base_seconds: float = 5.0
+    recovery_retry_max_seconds: float = 60.0
     # V0.4 Cross-Thread Global Project Memory
     memory_enabled: bool = True
     memory_max_items: int = 3
@@ -251,6 +254,12 @@ class Config:
             raise UserError("watchdog_semantic_enabled must be boolean")
         if isinstance(self.watchdog_semantic_interval, bool) or not isinstance(self.watchdog_semantic_interval, (int, float)) or math.isnan(self.watchdog_semantic_interval) or not 1.0 <= self.watchdog_semantic_interval <= 600.0:
             raise UserError("watchdog_semantic_interval must be between 1.0 and 600.0 seconds")
+        if isinstance(self.recovery_retry_base_seconds, bool) or not isinstance(self.recovery_retry_base_seconds, (int, float)) or math.isnan(self.recovery_retry_base_seconds) or not 0.1 <= self.recovery_retry_base_seconds <= 3600:
+            raise UserError("recovery_retry_base_seconds must be between 0.1 and 3600 seconds")
+        if isinstance(self.recovery_retry_max_seconds, bool) or not isinstance(self.recovery_retry_max_seconds, (int, float)) or math.isnan(self.recovery_retry_max_seconds) or not 1.0 <= self.recovery_retry_max_seconds <= 86400:
+            raise UserError("recovery_retry_max_seconds must be between 1 and 86400 seconds")
+        if self.recovery_retry_max_seconds < self.recovery_retry_base_seconds:
+            raise UserError("recovery_retry_max_seconds must be >= recovery_retry_base_seconds")
         if type(self.memory_enabled) is not bool:
             raise UserError("memory_enabled must be boolean")
         if type(self.memory_max_items) is not int or not 0 <= self.memory_max_items <= 20:

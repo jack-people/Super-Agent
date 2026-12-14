@@ -183,6 +183,9 @@ class Store(StoreQueries):
         # Phase 4: verifiable progress — keep liveness/output/effective progress distinct.
         self._ensure_column("assignments", "effective_progress_at", "TEXT")
         self._ensure_column("assignments", "progress_evidence", "TEXT")
+        # Phase 4: bounded recovery — failure category and next eligible time.
+        self._ensure_column("tasks", "next_retry_at", "TEXT")
+        self._ensure_column("tasks", "failure_category", "TEXT")
         self._ensure_column("evaluations", "confidence", "REAL")
         self._ensure_column("evaluations", "plan_json", "TEXT")
         # Backfill legacy tasks into the new Thread/Ticket model without changing legacy IDs/statuses.

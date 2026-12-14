@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import uuid
+from ..domain.clock import now
 from ..domain.errors import UserError
 from .store_queries import StoreQueries
 from .work_items import migrate_work_items
@@ -74,7 +75,9 @@ class PostgresStore(StoreQueries):
         """
         return db.execute(
             "SELECT * FROM tasks WHERE status='queued' "
-            "ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"
+            "AND (next_retry_at IS NULL OR next_retry_at <= %s) "
+            "ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            (now(),),
         ).fetchone()
 
     def _migrate(self):
@@ -124,6 +127,9 @@ class PostgresStore(StoreQueries):
             # Phase 4: verifiable progress — liveness/output/effective progress are distinct.
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS effective_progress_at TEXT",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS progress_evidence TEXT",
+            # Phase 4: bounded recovery — failure category and next eligible time.
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS next_retry_at TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS failure_category TEXT",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS confidence DOUBLE PRECISION",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS plan_json TEXT",
             "UPDATE assignments SET progress_at = heartbeat_at WHERE progress_at IS NULL",
