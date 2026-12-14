@@ -75,6 +75,9 @@ class Config:
     # Phase 4: bounded recovery backoff for transient failures
     recovery_retry_base_seconds: float = 5.0
     recovery_retry_max_seconds: float = 60.0
+    # Phase 6: real dependency health probes used by recovery, startup and the API
+    dependency_probe_timeout_seconds: float = 2.5
+    dependency_probe_cache_seconds: float = 5.0
     # V0.4 Cross-Thread Global Project Memory
     memory_enabled: bool = True
     memory_max_items: int = 3
@@ -260,6 +263,10 @@ class Config:
             raise UserError("recovery_retry_max_seconds must be between 1 and 86400 seconds")
         if self.recovery_retry_max_seconds < self.recovery_retry_base_seconds:
             raise UserError("recovery_retry_max_seconds must be >= recovery_retry_base_seconds")
+        if isinstance(self.dependency_probe_timeout_seconds, bool) or not isinstance(self.dependency_probe_timeout_seconds, (int, float)) or math.isnan(self.dependency_probe_timeout_seconds) or not 0.5 <= self.dependency_probe_timeout_seconds <= 30.0:
+            raise UserError("dependency_probe_timeout_seconds must be between 0.5 and 30 seconds")
+        if isinstance(self.dependency_probe_cache_seconds, bool) or not isinstance(self.dependency_probe_cache_seconds, (int, float)) or math.isnan(self.dependency_probe_cache_seconds) or not 0.0 <= self.dependency_probe_cache_seconds <= 60.0:
+            raise UserError("dependency_probe_cache_seconds must be between 0 and 60 seconds")
         if type(self.memory_enabled) is not bool:
             raise UserError("memory_enabled must be boolean")
         if type(self.memory_max_items) is not int or not 0 <= self.memory_max_items <= 20:

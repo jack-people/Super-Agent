@@ -11,6 +11,7 @@ from ..application.outbox import OutboxDispatcher
 from ..application.thread_manager import ThreadManager
 from ..config import Config
 from ..domain.errors import UserError
+from ..infrastructure.dependency_probe import DependencyProbe
 from ..infrastructure.process_lock import StateLock
 from ..infrastructure.store_factory import create_store
 from ..rsi.engine import RSIEngine
@@ -70,6 +71,7 @@ class Application:
             self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir)
             self._executors = {config.executor_mode: self.workers.executor}
             self.thread_manager = ThreadManager(self.store)
+            self.dependency_probe = DependencyProbe(config, database_url=database_url)
             self.watchdog = Watchdog(
                 self.store,
                 config,
@@ -77,6 +79,7 @@ class Application:
                 engine=self.engine,
                 event_bus=self.event_bus,
                 model_gateway=model_gateway,
+                dependency_probe=self.dependency_probe,
             )
             self.rsi = RSIEngine(self.store)
             self.outbox = OutboxDispatcher(
@@ -123,6 +126,7 @@ class Application:
             self.workers.executor = self._executors[mode]
             for service in (self.engine.router, self.engine.dispatcher, self.jobs, self.watchdog):
                 service.config = config
+            self.dependency_probe.config = config
             self.engine.config = config
             return mode
 

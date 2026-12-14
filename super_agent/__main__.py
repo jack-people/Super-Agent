@@ -48,6 +48,8 @@ def main():
             signal.signal(sig, lambda *_: stopping.set())
         app = Application(args.state_dir, config, database_url=args.database_url, start_in_simulation=args.config is None)
         config = app.engine.config
+        for dependency in app.dependency_probe.unhealthy():
+            print(f"Dependency warning: {dependency.name} is unhealthy ({dependency.detail}); affected recoveries will wait.", flush=True)
         if config.executor_mode == "simulation":
             mode_label = "SIMULATION ONLY"
         elif config.executor_mode == "agy_cli":

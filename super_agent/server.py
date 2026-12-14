@@ -217,6 +217,8 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     self.send(200, {"events": app.thread_manager.poll_assignment(parts[2])})
                 elif path == "/api/metrics":
                     self.send(200, app.rsi.snapshot())
+                elif path == "/api/dependencies":
+                    self.send(200, app.dependency_probe.snapshot())
                 elif path == "/api/metrics/history":
                     self.send(200, {"history": app.rsi.history()})
                 elif path == "/api/rsi/experiments":
