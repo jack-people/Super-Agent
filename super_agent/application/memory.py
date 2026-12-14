@@ -148,6 +148,7 @@ class MemoryService:
         *,
         exclude_thread_id: str | None = None,
         limit: int | None = None,
+        actor: str | None = None,
     ) -> dict[str, Any] | None:
         if not getattr(self.config, "memory_enabled", True):
             return None
@@ -167,7 +168,7 @@ class MemoryService:
         if not memories and not related_tickets and not markdown_excerpt:
             return None
 
-        return {
+        recalled = {
             "markdown_excerpt": markdown_excerpt,
             "memories": [
                 {
@@ -181,3 +182,38 @@ class MemoryService:
             ],
             "related_tickets": related_tickets,
         }
+        chain = self._recall_chain(
+            repository,
+            [row.get("ticket_id") or row.get("id") for row in related_tickets]
+            + [m.get("source_ticket_id") for m in memories],
+            actor=actor,
+        )
+        if chain:
+            recalled["chain"] = chain
+        return recalled
+
+    def _recall_chain(self, repository: str, ticket_ids, *, actor: str | None) -> list[dict]:
+        """Follow stored references outward from the single-hop hits (Inline & Spill)."""
+        if not getattr(self.config, "chain_recall_enabled", True):
+            return []
+        try:
+            from .chain_recall import StorageReferenceGraph, chain_recall
+
+            graph = StorageReferenceGraph(self.store, repository=repository,
+                                          shared_actors=getattr(self.config, "allowed_actors", ()))
+            seeds = graph.ticket_seeds(ticket_ids)
+            if not seeds:
+                return []
+            result = chain_recall(
+                seeds,
+                graph.neighbors,
+                actor=str(actor or ""),
+                repository=repository,
+                max_depth=int(getattr(self.config, "chain_recall_max_depth", 3)),
+                max_nodes=int(getattr(self.config, "chain_recall_max_nodes", 10)),
+                token_budget=int(getattr(self.config, "chain_recall_token_budget", 600)),
+            )
+            return result.nodes
+        except Exception:
+            # Recall is advisory; a storage error must never block routing.
+            return []

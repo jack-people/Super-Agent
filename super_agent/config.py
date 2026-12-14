@@ -78,6 +78,11 @@ class Config:
     # Phase 6: real dependency health probes used by recovery, startup and the API
     dependency_probe_timeout_seconds: float = 2.5
     dependency_probe_cache_seconds: float = 5.0
+    # Phase 6: chain-of-recall over stored references, injected into Router project memory
+    chain_recall_enabled: bool = True
+    chain_recall_token_budget: int = 600
+    chain_recall_max_depth: int = 3
+    chain_recall_max_nodes: int = 10
     # V0.4 Cross-Thread Global Project Memory
     memory_enabled: bool = True
     memory_max_items: int = 3
@@ -267,6 +272,12 @@ class Config:
             raise UserError("dependency_probe_timeout_seconds must be between 0.5 and 30 seconds")
         if isinstance(self.dependency_probe_cache_seconds, bool) or not isinstance(self.dependency_probe_cache_seconds, (int, float)) or math.isnan(self.dependency_probe_cache_seconds) or not 0.0 <= self.dependency_probe_cache_seconds <= 60.0:
             raise UserError("dependency_probe_cache_seconds must be between 0 and 60 seconds")
+        if type(self.chain_recall_enabled) is not bool:
+            raise UserError("chain_recall_enabled must be a boolean")
+        for name, low, high in (("chain_recall_token_budget", 0, 4000), ("chain_recall_max_depth", 0, 6), ("chain_recall_max_nodes", 0, 40)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise UserError(f"{name} must be an integer between {low} and {high}")
         if type(self.memory_enabled) is not bool:
             raise UserError("memory_enabled must be boolean")
         if type(self.memory_max_items) is not int or not 0 <= self.memory_max_items <= 20:

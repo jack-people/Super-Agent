@@ -487,11 +487,16 @@ class ThreadContextBuilder:
             trimmed["markdown_excerpt"] = redact_sensitive_text(str(trimmed["markdown_excerpt"]), max_chars=md_budget_chars)
         memories = list(trimmed.get("memories") or [])
         related = list(trimmed.get("related_tickets") or [])
+        # Chain-of-recall nodes expand on the related tickets; trim them first.
+        chain = list(trimmed.get("chain") or [])
         trimmed["memories"] = memories
         trimmed["related_tickets"] = related
+        trimmed["chain"] = chain
 
         while estimate_tokens(json.dumps(trimmed, ensure_ascii=False)) > token_budget:
-            if len(related) > 1:
+            if chain:
+                chain.pop()
+            elif len(related) > 1:
                 related.pop()
             elif len(memories) > 1:
                 memories.pop()
@@ -505,7 +510,7 @@ class ThreadContextBuilder:
                 memories.pop()
             else:
                 break
-        if not trimmed.get("markdown_excerpt") and not memories and not related:
+        if not trimmed.get("markdown_excerpt") and not memories and not related and not chain:
             return None
         return trimmed
 

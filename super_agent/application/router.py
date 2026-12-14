@@ -136,6 +136,7 @@ class Router:
             try:
                 project_memory = self.memory.recall(
                     event["repository"], event["text"], exclude_thread_id=thread["id"] if thread else None,
+                    actor=event.get("actor"),
                 )
             except Exception:
                 project_memory = None
