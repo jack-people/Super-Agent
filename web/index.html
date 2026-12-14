@@ -591,6 +591,8 @@ button,input,textarea,select{font:inherit}
   flex-direction:column;
   gap:12px;
 }
+.msg-bubble.reply-text{white-space:pre-wrap}
+.msg-bubble.reply-text.with-code{font-family:Consolas,monospace}
 .result-block{
   background:var(--surface);
   border:1px solid var(--line);
@@ -952,15 +954,55 @@ button,input,textarea,select{font:inherit}
       options.body = JSON.stringify(body);
     }
     const controller = new AbortController(); options.signal = controller.signal;
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), opts.timeoutMs || 15000);
     try {
       const response = await fetch(path, options);
       const raw = await response.text(); let data;
       try { data = raw ? JSON.parse(raw) : {}; } catch (_) { throw new Error('服务返回了非 JSON 响应（HTTP ' + response.status + '）。'); }
       if (!response.ok) throw new Error('HTTP ' + response.status + '：' + text(data.error || data.message || '请求失败'));
       return data;
-    } catch (err) { if (err.name === 'AbortError') throw new Error('请求超时；操作可能已被服务接收，请检查对话列表后再试。'); throw err; }
+    } catch (err) {
+      if (err.name === 'AbortError' && !opts.timeoutMs) throw new Error('请求超时；操作可能已被服务接收，请检查对话列表后再试。');
+      throw err;
+    }
     finally { clearTimeout(timeout); }
+  }
+
+  // The model and its sandbox tools finish before the synchronous POST returns.
+  // A lost response is not a failed execution. Look up the exact event, never repost it.
+  async function findReceipt(payload, threadId) {
+    const {events} = await api(threadId ? '/api/threads/' + encodeURIComponent(threadId) : '/api/events');
+    const match = events.find(row => row.source === payload.source && row.external_id === payload.external_id
+      && row.repository === payload.repository);
+    if (!match) return null;
+    if (!threadId && ['answered','clarify'].includes(match.decision)) {
+      const {threads} = await api('/api/threads');
+      threadId = threads.find(row => row.external_key === payload.thread_key)?.id;
+      if (!threadId) return null;
+    }
+    return {...match, duplicate:true, thread_id:threadId};
+  }
+
+  async function submitEvent(payload, threadId) {
+    const waiting = setTimeout(() => {
+      $('submit-feedback').textContent = '仍在等待处理结果，运行工具可能需要一些时间，请勿重复发送。';
+    }, 5000);
+    try {
+      return await api('/api/events', payload, {timeoutMs:180000});
+    } catch (err) {
+      if (err.name !== 'AbortError' && err.name !== 'TypeError') throw err;
+    } finally {
+      clearTimeout(waiting);
+    }
+    $('submit-feedback').textContent = '连接中断，正在核对原消息的处理结果…';
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 3000));
+      try {
+        const receipt = await findReceipt(payload, threadId);
+        if (receipt) return receipt;
+      } catch (_) { break; }
+    }
+    return null;
   }
 
   function updateSidebarToggle() {
@@ -1265,7 +1307,8 @@ button,input,textarea,select{font:inherit}
         }
         if (ev.final_answer) {
           const answer = node('div', undefined, 'msg-row assistant');
-          answer.append(node('div', 'Super-Agent', 'msg-meta'), node('div', ev.final_answer, 'msg-bubble'));
+          const code = ev.final_answer.includes('```') ? ' with-code' : '';
+          answer.append(node('div', 'Super-Agent', 'msg-meta'), node('div', ev.final_answer, 'msg-bubble reply-text' + code));
           fragment.append(answer);
         }
       }
@@ -1459,15 +1502,20 @@ button,input,textarea,select{font:inherit}
     };
   }
 
-  async function loadDetail(id, sequence) {
+  async function loadDetail(id, sequence, focus = null) {
     const threadOnly = id.startsWith('thread:');
     const endpoint = threadOnly ? '/api/threads/' + encodeURIComponent(id.slice(7)) : '/api/tasks/' + encodeURIComponent(id);
     const data = await api(endpoint);
     if (state.selectedId !== id || state.sequence !== sequence) return;
     if (threadOnly) {
       if (!data.thread || !Array.isArray(data.events) || !Array.isArray(data.tickets)) throw new Error('对话详情响应格式不正确。');
+      // Task details expose the internal event_id, not the original external_id.
+      if (focus && focus !== 'latest') {
+        const {source, external_id} = focus;
+        focus = data.events.find(ev => ev.source === source && ev.external_id === external_id);
+      }
       if (data.thread.status !== 'awaiting_clarification' && data.tickets.length) {
-        await selectConversation(data.tickets[data.tickets.length - 1].id);
+        await selectConversation(data.tickets[data.tickets.length - 1].id, focus);
         return;
       }
       data.thread_events = data.events;
@@ -1477,16 +1525,25 @@ button,input,textarea,select{font:inherit}
     state.detail = data.task || null;
     state.detailBundle = data;
     renderDetail(state.detail, data.logs || [], data);
+    if (focus === 'latest') {
+      const last = data.thread_events?.at(-1);
+      focus = last?.final_answer ? {id:last.event_id || last.id} : null;
+    }
+    if (focus?.id) {
+      const answers = (data.thread_events || []).filter(ev => ev.final_answer);
+      const index = answers.findIndex(ev => (ev.event_id || ev.id) === focus.id);
+      if (index >= 0) $('detail-body').querySelectorAll('.reply-text')[index]?.scrollIntoView({block:'start'});
+    }
     if (data.thread && data.thread.id) connectStream(data.thread.id);
   }
 
-  async function selectConversation(id) {
+  async function selectConversation(id, focus = 'latest') {
     if (state.selectedId !== id) { closeStream(); state.liveJobs = []; }
     state.selectedId = id; state.detail = null; state.detailBundle = null; const sequence = ++state.sequence;
     error('action-error', ''); $('action-feedback').textContent = '';
     $('detail-body').replaceChildren(node('p', '正在加载对话详情…', 'sidebar-empty'));
     renderTasks(); controls();
-    try { await loadDetail(id, sequence); }
+    try { await loadDetail(id, sequence, focus); }
     catch (err) { if (state.selectedId === id && state.sequence === sequence) error('action-error', '读取详情失败：' + err.message); }
   }
 
@@ -1626,22 +1683,31 @@ button,input,textarea,select{font:inherit}
       const threadKey = activeThreadKey || ('web:' + unique);
       state.pendingEvent = { signature, payload:{ source:'manual', external_id:'manual-' + unique, repository:state.status.repository, actor, kind:reqKind, thread_key:threadKey, text:taskText, addressed:true } };
     }
+    const payload = state.pendingEvent.payload;
+    const origin = state.sequence;
     try {
-      const data = await api('/api/events', state.pendingEvent.payload);
+      const data = await submitEvent(payload, activeThread?.id);
+      if (!data) {
+        $('submit-feedback').textContent = '';
+        error('submit-error', '暂未确认处理结果，服务可能仍在运行。请先查看原对话，原消息已保留。');
+        return;
+      }
       if (['accepted', 'reopened', 'continued', 'inspect'].includes(data.decision) && data.task_id) {
         state.pendingEvent = null;
         if (data.decision === 'continued') $('submit-feedback').textContent = '已记录补充要求，执行器将在可接收时读取。';
         else if (data.decision === 'reopened') $('submit-feedback').textContent = '已触发新一轮迭代：' + text(data.task_id);
         else $('submit-feedback').textContent = (data.duplicate ? '已关联任务：' : '已发送：') + text(data.task_id);
-        $('task-text').value = '';
+        if ($('task-text').value.trim() === taskText) $('task-text').value = '';
         autoSizeComposer();
-        await selectConversation(data.task_id);
+        if (state.sequence === origin) await selectConversation(data.task_id);
       } else if (['clarify', 'answered'].includes(data.decision) && data.thread_id) {
         state.pendingEvent = null;
         $('submit-feedback').textContent = data.decision === 'answered' ? '已答复。' : '已发送，等待你补充信息。';
-        $('task-text').value = '';
+        if ($('task-text').value.trim() === taskText) $('task-text').value = '';
         autoSizeComposer();
-        await selectConversation('thread:' + data.thread_id);
+        if (state.sequence === origin) {
+          await selectConversation('thread:' + data.thread_id, payload);
+        }
       } else if (['rejected', 'ignored'].includes(data.decision)) {
         $('submit-feedback').textContent = '';
         error('submit-error', '任务' + (data.decision === 'rejected' ? '被拒绝' : '被忽略') + '：' + text(data.reason || data.error || '请检查授权范围与任务内容。'));

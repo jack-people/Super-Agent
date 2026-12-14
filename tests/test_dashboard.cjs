@@ -31,12 +31,19 @@ class Element {
   addEventListener(name, fn) { this.events[name] = fn; }
   querySelector(selector) { for (const child of this.children) { if (child.className.split(' ').includes(selector.slice(1))) return child; const found = child.querySelector(selector); if (found) return found; } return null; }
   focus() {}
+  querySelectorAll(selector) {
+    return this.children.flatMap(child => [
+      ...(child.className.split(' ').includes(selector.slice(1)) ? [child] : []),
+      ...child.querySelectorAll(selector)
+    ]);
+  }
+  scrollIntoView() { Element.lastScroll = this.textContent; }
   setAttribute(name, value) { this[name] = value; }
   async fire(name) { if (this.events[name]) await this.events[name]({ preventDefault() {}, key: '' }); }
   click() { return this.fire('click'); }
 }
 
-function mountDashboard(initialAuthed, clarifyFirst = false) {
+function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   const elements = new Map(ids.map(id => [id, new Element(['actor', 'executor-mode'].includes(id) ? 'select' : 'div')]));
   const document = { getElementById: id => elements.get(id), createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment') };
@@ -47,6 +54,13 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
   const clarification = { seq: 1, kind: 'issue', actor: 'local-user', decision: 'clarify', text: '测试', clarification_prompt: question };
   const result = (data, code = 200) => ({ ok: code < 400, status: code, text: async () => JSON.stringify(data) });
   async function fetch(url, options) {
+    if (scenario && url === '/api/events' && options.method === 'GET') {
+      scenario.lookups++;
+      const original = posts.at(-1).payload;
+      const saved = {...original, decision:'answered'};
+      return result({events: [{...saved, external_id:'other', decision:'ignored'},
+        {...saved, source:'feishu', decision:'ignored'}, ...(scenario.missing ? [] : [saved])]});
+    }
     if (options.method === 'POST') {
       const payload = JSON.parse(options.body);
       posts.push({ url, payload, headers: options.headers });
@@ -76,6 +90,18 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
         return result({status:tasks[0].status});
       }
       if (url === '/api/events') {
+        if (scenario) {
+          threads = [{id:'th-clarify', external_key:payload.thread_key, status:'answered', has_tasks:false}];
+          if (scenario.task) {
+            tasks = [{id:'task-1', title:'existing', status:'ready_for_review'}];
+            threads[0].has_tasks = true;
+            threads[0].status = 'active';
+          }
+          if (scenario.disconnected) throw Object.assign(new Error('aborted'), {name:'AbortError'});
+          await new Promise(resolve => { scenario.finish = resolve; });
+          assert.equal(options.signal.aborted, false);
+          return result({decision:'answered', thread_id:'th-clarify'});
+        }
         if (clarifyFirst && payload.kind === 'issue') {
           if (loseFirstResponse) {
             loseFirstResponse = false;
@@ -107,13 +133,19 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
     if (url === '/api/sidebar') return result({ tasks, threads });
     if (url === '/api/tasks') return result({ tasks });
     if (url === '/api/threads') return result({ threads });
-    if (url === '/api/threads/th-clarify') return result({ thread: threads[0], events: [clarification], tickets: tasks });
+    if (url === '/api/threads/th-clarify') return result({ thread: threads[0], events: scenario ? [
+      {source:'manual', external_id:'other', final_answer:'earlier'},
+      {...posts.at(-1).payload, id:'answer-current', decision:'answered', final_answer:'result\n1 2 3'}
+    ] : [clarification], tickets: tasks });
     if (url === '/api/tasks/task-1') return result({
       task: tasks[0],
       progress: {goal:'跨轮目标', status:tasks[0].status, history:[tasks[0],{id:'prior',status:'blocked'}],
                  evidence:['已保存进度。'], next_action:'请核对结果。'},
       thread: threads[0] || { id: 'th-1', external_key: 'web:task-1' },
-      thread_events: clarifyFirst ? [clarification] : [
+      thread_events: scenario?.task ? [
+        {event_id:'answer-current', source:'manual', final_answer:'result\n1 2 3'},
+        {event_id:'newer', source:'manual', final_answer:'different answer'}
+      ] : clarifyFirst ? [clarification] : [
         { seq: 1, kind: 'issue', actor: 'local-user', decision: 'accepted', received_at: null, text: '<script>bad()</script>' }
       ],
       logs: [{ at: null, level: 'info', message: '<script>bad()</script>' }]
@@ -121,12 +153,59 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
     throw new Error('Unexpected API path: ' + url);
   }
   const sandbox = { document, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout, clearTimeout, setInterval: () => 0, console };
+  if (scenario) {
+    scenario.lookups = 0;
+    scenario.timers = new Map();
+    sandbox.setTimeout = (fn, ms) => {
+      if (ms === 3000) { fn(); return; }
+      scenario.timers.set(fn, ms);
+      return fn;
+    };
+    sandbox.clearTimeout = fn => scenario.timers.delete(fn);
+  }
   vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
   return { elements, posts, confirm: answer => { sandbox.confirm = () => answer; } };
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 (async () => {
+  for (const scenario of [{}, {disconnected:true}, {disconnected:true, task:true}, {disconnected:true, missing:true}]) {
+    const page = mountDashboard(true, false, scenario);
+    await flush(); await flush();
+    const field = page.elements.get('task-text');
+    field.value = '运行测试样例';
+    await field.fire('input');
+    Element.lastScroll = '';
+    const pending = page.elements.get('new-task-form').fire('submit');
+    if (!scenario.disconnected) {
+      assert.ok([...scenario.timers.values()].includes(180000));
+      for (const [fn, ms] of scenario.timers) if (ms <= 15000) fn();
+      assert.match(page.elements.get('submit-feedback').textContent, /请勿重复发送/);
+      assert.equal(page.elements.get('submit-task').disabled, true);
+      scenario.finish();
+    }
+    await pending;
+    assert.equal(page.posts.length, 1);
+    assert.equal(scenario.lookups, scenario.missing ? 5 : Number(Boolean(scenario.disconnected)));
+    if (scenario.missing) {
+      assert.match(page.elements.get('submit-error').textContent, /暂未确认/);
+      assert.equal(field.value, '运行测试样例');
+    } else {
+      assert.equal(page.elements.get('submit-error').hidden, true);
+      assert.equal(field.value, '');
+      assert.equal(Element.lastScroll, 'result\n1 2 3');
+      if (scenario.task) {
+        field.value = '再运行一次';
+        await field.fire('input');
+        Element.lastScroll = '';
+        await page.elements.get('new-task-form').fire('submit');
+        assert.equal(page.posts.length, 2);
+        assert.equal(page.posts[1].payload.kind, 'comment');
+        assert.equal(scenario.lookups, 1, 'follow-ups use the original thread instead of the global event list');
+        assert.equal(Element.lastScroll, 'result\n1 2 3');
+      }
+    }
+  }
   const settings = mountDashboard(true);
   await flush(); await flush();
   const panel = settings.elements.get('trace-panel');
