@@ -28,6 +28,7 @@ from super_agent.evaluation import (
     run_batching_experiment,
     run_fanout_experiment,
     run_recall_experiment,
+    run_concurrency_experiment,
 )
 from super_agent.evaluation.baseline import CountingGateway
 
@@ -60,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batching", action="store_true", help="Report Slow-Path batching call savings instead of a replay baseline.")
     parser.add_argument("--fanout", action="store_true", help="Report many-to-many subscription fan-out invariants.")
     parser.add_argument("--recall", action="store_true", help="Report bounded chain-of-recall behavior.")
+    parser.add_argument("--concurrency", action="store_true", help="Report simulated single vs multi-Worker concurrency comparison.")
+    parser.add_argument("--trace", action="store_true", help="Show a redacted sample route trace.")
     args = parser.parse_args(argv)
 
     if args.batching:
@@ -75,6 +78,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.recall:
         experiment = run_recall_experiment()
         print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    if args.concurrency:
+        experiment = run_concurrency_experiment()
+        print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    if getattr(args, "trace", False):
+        from super_agent.application.route_trace import RouteTraceCollector
+
+        collector = RouteTraceCollector()
+        collector.record(
+            event_id="secret-event-id-12345",
+            intent="work",
+            candidates=["work", "inspect", "question"],
+            matched_rule="_WORK.match",
+            decision="accepted",
+            fallback_reason="model unavailable; rule fallback: sk-test-vendor-key-999",
+            decision_ms=0.05,
+            receipt_ms=3.2,
+            model_calls=0,
+        )
+        print(json.dumps({"traces": collector.snapshot()}, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
     cfg = _config(args.model_path)

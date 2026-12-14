@@ -18,6 +18,7 @@ from .baseline import (
 from .batching_experiment import BatchExperiment, run_batching_experiment
 from .fanout_experiment import FanoutExperiment, run_fanout_experiment
 from .recall_experiment import RecallExperiment, run_recall_experiment
+from .concurrency_experiment import ConcurrencyExperiment, run_concurrency_experiment
 
 __all__ = [
     "SYNTHETIC_CASES",
@@ -34,4 +35,6 @@ __all__ = [
     "run_fanout_experiment",
     "RecallExperiment",
     "run_recall_experiment",
+    "ConcurrencyExperiment",
+    "run_concurrency_experiment",
 ]
