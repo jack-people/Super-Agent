@@ -16,6 +16,7 @@ from .baseline import (
     run_baseline,
 )
 from .batching_experiment import BatchExperiment, run_batching_experiment
+from .fanout_experiment import FanoutExperiment, run_fanout_experiment
 
 __all__ = [
     "SYNTHETIC_CASES",
@@ -28,4 +29,6 @@ __all__ = [
     "percentile_ms",
     "BatchExperiment",
     "run_batching_experiment",
+    "FanoutExperiment",
+    "run_fanout_experiment",
 ]

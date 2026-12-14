@@ -26,6 +26,7 @@ from super_agent.evaluation import (
     compare_reports,
     run_baseline,
     run_batching_experiment,
+    run_fanout_experiment,
 )
 from super_agent.evaluation.baseline import CountingGateway
 
@@ -56,10 +57,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--unit-price", type=float, default=0.0, help="Cost per token for the estimate basis.")
     parser.add_argument("--case", action="append", dest="cases", help="Limit to a case_id (repeatable).")
     parser.add_argument("--batching", action="store_true", help="Report Slow-Path batching call savings instead of a replay baseline.")
+    parser.add_argument("--fanout", action="store_true", help="Report many-to-many subscription fan-out invariants.")
     args = parser.parse_args(argv)
 
     if args.batching:
         experiment = run_batching_experiment(config_factory=lambda: _config(args.model_path))
+        print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    if args.fanout:
+        experiment = run_fanout_experiment()
         print(json.dumps(experiment.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
