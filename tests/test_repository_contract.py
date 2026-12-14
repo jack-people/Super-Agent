@@ -55,6 +55,37 @@ class RepositoryContractMixin:
             "addressed": True,
         }
 
+    def test_sidebar_delete_preserves_history_and_protects_active_work(self):
+        from super_agent.domain.errors import UserError
+        one = self.engine.receive(dict(self.event("first"), thread_key="web:sidebar"))
+        self.engine.claim()
+        self.engine.finish(one["task_id"], "blocked", result=json.dumps({"snapshot_id": "s1"}))
+        two = self.engine.receive(dict(self.event("second"), thread_key="web:sidebar", text="继续"))
+        self.assertEqual(two["work_id"], one["work_id"])
+        with self.assertRaises(UserError):
+            self.store1.delete_sidebar_item("work", one["work_id"])
+        self.assertEqual(len(self.store2.tasks(sidebar=True)), 2)
+        self.engine.claim()
+        self.engine.finish(two["task_id"], "blocked")
+        self.store1.delete_sidebar_item("task", two["task_id"])
+        self.assertEqual([t["id"] for t in self.store2.tasks(sidebar=True)], [one["task_id"]])
+        self.store1.delete_sidebar_item("work", one["work_id"])
+        self.store1.delete_sidebar_item("work", one["work_id"])
+        self.assertEqual(self.store2.tasks(sidebar=True), [])
+        self.assertEqual(len(self.store2.tasks()), 2)
+        self.assertEqual(self.store2.threads(sidebar=True), [])
+
+    def test_sidebar_delete_standalone_conversation(self):
+        event = self.engine.receive(dict(self.event("question"), thread_key="web:question", text="请说明"))
+        tid = event["thread_id"]
+        self.assertEqual(self.store2.threads(sidebar=True)[0]["id"], tid)
+        self.store1.delete_sidebar_item("thread", tid)
+        self.assertEqual(self.store2.threads(sidebar=True), [])
+        self.assertEqual(self.store2.thread(tid)["thread"]["id"], tid)
+        with self.store1.tx() as db:
+            db.execute("UPDATE threads SET updated_at=? WHERE id=?", ("later", tid))
+        self.assertEqual(self.store2.threads(sidebar=True)[0]["id"], tid)
+
     def test_work_item_survives_multiple_threads_and_restarts(self):
         import json
         from super_agent.infrastructure.work_items import migrate_work_items

@@ -31,6 +31,7 @@ class Element {
   addEventListener(name, fn) { this.events[name] = fn; }
   querySelector(selector) { for (const child of this.children) { if (child.className.split(' ').includes(selector.slice(1))) return child; const found = child.querySelector(selector); if (found) return found; } return null; }
   focus() {}
+  setAttribute(name, value) { this[name] = value; }
   async fire(name) { if (this.events[name]) await this.events[name]({ preventDefault() {}, key: '' }); }
   click() { return this.fire('click'); }
 }
@@ -60,6 +61,11 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
       }
       if (!status.authenticated && options.headers['X-Super-Agent-Token'] !== 'local-test-token-123456') {
         return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
+      }
+      if (url === '/api/sidebar/delete') {
+        if (payload.kind === 'thread') threads = threads.filter(t => t.id !== payload.id);
+        else tasks = tasks.filter(t => (payload.kind === 'work' ? t.work_id : t.id) !== payload.id);
+        return result({ok:true});
       }
       if (url === '/api/settings/executor-mode') {
         status.mode = payload.mode;
@@ -98,6 +104,7 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
       candidates:['gate','interaction'], proposed:'progress', decision_ms:3
     }] });
     if (url === '/api/status') return result(status);
+    if (url === '/api/sidebar') return result({ tasks, threads });
     if (url === '/api/tasks') return result({ tasks });
     if (url === '/api/threads') return result({ threads });
     if (url === '/api/threads/th-clarify') return result({ thread: threads[0], events: [clarification], tickets: tasks });
@@ -115,7 +122,7 @@ function mountDashboard(initialAuthed, clarifyFirst = false) {
   }
   const sandbox = { document, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout, clearTimeout, setInterval: () => 0, console };
   vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
-  return { elements, posts };
+  return { elements, posts, confirm: answer => { sandbox.confirm = () => answer; } };
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -218,7 +225,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const contains = (element, value) => element.textContent === value || element.children.some(child => contains(child, value));
   assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
   await clarify.elements.get('new-chat-btn').click();
-  await clarify.elements.get('task-list').children[0].click();
+  await clarify.elements.get('task-list').querySelector('.conv-item').click();
   assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
   field.value = '请测试 CSV 导出。';
   await field.fire('input');
@@ -241,5 +248,24 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(clarify.posts.at(-1).url, '/api/tasks/task-1/resume');
   assert.equal(clarify.elements.get('chat-status').textContent, '排队中');
 
-  console.log('PASS dashboard: API contract, HttpOnly cookie auth, same-thread follow-up, clarification, safe text, retry limit, idempotency');
+  assert.equal(clarify.elements.get('task-list').querySelector('.conv-delete').disabled, true);
+  for (const threadOnly of [true, false]) {
+    const view = mountDashboard(true, threadOnly);
+    await flush(); await flush();
+    view.elements.get('task-text').value = '删除测试';
+    await view.elements.get('task-text').fire('input');
+    await view.elements.get('new-task-form').fire('submit');
+    await view.elements.get('new-task-form').fire('submit');
+    const list = view.elements.get('task-list');
+    view.confirm(false);
+    await list.querySelector('.conv-delete').click();
+    assert.equal(view.posts.length, 2);
+    view.confirm(true);
+    await list.querySelector('.conv-delete').click();
+    assert.equal(view.posts.at(-1).url, '/api/sidebar/delete');
+    assert.equal(view.posts.at(-1).payload.kind, threadOnly ? 'thread' : 'task');
+    assert.equal(list.children.length, 0);
+    assert.equal(view.elements.get('chat-title').textContent, '新对话');
+  }
+  console.log('PASS dashboard: sidebar deletion, authentication, same-thread follow-up, clarification, safe text, retry limit, idempotency');
 })().catch(error => { console.error(error); process.exitCode = 1; });

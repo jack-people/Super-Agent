@@ -28,6 +28,7 @@ TABLE_ORDER = (
     "outbound_deliveries", "artifacts", "rsi_metrics", "rsi_experiments", "memory_entries",
     "background_jobs", "realtime_events", "worker_nodes",
     "task_pauses", "work_items", "work_tickets", "work_aliases", "work_focus",
+    "sidebar_deletions",
 )
 SEQUENCE_TABLES = ("logs", "thread_events", "realtime_events")
 

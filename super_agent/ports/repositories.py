@@ -43,13 +43,16 @@ class Repository(Protocol):
     def task(self, task_id: str) -> dict[str, Any]:
         ...
 
-    def tasks(self) -> list[dict[str, Any]]:
+    def delete_sidebar_item(self, kind: str, item_id: str) -> dict[str, Any]:
+        ...
+
+    def tasks(self, *, sidebar: bool = False) -> list[dict[str, Any]]:
         ...
 
     def events(self) -> list[dict[str, Any]]:
         ...
 
-    def threads(self) -> list[dict[str, Any]]:
+    def threads(self, *, sidebar: bool = False) -> list[dict[str, Any]]:
         ...
 
     def thread(self, thread_id: str) -> dict[str, Any]:

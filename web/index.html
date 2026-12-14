@@ -201,13 +201,23 @@ button,input,textarea,select{font:inherit}
   flex-direction:column;
   gap:3px;
 }
+.conv-row{position:relative}
+.conv-delete{
+  position:absolute;right:5px;top:50%;transform:translateY(-50%);
+  background:transparent;border:1px solid transparent;border-radius:7px;
+  color:var(--muted);font-size:12px;padding:7px 5px;cursor:pointer;
+}
+.conv-delete:hover:not(:disabled),.conv-delete:focus-visible{
+  color:var(--danger);background:var(--danger-soft);border-color:var(--danger-border);
+}
+.conv-delete:disabled{opacity:.4;cursor:not-allowed}
 .conv-item{
   width:100%;
   text-align:left;
   border:1px solid transparent;
   background:transparent;
   border-radius:var(--radius-sm);
-  padding:8px 10px;
+  padding:8px 48px 8px 10px;
   cursor:pointer;
   display:flex;
   align-items:flex-start;
@@ -801,6 +811,7 @@ button,input,textarea,select{font:inherit}
     </div>
 
     <div class="sidebar-list">
+      <div id="delete-error" class="error" role="alert" hidden></div>
       <div id="task-list" class="conv-list"></div>
       <div id="list-empty" class="sidebar-empty">暂无对话记录，在右侧输入框发送你的需求即可开始。</div>
     </div>
@@ -1092,6 +1103,31 @@ button,input,textarea,select{font:inherit}
     if (!state.selectedId) renderWelcome();
   }
 
+  let deleting = false, listRevision = 0;
+  async function deleteConversation(kind, id, title) {
+    if (deleting || !isAuthed()) return;
+    const scope = kind === 'work' ? '该目标的全部已有轮次' : kind === 'thread' ? '这条对话' : '这一轮工单';
+    if (!confirm('从侧栏删除「' + title + '」？\n将移除' + scope + '，保留后台记录和文件。')) return;
+    deleting = true;
+    error('delete-error', '');
+    renderTasks();
+    try {
+      await api('/api/sidebar/delete', {kind, id});
+      ++listRevision;
+      const matches = row => kind === 'work' ? row.work_id === id :
+        row.id === (kind === 'thread' ? 'thread:' + id : id);
+      const current = state.tasks.some(row => matches(row) && row.id === state.selectedId);
+      state.tasks = state.tasks.filter(row => !matches(row));
+      if (current) startNewChat();
+      await refresh();
+    } catch (err) {
+      error('delete-error', '删除失败：' + err.message);
+    } finally {
+      deleting = false;
+      renderTasks();
+    }
+  }
+
   function renderTasks() {
     const search = $('search').value.toLowerCase().trim();
     const filter = $('filter').value;
@@ -1108,7 +1144,8 @@ button,input,textarea,select{font:inherit}
       const current = rows[0];
       if (filter && current.status !== filter) continue;
       if (search && !rows.some(r => [r.title,r.id,r.work_goal,r.work_id].map(text).join(' ').toLowerCase().includes(search))) continue;
-      tasks.push({...current, rounds:rows.length, selected:rows.some(r => r.id === state.selectedId)});
+      tasks.push({...current, rounds:rows.length, selected:rows.some(r => r.id === state.selectedId),
+        active:rows.some(r => ['queued','running','pausing','paused'].includes(r.status))});
     }
     $('task-count').textContent = tasks.length + ' / ' + groups.size;
     const fragment = document.createDocumentFragment();
@@ -1118,13 +1155,24 @@ button,input,textarea,select{font:inherit}
       item.addEventListener('click', () => selectConversation(task.id));
       const dot = node('span', undefined, 'status-dot ' + text(task.status));
       const meta = node('div', undefined, 'conv-meta');
-      meta.append(node('div', (grouped && task.work_goal) || task.title || '未命名对话', 'conv-title'));
+      const title = (grouped && task.work_goal) || task.title || '未命名对话';
+      meta.append(node('div', title, 'conv-title'));
       const sub = node('div', undefined, 'conv-sub');
       sub.append(node('span', labels[task.status] || text(task.status)), node('span', date(task.updated_at).slice(-8)));
       if (task.rounds > 1) sub.append(node('span', task.rounds + ' 轮'));
       meta.append(sub);
       item.append(dot, meta);
-      fragment.append(item);
+      const row = node('div', undefined, 'conv-row');
+      const kind = task.id.startsWith('thread:') ? 'thread' : grouped && task.work_id ? 'work' : 'task';
+      const id = kind === 'thread' ? task.id.slice(7) : kind === 'work' ? task.work_id : task.id;
+      const remove = node('button', '删除', 'conv-delete');
+      remove.type = 'button';
+      remove.disabled = deleting || !isAuthed() || task.active;
+      remove.title = !isAuthed() ? '请先认证' : task.active ? '任务尚未结束，请先取消或等待完成' : '从侧栏删除「' + title + '」';
+      remove.setAttribute('aria-label', remove.title);
+      remove.addEventListener('click', () => !remove.disabled && deleteConversation(kind, id, title));
+      row.append(item, remove);
+      fragment.append(row);
     }
     $('task-list').replaceChildren(fragment);
     $('list-empty').hidden = tasks.length > 0;
@@ -1461,9 +1509,11 @@ button,input,textarea,select{font:inherit}
     if (state.polling) { state.pendingRefresh = true; return; }
     state.polling = true; $('refresh').disabled = true;
     try {
-      const [status, list, threads] = await Promise.all([api('/api/status'), api('/api/tasks'), api('/api/threads')]);
-      if (!status || typeof status.repository !== 'string' || !Array.isArray(list.tasks) || !Array.isArray(threads.threads)) throw new Error('状态或对话列表响应格式不正确。');
-      const awaiting = threads.threads.filter(thread => ['awaiting_clarification', 'answered'].includes(thread.status) && !thread.has_tasks)
+      const revision = listRevision;
+      const [status, list] = await Promise.all([api('/api/status'), api('/api/sidebar')]);
+      if (revision !== listRevision) return;
+      if (!status || typeof status.repository !== 'string' || !Array.isArray(list.tasks) || !Array.isArray(list.threads)) throw new Error('状态或对话列表响应格式不正确。');
+      const awaiting = list.threads.filter(thread => ['awaiting_clarification', 'answered'].includes(thread.status) && !thread.has_tasks)
         .map(thread => ({ ...thread, id:'thread:' + thread.id }));
       state.status = status;
       state.tasks = list.tasks.concat(awaiting).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
@@ -1495,6 +1545,7 @@ button,input,textarea,select{font:inherit}
       const data = await api('/api/auth/session', { token }, { skipAuthCheck: true });
       if (!data || !data.authenticated) throw new Error('Token 认证未通过。');
       state.cookieAuth = true; state.token = ''; $('token').value = '';
+      renderTasks();
       refreshTraces();
       $('token-feedback').textContent = '会话已登录（HttpOnly Cookie）';
       $('token-feedback').className = 'feedback ok';
@@ -1512,6 +1563,7 @@ button,input,textarea,select{font:inherit}
     $('clear-token').disabled = true;
     try { await api('/api/auth/logout', {}, { skipAuthCheck: true }); } catch (_) {}
     state.cookieAuth = false; state.token = ''; $('token').value = '';
+    renderTasks();
     refreshTraces();
     $('token-feedback').textContent = '已退出会话 · 写操作已禁用';
     $('token-feedback').className = 'feedback';

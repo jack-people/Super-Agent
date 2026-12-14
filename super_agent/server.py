@@ -186,6 +186,8 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     status_filter = query.get("status", [None])[0]
                     q = query.get("q", [None])[0]
                     self.send(200, {"memories": app.memory.list(status=status_filter, query=q)})
+                elif path == "/api/sidebar":
+                    self.send(200, {"tasks": app.store.tasks(sidebar=True), "threads": app.store.threads(sidebar=True)})
                 elif path == "/api/tasks":
                     self.send(200, {"tasks": app.store.tasks()})
                 elif path == "/api/events":
@@ -289,6 +291,9 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     raise UserError("invalid JSON body") from None
                 if not isinstance(data, dict):
                     raise UserError("JSON body must be an object")
+                if path == "/api/sidebar/delete":
+                    self.send(200, app.store.delete_sidebar_item(data.get("kind"), data.get("id")))
+                    return
                 if path == "/api/auth/session":
                     provided = data.get("token")
                     if not isinstance(provided, str) or not hmac.compare_digest(provided.encode(), token.encode()):

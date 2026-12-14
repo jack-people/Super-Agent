@@ -43,12 +43,42 @@ class StoreQueries:
             (task_id, now(), level, message),
         )
 
-    def tasks(self):
+    def delete_sidebar_item(self, kind, item_id):
+        if kind not in ("work", "task", "thread") or not isinstance(item_id, str) or not item_id:
+            raise UserError("无效的侧栏条目。")
+        with self.tx() as db:
+            if kind == "thread":
+                rows = db.execute(
+                    "SELECT id,status,updated_at FROM threads WHERE id=? "
+                    "AND status IN ('answered','awaiting_clarification') "
+                    "AND NOT EXISTS (SELECT 1 FROM tickets WHERE thread_id=threads.id)", (item_id,),
+                ).fetchall()
+            else:
+                key = "l.work_id" if kind == "work" else "t.id"
+                rows = db.execute(
+                    "SELECT t.id,t.status,t.updated_at FROM tasks t LEFT JOIN work_tickets l ON l.ticket_id=t.id "
+                    "WHERE " + key + "=?", (item_id,),
+                ).fetchall()
+            if not rows:
+                raise KeyError(item_id)
+            if any(row["status"] in ("queued", "running", "pausing", "paused") for row in rows):
+                raise UserError("当前任务尚未结束，请先取消或等待完成。")
+            for row in rows:
+                db.execute(
+                    "INSERT INTO sidebar_deletions(kind,item_id,revision) VALUES(?,?,?) "
+                    "ON CONFLICT(kind,item_id) DO UPDATE SET revision=excluded.revision",
+                    ("thread" if kind == "thread" else "task", row["id"], row["updated_at"]),
+                )
+            return {"ok": True, "count": len(rows)}
+
+    def tasks(self, *, sidebar=False):
+        visible = ("WHERE NOT EXISTS (SELECT 1 FROM sidebar_deletions d WHERE d.kind='task' "
+                   "AND d.item_id=t.id AND d.revision=t.updated_at) " if sidebar else "")
         with self.lock:
             return [dict(row) for row in self.db.execute(
                 "SELECT t.*,l.work_id,substr(w.goal,1,120) AS work_goal FROM tasks t "
                 "LEFT JOIN work_tickets l ON l.ticket_id=t.id LEFT JOIN work_items w ON w.id=l.work_id "
-                "ORDER BY t.created_at DESC,t.id DESC LIMIT 200"
+                + visible + "ORDER BY t.created_at DESC,t.id DESC LIMIT 200"
             )]
 
     def task(self, task_id):
@@ -100,13 +130,17 @@ class StoreQueries:
                 "SELECT id,source,external_id,repository,decision,reason,task_id,created_at FROM events ORDER BY created_at DESC LIMIT 200"
             )]
 
-    def threads(self):
+    def threads(self, *, sidebar=False):
+        visible = ("WHERE th.status IN ('answered','awaiting_clarification') "
+                   "AND NOT EXISTS (SELECT 1 FROM tickets WHERE thread_id=th.id) "
+                   "AND NOT EXISTS (SELECT 1 FROM sidebar_deletions d WHERE d.kind='thread' "
+                   "AND d.item_id=th.id AND d.revision=th.updated_at) " if sidebar else "")
         with self.lock:
             return [dict(row) for row in self.db.execute(
                 "SELECT th.*, COUNT(te.seq) AS event_count, "
                 "EXISTS(SELECT 1 FROM tickets tk WHERE tk.thread_id=th.id) AS has_tasks FROM threads th "
                 "LEFT JOIN thread_events te ON te.thread_id=th.id "
-                "GROUP BY th.id ORDER BY th.updated_at DESC LIMIT 200"
+                + visible + "GROUP BY th.id ORDER BY th.updated_at DESC LIMIT 200"
             )]
 
     def thread(self, thread_id):
