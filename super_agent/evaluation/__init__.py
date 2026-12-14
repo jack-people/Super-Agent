@@ -1,0 +1,28 @@
+"""Offline, reproducible evaluation utilities.
+
+This package is separate from ``application.evaluation`` (the runtime event
+filter). It provides synthetic event replay and aggregate metrics so that
+optimizations can be compared before/after without touching live services or
+calling paid models.
+"""
+from .baseline import (
+    SYNTHETIC_CASES,
+    BaselineReport,
+    CaseResult,
+    ScenarioCase,
+    build_case,
+    compare_reports,
+    percentile_ms,
+    run_baseline,
+)
+
+__all__ = [
+    "SYNTHETIC_CASES",
+    "ScenarioCase",
+    "CaseResult",
+    "BaselineReport",
+    "build_case",
+    "run_baseline",
+    "compare_reports",
+    "percentile_ms",
+]

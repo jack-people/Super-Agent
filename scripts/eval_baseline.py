@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Run the Phase 5 synthetic-event baseline and print/compare reports.
+
+Examples:
+    python scripts/eval_baseline.py
+    python scripts/eval_baseline.py --output baseline.json --repeat 5
+    python scripts/eval_baseline.py --compare baseline.json
+    python scripts/eval_baseline.py --model-path --unit-price 0.001 --output model.json
+
+No live services, real credentials or paid model calls are used. The model
+path, when selected, uses a deterministic in-process mock gateway.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+# Allow invocation from any working directory without prior install.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from super_agent.config import Config
+from super_agent.evaluation import (
+    BaselineReport,
+    compare_reports,
+    run_baseline,
+)
+from super_agent.evaluation.baseline import CountingGateway
+
+REPO = "eval/replay"
+ACTORS = ("eval-user", "eval-user-2", "eval-ci")
+
+
+def _config(model_path: bool) -> Config:
+    return Config(
+        repository=REPO,
+        allowed_actors=ACTORS,
+        workers=1,
+        step_delay=0,
+        executor_mode="simulation",
+        evaluator_mode="model_gateway" if model_path else "rules",
+        evaluator_fallback_to_rules=True,
+        memory_enabled=False,
+        auto_accept=False,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the synthetic-event evaluation baseline.")
+    parser.add_argument("--output", help="Write the JSON report to this path (default: stdout).")
+    parser.add_argument("--compare", help="Path to a prior baseline JSON to compare against.")
+    parser.add_argument("--repeat", type=int, default=1, help="Replay passes (default: 1).")
+    parser.add_argument("--model-path", action="store_true", help="Exercise the Slow Path with a counting mock gateway.")
+    parser.add_argument("--unit-price", type=float, default=0.0, help="Cost per token for the estimate basis.")
+    parser.add_argument("--case", action="append", dest="cases", help="Limit to a case_id (repeatable).")
+    args = parser.parse_args(argv)
+
+    cfg = _config(args.model_path)
+    gateway_factory = (lambda: CountingGateway(tokens_per_call=120)) if args.model_path else None
+    case_filter = (lambda c: c.case_id in set(args.cases)) if args.cases else None
+
+    report = run_baseline(
+        config_factory=lambda: cfg,
+        gateway_factory=gateway_factory,
+        unit_price=args.unit_price,
+        case_filter=case_filter,
+        repeat=args.repeat,
+    )
+    payload = report.to_json()
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+
+    if args.compare:
+        prior = BaselineReport.from_json(Path(args.compare).read_text(encoding="utf-8"))
+        diff = compare_reports(prior, report)
+        print("=== comparison (before -> after) ===")
+        for key, values in diff.items():
+            print(f"{key}: {values['before']} -> {values['after']} "
+                  f"(delta {values['delta']}, {values['direction']})")
+    elif args.output:
+        print(f"baseline written to {args.output}", file=sys.stderr)
+    else:
+        print(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
