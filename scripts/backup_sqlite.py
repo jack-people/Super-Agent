@@ -75,7 +75,8 @@ def backup_sqlite(source_path: Path, destination_path: Path) -> dict[str, object
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=Path("data/super-agent.sqlite"))
+    parser.add_argument("--source", type=Path, default=Path("log/super-agent.sqlite")
+                        if Path("log/super-agent.sqlite").exists() else Path("data/super-agent.sqlite"))
     parser.add_argument("--destination", type=Path, required=True)
     args = parser.parse_args()
     manifest = backup_sqlite(args.source, args.destination)

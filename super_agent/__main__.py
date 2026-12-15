@@ -20,7 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=f"{product} — local Agent runtime")
     parser.add_argument("--version", action="version", version=product)
     parser.add_argument("--config", type=Path, help="optional JSON config")
-    parser.add_argument("--state-dir", type=Path, default=Path("data"))
+    parser.add_argument("--state-dir", type=Path, default=Path("log"))
     parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1", help="listen address; use 0.0.0.0 inside a container")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--role", choices=("all", "control-plane", "worker"), default=None, help="runtime role: all (default), control-plane, or worker")
@@ -64,6 +64,7 @@ def main():
             print(f"{product} | WORKER ({mode_label}) | role=worker", flush=True)
             print(f"Repository: {config.repository} | Workers: {config.workers} | Backend: {app.store.backend}", flush=True)
             print(f"State directory: {app.state_dir}", flush=True)
+            print(f"Output directory: {app.outputs.root}", flush=True)
             print("Worker pool active (detached compute mode). Ctrl+C to stop.", flush=True)
             while not stopping.wait(0.5):
                 pass
@@ -91,6 +92,7 @@ def main():
             if config.github_polling_enabled:
                 print(f"GitHub Poller: ENABLED ({', '.join(config.github_poll_events)}, every {config.github_poll_interval}s)", flush=True)
             print(f"State directory: {app.state_dir}", flush=True)
+            print(f"Output directory: {app.outputs.root}", flush=True)
             print(f"Dashboard (auto-login): http://127.0.0.1:{server.server_port}/?token={token}", flush=True)
             print(f"Local API token (API / fallback): {token}", flush=True)
             print("Simulation is default. Local process execution is opt-in and is not a security sandbox. Ctrl+C to stop.", flush=True)

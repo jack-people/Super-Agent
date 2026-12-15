@@ -24,6 +24,7 @@ class Engine:
         self.router = Router(store, config, evaluator, memory=memory)
         self.tickets = TicketManager(store, config)
         self.dispatcher = Dispatcher(store, config, memory=memory)
+        self.delivery = None
 
     @contextmanager
     def execution_operation(self):
@@ -89,6 +90,8 @@ class Engine:
     def control(self, task_id, action):
         with self.execution_operation():
             result = self.tickets.control(task_id, action)
+            if result.get("status") == "ready_for_review" and self.delivery:
+                self.delivery.publish_ready(task_id)
         self.wake.set()
         thread_id = self._task_thread_id(task_id)
         if thread_id:
@@ -124,6 +127,8 @@ class Engine:
 
     def finish(self, task_id, status, result=None, error=None, workspace=None, *, cursor_seq=0, stage=0):
         out = self.tickets.finish(task_id, status, result, error, workspace, cursor_seq=cursor_seq, stage=stage)
+        if out == "ready_for_review" and self.delivery:
+            self.delivery.publish_ready(task_id)
         thread_id = self._task_thread_id(task_id)
         if thread_id:
             self.event_bus.publish(thread_id, "task.status", {

@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 data/
+/log/
+/out/
 config.local.json
 .env
 *.sqlite

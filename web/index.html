@@ -1276,6 +1276,15 @@ button,input,textarea,select{font:inherit}
       bar.append(reviewButton(label, () => openReview(ctx, key), key === 'run' ? 'primary' : ''));
     }
     bar.append(reviewButton('下载 ZIP', () => downloadDelivery(ctx)));
+    bar.append(reviewButton('打开文件夹', async () => {
+      try {
+        const result = await deliveryRequest(ctx, 'folder');
+        if (state.selectedId === ctx.id) {
+          error('action-error', '');
+          $('action-feedback').textContent = (result.opened ? '已打开 ' : '交付目录 ') + result.path;
+        }
+      } catch (err) { error('action-error', err.message); }
+    }));
     if (task.status === 'ready_for_review') {
       bar.append(reviewButton('要求修改', () => {
         const input = $('task-text');

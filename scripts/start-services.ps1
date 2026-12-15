@@ -137,7 +137,7 @@ function Start-SuperAgentSandbox {
 
 function Start-SuperAgentDependencies {
     param(
-        [string]$Config = '', [string]$PythonExe, [string]$StateDir = 'data',
+        [string]$Config = '', [string]$PythonExe, [string]$StateDir = 'log',
         [string]$PostgresService = 'postgresql-x64-19', [string]$SandboxPython = '',
         [int]$TimeoutSeconds = 120
     )

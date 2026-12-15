@@ -49,7 +49,8 @@ try {
         archive_list_verified = $true
     }
 
-    $sqlitePath = Join-Path $PSScriptRoot "data\super-agent.sqlite"
+    $sqlitePath = Join-Path $PSScriptRoot "log\super-agent.sqlite"
+    if (-not (Test-Path -LiteralPath $sqlitePath)) { $sqlitePath = Join-Path $PSScriptRoot "data\super-agent.sqlite" }
     if (Test-Path -LiteralPath $sqlitePath) {
         $pythonExe = Join-Path $env:USERPROFILE '.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
         if (-not (Test-Path -LiteralPath $pythonExe)) {
@@ -70,22 +71,24 @@ try {
         }
     }
 
-    $workspacePath = Join-Path $PSScriptRoot "data\workspaces"
-    if (Test-Path -LiteralPath $workspacePath) {
-        $workspaceZip = Join-Path $runDir "workspaces.zip"
-        $workspaceFiles = Get-ChildItem -LiteralPath $workspacePath -File -Recurse -ErrorAction SilentlyContinue
-        if (@($workspaceFiles).Count -gt 0) {
-            Compress-Archive -Path (Join-Path $workspacePath "*") -DestinationPath $workspaceZip -CompressionLevel Optimal
-            $items += [pscustomobject]@{
-                component = "workspaces"
-                file = (Resolve-Path -LiteralPath $workspaceZip).Path
-                bytes = (Get-Item -LiteralPath $workspaceZip).Length
-                sha256 = (Get-FileHash -LiteralPath $workspaceZip -Algorithm SHA256).Hash.ToLowerInvariant()
-                verified = $true
+    foreach ($component in @('data\workspaces','log\workspaces','log\snapshots','out')) {
+        $workspacePath = Join-Path $PSScriptRoot $component
+        if (Test-Path -LiteralPath $workspacePath) {
+            $archiveName = $component.Replace('\','-')
+            $workspaceZip = Join-Path $runDir "$archiveName.zip"
+            $workspaceFiles = Get-ChildItem -LiteralPath $workspacePath -File -Recurse -ErrorAction SilentlyContinue
+            if (@($workspaceFiles).Count -gt 0) {
+                Compress-Archive -Path (Join-Path $workspacePath "*") -DestinationPath $workspaceZip -CompressionLevel Optimal
+                $items += [pscustomobject]@{
+                    component = $component
+                    file = (Resolve-Path -LiteralPath $workspaceZip).Path
+                    bytes = (Get-Item -LiteralPath $workspaceZip).Length
+                    sha256 = (Get-FileHash -LiteralPath $workspaceZip -Algorithm SHA256).Hash.ToLowerInvariant()
+                    verified = $true
+                }
             }
         }
     }
-
     $manifest = [ordered]@{
         format = "super-agent-backup-v1"
         created_at = (Get-Date).ToUniversalTime().ToString("o")

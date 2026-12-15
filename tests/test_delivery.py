@@ -61,6 +61,23 @@ class DeliveryTests(unittest.TestCase):
         ticket, digest = target or self.first
         return self.api.handle(ticket, dict(action=action, digest=digest, **data))
 
+    def test_completion_publishes_only_filtered_files_to_output(self):
+        ticket, digest = self.first
+        with self.app.store.tx() as db:
+            db.execute("UPDATE tasks SET status='running' WHERE id=?", (ticket,))
+        result = json.dumps(dict(snapshot_id="snap-one", snapshot_sha256=digest))
+        self.app.engine.finish(ticket, "ready_for_review", result=result)
+        packages = list((self.root / "out").glob("*/v001-*/delivery.zip"))
+        self.assertEqual(len(packages), 1)
+        path = packages[0].parent
+        self.assertTrue((path / "project/app/web.py").exists())
+        self.assertFalse((path / "project/.env").exists())
+        self.assertEqual(Path(self.call("export")["path"]), path)
+        with zipfile.ZipFile(packages[0]) as saved, zipfile.ZipFile(io.BytesIO(self.call("zip"))) as downloaded:
+            self.assertEqual(saved.namelist(), downloaded.namelist())
+            for name in saved.namelist():
+                self.assertEqual(saved.read(name), downloaded.read(name))
+
     def test_authenticated_download_and_listing(self):
         token = uuid.uuid4().hex
         server = make_server(self.app, 0, token)

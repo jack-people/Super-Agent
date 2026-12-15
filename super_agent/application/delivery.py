@@ -1,25 +1,54 @@
 """Authenticated dashboard review of immutable, ticket-scoped deliverables."""
 import base64
 import difflib
-import io
+import logging
+import os
 import json
 import re
 import subprocess
-import zipfile
 
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.mandates import effective_permission_ceiling, verify_mandate
 from ..runtime.review_sandbox import ReviewSandbox, entries, test_dirs
+from ..runtime.output_store import archive_bytes
 from ..runtime.workspace_snapshot import safe_relative_posix_path
 from .context_builder import redact_sensitive_text
 
 
 class DeliveryReview:
-    def __init__(self, engine):
+    def __init__(self, engine, outputs=None):
         self.engine = engine
         self.store = engine.store
         self.sandbox = ReviewSandbox()
+        self.outputs = outputs
+
+    def publish_ready(self, ticket):
+        """Publish after commit. A local export error must not retry a completed coding task."""
+        try:
+            with self.store.tx(write=False) as db:
+                row = db.execute("SELECT result FROM tasks WHERE id=?", (ticket,)).fetchone()
+                result = json.loads(row["result"] or "{}") if row else {}
+            if isinstance(result, dict) and result.get("snapshot_id"):
+                self.handle(ticket, {"action": "export", "digest": result.get("snapshot_sha256")})
+        except Exception:
+            logging.warning("Could not export ticket %s to out. Retry from the review panel.", ticket)
+
+    def _publish(self, task, digest, files):
+        with self.store.tx(write=False) as db:
+            work = db.execute(
+                "SELECT w.id,w.goal FROM work_items w JOIN work_tickets l ON l.work_id=w.id "
+                "WHERE l.ticket_id=? AND w.repository=? AND w.owner=?",
+                (task["id"], task["repository"], task["actor"]),
+            ).fetchone()
+            if not work or self.outputs is None:
+                raise UserError("无法确定交付目录。")
+            number = db.execute(
+                "SELECT COUNT(*) AS n FROM work_tickets l JOIN tasks t ON t.id=l.ticket_id "
+                "WHERE l.work_id=? AND (t.created_at<? OR (t.created_at=? AND t.id<=?))",
+                (work["id"], task["created_at"], task["created_at"], task["id"]),
+            ).fetchone()["n"]
+        return self.outputs.publish(work["goal"], work["id"], number, task["id"], digest, files)
 
     def _ticket(self, db, ticket, digest):
         row = db.execute(
@@ -129,13 +158,20 @@ class DeliveryReview:
         if action == "accept":
             return self._accept(task, digest)
         if action == "zip":
-            if not files:
-                raise UserError("没有可导出的安全文件。")
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
-                for name in sorted(files):
-                    archive.writestr(name, files[name])
-            return buf.getvalue()
+            return archive_bytes(files)
+        if action in ("export", "folder"):
+            try:
+                folder = self._publish(task, digest, files)
+            except OSError:
+                raise UserError("无法导出到 out，请检查磁盘空间、路径长度和目录权限。") from None
+            opened = False
+            if action == "folder" and os.name == "nt":
+                try:
+                    os.startfile(str(folder))
+                    opened = True
+                except OSError:
+                    pass
+            return {"path": str(folder), "opened": opened, "files": len(files)}
         if action == "run":
             return self.sandbox.start(self.engine.router.artifacts.executor(), files, path, owner)
         if action == "console":

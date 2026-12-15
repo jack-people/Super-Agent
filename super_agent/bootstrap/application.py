@@ -18,6 +18,8 @@ from ..rsi.engine import RSIEngine
 from ..runtime.jobs import BackgroundJobManager
 from ..runtime.workers import Workers
 from ..watchdog.service import Watchdog
+from .storage import prepare_storage
+from ..runtime.output_store import OutputStore
 
 
 class Application:
@@ -43,6 +45,7 @@ class Application:
             lock_name = "host.lock"
         self.lock = StateLock(self.state_dir, lock_name=lock_name)
         try:
+            self.outputs = OutputStore(prepare_storage(self.state_dir))
             self._executor_configs = {config.executor_mode: config}
             self._executor_mode_file = self.state_dir / "executor-mode"
             if role == "all" and config.executor_mode != "simulation":
@@ -72,7 +75,8 @@ class Application:
             from ..runtime.tool_artifacts import ToolArtifacts
             self.engine.router.artifacts = ToolArtifacts(snapshot_dir, lambda: self.workers.executor)
             from ..application.delivery import DeliveryReview
-            self.delivery = DeliveryReview(self.engine)
+            self.delivery = DeliveryReview(self.engine, self.outputs)
+            self.engine.delivery = self.delivery
             self._executors = {config.executor_mode: self.workers.executor}
             self.thread_manager = ThreadManager(self.store)
             self.dependency_probe = DependencyProbe(config, database_url=database_url)

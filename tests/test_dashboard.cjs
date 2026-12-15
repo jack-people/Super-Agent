@@ -88,6 +88,7 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
         assert.equal(payload.digest, 'snapshot-digest');
         if (payload.action === 'list') return result({files:[{name:'web.py',size:12,kind:'本轮加入'}],baseline:'上一轮快照'});
         if (payload.action === 'file') return result({text:'<script>untrusted file</script>'});
+        if (payload.action === 'folder') return result({opened:false,path:'out/example'});
         if (payload.action === 'accept') { tasks[0].status = 'accepted'; return result({status:'accepted'}); }
       }
       if (url === '/api/settings/executor-mode') {
@@ -248,6 +249,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   review.confirm(true);
   await btn('验收通过').click();
   assert.equal(review.elements.get('chat-status').textContent, '已验收');
+  await btn('打开文件夹').click();
+  assert.ok(review.elements.get('action-feedback').textContent.includes('out/example'));
   const settings = mountDashboard(true);
   await flush(); await flush();
   const panel = settings.elements.get('trace-panel');
