@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.backup_sqlite import backup_sqlite
+from scripts.backup.backup_sqlite import backup_sqlite
 
 
 class SQLiteBackupTests(unittest.TestCase):

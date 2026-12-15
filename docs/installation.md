@@ -1,5 +1,20 @@
 # 安装与部署
 
+## 常用入口
+
+在项目根目录运行下列命令。备份和恢复会要求交互确认，恢复测试只能使用以 `_restore_test` 结尾的空库。
+
+| 操作 | 命令或路径 |
+| --- | --- |
+| 查看执行器和消息渠道配置 | [配置模板索引](../config/README.md) |
+| 使用 SQLite 启动 | `.\run.ps1 -Database sqlite` |
+| 使用本机 PostgreSQL 启动 | `.\run.ps1 -Database postgres` |
+| 给当前运行环境安装项目和 PostgreSQL 驱动 | `.\install.ps1 -Extras postgres -CurrentRuntime` |
+| 备份数据库和工作区 | `.\scripts\backup\backup-all.ps1` |
+| 验证 PostgreSQL 备份 | `.\scripts\backup\restore-postgres-test.ps1 -BackupFile <备份路径> -TargetDatabase super_agent_restore_test` |
+| 单独备份 SQLite | `python scripts/backup/backup_sqlite.py --destination backups/manual.sqlite` |
+
+
 ## 下载
 
 在公共仓库点击 Code → Download ZIP 并解压，或运行下面的命令。所有安装命令均在解压后的项目目录执行。
@@ -18,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 .\run.ps1
 ```
 
-安装脚本建立 .venv 并安装项目；Git 克隆会自动启用推送前密钥检查钩子，run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认数据库为 data/super-agent.sqlite。
+安装脚本建立 .venv 并安装项目；Git 克隆会自动启用推送前密钥检查钩子，run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认数据库为 log/super-agent.sqlite。
 
 需要 PostgreSQL 或 OpenSandbox 驱动时，安装对应的可选依赖。
 
@@ -43,6 +58,10 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 
 ## Windows 启动时自动准备配套服务
 
+默认 `run.ps1` 沿用已有数据库连接设置，未指定连接时使用 SQLite。使用 `run.ps1 -Database sqlite` 可在本次运行忽略环境中的数据库连接。使用 `run.ps1 -Database postgres` 启动本机 PostgreSQL 模式，旧命令 `run-postgres.ps1` 仍可用。
+
+需要为当前运行环境补装项目和 PostgreSQL 依赖时，执行 `install.ps1 -Extras postgres -CurrentRuntime`。默认安装仍使用项目虚拟环境。
+
 运行 run.ps1 或 run-postgres.ps1 时，启动脚本会按所选配置准备依赖，并在应用启动前等待服务就绪。
 
 - PostgreSQL 使用本机连接地址且端口尚未监听时，尝试启动指定的 Windows 服务，再等待端口就绪。run-postgres.ps1 继续验证数据库账号和密码。
@@ -54,7 +73,7 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 首次使用需已安装并配置对应服务。沙箱运行时优先使用本机独立的 Super-Agent/opensandbox-server 虚拟环境，也可通过 SandboxPython 参数指定；若未找到独立运行时，会尝试项目 Python。该运行时需安装 opensandbox-server==1.3.0。
 
 ```powershell
-.\run-postgres.ps1 -ServiceTimeout 180
+.\run.ps1 -Database postgres -ServiceTimeout 180
 .\run.ps1 -Config config.local.json -SandboxPython 'C:\path\to\server-env\Scripts\python.exe'
 ```
 
@@ -112,7 +131,7 @@ PostgreSQL 部署将数据库存入 postgres-data 命名卷，应用状态继续
 
 ## 配置真实执行器
 
-从 config.*.example.json 选择模板，复制为 config.local.json，配置目标 Git 仓库、授权账号与执行命令。使用 install.ps1 或 install.sh 的可选依赖参数安装所需 SDK，然后启动应用。
+从[配置模板目录](../config/README.md)选择模板，复制为 config.local.json，配置目标 Git 仓库、授权账号与执行命令。使用 install.ps1 或 install.sh 的可选依赖参数安装所需 SDK，然后启动应用。
 
 Compose 中启用真实执行器还需挂载配置文件与目标 Git 仓库，并按配置传入环境变量。OpenSandbox 的服务、镜像、网络与目标工作区需要单独配置；初次部署建议先验证默认模拟运行。
 

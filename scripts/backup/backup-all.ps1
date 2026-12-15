@@ -7,7 +7,8 @@ param(
     [string]$PgBinDir = "D:\PostgreSQL\19\bin"
 )
 $ErrorActionPreference = "Stop"
-Set-Location -LiteralPath $PSScriptRoot
+$projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+Set-Location -LiteralPath $projectRoot
 $confirmation = Read-Host "Stop the Super-agent process first, then type STOPPED to create a cross-component backup"
 if ($confirmation -cne "STOPPED") { throw "Backup cancelled. Stop the application and rerun this script." }
 
@@ -49,17 +50,13 @@ try {
         archive_list_verified = $true
     }
 
-    $sqlitePath = Join-Path $PSScriptRoot "log\super-agent.sqlite"
-    if (-not (Test-Path -LiteralPath $sqlitePath)) { $sqlitePath = Join-Path $PSScriptRoot "data\super-agent.sqlite" }
+    $sqlitePath = Join-Path $projectRoot "log\super-agent.sqlite"
+    if (-not (Test-Path -LiteralPath $sqlitePath)) { $sqlitePath = Join-Path $projectRoot "data\super-agent.sqlite" }
     if (Test-Path -LiteralPath $sqlitePath) {
-        $pythonExe = Join-Path $env:USERPROFILE '.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
-        if (-not (Test-Path -LiteralPath $pythonExe)) {
-            $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
-            if (-not $pythonCommand) { throw "Python is required to back up SQLite: $sqlitePath" }
-            $pythonExe = $pythonCommand.Source
-        }
+        . (Join-Path $projectRoot 'scripts\runtime-python.ps1')
+        $pythonExe = Get-SuperAgentPython -ProjectRoot $projectRoot
         $sqliteBackup = Join-Path $runDir "super-agent.sqlite"
-        & $pythonExe (Join-Path $PSScriptRoot "scripts\backup_sqlite.py") --source $sqlitePath --destination $sqliteBackup
+        & $pythonExe (Join-Path $PSScriptRoot "backup_sqlite.py") --source $sqlitePath --destination $sqliteBackup
         if ($LASTEXITCODE -ne 0) { throw "SQLite online backup failed with exit code $LASTEXITCODE" }
         $items += [pscustomobject]@{
             component = "sqlite"
@@ -72,7 +69,7 @@ try {
     }
 
     foreach ($component in @('data\workspaces','log\workspaces','log\snapshots','out')) {
-        $workspacePath = Join-Path $PSScriptRoot $component
+        $workspacePath = Join-Path $projectRoot $component
         if (Test-Path -LiteralPath $workspacePath) {
             $archiveName = $component.Replace('\','-')
             $workspaceZip = Join-Path $runDir "$archiveName.zip"

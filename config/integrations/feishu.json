@@ -1,7 +1,8 @@
 {
   "repository": "example/demo",
   "allowed_actors": [
-    "local-user"
+    "local-user",
+    "feishu:ou_REPLACE_WITH_YOUR_OPEN_ID"
   ],
   "executor_mode": "simulation",
   "feishu_enabled": true,

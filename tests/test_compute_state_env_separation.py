@@ -249,9 +249,10 @@ class ComputeStateEnvSeparationTests(unittest.TestCase):
             finally:
                 app.close()
 
-            env = dict(os.environ, PYTHONUTF8="1")
+            env = dict(os.environ, PYTHONUTF8="1", SUPER_AGENT_DATABASE_URL="")
             proc = subprocess.Popen(
-                [sys.executable, "-u", "-B", "-m", "super_agent", "--role", "worker", "--state-dir", str(state_dir)],
+                [sys.executable, "-u", "-B", "-m", "super_agent", "--role", "worker",
+                 "--state-dir", str(state_dir), "--config", str(root / "config/default.example.json")],
                 cwd=root,
                 env=env,
                 stdin=subprocess.DEVNULL,

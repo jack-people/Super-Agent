@@ -3,6 +3,10 @@ __pycache__/
 data/
 /log/
 /out/
+/workspaces/
+/.idea/
+/.workbuddy/
+/.workbuddy-ai/
 config.local.json
 .env
 *.sqlite

@@ -79,9 +79,9 @@ class LaunchTests(unittest.TestCase):
     def test_cli_serves_dashboard_and_accepts_authenticated_event(self):
         root = Path(__file__).resolve().parent.parent
         with TemporaryDirectory(prefix="super-agent-launch-") as directory:
-            environment = dict(os.environ, PYTHONUTF8="1", SUPER_AGENT_TOKEN="launch-test-token-123456", SUPER_AGENT_WEBHOOK_SECRET="")
+            environment = dict(os.environ, PYTHONUTF8="1", SUPER_AGENT_DATABASE_URL="", SUPER_AGENT_TOKEN="launch-test-token-123456", SUPER_AGENT_WEBHOOK_SECRET="")
             process = subprocess.Popen(
-                [sys.executable, "-u", "-B", "-m", "super_agent", "--port", "0", "--state-dir", directory, "--config", str(root / "config.example.json")],
+                [sys.executable, "-u", "-B", "-m", "super_agent", "--port", "0", "--state-dir", directory, "--config", str(root / "config/default.example.json")],
                 cwd=root, env=environment, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8",

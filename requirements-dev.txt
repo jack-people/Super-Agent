@@ -1,2 +1,0 @@
-# SDK adapter tests use local fakes and import the official SDK.
-opensandbox==1.3.0

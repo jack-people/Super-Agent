@@ -9,14 +9,14 @@ Super-Agent 将网页对话、任务调度、隔离执行与持久化状态连�
 安装 Python 3.10 或以上版本，在仓库根目录执行下面的命令。
 
 ```sh
-python -m super_agent --config config.example.json
+python -m super_agent --config config/default.example.json
 ```
 
 打开终端输出的 Dashboard 链接，以默认 local-user 身份发送任务。默认模拟执行用于体验事件路由和任务闭环。
 
 ## 配置真实执行器
 
-将对应的 config.*.example.json 复制为 config.local.json，填写仓库名称、操作者白名单、目标 Git 工作区和执行命令。OpenSandbox 还需要安装 Python SDK、运行沙箱服务并准备执行镜像。
+从[模板目录](../config/README.md)中选择一个 JSON 文件，将它复制为根目录的 config.local.json，填写仓库名称、操作者白名单、目标 Git 工作区和执行命令。OpenSandbox 还需要安装 Python SDK、运行沙箱服务并准备执行镜像。
 
 启动 python -m super_agent，在网页左侧「系统状态与设置」中选择执行模式，再点击「切换模式」。模拟执行与本地配置指定的执行器可互相切换。登录后才能提交切换；排队、运行中的任务与后台作业需要先结束。
 
@@ -24,7 +24,7 @@ python -m super_agent --config config.example.json
 
 ## 数据库
 
-默认使用 data/super-agent.sqlite。使用 PostgreSQL 时，安装 requirements-postgres.txt 中的驱动，再通过 SUPER_AGENT_DATABASE_URL 环境变量配置连接地址。
+默认使用 log/super-agent.sqlite。使用 PostgreSQL 时，执行 `pip install ".[postgres]"` 安装驱动，再通过 SUPER_AGENT_DATABASE_URL 环境变量配置连接地址。
 
 数据库相关 PowerShell 工具默认连接 8001 端口，客户端目录为 D:\PostgreSQL\19\bin，请按实际安装环境修改。应用网页端口默认为 8765。
 

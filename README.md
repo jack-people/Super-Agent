@@ -50,7 +50,7 @@ Open the Dashboard login link printed in the terminal or container logs. Send a 
 
 ## Real execution
 
-Copy a matching `config.*.example.json` to `config.local.json`. Configure `repository`, `allowed_actors`, `workspace_root`, and the agent command for your environment.
+Copy a matching template from [config/](config/README.md) to `config.local.json`. Configure `repository`, `allowed_actors`, `workspace_root`, and the agent command for your environment.
 
 Start `python -m super_agent` and use **系统状态与设置 → 执行模式** in the dashboard. Select your configured executor and click **切换模式**. Login is required.
 
@@ -58,8 +58,8 @@ Single-process services offer simulation and the real executor specified by the 
 
 | Integration | Requirements |
 | --- | --- |
-| PostgreSQL | Install `requirements-postgres.txt` and set `SUPER_AGENT_DATABASE_URL` |
-| Feishu | Install `requirements-feishu.txt` and configure credentials in environment variables |
+| PostgreSQL | Run `pip install ".[postgres]"` and set `SUPER_AGENT_DATABASE_URL` |
+| Feishu | Run `pip install ".[feishu]"` and configure credentials in environment variables |
 | OpenSandbox | Install the `opensandbox` Python SDK and configure an OpenSandbox service and execution image |
 | Local CLI | Install your coding agent and configure a target Git repository |
 
@@ -83,7 +83,7 @@ See the [architecture guide](docs/architecture/CURRENT_ARCHITECTURE.md) for perm
 Use Python and Node.js to run the checks.
 
 ```sh
-python -m pip install -r requirements-dev.txt
+python -m pip install ".[dev]"
 python -B -m unittest discover -s tests
 node tests/test_dashboard.cjs
 ```

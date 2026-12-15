@@ -40,7 +40,7 @@ jobs:
         shell: powershell
         run: .\tests\test_start_services.ps1
       - name: Install test dependencies
-        run: python -m pip install -r requirements-dev.txt
+        run: python -m pip install ".[dev]"
       - run: python -B -m unittest discover -s tests
       - run: node tests/test_dashboard.cjs
       - name: Build wheel

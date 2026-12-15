@@ -208,7 +208,7 @@ def check_dependencies():
     try:
         import lark_oapi  # noqa: F401
     except ImportError:
-        raise UserError("Install requirements-feishu.txt to enable Feishu input") from None
+        raise UserError("Run pip install '.[feishu]' from the project root to enable Feishu input") from None
 
 
 def main():

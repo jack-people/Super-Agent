@@ -33,7 +33,7 @@ class PostgresStore(StoreQueries):
             from psycopg.rows import dict_row
         except ImportError as exc:
             raise UserError(
-                "PostgreSQL mode requires psycopg 3. Install requirements-postgres.txt first."
+                "PostgreSQL mode requires psycopg 3. Run pip install '.[postgres]' from the project root."
             ) from exc
         self.lock = threading.RLock()
         self.connection = psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
