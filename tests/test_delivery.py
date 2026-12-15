@@ -72,7 +72,7 @@ class DeliveryTests(unittest.TestCase):
         path = packages[0].parent
         self.assertTrue((path / "project/app/web.py").exists())
         self.assertFalse((path / "project/.env").exists())
-        self.assertEqual(Path(self.call("export")["path"]), path)
+        self.assertTrue(Path(self.call("export")["path"]).samefile(path))
         with zipfile.ZipFile(packages[0]) as saved, zipfile.ZipFile(io.BytesIO(self.call("zip"))) as downloaded:
             self.assertEqual(saved.namelist(), downloaded.namelist())
             for name in saved.namelist():
