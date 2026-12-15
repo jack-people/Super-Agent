@@ -75,6 +75,24 @@ class RepositoryContractMixin:
         self.assertEqual(len(self.store2.tasks()), 2)
         self.assertEqual(self.store2.threads(sidebar=True), [])
 
+    def test_sidebar_conversation_spans_goals_and_hides_only_its_rounds(self):
+        first = self.engine.receive(dict(self.event("a"), thread_key="web:one"))
+        self.engine.claim()
+        self.engine.finish(first["task_id"], "blocked")
+        second = self.engine.receive(dict(self.event("b"), thread_key="web:one", text="从头开发独立任务"))
+        self.assertNotEqual(first["work_id"], second["work_id"])
+        tid = first["thread_id"]
+        self.assertEqual({r["thread_id"] for r in self.store2.tasks(sidebar=True)}, {tid})
+        from super_agent.domain.errors import UserError
+        with self.assertRaises(UserError):
+            self.store1.delete_sidebar_item("conversation", tid)
+        self.engine.claim()
+        self.engine.finish(second["task_id"], "blocked")
+        other = self.engine.receive(dict(self.event("c"), thread_key="web:other"))
+        self.assertEqual(self.store1.delete_sidebar_item("conversation", tid)["count"], 2)
+        self.assertEqual([r["id"] for r in self.store2.tasks(sidebar=True)], [other["task_id"]])
+        self.assertEqual(len(self.store2.thread(tid)["tickets"]), 2)
+
     def test_sidebar_delete_standalone_conversation(self):
         event = self.engine.receive(dict(self.event("question"), thread_key="web:question", text="请说明"))
         tid = event["thread_id"]

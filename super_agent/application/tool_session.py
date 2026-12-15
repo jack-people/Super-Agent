@@ -23,6 +23,7 @@ class ToolSession:
         self.calls = 0
         self.audit = []
         self.planning_errors = []
+        self.inspected = set()
         self.runs = 0
         self.subject = ""
         self.deadline = monotonic() + 90
@@ -44,16 +45,19 @@ class ToolSession:
     def _matches(self, db, subject=""):
         if not isinstance(subject, str) or len(subject) > 120 or (subject and subject not in self.event["text"]):
             raise ValueError
-        return work_items.candidates(db, self.event, self.thread, subject, include_inspections=True)
+        return work_items.planning_targets(db, self.event, self.thread, subject)
 
     def tasks(self, subject=""):
         with self.store.tx(write=False) as db:
             rows = self._matches(db, subject)
         self.subject = subject
-        return [{"id": r["id"], "goal": r["goal"][:120], "status": r["status"]} for r in rows[:8]]
+        return [{"id": r["id"], "goal": r["goal"][:120], "status": r["status"],
+                 "previous_artifact": bool(r.get("previous_artifact"))} for r in rows[:8]]
 
     def _target(self, db, task_id):
         matches = self._matches(db, self.subject)
+        if any(r.get("previous_artifact") for r in matches):
+            matches = [r for r in matches if r["id"] == task_id]
         if len(matches) != 1 or matches[0]["id"] != task_id:
             raise ValueError
         return matches[0]
@@ -108,6 +112,8 @@ class ToolSession:
             result = tool.invoke(**arguments)
             text = redact_sensitive_text(json.dumps(result, ensure_ascii=False), max_chars=2000)
             entry["ok"] = name != "run" or result["exit_code"] == 0
+            if entry["ok"] and name in ("files", "read", "run"):
+                self.inspected.add(arguments["id"])
             return text
         except (ValueError, TypeError, KeyError, FileNotFoundError):
             return "Invalid arguments, ambiguous target, unavailable snapshot or permission denied. Check tasks or ask."

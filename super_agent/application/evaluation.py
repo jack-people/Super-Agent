@@ -28,6 +28,7 @@ class EventDecision:
     model_calls: int = 0
     tool_calls: tuple = ()
     planning_errors: tuple = ()
+    inspected: tuple = ()
 
 
 class FastPathEvaluator:
@@ -243,5 +244,6 @@ class EvaluationPipeline:
             )
             return replace(proposal, model_evaluated=True, model_calls=session.calls if session else 1,
                            tool_calls=tuple(session.audit) if session else (),
+                           inspected=tuple(session.inspected) if session else (),
                            planning_errors=tuple(session.planning_errors) if session else ())
         return self.rules_path.evaluate(event, config, thread_context=thread_context)

@@ -44,7 +44,7 @@ class StoreQueries:
         )
 
     def delete_sidebar_item(self, kind, item_id):
-        if kind not in ("work", "task", "thread") or not isinstance(item_id, str) or not item_id:
+        if kind not in ("work", "task", "thread", "conversation") or not isinstance(item_id, str) or not item_id:
             raise UserError("无效的侧栏条目。")
         with self.tx() as db:
             if kind == "thread":
@@ -52,6 +52,12 @@ class StoreQueries:
                     "SELECT id,status,updated_at FROM threads WHERE id=? "
                     "AND status IN ('answered','awaiting_clarification') "
                     "AND NOT EXISTS (SELECT 1 FROM tickets WHERE thread_id=threads.id)", (item_id,),
+                ).fetchall()
+            elif kind == "conversation":
+                self.lock_thread(db, item_id)
+                rows = db.execute(
+                    "SELECT t.id,t.status,t.updated_at FROM tasks t JOIN tickets k ON k.id=t.id "
+                    "WHERE k.thread_id=?", (item_id,),
                 ).fetchall()
             else:
                 key = "l.work_id" if kind == "work" else "t.id"
@@ -76,7 +82,8 @@ class StoreQueries:
                    "AND d.item_id=t.id AND d.revision=t.updated_at) " if sidebar else "")
         with self.lock:
             return [dict(row) for row in self.db.execute(
-                "SELECT t.*,l.work_id,substr(w.goal,1,120) AS work_goal FROM tasks t "
+                "SELECT t.*,k.thread_id,h.title AS thread_title,l.work_id,substr(w.goal,1,120) AS work_goal FROM tasks t "
+                "LEFT JOIN tickets k ON k.id=t.id LEFT JOIN threads h ON h.id=k.thread_id "
                 "LEFT JOIN work_tickets l ON l.ticket_id=t.id LEFT JOIN work_items w ON w.id=l.work_id "
                 + visible + "ORDER BY t.created_at DESC,t.id DESC LIMIT 200"
             )]

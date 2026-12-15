@@ -49,7 +49,7 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
   const document = { getElementById: id => elements.get(id), createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment') };
   const status = { repository: 'example/demo', allowed_actors: ['local-user'], mode: 'simulation', executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2, auto_accept: false, max_attempts: 5, authenticated: initialAuthed };
   const posts = [];
-  let tasks = [], threads = [], loseFirstResponse = true, randomId = 0;
+  let tasks = scenario?.initialTasks || [], threads = [], loseFirstResponse = true, randomId = 0;
   const question = '请补充需要测试的功能和预期结果。';
   const clarification = { seq: 1, kind: 'issue', actor: 'local-user', decision: 'clarify', text: '测试', clarification_prompt: question };
   const result = (data, code = 200) => ({ ok: code < 400, status: code, text: async () => JSON.stringify(data) });
@@ -78,6 +78,7 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
       }
       if (url === '/api/sidebar/delete') {
         if (payload.kind === 'thread') threads = threads.filter(t => t.id !== payload.id);
+        else if (payload.kind === 'conversation') tasks = tasks.filter(t => t.thread_id !== payload.id);
         else tasks = tasks.filter(t => (payload.kind === 'work' ? t.work_id : t.id) !== payload.id);
         return result({ok:true});
       }
@@ -90,6 +91,12 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
         return result({status:tasks[0].status});
       }
       if (url === '/api/events') {
+        if (scenario?.rounds) {
+          const id = 'task-' + (tasks.length + 1);
+          const thread_id = payload.kind === 'issue' ? 'thread-' + id : tasks[0].thread_id;
+          tasks.unshift({id, thread_id, thread_title:'Original', title:payload.text, work_id:id, status:'blocked'});
+          return result({decision:'accepted', task_id:id, thread_id});
+        }
         if (scenario) {
           threads = [{id:'th-clarify', external_key:payload.thread_key, status:'answered', has_tasks:false}];
           if (scenario.task) {
@@ -131,6 +138,11 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
     }] });
     if (url === '/api/status') return result(status);
     if (url === '/api/sidebar') return result({ tasks, threads });
+    if (scenario?.rounds && url.startsWith('/api/tasks/')) {
+      const task = tasks.find(t => url.endsWith('/' + t.id));
+      return result({task, logs:[], thread:{id:task.thread_id, title:task.thread_title,
+        external_key:'web:' + task.thread_id}});
+    }
     if (url === '/api/tasks') return result({ tasks });
     if (url === '/api/threads') return result({ threads });
     if (url === '/api/threads/th-clarify') return result({ thread: threads[0], events: scenario ? [
@@ -154,6 +166,7 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
   }
   const sandbox = { document, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout, clearTimeout, setInterval: () => 0, console };
   if (scenario) {
+    if (scenario.history) sandbox.history = scenario.history;
     scenario.lookups = 0;
     scenario.timers = new Map();
     sandbox.setTimeout = (fn, ms) => {
@@ -286,6 +299,40 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(auto.posts.length, 3);
   assert.equal(auto.posts[2].payload.kind, 'comment');
   assert.equal(auto.posts[2].payload.thread_key, 'web:task-1');
+
+  const history = {state:null, replaceState(state) { this.state = state; }};
+  const rounds = mountDashboard(true, false, {rounds:true, history});
+  await flush(); await flush();
+  async function sendRound(message) {
+    rounds.elements.get('task-text').value = message;
+    await rounds.elements.get('task-text').fire('input');
+    await rounds.elements.get('new-task-form').fire('submit');
+  }
+  await sendRound('Original');
+  await sendRound('Second goal');
+  const picker = rounds.elements.get('round-picker');
+  assert.equal(rounds.elements.get('task-list').children.length, 1);
+  assert.equal(rounds.elements.get('chat-title').textContent, 'Original');
+  assert.equal(picker.options.length, 2);
+  assert.equal(picker.value, 'task-2');
+  const restored = mountDashboard(true, false, {rounds:true, history,
+    initialTasks:[{id:'task-2', thread_id:'thread-task-1', thread_title:'Original', title:'Second goal', status:'blocked'}]});
+  await flush(); await flush();
+  assert.equal(restored.elements.get('chat-title').textContent, 'Original');
+  picker.value = 'task-1';
+  await picker.fire('change');
+  await sendRound('Third goal');
+  assert.equal(rounds.posts[2].payload.thread_key, rounds.posts[1].payload.thread_key);
+  assert.equal(rounds.elements.get('task-list').children.length, 1);
+  await rounds.elements.get('new-chat-btn').click();
+  assert.equal(history.state.conversation, null);
+  await sendRound('Other conversation');
+  assert.equal(rounds.posts[3].payload.kind, 'issue');
+  assert.equal(rounds.elements.get('task-list').children.length, 2);
+  rounds.confirm(true);
+  await rounds.elements.get('task-list').querySelector('.conv-delete').click();
+  assert.equal(rounds.posts.at(-1).payload.kind, 'conversation');
+  assert.equal(rounds.elements.get('task-list').children.length, 1);
 
   const clarify = mountDashboard(true, true);
   await flush(); await flush();

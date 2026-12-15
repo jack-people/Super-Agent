@@ -22,6 +22,10 @@ def followup_action(text):
 
 
 def local_intent(event):
+    # Chat clients may preserve a single outer Markdown emphasis pair on a request.
+    bold = re.fullmatch(r"\*\*([^*\n]+)\*\*", event["text"].strip())
+    if bold and _WORK.match(bold[1].strip()):
+        event = dict(event, text=bold[1].strip())
     text = event["text"].strip().rstrip("。！!？?")
     text = re.sub(r"^@super-agent\s+", "", text, flags=re.I)
     if not event["addressed"]:

@@ -95,7 +95,7 @@ def _resolve_work(db, event, thread, decision, intent, clarification, resume_sou
     return decision, None, clarification, None
 
 
-def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed):
+def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed, *, inspected=()):
     """Resolve the selected work again under the owner lock, before any task writes."""
     decision = action.decision
     task_id = resume_source = None
@@ -104,6 +104,18 @@ def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed
         decision == "reopened" and action.intent not in ("work", "update")
         and not event.get("review_changes_requested"))
     source = ""
+    if (thread and event["source"] == "manual" and event["kind"] == "comment"
+            and action.intent in ("work", "update") and decision in ("accepted", "reopened", "continued")):
+        if inspected:
+            # Recheck the server-observed artifact under the admission lock. Never trust a model path or ID.
+            choices = work_items.planning_targets(db, event, thread)
+            matches = [r for r in choices if r["id"] in inspected and r["thread_id"] == thread["id"]
+                       and r["status"] in ("ready_for_review", "accepted") and not r["cancel_requested"]]
+            if len(inspected) != 1 or len(matches) != 1:
+                return "clarify", None, "请指定要继续开发的任务。", None, None
+            resume = True
+        elif decision == "reopened":
+            resume = True
     if resume or action.intent == "restart" or (decision == "continued" and event["kind"] != "ci"):
         matches = matches or work_items.candidates(db, event, thread, subject)
         if len(matches) != 1:

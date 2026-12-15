@@ -260,6 +260,7 @@ class Router:
                     else:
                         # Re-plan from the new revision, retaining the original call and time limits.
                         session.thread, session.subject = thread, ""
+                        session.inspected.clear()
                     evaluated = self._evaluate(event, thread, bundle, session=session)
                 else:
                     evaluated = self._evaluate(event, thread, bundle)
@@ -385,6 +386,7 @@ class Router:
             elif decision in ("accepted", "continued", "reopened"):
                 decision, task_id, clarification, resume_source, work_id = resolve_dispatch(
                     db, event, thread, action, evaluated.subject, matches, work_id, intent == "mixed",
+                    inspected=getattr(evaluated, "inspected", ()),
                 )
             if task_id:
                 link = db.execute("SELECT work_id FROM work_tickets WHERE ticket_id=?", (task_id,)).fetchone()

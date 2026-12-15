@@ -668,6 +668,30 @@ class V04UpgradeTests(unittest.TestCase):
                     self.assertEqual(json.loads(result["result"])["block_reason"], "no_file_changes")
                 self.assertEqual(client.deleted_sandboxes, ["sb-1"])
 
+    def test_aider_attaches_restored_files_without_counting_them_as_new_work(self):
+        from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            (repo / "module.py").write_text("value = 42", encoding="utf-8")
+            client = _FakeOpenSandboxClient()
+            executor = OpenSandboxExecutor(Config(
+                executor_mode="opensandbox", workspace_root=str(repo),
+                executor_command=["aider", "--message", "{prompt}"],
+            ), client=client)
+            result = executor.execute(
+                {"id": "followup", "attempt": 1, "title": "Extend", "text": "Extend",
+                 "previous_worktree": str(repo), "resume_required": True},
+                root / "attempt", heartbeat=lambda **_: None, cancelled=lambda: False,
+                stopping=threading.Event(),
+            )
+            self.assertIn("/workspace/module.py", client.commands_run[-1]["argv"])
+            self.assertEqual(client.uploaded_files["sb-1"]["module.py"], b"value = 42")
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(json.loads(result["result"])["changed_files"], [])
+
     def test_aider_index_failure_stops_execution_and_destroys_sandbox(self):
         from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
 

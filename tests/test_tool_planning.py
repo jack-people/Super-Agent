@@ -196,6 +196,35 @@ class ToolPlanningTests(unittest.TestCase):
         self.client.run_command.assert_called_once()
         self.assertIn("BOARD-52", str(self.prompts[-1]["observations"]))
 
+    def test_web_followup_uses_inspected_snapshot_even_when_model_says_create(self):
+        self.seed()
+        result = self.send(call("tasks"), call("files", id=self.tid), call("delegate", mode="create"),
+                           kind="comment", text="**开发浏览器界面并部署**  ")
+        self.assertEqual(result["decision"], "reopened")
+        self.assertEqual(result["work_id"], self.tid)
+        claimed = self.engine.claim()
+        self.assertTrue(claimed["resume_required"])
+        self.assertEqual(claimed["previous_snapshot_id"], "snap-one")
+
+    def test_empty_blocked_followup_offers_previous_base_for_inspection(self):
+        self.seed()
+        blocked = self.send(call("delegate", mode="create"), text="开发扩展", kind="comment")
+        self.assertNotEqual(blocked["work_id"], self.tid)
+        self.engine.claim()
+        self.engine.finish(blocked["task_id"], "blocked", result=json.dumps({"block_reason": "no_file_changes"}))
+        result = self.send(call("tasks"), call("files", id=self.tid), call("delegate", mode="resume"),
+                           kind="comment", external_id="next", text="开发扩展界面")
+        self.assertIn("previous_artifact", self.prompts[-1]["observations"][0]["result"])
+        self.assertEqual(result["work_id"], self.tid)
+        self.assertEqual(self.engine.claim()["previous_snapshot_id"], "snap-one")
+
+    def test_explicit_fresh_start_ignores_inspected_base(self):
+        self.seed()
+        result = self.send(call("files", id=self.tid), call("delegate", mode="create"),
+                           kind="comment", text="从头开发独立应用")
+        self.assertNotEqual(result["work_id"], self.tid)
+        self.assertIsNone(self.engine.claim()["previous_snapshot_id"])
+
     def test_invalid_then_offline_never_dispatches(self):
         result = self.send("{", RuntimeError("private-error"), text="开发报表")
         self.assertIn("未派发", result["final_answer"])

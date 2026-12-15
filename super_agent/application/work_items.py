@@ -1,4 +1,5 @@
 """Resolve durable work within an authorized conversation before dispatch."""
+import json
 import re
 
 from .progress import progress_subject, format_progress, report
@@ -57,6 +58,35 @@ def candidates(db, event, thread, subject="", *, github_login=None, linking=Fals
     preferred = [r for r in matches if r["focused"]]
     local = [r for r in matches if r["thread_id"] == tid]
     return preferred or local or matches
+
+
+def planning_targets(db, event, thread, subject=""):
+    """Offer the last usable base alongside a failed, empty web follow-up."""
+    rows = candidates(db, event, thread, subject, include_inspections=True)
+    if (subject or not thread or event["source"] != "manual" or event["kind"] != "comment"
+            or len(rows) != 1 or rows[0]["thread_id"] != thread["id"] or rows[0]["status"] != "blocked"):
+        return rows
+    latest = db.execute(
+        "SELECT t.id,t.result FROM tasks t JOIN tickets k ON k.id=t.id "
+        "WHERE k.thread_id=? AND t.repository=? AND t.actor=? "
+        "ORDER BY t.created_at DESC,t.id DESC LIMIT 2",
+        (thread["id"], event["repository"], event["actor"]),
+    ).fetchall()
+    if len(latest) != 2 or latest[0]["id"] != rows[0]["id"]:
+        return rows
+    try:
+        failed, prior = (json.loads(row["result"] or "{}") for row in latest)
+    except (TypeError, ValueError):
+        return rows
+    if (not isinstance(failed, dict) or failed.get("block_reason") != "no_file_changes"
+            or failed.get("snapshot_id") or failed.get("changed_files")
+            or not isinstance(prior, dict) or not prior.get("snapshot_id")):
+        return rows
+    previous = candidates(db, event, thread, latest[1]["id"])
+    if (len(previous) == 1 and previous[0]["thread_id"] == thread["id"]
+            and previous[0]["status"] in ("ready_for_review", "accepted") and not previous[0]["cancel_requested"]):
+        return [rows[0], dict(previous[0], previous_artifact=True)]
+    return rows
 
 
 def choices(matches):

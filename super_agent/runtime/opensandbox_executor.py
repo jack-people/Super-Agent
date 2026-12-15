@@ -17,6 +17,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 from typing import Any, Protocol
@@ -347,6 +348,27 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
         argv = [arg for arg in argv if arg not in ("--no-git", "--git")]
         return argv + ["--git", "--no-auto-commits", "--no-dirty-commits", "--no-gitignore"]
 
+    def _aider_context(self, repo_worktree, bundle):
+        """Attach bounded, restored source files already approved for this sandbox."""
+        paths = subprocess.run(
+            [self.git, "-C", str(repo_worktree), "ls-files", "-z", "--modified", "--others", "--exclude-standard"],
+            capture_output=True, timeout=15, check=True,
+        ).stdout.decode("utf-8", "replace").split("\0")
+        selected = []
+        remaining = 64000
+        for path in sorted(set(paths)):
+            content = bundle.get(path)
+            if (not content or len(content) > remaining or len(path) > 300 or b"\0" in content
+                    or any(ord(c) < 32 for c in path) or not safe_relative_posix_path(path)
+                    or Path(path).suffix.lower() not in {".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".css",
+                                                        ".java", ".rs", ".go", ".cpp", ".c", ".h", ".vue", ".rb"}):
+                continue
+            selected.append("/workspace/" + path)
+            remaining -= len(content)
+            if len(selected) == 12:
+                break
+        return selected
+
     def _collect_upload_files(self, repo_worktree: Path) -> dict[str, bytes]:
         src_root = repo_worktree.resolve()
         bundle: dict[str, bytes] = {}
@@ -429,9 +451,15 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             thread.join()
 
     def execute(self, task, workspace: Path, *, heartbeat, cancelled, stopping, poll_inbox=None):
-        self._effective_permissions(task)
+        writable = "workspace.write" in self._effective_permissions(task)
         repo_worktree, branch = self._prepare_worktree(task, workspace)
         prompt = self._build_prompt(task, workspace=workspace)
+        is_aider = Path(self.executable).name == "aider"
+        if is_aider and writable:
+            prompt += ("\nImplement the authorized local changes in this invocation. Use the existing sources "
+                       "in /workspace. If external publication is unavailable or unspecified, complete the "
+                       "local implementation, include run and verification instructions, and leave deployment "
+                       "pending. Do not deploy or claim publication.")
         argv = [self.executable] + [
             a.replace("{workspace}", "/workspace")
              .replace("{task_id}", task["id"])
@@ -459,9 +487,10 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             if cancelled() or stopping.is_set():
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             self.client.upload_files(sandbox_id, upload_bundle)
-            is_aider = Path(self.executable).name == "aider"
             if is_aider:
                 argv = self._prepare_aider(sandbox_id, argv)
+                if task.get("resume_required") and writable:
+                    argv.extend(self._aider_context(repo_worktree, upload_bundle))
             try:
                 heartbeat(output_bytes=64, force_progress=True)
             except TypeError:
@@ -501,13 +530,17 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
                 pass
 
         git_changes = self._collect_git_changes(repo_worktree)
+        if (is_aider and writable and task.get("resume_required") and git_changes["changed_files"]
+                and self._collect_upload_files(repo_worktree) == upload_bundle):
+            # An inherited dirty worktree alone is not evidence of progress in this round.
+            git_changes.update(changed_files=[], diff_stat="", diff_preview="")
         violation = self._enforce_mandate_after_run(task, workspace, repo_worktree, branch, returncode, stdout, stderr, git_changes)
         if violation is not None:
             return violation
 
         no_implementation = (
             returncode == 0 and is_aider and not git_changes["changed_files"]
-            and "workspace.write" in self._effective_permissions(task)
+            and writable
         )
         completion_error = (
             "Aider 已运行，但本轮没有产生可验收的文件变更。"
