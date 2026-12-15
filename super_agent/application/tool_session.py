@@ -37,7 +37,7 @@ class ToolSession:
                 "files": Tool("files(id): list available changed text files in a completed task snapshot.", self.files),
                 "read": Tool("read(id,path,offset=0): read a chunk of a listed file.", self.read),
             })
-            if config.executor_mode == "opensandbox" and "checks.run" in perms and not event.get("read_only"):
+            if config.executor_mode in ("opensandbox", "direct_model") and "checks.run" in perms and not event.get("read_only"):
                 self.tools["run"] = Tool(
                     "run(id,path,args=[],stdin=''): execute a listed .py or .js entry in a disposable offline sandbox. "
                     "Python package modules supported. Only changed files present. Supply short sample input.", self.run)

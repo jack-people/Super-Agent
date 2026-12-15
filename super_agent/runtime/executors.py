@@ -1202,4 +1202,7 @@ def create_executor(config, client=None):
     if config.executor_mode == "opensandbox":
         from .opensandbox_executor import OpenSandboxExecutor
         return OpenSandboxExecutor(config, client=client)
+    if config.executor_mode == "direct_model":
+        from .direct_model_executor import DirectModelExecutor
+        return DirectModelExecutor(config, client=client)
     raise UserError(f"unsupported executor mode: {config.executor_mode}")

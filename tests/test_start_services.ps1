@@ -45,6 +45,16 @@ try {
     }
     & {
         . $helper
+        $script:directStarted = $false
+        function Start-SuperAgentPostgres {}
+        function Start-SuperAgentSandbox { $script:directStarted = $true }
+        $config = Join-Path $testDir 'direct-model.json'
+        Set-Content -LiteralPath $config -Value '{"executor_mode":"direct_model"}'
+        Start-SuperAgentDependencies -Config $config -PythonExe $stub
+        if (-not $script:directStarted) { throw 'direct_model must start OpenSandbox' }
+    }
+    & {
+        . $helper
         function Start-SuperAgentDocker {}
         function Test-SuperAgentSandbox { return $true }
         function Start-Process { throw 'Healthy OpenSandbox must be reused' }

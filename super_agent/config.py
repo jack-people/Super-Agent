@@ -30,6 +30,19 @@ class Config:
     executor_env_passthrough: tuple[str, ...] = ()
     executor_resume_session: bool = True
     executor_stream_json: bool = False
+    # V0.6 Direct-model executor (host-side tool-calling loop, tools run in OpenSandbox)
+    evaluator_thinking: bool | None = None
+    executor_thinking: bool | None = None
+    executor_task_tokens: int = 0
+    executor_task_usd: float = 0
+    executor_daily_usd: float = 0
+    executor_input_usd_per_million: float = 0
+    executor_output_usd_per_million: float = 0
+    executor_repeat_limit: int = 3
+    executor_stall_limit: int = 4
+    executor_max_steps: int = 24
+    executor_max_tokens: int = 4096
+    executor_llm_timeout: float = 120.0
     watchdog_interval: float = 2.0
     heartbeat_timeout: float = 20.0
     # V0.3 Mandate boundaries
@@ -161,8 +174,8 @@ class Config:
             raise UserError("step_delay must be between 0 and 5 seconds")
         if isinstance(self.task_timeout, bool) or not isinstance(self.task_timeout, (int, float)) or not 1 <= self.task_timeout <= 3600:
             raise UserError("task_timeout must be between 1 and 3600 seconds")
-        if self.executor_mode not in ("simulation", "local_process", "agy_cli", "opensandbox"):
-            raise UserError("executor_mode must be simulation, local_process, agy_cli, or opensandbox")
+        if self.executor_mode not in ("simulation", "local_process", "agy_cli", "opensandbox", "direct_model"):
+            raise UserError("executor_mode must be simulation, local_process, agy_cli, opensandbox, or direct_model")
         if not isinstance(self.executor_command, (list, tuple)) or any(not isinstance(x, str) or not x or len(x) > 2000 or "\x00" in x for x in self.executor_command) or len(self.executor_command) > 40:
             raise UserError("executor_command must be a list of at most 40 bounded non-empty strings")
         object.__setattr__(self, "executor_command", tuple(self.executor_command))
@@ -174,6 +187,36 @@ class Config:
             raise UserError("agy_cli requires workspace_root; it remains opt-in")
         if self.executor_mode == "opensandbox" and (not self.executor_command or not self.workspace_root.strip()):
             raise UserError("opensandbox requires executor_command and workspace_root; it remains opt-in")
+        if self.executor_mode == "direct_model":
+            if not self.workspace_root.strip():
+                raise UserError("direct_model requires workspace_root; it remains opt-in")
+            if self.evaluator_provider != "openai_compatible":
+                raise UserError("direct_model supports evaluator_provider=openai_compatible only")
+            if not self.evaluator_endpoint.strip():
+                raise UserError("direct_model requires evaluator_endpoint for the worker model API")
+            if not (self.executor_model.strip() or self.evaluator_model.strip()):
+                raise UserError("direct_model requires executor_model or evaluator_model")
+        for key in ("evaluator_thinking", "executor_thinking"):
+            if getattr(self, key) is not None and type(getattr(self, key)) is not bool:
+                raise UserError(f"{key} must be boolean or null")
+        for key in ("executor_task_tokens", "executor_repeat_limit", "executor_stall_limit"):
+            if type(getattr(self, key)) is not int or getattr(self, key) < 0:
+                raise UserError(f"{key} must be a nonnegative integer")
+        for key in ("executor_task_usd", "executor_daily_usd", "executor_input_usd_per_million",
+                    "executor_output_usd_per_million"):
+            value = getattr(self, key)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise UserError(f"{key} must be a finite nonnegative number")
+        if (self.executor_task_usd or self.executor_daily_usd) and not (
+            self.executor_input_usd_per_million and self.executor_output_usd_per_million
+        ):
+            raise UserError("Worker USD budgets require positive input and output prices")
+        if type(self.executor_max_steps) is not int or not 1 <= self.executor_max_steps <= 100:
+            raise UserError("executor_max_steps must be between 1 and 100")
+        if type(self.executor_max_tokens) is not int or not 256 <= self.executor_max_tokens <= 32768:
+            raise UserError("executor_max_tokens must be between 256 and 32768")
+        if isinstance(self.executor_llm_timeout, bool) or not isinstance(self.executor_llm_timeout, (int, float)) or math.isnan(self.executor_llm_timeout) or not 5 <= self.executor_llm_timeout <= 600:
+            raise UserError("executor_llm_timeout must be between 5 and 600 seconds")
         if not isinstance(self.executor_model, str) or len(self.executor_model) > 120 or "\x00" in self.executor_model:
             raise UserError("executor_model must be a string of at most 120 characters")
         if not isinstance(self.executor_effort, str) or self.executor_effort not in ("", "low", "medium", "high", "xhigh", "max"):

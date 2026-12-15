@@ -147,7 +147,7 @@ function Start-SuperAgentDependencies {
         catch { throw 'Cannot read the application configuration. Check its path and JSON syntax.' }
     }
     Start-SuperAgentPostgres -DatabaseUrl $env:SUPER_AGENT_DATABASE_URL -ServiceName $PostgresService -TimeoutSeconds $TimeoutSeconds
-    if ($settings -and $settings.executor_mode -eq 'opensandbox') {
+    if ($settings -and $settings.executor_mode -in @('opensandbox', 'direct_model')) {
         Start-SuperAgentSandbox -Settings $settings -PythonExe $PythonExe -StateDir $StateDir -SandboxPython $SandboxPython -TimeoutSeconds $TimeoutSeconds
     }
 }

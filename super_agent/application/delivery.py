@@ -70,7 +70,7 @@ class DeliveryReview:
         result = json.loads(row["result"] or "{}")
         if not digest or result.get("snapshot_sha256") != digest:
             raise UserError("快照已变化或不存在，请刷新后重试。")
-        executable = "checks.run" in permissions and config.executor_mode == "opensandbox"
+        executable = "checks.run" in permissions and config.executor_mode in ("opensandbox", "direct_model")
         return dict(row), result, executable
 
     def _read(self, ticket, result):

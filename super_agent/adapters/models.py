@@ -265,8 +265,12 @@ class HttpJsonModelGateway:
                 {"role": "user", "content": prompt_bundle["user_prompt"]},
             ],
         }
-        if strict_json:
+        thinking = getattr(self.config, "evaluator_thinking", None)
+        if thinking is not None:
+            payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        if strict_json and thinking is not True:
             payload["temperature"] = 0
+        if strict_json:
             payload["response_format"] = {"type": "json_object"}
         return url, headers, payload
 

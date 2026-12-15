@@ -25,6 +25,8 @@ class Workers:
         return executor
 
     def _configure_snapshot_dir(self, executor, config):
+        if hasattr(executor, "set_budget_path"):
+            executor.set_budget_path(self.directory.parent / "worker-budget.sqlite")
         if (
             self.snapshot_dir is not None
             and hasattr(executor, "set_snapshot_dir")

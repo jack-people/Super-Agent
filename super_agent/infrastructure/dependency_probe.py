@@ -139,7 +139,7 @@ class DependencyProbe:
 
     def _check_docker(self, timeout: float) -> DependencyStatus:
         domain = getattr(self.config, "opensandbox_domain", "") or ""
-        needed = getattr(self.config, "executor_mode", "") == "opensandbox" and _is_loopback(domain)
+        needed = getattr(self.config, "executor_mode", "") in ("opensandbox", "direct_model") and _is_loopback(domain)
         if not needed:
             return DependencyStatus(DOCKER, False, True, "not required", 0.0)
         started = time.monotonic()
@@ -152,7 +152,7 @@ class DependencyProbe:
             return DependencyStatus(DOCKER, True, False, _transport_detail(exc), self._ms(started))
 
     def _check_opensandbox(self, timeout: float) -> DependencyStatus:
-        if getattr(self.config, "executor_mode", "") != "opensandbox":
+        if getattr(self.config, "executor_mode", "") not in ("opensandbox", "direct_model"):
             return DependencyStatus(OPENSANDBOX, False, True, "not required", 0.0)
         domain = (getattr(self.config, "opensandbox_domain", "") or "").rstrip("/")
         key_name = getattr(self.config, "opensandbox_api_key_env", "OPEN_SANDBOX_API_KEY")

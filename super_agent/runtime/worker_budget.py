@@ -1,0 +1,75 @@
+"""Persistent direct-model quotas. No prompts, responses or API keys are stored."""
+from contextlib import closing
+from datetime import date
+from decimal import Decimal, ROUND_CEILING
+import sqlite3
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+class WorkerBudget:
+    def __init__(self, path, task_id, config):
+        self.path = path
+        self.task_id = task_id
+        self.config = config
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS charges (
+                    id INTEGER PRIMARY KEY, task TEXT, day TEXT,
+                    tokens INTEGER, nano_usd INTEGER, pending INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS charges_task ON charges(task);
+                CREATE INDEX IF NOT EXISTS charges_day ON charges(day);
+            """)
+
+    def _price(self, inputs, outputs):
+        c = self.config
+        cost = (Decimal(str(c.executor_input_usd_per_million)) * inputs
+                + Decimal(str(c.executor_output_usd_per_million)) * outputs)
+        return int((cost * 1000).to_integral_value(rounding=ROUND_CEILING))
+
+    def _totals(self, db, day):
+        tokens, cost, pending = db.execute(
+            "SELECT coalesce(sum(tokens),0),coalesce(sum(nano_usd),0),coalesce(sum(pending),0)"
+            " FROM charges WHERE task=?", (self.task_id,)
+        ).fetchone()
+        daily = db.execute("SELECT coalesce(sum(nano_usd),0) FROM charges WHERE day=?", (day,)).fetchone()[0]
+        return tokens, cost, daily, pending
+
+    def reserve(self, request_bytes, max_output):
+        # A conservative UTF-8 estimate including the tool schemas and message envelope.
+        inputs = request_bytes + 256
+        charge = self._price(inputs, max_output)
+        day = date.today().isoformat()
+        c = self.config
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            tokens, cost, daily, _ = self._totals(db, day)
+            if c.executor_task_tokens and tokens + inputs + max_output > c.executor_task_tokens:
+                raise BudgetExceeded("task_tokens")
+            if c.executor_task_usd and cost + charge > round(c.executor_task_usd * 1e9):
+                raise BudgetExceeded("task_usd")
+            if c.executor_daily_usd and daily + charge > round(c.executor_daily_usd * 1e9):
+                raise BudgetExceeded("daily_usd")
+            return db.execute("INSERT INTO charges(task,day,tokens,nano_usd,pending) VALUES(?,?,?,?,1)",
+                              (self.task_id, day, inputs + max_output, charge)).lastrowid
+
+    def settle(self, reservation, usage):
+        # Unknown charges (lost response, missing usage or crash) retain the reservation.
+        if not isinstance(usage, dict):
+            return
+        inputs, outputs = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if type(inputs) is not int or inputs <= 0 or type(outputs) is not int or outputs < 0:
+            return
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.execute("UPDATE charges SET tokens=?,nano_usd=?,pending=0 WHERE id=? AND task=? AND pending=1",
+                       (inputs + outputs, self._price(inputs, outputs), reservation, self.task_id))
+
+    def snapshot(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            tokens, cost, daily, pending = self._totals(db, date.today().isoformat())
+        return {"task_tokens": tokens, "task_estimated_usd": cost / 1e9,
+                "daily_estimated_usd": daily / 1e9, "unconfirmed_requests": pending}

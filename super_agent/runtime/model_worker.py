@@ -1,0 +1,323 @@
+"""Host-side tool-use loop for the `direct_model` executor.
+
+The Worker calls an OpenAI-compatible chat-completions endpoint with function
+(tool) calling directly, and executes every requested tool inside the isolated
+sandbox. No external coding CLI (Aider, agy) sits in between: the loop, context
+window, tool dispatch, verification and stop conditions are owned here.
+
+Zero third-party dependencies; uses urllib like the other model gateways.
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+from .. import __version__
+from .worker_budget import BudgetExceeded, WorkerBudget
+
+_USER_AGENT = f"Super-Agent/{__version__}"
+_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+_MAX_TOOL_RESULT_CHARS = 12_000
+_MAX_ARG_LOG_CHARS = 300
+
+
+class ModelWorkerError(RuntimeError):
+    """The worker model endpoint failed or returned an unusable response."""
+
+
+class ModelOutputTruncated(ModelWorkerError):
+    """The provider stopped at max_tokens before the model finished its turn."""
+
+
+def _normalize_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            elif isinstance(part, str):
+                parts.append(part)
+        return "".join(parts)
+    return ""
+
+
+class OpenAICompatibleChatClient:
+    """Minimal `/chat/completions` client with tool calling (DeepSeek, OpenAI, vLLM, Ollama, ...)."""
+
+    def __init__(
+        self,
+        *,
+        endpoint: str,
+        api_key: str,
+        model: str,
+        max_tokens: int = 4096,
+        timeout: float = 120.0,
+        thinking: bool | None = None,
+    ):
+        self.endpoint = (endpoint or "").strip()
+        self.api_key = (api_key or "").strip()
+        self.model = (model or "").strip()
+        self.max_tokens = int(max_tokens)
+        self.timeout = float(timeout)
+        self.thinking = thinking
+
+    def resolve_url(self) -> str:
+        base = self.endpoint.rstrip("/")
+        parsed = urllib.parse.urlsplit(base)
+        path = parsed.path.rstrip("/")
+        if not path or path.endswith("/v1") or path.endswith("/compatible-mode/v1"):
+            return f"{base}/chat/completions"
+        return self.endpoint
+
+    def _parse_message(self, response: dict[str, Any]) -> dict[str, Any]:
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ModelWorkerError("worker model response has no choices")
+        choice = choices[0]
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise ModelWorkerError("worker model response has no message")
+        content = _normalize_content(message.get("content"))
+        calls: list[dict[str, str]] = []
+        raw_calls = message.get("tool_calls")
+        if isinstance(raw_calls, list):
+            for idx, item in enumerate(raw_calls):
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+                name = fn.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                arguments = fn.get("arguments")
+                if isinstance(arguments, dict):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                if not isinstance(arguments, str):
+                    arguments = "{}"
+                call_id = item.get("id")
+                if not isinstance(call_id, str) or not call_id.strip():
+                    call_id = f"call_{idx + 1}"
+                calls.append({"id": call_id.strip(), "name": name.strip(), "arguments": arguments})
+        usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+        return {
+            "content": content,
+            "reasoning_content": message.get("reasoning_content") if self.thinking is not False else None,
+            "tool_calls": calls,
+            "finish_reason": str(choice.get("finish_reason") or ""),
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+        }
+
+    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+                 *, budget: WorkerBudget | None = None) -> dict[str, Any]:
+        if not self.endpoint:
+            raise ModelWorkerError("worker model endpoint is not configured")
+        if not self.model:
+            raise ModelWorkerError("worker model name is not configured")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": self.max_tokens,
+        }
+        if self.thinking is not None:
+            payload["thinking"] = {"type": "enabled" if self.thinking else "disabled"}
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": _USER_AGENT}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        url = self.resolve_url()
+        last_error: Exception | None = None
+        for attempt in range(3):
+            reservation = budget.reserve(len(body), self.max_tokens) if budget else None
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw)
+                except ValueError as exc:
+                    raise ModelWorkerError("worker model response is not valid JSON") from exc
+                if not isinstance(parsed, dict):
+                    raise ModelWorkerError("worker model response is not a JSON object")
+                if budget:
+                    budget.settle(reservation, parsed.get("usage"))
+                result = self._parse_message(parsed)
+                if result["finish_reason"] == "length" and not result["tool_calls"]:
+                    raise ModelOutputTruncated("worker model output was truncated at max_tokens")
+                return result
+            except urllib.error.HTTPError as exc:
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    err_body = ""
+                finally:
+                    exc.close()
+                if exc.code in _TRANSIENT_HTTP_CODES and attempt < 2:
+                    last_error = ModelWorkerError(f"worker model HTTP {exc.code}: {err_body}")
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise ModelWorkerError(f"worker model HTTP {exc.code}: {err_body}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = ModelWorkerError(f"worker model transport error: {type(exc).__name__}: {exc}")
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise last_error from exc
+        raise last_error or ModelWorkerError("worker model request failed after retry")
+
+
+def _format_log_line(step: int, name: str, raw_args: str, result: str) -> str:
+    compact_args = " ".join((raw_args or "").split())
+    if len(compact_args) > _MAX_ARG_LOG_CHARS:
+        compact_args = compact_args[:_MAX_ARG_LOG_CHARS] + "..."
+    compact_result = " ".join((result or "").split())
+    if len(compact_result) > _MAX_ARG_LOG_CHARS:
+        compact_result = compact_result[:_MAX_ARG_LOG_CHARS] + "..."
+    return f"[step {step}] {name}({compact_args}) -> {compact_result}"
+
+
+def run_tool_loop(
+    *,
+    client: OpenAICompatibleChatClient,
+    system_prompt: str,
+    user_prompt: str,
+    tools: list[dict[str, Any]],
+    execute_tool: Callable[[str, dict[str, Any]], str],
+    max_steps: int,
+    deadline: float,
+    heartbeat: Callable[..., None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    log: Callable[[str], None] | None = None,
+    budget: WorkerBudget | None = None,
+    repeat_limit: int = 0,
+    stall_limit: int = 0,
+) -> dict[str, Any]:
+    """Drive model -> tool -> model turns until a final answer, step cap, deadline or cancel.
+
+    Returns a dict with keys: status (completed|cancelled|timed_out|max_steps|blocked),
+    final_text, steps, tool_calls, messages, prompt_tokens, completion_tokens.
+    """
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    steps = 0
+    tool_calls_total = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    final_text = ""
+    status = "max_steps"
+    error: str | None = None
+
+    previous = None
+    repeats = failures = 0
+    while steps < max_steps:
+        if cancelled is not None and cancelled():
+            status = "cancelled"
+            break
+        if time.monotonic() > deadline:
+            status = "timed_out"
+            break
+        try:
+            reply = client.complete(messages, tools, budget=budget) if budget else client.complete(messages, tools)
+        except BudgetExceeded as exc:
+            status, error = "blocked", str(exc)
+            break
+        steps += 1
+        prompt_tokens += reply.get("prompt_tokens", 0)
+        completion_tokens += reply.get("completion_tokens", 0)
+        content = reply.get("content", "")
+        calls = reply.get("tool_calls") or []
+        assistant_message: dict[str, Any] = {"role": "assistant", "content": content}
+        if calls:
+            # Keep provider-required thinking only in the live tool conversation.
+            if isinstance(reply.get("reasoning_content"), str):
+                assistant_message["reasoning_content"] = reply["reasoning_content"]
+            assistant_message["tool_calls"] = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": call["arguments"]},
+                }
+                for call in calls
+            ]
+        messages.append(assistant_message)
+        if not calls:
+            final_text = (content or "").strip()
+            status = "completed"
+            break
+        signature = []
+        all_failed = True
+        for call in calls:
+            name = call["name"]
+            raw_args = call.get("arguments") or "{}"
+            args: Any = None
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except ValueError:
+                args = None
+            if not isinstance(args, dict):
+                result = json.dumps({"error": "tool arguments must be a JSON object"}, ensure_ascii=False)
+            else:
+                try:
+                    result = execute_tool(name, args)
+                except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
+                    result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+            result = str(result)
+            if len(result) > _MAX_TOOL_RESULT_CHARS:
+                result = result[:_MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
+            signature.append((name, json.dumps(args, sort_keys=True), result))
+            try:
+                outcome = json.loads(result)
+            except ValueError:
+                outcome = None
+            if not (isinstance(outcome, dict) and (
+                "error" in outcome or (name == "run_command" and outcome.get("exit_code", 0) != 0)
+            )):
+                all_failed = False
+            tool_calls_total += 1
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+            if log is not None:
+                log(_format_log_line(steps, name, raw_args, result))
+            if cancelled is not None and cancelled():
+                status = "cancelled"
+                break
+            if time.monotonic() > deadline:
+                status = "timed_out"
+                break
+        if status in ("cancelled", "timed_out"):
+            break
+        repeats = repeats + 1 if signature == previous else 1
+        previous = signature
+        failures = failures + 1 if all_failed else 0
+        if repeat_limit and repeats >= repeat_limit:
+            status, error = "blocked", "repeated_tools"
+            break
+        if stall_limit and failures >= stall_limit:
+            status, error = "blocked", "stalled_tools"
+            break
+        if heartbeat is not None:
+            try:
+                heartbeat(output_bytes=len(content or "") + tool_calls_total, force_progress=True)
+            except TypeError:
+                heartbeat()
+        if steps >= max_steps:
+            status = "max_steps"
+    return {
+        "status": status,
+        "final_text": final_text,
+        "steps": steps,
+        "tool_calls": tool_calls_total,
+        "messages": [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages],
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "error": error,
+    }
