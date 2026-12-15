@@ -23,7 +23,7 @@ class ToolPermissionTests(unittest.TestCase):
     def test_readonly_task_does_not_see_or_execute_write_tools(self):
         ctx = context_for(self.client, self.sid, permissions=("workspace.read",), baseline=self.baseline)
         visible = [s["function"]["name"] for s in self.registry.get_tool_schemas(ctx)]
-        self.assertEqual(visible, ["list_files", "read_file", "search_text", "get_diff"])
+        self.assertEqual(visible, ["list_files", "read_file", "search_text", "get_diff", "read_artifact"])
         forged = [
             ("write_file", {"path": "app.py", "content": "pwned"}),
             ("edit_file", {"path": "app.py", "old_text": "v1", "new_text": "v2", "expected_sha256": self.sha}),
@@ -67,7 +67,7 @@ class ToolPermissionTests(unittest.TestCase):
         ctx = context_for(self.client, self.sid, permissions=("workspace.read", "checks.run"), baseline=self.baseline)
         names = [s["function"]["name"] for s in self.registry.get_tool_schemas(ctx)]
         self.assertNotIn("run_command", names)
-        self.assertNotIn("run_check", names)  # controlled checks are Batch 06, not implemented yet
+        self.assertIn("run_check", names)
         self.assertEqual(self.registry.execute("run_command", {"argv": ["python3", "-c", "print(1)"]}, ctx).code, PERMISSION_DENIED)
 
     def test_permission_revocation_mid_task_is_enforced(self):
@@ -158,7 +158,7 @@ class ToolPermissionTests(unittest.TestCase):
         perms = effective_permission_ceiling(cfg)
         ctx = context_for(self.client, self.sid, permissions=perms, baseline=self.baseline)
         names = [s["function"]["name"] for s in self.registry.get_tool_schemas(ctx)]
-        self.assertEqual(names, ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff"])
+        self.assertEqual(names, ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "apply_patch", "run_check", "read_artifact"])
         self.assertNotIn("run_command", names)
 
         migrated = Config(

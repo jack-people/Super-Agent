@@ -374,12 +374,12 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
         bundle: dict[str, bytes] = {}
         total_bytes = 0
         for root_str, dirs, files in os.walk(src_root, followlinks=False):
-            dirs[:] = [d for d in dirs if d != ".git" and not (Path(root_str) / d).is_symlink()]
+            dirs[:] = [d for d in dirs if d.casefold() != ".git" and not (Path(root_str) / d).is_symlink()]
             cur_dir = Path(root_str)
             rel_dir = cur_dir.relative_to(src_root)
             for fname in files:
                 src_file = cur_dir / fname
-                if src_file.is_symlink():
+                if fname.casefold() == ".git" or src_file.is_symlink():
                     continue
                 if len(bundle) >= _MAX_UPLOAD_FILES:
                     raise RuntimeError(f"worktree exceeds OpenSandbox file limit ({_MAX_UPLOAD_FILES})")

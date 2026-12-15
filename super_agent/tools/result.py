@@ -152,7 +152,7 @@ def _bound_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:
         if size <= max_chars:
             break
         overflow = size - max_chars
-        candidates = sorted(_string_refs(payload, frozenset({"ok", "code", "error", "message", "truncated"})),
+        candidates = sorted(_string_refs(payload, RESERVED_KEYS),
                             key=lambda item: len(item[2]), reverse=True)
         shrunk = False
         for container, key, value in candidates:

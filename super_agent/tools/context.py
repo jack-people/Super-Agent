@@ -93,7 +93,7 @@ def make_context(
 
 
 def run_sandbox_python(context: ToolContext, script: str, args: list[str] | None = None, timeout: float = 30.0) -> dict:
-    """Run a read-only helper script inside the task's sandbox.
+    """Run an isolated helper script inside the task's sandbox.
 
     Falls back from ``python3`` to ``python`` once per task.  All paths and
     arguments come from validated tool input; the host never executes the
@@ -104,13 +104,13 @@ def run_sandbox_python(context: ToolContext, script: str, args: list[str] | None
     python = str(context.extras.get("sandbox_python") or "python3")
     timeout = max(0.5, min(float(timeout), max(0.5, context.remaining_seconds())))
     result = client.run_command(
-        context.sandbox_id, [python, "-c", script, *argv_args], context.workspace_root, timeout
+        context.sandbox_id, [python, "-I", "-S", "-c", script, *argv_args], context.workspace_root, timeout
     )
     exit_code = int(result.get("exit_code", 0) or 0)
     stderr = str(result.get("stderr") or "")
     if exit_code == 127 or (exit_code != 0 and "not found" in stderr.lower() and python == "python3"):
         retry = client.run_command(
-            context.sandbox_id, ["python", "-c", script, *argv_args], context.workspace_root, timeout
+            context.sandbox_id, ["python", "-I", "-S", "-c", script, *argv_args], context.workspace_root, timeout
         )
         if int(retry.get("exit_code", 0) or 0) == 0:
             context.extras["sandbox_python"] = "python"
@@ -136,7 +136,7 @@ def parse_helper_result(result: dict) -> tuple[dict | None, str]:
     return parsed, ""
 
 
-def upload_helper_request(context: ToolContext, payload: dict, *, prefix: str) -> str:
+def upload_helper_request(context: ToolContext, payload: dict | list, *, prefix: str) -> str:
     """Upload a bounded JSON request file inside the sandbox for large arguments.
 
     Returns the relative path used.  The helper script is responsible for

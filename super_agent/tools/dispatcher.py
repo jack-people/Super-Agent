@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any
 
+from .builtin.artifacts import archive, cached_execute
 from .base import validate_arguments
 from .context import ToolContext
 from .permissions import check_tool_access
@@ -68,7 +69,9 @@ class ToolDispatcher:
                 output_chars=0,
             )
         timeout = min(float(tool.timeout_seconds), remaining)
-        result, exc, timed_out = self._run_with_timeout(tool.execute, (context, arguments), timeout)
+        result, exc, timed_out = self._run_with_timeout(cached_execute, (context, tool, arguments), timeout)
+        if name == "apply_patch" and timed_out:
+            context.extras["patch_timeout"] = True
         if timed_out:
             result = ToolResult.failure(TIMEOUT, f"tool {name} exceeded timeout of {timeout:.1f}s")
         elif exc is not None:
@@ -82,6 +85,9 @@ class ToolDispatcher:
             elif context.remaining_seconds() < 0:
                 result = ToolResult.failure(TIMEOUT, "task deadline exceeded during tool execution")
         result.duration_ms = int(round((self.clock() - started) * 1000))
+        if name != "read_artifact" and not result.artifact_id and self._output_size(result) > tool.max_output_chars:
+            from .result import serialize_for_model
+            result.artifact_id = archive(context, serialize_for_model(result), tool.required_permissions)
         bounded = bound_result(result, tool.max_output_chars)
         bounded.duration_ms = result.duration_ms
         return self._finish(context, name, started, bounded, output_chars=self._output_size(bounded))

@@ -314,7 +314,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             tool_names = [t["function"]["name"] for t in first["tools"]]
             self.assertEqual(
                 tool_names,
-                ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "run_command"],
+                ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "run_command", "apply_patch", "read_artifact"],
             )
             self.assertIn("Update app.py so run() returns v2", first["messages"][1]["content"])
             self.assertIn("write_file", first["messages"][0]["content"])
@@ -348,7 +348,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(report["changed_files"], [])
             self.assertIn("Diagnosis", report["final_summary"])
             tool_names = [t["function"]["name"] for t in chat.requests[0]["tools"]]
-            self.assertEqual(tool_names, ["list_files", "read_file", "search_text", "get_diff"])
+            self.assertEqual(tool_names, ["list_files", "read_file", "search_text", "get_diff", "read_artifact"])
             self.assertIn("READ-ONLY", chat.requests[0]["messages"][0]["content"])
             last_tools = [m for m in chat.requests[-1]["messages"] if m["role"] == "tool"]
             self.assertEqual(len(last_tools), 4)
@@ -516,6 +516,28 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(stale["current_sha256"], applied["sha256"])
             # The worktree still reflects only the successful edit, not the stale attempt.
             self.assertEqual((worktree / "settings.py").read_text(encoding="utf-8"), expected)
+
+    def test_patch_and_controlled_check_report(self):
+        with TemporaryDirectory(prefix="sa-check-") as tmp:
+            root = Path(tmp)
+            chat = FakeChatClient([
+                _reply_tool(("apply_patch", {"changes": [
+                    {"op":"create", "path":"new.py", "content":"value = 1"}
+                ]})),
+                _reply_tool(("run_check", {"profile": "python_compile"})),
+                _reply_text("Compiled Python sources."),
+            ])
+            cfg = self._config(root / "repo", mandate_permissions=("workspace.read", "workspace.write", "checks.run"))
+            _, sandbox, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            self.assertTrue(report["verification"].get("passed"), report["verification"])
+            self.assertFalse((sandbox._root("sb-1") / ".git").exists())
+            self.assertEqual(report["verification"]["profile"], "python_compile")
+            self.assertEqual(len(report["verification"]["snapshot_sha256"]), 64)
+            self.assertEqual(sandbox.created_sandboxes[1]["env"], {})
+            self.assertEqual(sandbox.created_sandboxes[1]["network_policy"], "deny_all")
+            self.assertEqual(len(sandbox.deleted_sandboxes), 2)
+            self.assertFalse((Path(report["worktree"]) / "__pycache__").exists())
 
     def test_old_config_loses_run_command_until_explicitly_granted(self):
         with TemporaryDirectory(prefix="sa-dm-oldcfg-") as tmp:

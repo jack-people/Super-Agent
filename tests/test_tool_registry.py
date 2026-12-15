@@ -234,10 +234,10 @@ class RegistryTests(unittest.TestCase):
         registry = create_tool_registry()
         readonly = context_for(self.client, self.sid, permissions=("workspace.read",), baseline=self.baseline)
         readonly_names = [s["function"]["name"] for s in registry.get_tool_schemas(readonly)]
-        self.assertEqual(readonly_names, ["list_files", "read_file", "search_text", "get_diff"])
+        self.assertEqual(readonly_names, ["list_files", "read_file", "search_text", "get_diff", "read_artifact"])
         writer = context_for(self.client, self.sid, permissions=("workspace.read", "workspace.write"), baseline=self.baseline)
         writer_names = [s["function"]["name"] for s in registry.get_tool_schemas(writer)]
-        self.assertEqual(writer_names, ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff"])
+        self.assertEqual(writer_names, ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "apply_patch", "read_artifact"])
         full = context_for(
             self.client, self.sid, permissions=("workspace.read", "workspace.write", "commands.run"), baseline=self.baseline
         )

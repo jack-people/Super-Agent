@@ -1,6 +1,7 @@
 """run_command: execute an argv array directly inside the sandbox (no shell)."""
 from __future__ import annotations
 
+from ..builtin.artifacts import archive
 from ..base import ToolBase
 from ..builtin.filesystem import truncate_middle
 from ..context import ToolContext
@@ -78,6 +79,10 @@ class RunCommandTool(ToolBase):
         stdout, cut_out = truncate_middle(str(res.get("stdout") or ""), STREAM_CHARS)
         stderr, cut_err = truncate_middle(str(res.get("stderr") or ""), STREAM_CHARS)
         truncated = cut_out or cut_err
+        artifact = None
+        if truncated:
+            full = str(res.get("stdout") or "") + "\n--- stderr ---\n" + str(res.get("stderr") or "")
+            artifact = archive(context, full, self.required_permissions)
         data = {
             "exit_code": exit_code,
             "stdout": stdout,
@@ -89,6 +94,6 @@ class RunCommandTool(ToolBase):
                 COMMAND_FAILED,
                 f"command exited with code {exit_code}",
                 data=data,
-                truncated=truncated,
+                truncated=truncated, artifact_id=artifact,
             )
-        return ToolResult.success(data, truncated=truncated)
+        return ToolResult.success(data, truncated=truncated, artifact_id=artifact)

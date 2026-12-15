@@ -21,6 +21,8 @@ from typing import Any
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.mandates import verify_mandate
+from ..tools.builtin.artifacts import close_artifacts
+from ..tools.cli.testing import snapshot, decode_files
 from ..tools import create_tool_registry, make_context, serialize_for_model
 from .executors import SimulatedExecutor
 from .model_worker import (
@@ -61,7 +63,7 @@ _PROMPT_WRITABLE_RULES = (
 
 _PROMPT_READONLY_RULES = (
     "MANDATE RESTRICTION: workspace.write is NOT granted (READ-ONLY). You may only use the read-only tools listed "
-    "above. Do NOT modify, create, or delete any files and do NOT run commands.\n"
+    "above. Do NOT change files or run arbitrary commands. Use run_check on a disposable copy only when listed.\n"
     "Inspect the codebase and reply with a clear diagnosis and evidence report: cite file paths and line numbers, "
     "state what you verified, and list concrete recommended changes."
 )
@@ -161,6 +163,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
         stderr = ""
         loop_result: dict[str, Any] | None = None
         loop_error: str | None = None
+        context = None
+        verification = None
         timed_out = False
         deadline = time.monotonic() + float(self.config.task_timeout)
 
@@ -194,6 +198,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 cancelled=cancelled,
                 heartbeat=heartbeat,
                 baseline_files=upload_bundle,
+                extras={"check_image": image},
                 mandate=task.get("mandate") if isinstance(task.get("mandate"), dict) else None,
                 repository=task.get("repository") or self.config.repository,
                 executor_mode=self.config.executor_mode,
@@ -203,6 +208,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             system_prompt = _build_system_prompt(tools, writable=writable)
 
             def execute_tool(name: str, args: dict[str, Any]) -> str:
+                if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
+                    raise RuntimeError("Unsafe patch state; no further tools allowed")
                 return serialize_for_model(registry.execute(name, args, context))
 
             with self._command_heartbeat(heartbeat):
@@ -231,9 +238,25 @@ class DirectModelExecutor(OpenSandboxExecutor):
             stdout = "\n".join(log_lines)[-self.OUTPUT_LIMIT:]
             if loop_error:
                 stderr = loop_error[-self.OUTPUT_LIMIT:]
+            if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
+                raise RuntimeError("Patch state uncertain; refusing to import this sandbox")
             changes = self.client.download_changes(sandbox_id)
+            files = decode_files(changes)
+            removed = context.extras.get("deleted_paths", set()).difference(files)
+            if removed:
+                from ..tools.permissions import revalidate_permissions
+                if "workspace.delete" not in revalidate_permissions(context)[0]:
+                    raise PermissionError("Deletion grant expired")
+                changes["deleted"] = sorted(removed.intersection(upload_bundle))
+            verification = context.extras.get("verification")
+            if verification and verification["snapshot_sha256"] != snapshot(files):
+                verification = None
             rejected_paths = self._apply_sandbox_changes(repo_worktree, changes)
+            if verification and (rejected_paths or snapshot(self._collect_upload_files(repo_worktree)) != verification["snapshot_sha256"]):
+                verification = None
         finally:
+            if context is not None:
+                close_artifacts(context)
             try:
                 self.client.delete_sandbox(sandbox_id)
             except Exception:
@@ -275,6 +298,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
         report = {
             "mode": self.name,
+            "verification": verification or {"status": "not_verified"},
             "task_id": task["id"],
             "attempt": task["attempt"],
             "return_code": returncode,
@@ -325,6 +349,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "steps": steps,
             "tool_calls": tool_calls,
             "budget": usage,
+            "verification": report["verification"],
             "block_reason": stop_reason or (
                 "no_file_changes" if completion_error == "模型已运行，但本轮没有产生可验收的文件变更。"
                 else ("max_steps_exceeded" if completion_error else None)

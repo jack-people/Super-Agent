@@ -1,6 +1,9 @@
 """Built-in tools registered for direct-model tasks."""
 from __future__ import annotations
 
+from .artifacts import ReadArtifactTool
+from .patch import ApplyPatchTool
+from ..cli.testing import RunCheckTool
 from .diff import GetDiffTool
 from .editor import EditFileTool
 from .filesystem import ListFilesTool, ReadFileTool, WriteFileTool
@@ -17,6 +20,9 @@ def builtin_tools() -> list:
         EditFileTool(),
         GetDiffTool(),
         RunCommandTool(),
+        ApplyPatchTool(),
+        RunCheckTool(),
+        ReadArtifactTool(),
     ]
 
 

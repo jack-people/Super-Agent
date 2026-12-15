@@ -34,3 +34,17 @@ The example limits each task to 200000 cumulative input and output tokens (execu
 Each attempt reserves the UTF-8 request size plus a margin and the maximum response length before sending. Provider usage replaces the reservation. Missing usage, interrupted requests and failed retries retain their reservations. Estimates use executor_input_usd_per_million and executor_output_usd_per_million for every token, without cache discounts. Update both for the chosen model and pricing. These are conservative estimates, not provider billing controls. The local worker-budget.sqlite ledger persists across retries and restarts.
 
 executor_repeat_limit stops identical consecutive rounds of tools and results. executor_stall_limit stops consecutive rounds where all tools fail. Zero disables either detector. Stops preserve partial changes and report blocked with a reason and usage estimates. Review the work before continuing.
+
+## Batch 06 and 07 worker tools
+
+The direct executor registers three additional tools. No MCP client or package installation is needed.
+
+* `apply_patch` accepts up to 32 unique relative paths in `changes`. Create uses `content`. Edit and delete require the full file hash from `read_file`. Edits run in order and each old string must match exactly once. Deletion also requires `workspace.delete`. The sandbox validates the batch before writing and rolls back failed writes. If rollback or completion is uncertain, the executor refuses to import that sandbox.
+* `run_check` requires `workspace.read` and `checks.run`. It accepts only `python_unittest` (discover under tests/) or `python_compile` (syntax only). Each check uses a disposable copy with no forwarded environment and a deny-all network policy. No custom command grant is needed. Results refer to the checked file manifest, become stale after edits and are reported separately from human acceptance. The model chooses when to request checks.
+* `read_artifact` takes an opaque ID, a character offset and an optional limit up to 4000. Output references require the original tool grants and read access. Temporary outputs are local to the active attempt, with an 8 MiB aggregate cap, oldest first eviction and no archive for a single output exceeding the cap. They are closed when the attempt ends. Read, list and search results use a 32-entry task cache with version probes. Writes and arbitrary commands invalidate the cache.
+
+Example patch arguments
+
+```json
+{"changes":[{"op":"create","path":"new.py","content":"value = 1\n"},{"op":"edit","path":"app.py","expected_sha256":"<sha256 from read_file>","edits":[{"old_text":"return 1","new_text":"return 2"}]}]}
+```
