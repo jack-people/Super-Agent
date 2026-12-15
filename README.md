@@ -11,6 +11,16 @@ Super-Agent connects a browser conversation dashboard to a task queue, workers, 
 
 [中文指南](docs/quickstart.zh-CN.md) · [Architecture](docs/architecture/CURRENT_ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Known limitations](Pending.md)
 
+## Just-in-time context management
+
+**Core design principle (proposed).** Treat the model’s context window as limited working memory. A task may run for days, but the amount of information the model needs at each turn should depend mainly on the work at hand.
+
+- **Navigate by task state.** One agent owns the task. It starts with milestones and refines the next step using the goal, constraints, progress, and acceptance criteria recorded in structured state.
+- **Load details on demand.** The runtime uses dependencies and recent access to select essential facts and an index of related material. The agent can follow a summary back to a specific version of the source.
+- **Release temporary material.** Update state after every turn and keep the conversation intact within a step. Once a step passes verification, carry its decisions and artifact references into a fresh context. When a source changes, revisit dependent conclusions and invalidate checks tied to the old version.
+
+For example, a worker investigating a login failure might load the failing test and the authentication interface. The next step can start from the changed files, verification results, and open questions. Full logs remain available by reference. The router reviews any findings proposed for reuse across tasks.
+
 ## Features
 
 - Submit engineering tasks and follow up in the local conversation dashboard.
