@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
 from .domain.errors import UserError
@@ -123,7 +123,12 @@ class Config:
     opensandbox_timeout_seconds: int = 300
     github_identities: dict[str, str] | None = None
 
+    mcp_enabled: bool = False
+    mcp_servers: dict = field(default_factory=dict, repr=False, hash=False)
+
     def __post_init__(self):
+        from .tools.mcp.config import validate_servers
+        validate_servers(self.mcp_enabled, self.mcp_servers)
         if type(self.feishu_enabled) is not bool:
             raise UserError("feishu_enabled must be boolean")
         if not isinstance(self.feishu_allowed_chats, (list, tuple)) or any(

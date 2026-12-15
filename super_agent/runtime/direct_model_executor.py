@@ -23,6 +23,7 @@ from ..domain.errors import UserError
 from ..domain.mandates import verify_mandate
 from ..tools.builtin.artifacts import close_artifacts
 from ..tools.cli.testing import snapshot, decode_files
+from ..tools.mcp.adapter import register_mcp
 from ..tools import create_tool_registry, make_context, serialize_for_model
 from .executors import SimulatedExecutor
 from .model_worker import (
@@ -76,7 +77,7 @@ def _build_system_prompt(tools: list[dict[str, Any]], *, writable: bool) -> str:
         function = spec.get("function") if isinstance(spec, dict) else None
         if not isinstance(function, dict):
             continue
-        lines.append(f"- {function.get('name')}: {function.get('description', '')}")
+        lines.append(f"- {function.get('name')}")
     lines.append("")
     lines.append(_PROMPT_WRITABLE_RULES if writable else _PROMPT_READONLY_RULES)
     return "\n".join(lines)
@@ -204,6 +205,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 executor_mode=self.config.executor_mode,
                 permission_verifier=self._permission_verifier(task, perms),
             )
+            register_mcp(registry, self.config, context)
             tools = registry.get_tool_schemas(context)
             system_prompt = _build_system_prompt(tools, writable=writable)
 

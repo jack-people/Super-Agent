@@ -1,6 +1,7 @@
 """Built-in tools registered for direct-model tasks."""
 from __future__ import annotations
 
+from ..analysis.symbols import FindSymbol, ListSymbols, RepoMap
 from .artifacts import ReadArtifactTool
 from .patch import ApplyPatchTool
 from ..cli.testing import RunCheckTool
@@ -23,6 +24,9 @@ def builtin_tools() -> list:
         ApplyPatchTool(),
         RunCheckTool(),
         ReadArtifactTool(),
+        FindSymbol(),
+        ListSymbols(),
+        RepoMap(),
     ]
 
 

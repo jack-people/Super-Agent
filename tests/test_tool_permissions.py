@@ -23,7 +23,7 @@ class ToolPermissionTests(unittest.TestCase):
     def test_readonly_task_does_not_see_or_execute_write_tools(self):
         ctx = context_for(self.client, self.sid, permissions=("workspace.read",), baseline=self.baseline)
         visible = [s["function"]["name"] for s in self.registry.get_tool_schemas(ctx)]
-        self.assertEqual(visible, ["list_files", "read_file", "search_text", "get_diff", "read_artifact"])
+        self.assertEqual(visible, ["list_files", "read_file", "search_text", "get_diff", "read_artifact", "find_symbol", "list_symbols", "repo_map"])
         forged = [
             ("write_file", {"path": "app.py", "content": "pwned"}),
             ("edit_file", {"path": "app.py", "old_text": "v1", "new_text": "v2", "expected_sha256": self.sha}),
@@ -158,7 +158,7 @@ class ToolPermissionTests(unittest.TestCase):
         perms = effective_permission_ceiling(cfg)
         ctx = context_for(self.client, self.sid, permissions=perms, baseline=self.baseline)
         names = [s["function"]["name"] for s in self.registry.get_tool_schemas(ctx)]
-        self.assertEqual(names, ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "apply_patch", "run_check", "read_artifact"])
+        self.assertEqual(names, ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "apply_patch", "run_check", "read_artifact", "find_symbol", "list_symbols", "repo_map"])
         self.assertNotIn("run_command", names)
 
         migrated = Config(

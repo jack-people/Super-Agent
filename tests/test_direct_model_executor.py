@@ -314,7 +314,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             tool_names = [t["function"]["name"] for t in first["tools"]]
             self.assertEqual(
                 tool_names,
-                ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "run_command", "apply_patch", "read_artifact"],
+                ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "run_command", "apply_patch", "read_artifact", "find_symbol", "list_symbols", "repo_map"],
             )
             self.assertIn("Update app.py so run() returns v2", first["messages"][1]["content"])
             self.assertIn("write_file", first["messages"][0]["content"])
@@ -348,7 +348,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(report["changed_files"], [])
             self.assertIn("Diagnosis", report["final_summary"])
             tool_names = [t["function"]["name"] for t in chat.requests[0]["tools"]]
-            self.assertEqual(tool_names, ["list_files", "read_file", "search_text", "get_diff", "read_artifact"])
+            self.assertEqual(tool_names, ["list_files", "read_file", "search_text", "get_diff", "read_artifact", "find_symbol", "list_symbols", "repo_map"])
             self.assertIn("READ-ONLY", chat.requests[0]["messages"][0]["content"])
             last_tools = [m for m in chat.requests[-1]["messages"] if m["role"] == "tool"]
             self.assertEqual(len(last_tools), 4)

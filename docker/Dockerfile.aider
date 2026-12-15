@@ -16,13 +16,16 @@ ENV PYTHONUNBUFFERED=1 \
 
 RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
     && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-        git ca-certificates build-essential \
+        git ripgrep ca-certificates build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --upgrade pip setuptools wheel \
     && pip install aider-chat==0.86.2
 
 # Run as a non-root user; OpenSandbox mounts the uploaded worktree at /workspace.
+ARG WITH_TREE_SITTER=0
+RUN if [ "$WITH_TREE_SITTER" = "1" ]; then pip install "tree-sitter>=0.24,<0.26" "tree-sitter-javascript>=0.23,<0.26" "tree-sitter-typescript>=0.23,<0.24"; fi
+
 RUN useradd --create-home --uid 10001 aideruser \
     && mkdir -p /workspace \
     && chown -R aideruser:aideruser /workspace

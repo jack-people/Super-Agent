@@ -29,6 +29,8 @@ started = time.monotonic()
 root = os.path.realpath(os.getcwd())
 if rel:
     base = os.path.realpath(os.path.join(root, rel))
+    if os.path.normcase(base) != os.path.normcase(os.path.normpath(os.path.join(root, rel))):
+        print(json.dumps({"ok": False, "code": "PATH_NOT_ALLOWED", "message": "linked search path"})); sys.exit(0)
     if not (base == root or base.startswith(root + os.sep)):
         print(json.dumps({"ok": False, "code": "PATH_NOT_ALLOWED", "message": "path escapes workspace"})); sys.exit(0)
     if not os.path.exists(base):
@@ -37,6 +39,25 @@ else:
     base = root
 skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".mypy_cache",
              ".tox", ".eggs", ".idea", ".vscode", ".next", ".nuxt", "dist", "build", ".svn", ".hg"}
+import shutil, subprocess
+backend, candidates = "python", None
+# rg only narrows candidates. Python still owns ordering, context and paging.
+# Keep Unicode case mapping on the Python path.
+rg = shutil.which("rg")
+if rg and query.isascii() and "\n" not in query and "\r" not in query:
+    flags = ["--no-config", "--hidden", "--no-ignore", "--text", "--encoding", "none",
+             "--fixed-strings", "--files-with-matches", "--null", "--max-filesize", str(max_file_bytes)]
+    if not case_sensitive:
+        flags.append("--ignore-case")
+    for directory in sorted(skip_dirs):
+        flags.extend(["--glob", "!**/" + directory + "/**"])
+    try:
+        proc = subprocess.run([rg, *flags, "--", query, base], capture_output=True, timeout=3)
+        if proc.returncode in (0, 1) and not proc.stderr:
+            candidates = {os.path.normcase(os.path.normpath(os.fsdecode(p))) for p in proc.stdout.split(b"\0") if p}
+            backend = "ripgrep"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 needle = query if case_sensitive else query.lower()
 matches = []
 skipped = {"binary": 0, "large": 0, "non_text": 0, "symlink": 0}
@@ -83,6 +104,8 @@ def consider(full):
         return
     files_scanned += 1
     relp = os.path.relpath(full, root).replace(os.sep, "/")
+    if candidates is not None and (case_sensitive or text.isascii()) and os.path.normcase(os.path.normpath(full)) not in candidates:
+        return
     lines = text.splitlines()
     for idx, line in enumerate(lines, start=1):
         hay = line if case_sensitive else line.lower()
@@ -122,7 +145,7 @@ else:
     print(json.dumps({"ok": False, "code": "PATH_NOT_ALLOWED", "message": "search path is not a file or directory"})); sys.exit(0)
 matches.sort(key=lambda m: (m["path"], m["line"]))
 print(json.dumps({"ok": True, "matches": matches, "truncated_scan": truncated_scan, "timed_out": timed_out,
-                  "skipped": skipped, "files_scanned": files_scanned}))
+                  "backend": backend, "skipped": skipped, "files_scanned": files_scanned}))
 """
 
 
@@ -205,6 +228,7 @@ class SearchTextTool(ToolBase):
             more = consumed < len(all_matches)
             next_cursor = str(consumed) if more else None
             return {
+                "backend": parsed.get("backend", "python"),
                 "matches": entries,
                 "truncated": bool(more or timed_out or scan_truncated),
                 "next_cursor": next_cursor,
