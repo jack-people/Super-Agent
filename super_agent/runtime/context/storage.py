@@ -1,0 +1,479 @@
+"""Incremental persistence for context state, dependencies and checkpoints.
+
+The same SQL is used for SQLite and PostgreSQL.  A worker can either reuse the
+control-plane Store (``ContextStore(store)``) or open a dedicated SQLite file
+(``ContextStore.sqlite(path)``); both expose the same transactional surface.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any, Iterator
+
+from ...domain.clock import now
+from .models import (
+    Checkpoint,
+    Dependency,
+    InfoObject,
+    MemoryCandidate,
+    TaskState,
+    WorkItem,
+    compact_json,
+)
+
+SCHEMA_VERSION = 1
+
+_DDL = (
+    "CREATE TABLE IF NOT EXISTS ctx_schema_version ("
+    "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS ctx_task_states ("
+    "task_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, instruction_version INTEGER NOT NULL,"
+    " state_json TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '',"
+    " lease_until TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS ctx_instructions ("
+    "task_id TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,"
+    " text TEXT NOT NULL, author TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL,"
+    " applied INTEGER NOT NULL DEFAULT 0, supersedes TEXT NOT NULL DEFAULT '',"
+    " PRIMARY KEY(task_id,seq))",
+    "CREATE INDEX IF NOT EXISTS ctx_instructions_pending ON ctx_instructions(task_id,applied,seq)",
+    "CREATE TABLE IF NOT EXISTS ctx_info ("
+    "object_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, source_step TEXT NOT NULL DEFAULT '',"
+    " info_type TEXT NOT NULL DEFAULT '', content_ref TEXT NOT NULL DEFAULT '',"
+    " source_version TEXT NOT NULL DEFAULT '', content_sha256 TEXT NOT NULL DEFAULT '',"
+    " summary TEXT NOT NULL DEFAULT '', recoverable INTEGER NOT NULL DEFAULT 1,"
+    " est_tokens INTEGER NOT NULL DEFAULT 0, last_access TEXT NOT NULL DEFAULT '',"
+    " retention TEXT NOT NULL DEFAULT 'temporary', status TEXT NOT NULL DEFAULT 'valid',"
+    " content TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS ctx_info_task ON ctx_info(task_id,info_type,status)",
+    "CREATE INDEX IF NOT EXISTS ctx_info_hash ON ctx_info(task_id,content_sha256)",
+    "CREATE TABLE IF NOT EXISTS ctx_dependencies ("
+    "task_id TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, dst_version TEXT NOT NULL DEFAULT '',"
+    " relation TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'soft',"
+    " origin TEXT NOT NULL DEFAULT 'model', reason TEXT NOT NULL DEFAULT '',"
+    " status TEXT NOT NULL DEFAULT 'active', PRIMARY KEY(task_id,src,dst,relation))",
+    "CREATE INDEX IF NOT EXISTS ctx_dependencies_dst ON ctx_dependencies(task_id,dst)",
+    "CREATE TABLE IF NOT EXISTS ctx_workset ("
+    "task_id TEXT NOT NULL, step_id TEXT NOT NULL, info_id TEXT NOT NULL,"
+    " level TEXT NOT NULL DEFAULT 'L0', loaded_turn INTEGER NOT NULL DEFAULT 0,"
+    " est_tokens INTEGER NOT NULL DEFAULT 0, expires_step INTEGER NOT NULL DEFAULT 0,"
+    " PRIMARY KEY(task_id,step_id,info_id))",
+    "CREATE TABLE IF NOT EXISTS ctx_checkpoints ("
+    "task_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,"
+    " lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '',"
+    " snapshot_sha256 TEXT NOT NULL DEFAULT '', snapshot_ref TEXT NOT NULL DEFAULT '',"
+    " pending_json TEXT NOT NULL DEFAULT '[]', evidence_json TEXT NOT NULL DEFAULT '[]',"
+    " budget_ref TEXT NOT NULL DEFAULT '', next_action TEXT NOT NULL DEFAULT '',"
+    " created_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS ctx_events ("
+    "event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '',"
+    " payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS ctx_events_task ON ctx_events(task_id,created_at)",
+    "CREATE TABLE IF NOT EXISTS ctx_candidates ("
+    "candidate_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL,"
+    " title TEXT NOT NULL, content TEXT NOT NULL, source_version TEXT NOT NULL DEFAULT '',"
+    " evidence_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending_review',"
+    " created_at TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS ctx_candidates_status ON ctx_candidates(status,project)",
+    "CREATE TABLE IF NOT EXISTS ctx_intents ("
+    "task_id TEXT NOT NULL, intent_key TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',"
+    " status TEXT NOT NULL DEFAULT 'pending', result_json TEXT NOT NULL DEFAULT '{}',"
+    " created_at TEXT NOT NULL, PRIMARY KEY(task_id,intent_key))",
+)
+
+
+def migrate_context_schema(db: Any, backend: str = "sqlite") -> int:
+    """Idempotent incremental migration; safe to call on every startup."""
+    for statement in _DDL:
+        db.execute(statement)
+    db.execute(
+        "INSERT INTO ctx_schema_version(version,applied_at) VALUES(?,?) "
+        "ON CONFLICT(version) DO NOTHING",
+        (SCHEMA_VERSION, now()),
+    )
+    return SCHEMA_VERSION
+
+
+def _first(row: Any) -> Any:
+    values = _row_dict(row)
+    return next(iter(values.values()), None)
+
+
+def _row_dict(row: Any) -> dict[str, Any]:
+    if row is None:
+        return {}
+    if isinstance(row, dict):
+        return dict(row)
+    keys = getattr(row, "keys", None)
+    if callable(keys):
+        return {key: row[key] for key in keys()}
+    raise TypeError(f"unsupported context row type: {type(row)!r}")
+
+
+class _SQLiteBackend:
+    """Minimal transactional adapter for a dedicated worker-side context DB."""
+
+    def __init__(self, path: Path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=5000")
+        with self.tx() as db:
+            migrate_context_schema(db, "sqlite")
+
+    @contextmanager
+    def tx(self, *, write: bool = True) -> Iterator[Any]:
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield self.db
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+
+class ContextStore:
+    """CRUD over the context tables; every write is revision- or key-guarded."""
+
+    def __init__(self, store: Any | None = None, *, backend: str = ""):
+        if store is None:
+            raise ValueError("ContextStore requires a store or a path")
+        self.store = store
+        self.backend = backend or getattr(store, "backend", "sqlite")
+
+    @classmethod
+    def sqlite(cls, path: Path) -> "ContextStore":
+        return cls(_SQLiteBackend(path), backend="sqlite")
+
+    def close(self) -> None:
+        close = getattr(self.store, "close", None)
+        if callable(close):
+            close()
+
+    @contextmanager
+    def tx(self, *, write: bool = True) -> Iterator[Any]:
+        with self.store.tx(write=write) as db:
+            yield db
+
+    # -- task state -------------------------------------------------------
+    def create_state(self, state: TaskState) -> bool:
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM ctx_task_states WHERE task_id=?", (state.task_id,)).fetchone():
+                return False
+            db.execute(
+                "INSERT INTO ctx_task_states(task_id,revision,instruction_version,state_json,"
+                "lease_owner,lease_until,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (state.task_id, state.revision, state.instruction_version,
+                 compact_json(state.to_dict()), "", "", state.updated_at or now()),
+            )
+            return True
+
+    def get_state(self, task_id: str) -> TaskState | None:
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT state_json FROM ctx_task_states WHERE task_id=?", (task_id,)).fetchone()
+        return TaskState.from_dict(__import__("json").loads(row["state_json"])) if row else None
+
+    def update_state(self, state: TaskState, expected_revision: int) -> bool:
+        """Compare-and-swap; a stale writer must re-read and retry."""
+        with self.tx() as db:
+            lease = db.execute(
+                "SELECT lease_owner,lease_until FROM ctx_task_states WHERE task_id=?", (state.task_id,)
+            ).fetchone()
+            row = db.execute(
+                "UPDATE ctx_task_states SET revision=?,instruction_version=?,state_json=?,"
+                "lease_owner=?,lease_until=?,updated_at=? WHERE task_id=? AND revision=?",
+                (state.revision, state.instruction_version, compact_json(state.to_dict()),
+                 lease["lease_owner"] if lease else "",
+                 lease["lease_until"] if lease else "",
+                 state.updated_at or now(), state.task_id, expected_revision),
+            )
+            return bool(getattr(row, "rowcount", 0))
+
+    def acquire_lease(self, task_id: str, owner: str, until: str) -> bool:
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT revision,state_json,lease_owner,lease_until FROM ctx_task_states WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["lease_until"] and row["lease_until"] > now() and row["lease_owner"] not in ("", owner):
+                return False
+            state = TaskState.from_dict(json.loads(row["state_json"]))
+            revision = int(row["revision"]) + 1
+            payload = state.to_dict()
+            payload["revision"] = revision
+            payload["lease_owner"] = owner
+            payload["lease_until"] = until
+            result = db.execute(
+                "UPDATE ctx_task_states SET revision=?,state_json=?,lease_owner=?,lease_until=?,updated_at=? "
+                "WHERE task_id=? AND revision=?",
+                (revision, compact_json(payload), owner, until, now(), task_id, row["revision"]),
+            )
+            return bool(getattr(result, "rowcount", 0))
+
+    # -- instructions -----------------------------------------------------
+    def append_instruction(self, task_id: str, event_id: str, text: str,
+                           author: str = "user", supersedes: str = "") -> dict[str, Any] | None:
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM ctx_instructions WHERE event_id=?", (event_id,)).fetchone():
+                return None
+            seq = int(_first(db.execute(
+                "SELECT COALESCE(MAX(seq),0) AS max_seq FROM ctx_instructions WHERE task_id=?", (task_id,)
+            ).fetchone())) + 1
+            db.execute(
+                "INSERT INTO ctx_instructions(task_id,seq,event_id,text,author,created_at,applied,supersedes) "
+                "VALUES(?,?,?,?,?,?,0,?)",
+                (task_id, seq, event_id, text, author, now(), supersedes),
+            )
+            return {"seq": seq, "event_id": event_id, "text": text, "version": seq + 1}
+
+    def pending_instructions(self, task_id: str, cursor: int) -> list[dict[str, Any]]:
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM ctx_instructions WHERE task_id=? AND applied=0 AND seq>? ORDER BY seq",
+                (task_id, cursor),
+            ).fetchall()
+        return [_row_dict(row) for row in rows]
+
+    def mark_instruction(self, task_id: str, seq: int) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE ctx_instructions SET applied=1 WHERE task_id=? AND seq=?", (task_id, seq))
+
+    # -- information objects ---------------------------------------------
+    def upsert_info(self, info: InfoObject) -> None:
+        with self.tx() as db:
+            db.execute(
+                "INSERT INTO ctx_info(object_id,task_id,source_step,info_type,content_ref,source_version,"
+                "content_sha256,summary,recoverable,est_tokens,last_access,retention,status,content,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(object_id) DO UPDATE SET "
+                "summary=excluded.summary,status=excluded.status,last_access=excluded.last_access,"
+                "retention=excluded.retention,est_tokens=excluded.est_tokens,content=excluded.content",
+                (info.object_id, info.task_id, info.source_step, info.info_type, info.content_ref,
+                 info.source_version, info.content_sha256, info.summary, int(info.recoverable),
+                 info.est_tokens, info.last_access, info.retention, info.status, info.content,
+                 info.created_at or now()),
+            )
+
+    def get_info(self, object_id: str) -> InfoObject | None:
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM ctx_info WHERE object_id=?", (object_id,)).fetchone()
+        return InfoObject.from_row(_row_dict(row)) if row else None
+
+    def list_info(self, task_id: str, *, info_type: str = "", status: str = "") -> list[InfoObject]:
+        sql = "SELECT * FROM ctx_info WHERE task_id=?"
+        params: list[Any] = [task_id]
+        if info_type:
+            sql += " AND info_type=?"
+            params.append(info_type)
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        with self.tx(write=False) as db:
+            rows = db.execute(sql + " ORDER BY created_at,object_id", params).fetchall()
+        return [InfoObject.from_row(_row_dict(row)) for row in rows]
+
+    def find_hash(self, task_id: str, digest: str, version: str = "") -> InfoObject | None:
+        sql = "SELECT * FROM ctx_info WHERE task_id=? AND content_sha256=?"
+        params: list[Any] = [task_id, digest]
+        if version:
+            sql += " AND source_version=?"
+            params.append(version)
+        with self.tx(write=False) as db:
+            row = db.execute(sql + " ORDER BY created_at LIMIT 1", params).fetchone()
+        return InfoObject.from_row(_row_dict(row)) if row else None
+
+    def touch_info(self, object_id: str, at: str) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE ctx_info SET last_access=? WHERE object_id=?", (at, object_id))
+
+    def set_info_status(self, object_id: str, status: str) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE ctx_info SET status=? WHERE object_id=?", (status, object_id))
+
+    def set_info_statuses(self, object_ids: list[str], status: str) -> None:
+        if not object_ids:
+            return
+        marks = ",".join("?" for _ in object_ids)
+        with self.tx() as db:
+            db.execute(f"UPDATE ctx_info SET status=? WHERE object_id IN ({marks})", [status, *object_ids])
+
+    # -- dependencies -----------------------------------------------------
+    def upsert_dependency(self, dep: Dependency) -> None:
+        with self.tx() as db:
+            db.execute(
+                "INSERT INTO ctx_dependencies(task_id,src,dst,dst_version,relation,strength,origin,reason,status) "
+                "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,src,dst,relation) DO UPDATE SET "
+                "dst_version=excluded.dst_version,strength=excluded.strength,"
+                "origin=excluded.origin,reason=excluded.reason,status=excluded.status",
+                (dep.task_id, dep.src, dep.dst, dep.dst_version, dep.relation,
+                 dep.strength, dep.origin, dep.reason, dep.status),
+            )
+
+    def remove_dependency(self, task_id: str, src: str, dst: str, relation: str) -> None:
+        with self.tx() as db:
+            db.execute(
+                "DELETE FROM ctx_dependencies WHERE task_id=? AND src=? AND dst=? AND relation=?",
+                (task_id, src, dst, relation),
+            )
+
+    def dependencies(self, task_id: str, *, dst: str = "") -> list[Dependency]:
+        sql = "SELECT * FROM ctx_dependencies WHERE task_id=?"
+        params: list[Any] = [task_id]
+        if dst:
+            sql += " AND dst=?"
+            params.append(dst)
+        with self.tx(write=False) as db:
+            rows = db.execute(sql, params).fetchall()
+        return [Dependency(**_row_dict(row)) for row in rows]
+
+    def reverse_dependencies(self, task_id: str, src: str) -> list[Dependency]:
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM ctx_dependencies WHERE task_id=? AND dst=?", (task_id, src)
+            ).fetchall()
+        return [Dependency(**_row_dict(row)) for row in rows]
+
+    # -- work set ---------------------------------------------------------
+    def replace_workset(self, task_id: str, step_id: str, items: list[WorkItem]) -> None:
+        with self.tx() as db:
+            db.execute("DELETE FROM ctx_workset WHERE task_id=? AND step_id=?", (task_id, step_id))
+            for item in items:
+                db.execute(
+                    "INSERT INTO ctx_workset(task_id,step_id,info_id,level,loaded_turn,est_tokens,expires_step) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (task_id, step_id, item.info_id, item.level, item.loaded_turn,
+                     item.est_tokens, item.expires_step),
+                )
+
+    def workset(self, task_id: str, step_id: str) -> list[WorkItem]:
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM ctx_workset WHERE task_id=? AND step_id=? ORDER BY loaded_turn,info_id",
+                (task_id, step_id),
+            ).fetchall()
+        return [WorkItem(**_row_dict(row)) for row in rows]
+
+    def release_workset(self, task_id: str, info_id: str) -> None:
+        with self.tx() as db:
+            db.execute("DELETE FROM ctx_workset WHERE task_id=? AND info_id=?", (task_id, info_id))
+
+    # -- checkpoints ------------------------------------------------------
+    def save_checkpoint(self, checkpoint: Checkpoint) -> None:
+        payload = checkpoint.to_dict()
+        with self.tx() as db:
+            db.execute(
+                "INSERT INTO ctx_checkpoints(task_id,revision,cursor,lease_owner,lease_until,"
+                "snapshot_sha256,snapshot_ref,pending_json,evidence_json,budget_ref,next_action,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET "
+                "revision=excluded.revision,cursor=excluded.cursor,lease_owner=excluded.lease_owner,"
+                "lease_until=excluded.lease_until,snapshot_sha256=excluded.snapshot_sha256,"
+                "snapshot_ref=excluded.snapshot_ref,pending_json=excluded.pending_json,"
+                "evidence_json=excluded.evidence_json,budget_ref=excluded.budget_ref,"
+                "next_action=excluded.next_action,created_at=excluded.created_at",
+                (checkpoint.task_id, checkpoint.revision, checkpoint.cursor,
+                 checkpoint.lease_owner, checkpoint.lease_until, checkpoint.snapshot_sha256,
+                 checkpoint.snapshot_ref, compact_json(checkpoint.pending),
+                 compact_json(checkpoint.evidence), checkpoint.budget_ref,
+                 checkpoint.next_action, checkpoint.created_at or now()),
+            )
+
+    def get_checkpoint(self, task_id: str) -> Checkpoint | None:
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM ctx_checkpoints WHERE task_id=?", (task_id,)).fetchone()
+        return Checkpoint.from_row(_row_dict(row)) if row else None
+
+    # -- events, intents and candidates -----------------------------------
+    def record_event(self, event_id: str, task_id: str, kind: str, payload: dict[str, Any]) -> bool:
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM ctx_events WHERE event_id=?", (event_id,)).fetchone():
+                return False
+            db.execute(
+                "INSERT INTO ctx_events(event_id,task_id,kind,payload_json,created_at) VALUES(?,?,?,?,?)",
+                (event_id, task_id, kind, compact_json(payload), now()),
+            )
+            return True
+
+    def events(self, task_id: str) -> list[dict[str, Any]]:
+        import json
+
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM ctx_events WHERE task_id=? ORDER BY created_at,event_id", (task_id,)
+            ).fetchall()
+        return [
+            {**_row_dict(row), "payload": json.loads(row["payload_json"])}
+            for row in rows
+        ]
+
+    def record_intent(self, task_id: str, intent_key: str, payload: dict[str, Any]) -> bool:
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM ctx_intents WHERE task_id=? AND intent_key=?",
+                          (task_id, intent_key)).fetchone():
+                return False
+            db.execute(
+                "INSERT INTO ctx_intents(task_id,intent_key,payload_json,status,result_json,created_at) "
+                "VALUES(?,?,?,'pending','{}',?)",
+                (task_id, intent_key, compact_json(payload), now()),
+            )
+            return True
+
+    def confirm_intent(self, task_id: str, intent_key: str, result: dict[str, Any]) -> None:
+        with self.tx() as db:
+            db.execute(
+                "UPDATE ctx_intents SET status='confirmed',result_json=? WHERE task_id=? AND intent_key=?",
+                (compact_json(result), task_id, intent_key),
+            )
+
+    def intents(self, task_id: str) -> list[dict[str, Any]]:
+        import json
+
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM ctx_intents WHERE task_id=? ORDER BY created_at,intent_key", (task_id,)
+            ).fetchall()
+        return [
+            {**_row_dict(row), "payload": json.loads(row["payload_json"]),
+             "result": json.loads(row["result_json"])}
+            for row in rows
+        ]
+
+    def save_candidate(self, candidate: MemoryCandidate) -> None:
+        with self.tx() as db:
+            db.execute(
+                "INSERT INTO ctx_candidates(candidate_id,task_id,project,title,content,source_version,"
+                "evidence_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET status=excluded.status",
+                (candidate.candidate_id, candidate.task_id, candidate.project, candidate.title,
+                 candidate.content, candidate.source_version, compact_json(candidate.evidence_refs),
+                 candidate.status, candidate.created_at),
+            )
+
+    def candidates(self, *, status: str = "", project: str = "") -> list[dict[str, Any]]:
+        import json
+
+        sql = "SELECT * FROM ctx_candidates WHERE 1=1"
+        params: list[Any] = []
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        if project:
+            sql += " AND project=?"
+            params.append(project)
+        with self.tx(write=False) as db:
+            rows = db.execute(sql + " ORDER BY created_at,candidate_id", params).fetchall()
+        return [{**_row_dict(row), "evidence_refs": json.loads(row["evidence_json"])} for row in rows]
+
+    def update_candidate_status(self, candidate_id: str, status: str) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE ctx_candidates SET status=? WHERE candidate_id=?", (status, candidate_id))

@@ -34,6 +34,10 @@ from .model_worker import (
 )
 from .opensandbox_executor import OpenSandboxExecutor
 from .worker_budget import WorkerBudget
+from .context.config import settings_from_config
+from .context.manager import JITContextManager
+from .context.storage import ContextStore
+from .context.tools import register_context_tools
 
 _STOP_REASONS = {
     "task_tokens": "本任务剩余 Token 额度不足以预留下一次请求",
@@ -142,6 +146,30 @@ class DirectModelExecutor(OpenSandboxExecutor):
             ledger = getattr(self, "budget_path", workspace.parent / "worker-budget.sqlite")
             budget = WorkerBudget(ledger, task["id"], self.config)
         writable = "workspace.write" in perms
+        jit_enabled = bool(getattr(self.config, "context_management_enabled", False))
+        jit_manager = None
+        if jit_enabled:
+            state_dir = workspace.parent.parent
+            store = ContextStore.sqlite(state_dir / "jit-context.sqlite")
+            owner = str(task.get("assignment_id") or f"{task['id']}:{task.get('attempt', 0)}")
+            jit_manager = JITContextManager(
+                store, settings_from_config(self.config),
+                task_id=task["id"], owner=owner,
+                project=task.get("repository") or self.config.repository,
+            )
+            resumed = jit_manager.resume()
+            if resumed.get("status") not in ("resumed", "needs_verification"):
+                wave = int(task.get("continuation_wave") or 0)
+                jit_manager.start_task(
+                    task_id=task["id"], goal=str(task.get("title") or task.get("text") or ""),
+                    constraints=[f"mandate={','.join(sorted(perms))}", "no commit/push/deploy"],
+                    acceptance=[str(x) for x in (task.get("acceptance") or [])],
+                    user_prompt=str(task.get("text") or ""),
+                    instruction_event_id=f"task:{task['id']}:attempt:{task.get('attempt', 0)}:wave:{wave}",
+                    first_step={"id": "S1", "objective": str(task.get("title") or task.get("text") or ""),
+                                "requires": [], "checks": []},
+                    budget_ref=str(ledger) if budget else "",
+                )
         repo_worktree, branch = self._prepare_worktree(task, workspace)
         user_prompt = self._build_prompt(task, workspace=workspace)
         env = self._build_env()
@@ -164,6 +192,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         stderr = ""
         loop_result: dict[str, Any] | None = None
         loop_error: str | None = None
+        jit_completion: dict[str, Any] | None = None
         context = None
         verification = None
         timed_out = False
@@ -206,6 +235,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 permission_verifier=self._permission_verifier(task, perms),
             )
             register_mcp(registry, self.config, context)
+            if jit_manager is not None:
+                register_context_tools(registry, manager=jit_manager, context=context)
             tools = registry.get_tool_schemas(context)
             system_prompt = _build_system_prompt(tools, writable=writable)
 
@@ -230,6 +261,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         heartbeat=heartbeat,
                         cancelled=cancelled,
                         log=log,
+                        context_manager=jit_manager,
                     )
                 except (ModelWorkerError, ModelOutputTruncated) as exc:
                     loop_error = str(exc)
@@ -263,6 +295,26 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 self.client.delete_sandbox(sandbox_id)
             except Exception:
                 pass
+
+        if jit_manager is not None:
+            final_snapshot = snapshot(self._collect_upload_files(repo_worktree))
+            jit_completion = jit_manager.finalize_step(verification=verification,
+                                                       snapshot_sha256=final_snapshot)
+            if jit_completion.get("status") == "stale":
+                verification = None
+            jit_manager.save_checkpoint(
+                snapshot_sha256=final_snapshot, snapshot_ref=f"worktree:{branch}",
+                evidence=[verification or {"status": "not_verified"}],
+                pending=[{"status": "confirmed" if jit_completion.get("ok") else "unverified",
+                          "result": jit_completion}],
+            )
+            if jit_completion.get("status") == "completed" and loop_result and loop_result.get("final_text"):
+                jit_manager.submit_candidate(
+                    title=str(task.get("title") or "worker result")[:200],
+                    content=str(loop_result["final_text"])[:4000],
+                    source_version=final_snapshot[:12],
+                    evidence_refs=[f"worktree:{branch}", f"snapshot:{final_snapshot[:12]}"],
+                )
 
         (workspace / "executor.stdout.log").write_text(stdout, encoding="utf-8", errors="replace")
         (workspace / "executor.stderr.log").write_text(stderr, encoding="utf-8", errors="replace")
@@ -311,6 +363,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "prompt_tokens": int(loop_result.get("prompt_tokens", 0)) if loop_result else 0,
             "completion_tokens": int(loop_result.get("completion_tokens", 0)) if loop_result else 0,
             "budget": usage,
+            "context_management": jit_enabled,
+            "context": jit_manager.snapshot() if jit_manager else None,
+            "context_metrics": list((loop_result or {}).get("context_metrics") or []),
+            "context_tool_pairing": (loop_result or {}).get("tool_pairing"),
+            "context_completion": jit_completion,
             "stop_reason": stop_reason,
             "final_summary": completion_error if stop_reason else final_text[:4000],
             "sandbox_id": sandbox_id,

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path.cwd()))
 from super_agent.runtime import direct_model_executor as dm
@@ -27,6 +28,25 @@ CASES = {
               {p: ("VERSION = 1", "VERSION = 2") for p in ("api.py", "client.py")}),
     "inspect": ("Locate the lookup definition. Answer only filename:line using 1-based line numbers.", {}),
 }
+# Fixed JIT samples: same files, same driver and same order for OFF/ON runs.
+_LONG_NOISE = "CONSTRAINT: keep repository API stable. " * 420
+JIT_CASES = {
+    "jit_short": ("In calc.py change only the subtraction in add to addition.", {"calc.py": ("a - b", "a + b")}),
+    "jit_cross_file": ("In api.py and client.py change only VERSION from 1 to 2.",
+                       {p: ("VERSION = 1", "VERSION = 2") for p in ("api.py", "client.py")}),
+    "jit_long": ("Locate the lookup definition. Answer only filename:line using 1-based line numbers. "
+                 + _LONG_NOISE, {}),
+    "jit_midchange": ("Locate the lookup definition. Then only analyse; do not modify any file. "
+                      + _LONG_NOISE, {}),
+}
+
+
+def _case_prompt(case):
+    return (CASES if case in CASES else JIT_CASES)[case][0]
+
+
+def _case_edits(case):
+    return (CASES if case in CASES else JIT_CASES)[case][1]
 
 
 class Replay:
@@ -56,15 +76,16 @@ class Replay:
     def complete(self, messages, tools):
         self.input_bytes += len(json.dumps([messages, tools], ensure_ascii=False).encode())
         calls = self.turns.pop(0) if self.turns else []
-        response = {"content": "" if calls else "catalog.py:2" if "Locate" in messages[1]["content"] else "Done",
+        locate = any("Locate" in str(m.get("content") or "") for m in messages)
+        response = {"content": "" if calls else "catalog.py:2" if locate else "Done",
                     "tool_calls": [{"id": f"{len(messages)}_{i}", "name": name, "arguments": json.dumps(args)}
                                    for i, (name, args) in enumerate(calls)]}
         self.output_bytes += len(json.dumps(response).encode())
         return response
 
 
-def run_case(case, live=None, budget=None):
-    prompt, edits = CASES[case]
+def run_case(case, live=None, budget=None, jit=None):
+    prompt, edits = _case_prompt(case), _case_edits(case)
     writable = bool(edits)
     files = {p: text.encode() for p, text in FILES.items()}
     if live:
@@ -78,6 +99,23 @@ def run_case(case, live=None, budget=None):
         sandbox = LocalSandboxClient()
         model = Replay(edits)
     sid = ctx = None
+    jit_tmp = jit_store = jit_manager = None
+    if jit and MODERN:
+        from super_agent.runtime.context.config import ContextSettings
+        from super_agent.runtime.context.manager import JITContextManager
+        from super_agent.runtime.context.storage import ContextStore
+        from super_agent.runtime.context.tools import register_context_tools
+
+        jit_tmp = TemporaryDirectory(prefix="sa-jit-bench-")
+        jit_store = ContextStore.sqlite(Path(jit_tmp.name) / "context.sqlite")
+        jit_manager = JITContextManager(jit_store, ContextSettings(), task_id=case, project="benchmark",
+                                        owner=f"replay-{case}")
+        jit_manager.start_task(
+            task_id=case, goal=prompt, constraints=["keep repository API stable"],
+            acceptance=["replay assertions pass"], user_prompt=prompt,
+            instruction_event_id=f"bench:{case}",
+            first_step={"id": "S1", "objective": prompt, "requires": [], "checks": []},
+        )
     try:
         sid = sandbox.create_sandbox(image=live.opensandbox_image if live else "mock", timeout_seconds=240,
                                      env={}, network_policy="deny_all")
@@ -91,6 +129,8 @@ def run_case(case, live=None, budget=None):
             ctx = dm.make_context(task_id=case, sandbox_id=sid, sandbox_client=sandbox, permissions=grants,
                                   deadline=deadline, cancelled=lambda: False, heartbeat=lambda **kw: None,
                                   baseline_files=files, extras={"check_image": live.opensandbox_image if live else "mock"})
+            if jit_manager is not None:
+                register_context_tools(registry, manager=jit_manager, context=ctx)
             tools = registry.get_tool_schemas(ctx)
             system = dm._build_system_prompt(tools, writable=writable)
             def invoke(name, args):
@@ -103,14 +143,22 @@ def run_case(case, live=None, budget=None):
             invoke = executor._tool_executor(sid, writable=writable, deadline=deadline)
         started = time.monotonic()
         result = run_tool_loop(client=model, system_prompt=system, user_prompt=prompt, tools=tools,
-                               execute_tool=invoke, max_steps=8, deadline=deadline, budget=budget)
+                               execute_tool=invoke, max_steps=8, deadline=deadline, budget=budget,
+                               context_manager=jit_manager)
         elapsed = round(time.monotonic() - started, 3)
         actual = {p: base64.b64decode(b) for p, b in sandbox.download_changes(sid)["files"].items()}
         expected = dict(files)
         for p, pair in edits.items():
             expected[p] = FILES[p].replace(*pair).encode()
         stray = sum(actual.get(p) != files.get(p) for p in (actual.keys() | files.keys()) - edits.keys())
-        evidence = [m["content"] for m in result["messages"] if m["role"] == "tool"]
+        def evidence_text(raw):
+            try:
+                parsed = json.loads(raw)
+                return str(parsed.get("preview", raw)) if isinstance(parsed, dict) else raw
+            except ValueError:
+                return raw
+
+        evidence = [evidence_text(m["content"]) for m in result["messages"] if m["role"] == "tool"]
         located = any("lookup" in s and ("2: " in s or '"line":2' in s) for s in evidence)
         checks = [actual.get(p) == expected[p] for p in edits] or [located and result["final_text"].strip() == "catalog.py:2"]
         return {"case": case, "accepted": result["status"] == "completed" and all(checks) and not stray,
@@ -120,8 +168,21 @@ def run_case(case, live=None, budget=None):
                 "output_bytes": getattr(model, "output_bytes", None),
                 "input_tokens": result["prompt_tokens"] if live else None,
                 "output_tokens": result["completion_tokens"] if live else None,
-                "estimated_usd": budget.snapshot()["task_estimated_usd"] if budget else None}
+                "estimated_usd": budget.snapshot()["task_estimated_usd"] if budget else None,
+                "jit_enabled": jit_manager is not None,
+                "estimated_input_tokens": sum(m.get("estimated_input_tokens", 0)
+                                              for m in result.get("context_metrics") or []) or None,
+                "context_turns": len(result.get("context_metrics") or []) or None,
+                "loaded_refs": sorted({i for m in result.get("context_metrics") or []
+                                       for i in m.get("loaded", [])}),
+                "released_refs": sorted({i for m in result.get("context_metrics") or []
+                                         for i in m.get("released", [])}),
+                "tool_pairing_ok": (result.get("tool_pairing") or {}).get("ok")}
     finally:
+        if jit_store is not None:
+            jit_store.close()
+        if jit_tmp is not None:
+            jit_tmp.cleanup()
         if ctx:
             dm.close_artifacts(ctx)
         try:
@@ -135,6 +196,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--live-config", type=Path, help="Opt into paid model calls with real OpenSandbox")
     parser.add_argument("--ledger", type=Path, help="Shared budget ledger for both revisions")
+    parser.add_argument("--suite", choices=("core", "jit"), default="core",
+                        help="core = original four cases; jit = four long/context samples")
+    parser.add_argument("--jit", action="store_true", help="Enable the context manager for this run")
     args = parser.parse_args()
     config = None
     if args.live_config:
@@ -150,8 +214,10 @@ if __name__ == "__main__":
         if config.executor_model != "deepseek-v4-flash" or config.evaluator_endpoint != "https://api.deepseek.com":
             parser.error("Live price assumptions require the Flash configuration")
     label = "registry" if MODERN else "legacy"
+    samples = sorted(CASES if args.suite == "core" else JIT_CASES)
     rows = []
-    for case in CASES:
+    for case in samples:
         budget = WorkerBudget(args.ledger, label + "-" + case, config) if config else None
-        rows.append(run_case(case, config, budget))
-    print(json.dumps({"mode": "live" if config else "replay", "variant": label, "results": rows}, indent=2))
+        rows.append(run_case(case, config, budget, jit=args.jit))
+    print(json.dumps({"mode": "live" if config else "replay", "variant": label,
+                      "suite": args.suite, "jit_enabled": bool(args.jit), "results": rows}, indent=2))

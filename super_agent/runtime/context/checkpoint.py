@@ -1,0 +1,69 @@
+"""Step checkpoints, execution leases and idempotent side-effect intents."""
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from ...domain.clock import now
+from .config import ContextSettings
+from .models import Checkpoint, TaskState
+from .storage import ContextStore
+
+
+class LeaseConflict(RuntimeError):
+    """Another executor owns the live lease for this task."""
+
+
+class CheckpointManager:
+    def __init__(self, store: ContextStore, settings: ContextSettings, *, owner: str = ""):
+        self.store = store
+        self.settings = settings
+        self.owner = owner
+
+    def save(self, state: TaskState, *, cursor: int, snapshot_sha256: str,
+             snapshot_ref: str, pending: list[dict[str, Any]] | None = None,
+             evidence: list[dict[str, Any]] | None = None,
+             budget_ref: str = "", lease_until: str = "") -> Checkpoint:
+        previous = self.store.get_checkpoint(state.task_id)
+        if previous and previous.lease_owner and previous.lease_until > now() and previous.lease_owner != self.owner:
+            raise LeaseConflict(f"checkpoint leased by {previous.lease_owner}")
+        checkpoint = Checkpoint(
+            task_id=state.task_id, revision=state.revision, cursor=cursor,
+            lease_owner=self.owner, lease_until=lease_until,
+            snapshot_sha256=snapshot_sha256, snapshot_ref=snapshot_ref,
+            pending=list(pending or []), evidence=list(evidence or []),
+            budget_ref=budget_ref, next_action=state.next_action, created_at=now(),
+        )
+        self.store.save_checkpoint(checkpoint)
+        # A stable event ID deduplicates replays of the same checkpoint write.
+        self.store.record_event(
+            f"checkpoint:{state.task_id}:{checkpoint.revision}", state.task_id,
+            "checkpoint_saved", {"revision": checkpoint.revision, "cursor": cursor},
+        )
+        return checkpoint
+
+    def resume(self, task_id: str, *, authorize: Callable[[str, Checkpoint], bool] | None = None,
+               expected_snapshot_sha256: str = "") -> dict[str, Any]:
+        checkpoint = self.store.get_checkpoint(task_id)
+        if checkpoint is None:
+            return {"status": "no_checkpoint"}
+        if (checkpoint.lease_owner and checkpoint.lease_owner != self.owner and checkpoint.lease_until > now()):
+            return {"status": "lease_held", "lease_owner": checkpoint.lease_owner}
+        if authorize is not None and not authorize(task_id, checkpoint):
+            return {"status": "unauthorized"}
+        if expected_snapshot_sha256 and checkpoint.snapshot_sha256 and checkpoint.snapshot_sha256 != expected_snapshot_sha256:
+            return {"status": "snapshot_mismatch"}
+        state = self.store.get_state(task_id)
+        if state is None:
+            return {"status": "missing_state"}
+        if checkpoint.pending:
+            unresolved = [item for item in checkpoint.pending if item.get("status") != "confirmed"]
+            if unresolved:
+                return {"status": "needs_verification", "checkpoint": checkpoint.to_dict(),
+                        "pending": unresolved, "state": state.projection()}
+        return {"status": "resumed", "checkpoint": checkpoint.to_dict(), "state": state.projection()}
+
+    def record_intent(self, task_id: str, intent_key: str, payload: dict[str, Any]) -> bool:
+        return self.store.record_intent(task_id, intent_key, payload)
+
+    def confirm_intent(self, task_id: str, intent_key: str, result: dict[str, Any]) -> None:
+        self.store.confirm_intent(task_id, intent_key, result)

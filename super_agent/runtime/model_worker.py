@@ -184,6 +184,17 @@ def _format_log_line(step: int, name: str, raw_args: str, result: str) -> str:
     return f"[step {step}] {name}({compact_args}) -> {compact_result}"
 
 
+_SIDE_EFFECT_NAMES = frozenset({
+    "write_file", "edit_file", "apply_patch", "patch", "run_command", "delete_file",
+})
+_SIDE_EFFECT_HINTS = ("write", "patch", "delete", "command")
+
+
+def _is_side_effect_tool(name: str) -> bool:
+    lowered = name.lower()
+    return lowered in _SIDE_EFFECT_NAMES or any(hint in lowered for hint in _SIDE_EFFECT_HINTS)
+
+
 def run_tool_loop(
     *,
     client: OpenAICompatibleChatClient,
@@ -199,6 +210,7 @@ def run_tool_loop(
     budget: WorkerBudget | None = None,
     repeat_limit: int = 0,
     stall_limit: int = 0,
+    context_manager: Any | None = None,
 ) -> dict[str, Any]:
     """Drive model -> tool -> model turns until a final answer, step cap, deadline or cancel.
 
@@ -226,6 +238,19 @@ def run_tool_loop(
         if time.monotonic() > deadline:
             status = "timed_out"
             break
+        if context_manager is not None:
+            try:
+                assembly = context_manager.before_request(messages, tools, steps + 1)
+                messages = assembly.messages
+            except Exception as exc:
+                from .context.working_set import ContextBudgetError
+
+                if isinstance(exc, ContextBudgetError):
+                    status, error = "blocked", f"context_budget: {exc}"
+                    break
+                raise
+        version_at_request = context_manager.state.instruction_version if context_manager else None
+        readonly_at_request = context_manager.state.readonly if context_manager else None
         try:
             reply = client.complete(messages, tools, budget=budget) if budget else client.complete(messages, tools)
         except BudgetExceeded as exc:
@@ -264,7 +289,17 @@ def run_tool_loop(
                 args = json.loads(raw_args) if raw_args.strip() else {}
             except ValueError:
                 args = None
-            if not isinstance(args, dict):
+            skipped = ""
+            if context_manager is not None:
+                current = context_manager.state
+                if current.instruction_version != version_at_request:
+                    skipped = "instruction changed while the tool batch was running"
+                elif (readonly_at_request or current.readonly) and _is_side_effect_tool(name):
+                    skipped = "read-only instruction: side effect not executed"
+            if skipped:
+                # Still emit exactly one result per call ID to keep the protocol chain legal.
+                result = json.dumps({"ok": False, "code": "SKIPPED", "error": skipped}, ensure_ascii=False)
+            elif not isinstance(args, dict):
                 result = json.dumps({"error": "tool arguments must be a JSON object"}, ensure_ascii=False)
             else:
                 try:
@@ -272,6 +307,32 @@ def run_tool_loop(
                 except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
                     result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
             result = str(result)
+            if context_manager is not None and not skipped:
+                try:
+                    step_id = str(context_manager.state.current_step.get("id") or "S1")
+                    recorded = context_manager.record_tool(
+                        call_id=call["id"], name=name, args=args if isinstance(args, dict) else {},
+                        result=result, step_id=step_id,
+                    )
+                    try:
+                        original = json.loads(result)
+                    except ValueError:
+                        original = {}
+                    envelope = {
+                        "ok": original.get("ok", True) if isinstance(original, dict) else True,
+                        "tool": name, "context_ref": recorded["info_id"],
+                        "preview": recorded["preview"], "truncated": bool(recorded.get("truncated")),
+                    }
+                    if recorded.get("first_failure"):
+                        envelope["first_failure"] = recorded["first_failure"]
+                    if isinstance(original, dict):
+                        for key in ("code", "error", "message"):
+                            if key in original:
+                                envelope[key] = original[key]
+                    result = json.dumps(envelope, ensure_ascii=False)
+                except Exception:
+                    # Recording must never change the tool's semantic result.
+                    pass
             if len(result) > _MAX_TOOL_RESULT_CHARS:
                 result = result[:_MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
             signature.append((name, json.dumps(args, sort_keys=True), result))
@@ -320,4 +381,6 @@ def run_tool_loop(
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "error": error,
+        "context_metrics": list(context_manager.metrics) if context_manager else [],
+        "tool_pairing": context_manager.verify_pairing(messages) if context_manager else None,
     }

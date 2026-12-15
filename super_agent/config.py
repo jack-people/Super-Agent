@@ -111,6 +111,16 @@ class Config:
     worker_context_token_budget: int = 6000
     context_spill_threshold_chars: int = 2400
     semantic_thread_summary_enabled: bool = True
+    # Just-in-time context management (experimental, OFF by default).
+    context_management_enabled: bool = False
+    context_target_tokens: int = 16000
+    context_soft_limit_tokens: int = 12000
+    context_reserve_tokens: int = 4096
+    context_recent_turns: int = 3
+    context_index_max_tokens: int = 1500
+    context_tool_preview_chars: int = 3000
+    context_max_pinned_tokens: int = 4000
+    context_provider_window_tokens: int = 0
     # V0.5 Section 5 Separation of Compute, State, and Environment
     runtime_role: str = "all"
     artifact_store_dir: str = ""
@@ -355,6 +365,23 @@ class Config:
             raise UserError("context_spill_threshold_chars must be between 400 and 50000")
         if type(self.semantic_thread_summary_enabled) is not bool:
             raise UserError("semantic_thread_summary_enabled must be boolean")
+        if type(self.context_management_enabled) is not bool:
+            raise UserError("context_management_enabled must be boolean")
+        for name, low, high in (
+            ("context_target_tokens", 1024, 128000),
+            ("context_soft_limit_tokens", 512, 128000),
+            ("context_reserve_tokens", 256, 32000),
+            ("context_recent_turns", 1, 20),
+            ("context_index_max_tokens", 128, 16000),
+            ("context_tool_preview_chars", 200, 50000),
+            ("context_max_pinned_tokens", 512, 32000),
+            ("context_provider_window_tokens", 0, 1000000),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise UserError(f"{name} must be an integer between {low} and {high}")
+        if self.context_soft_limit_tokens >= self.context_target_tokens:
+            raise UserError("context_soft_limit_tokens must be smaller than context_target_tokens")
         if self.runtime_role not in ("all", "control-plane", "worker"):
             raise UserError("runtime_role must be all, control-plane, or worker")
         if not isinstance(self.artifact_store_dir, str) or len(self.artifact_store_dir) > 500 or "\x00" in self.artifact_store_dir:

@@ -153,6 +153,13 @@ class PostgresStore(StoreQueries):
                 self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(5, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
             if int(row["version"]) < 6:
                 self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(6, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
+            if int(row["version"]) < 7:
+                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(7, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
+            # Just-in-time context tables are additive and idempotent on both backends.
+            from ..runtime.context.storage import migrate_context_schema
+
+            with self.tx() as db:
+                migrate_context_schema(db, "postgresql")
             self._backfill_legacy_tasks()
 
     def _backfill_legacy_tasks(self, db=None):
