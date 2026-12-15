@@ -29,6 +29,10 @@ _USER_AGENT = f"Super-Agent/{__version__}"
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
 
 
+class OutputTruncated(ValueError):
+    """The provider stopped at the output limit, even if the prefix parses."""
+
+
 def _extract_json_object(text: str) -> dict[str, Any]:
     cleaned = _THINK_BLOCK_RE.sub("", text or "").strip()
     fenced = _FENCED_JSON_RE.search(cleaned)
@@ -312,7 +316,9 @@ class HttpJsonModelGateway:
                 "or inject a custom ModelGateway."
             )
         api_key = os.environ.get(self.api_key_env, "").strip()
-        url, headers, payload = self._build_request(prompt_bundle, api_key, strict_json=self.json_mode)
+        limit = prompt_bundle.get("max_tokens_override")
+        url, headers, payload = self._build_request(prompt_bundle, api_key, strict_json=self.json_mode,
+                                                    max_tokens_override=limit)
         try:
             response = self._send_http_request(
                 url,
@@ -326,7 +332,8 @@ class HttpJsonModelGateway:
             if self.provider == "openai_compatible" and self.json_mode and exc.status == 400:
                 lower = exc.body.lower()
                 if any(tok in lower for tok in ("response_format", "temperature", "json_object", "unsupported")):
-                    url2, headers2, payload2 = self._build_request(prompt_bundle, api_key, strict_json=False)
+                    url2, headers2, payload2 = self._build_request(prompt_bundle, api_key, strict_json=False,
+                                                                   max_tokens_override=limit)
                     response = self._send_http_request(
                         url2,
                         headers2,
@@ -337,6 +344,18 @@ class HttpJsonModelGateway:
                     raise
             else:
                 raise
+        choice = (response.get("choices") or [{}])[0]
+        candidate = (response.get("candidates") or [{}])[0]
+        finish = choice.get("finish_reason") or candidate.get("finishReason") or response.get("stop_reason")
+        usage = response.get("usage") or response.get("usageMetadata") or {}
+        count = usage.get("completion_tokens", usage.get("output_tokens", usage.get("candidatesTokenCount")))
+        meta = prompt_bundle.get("response_meta")
+        if meta is not None:
+            meta["finish"] = finish if finish in ("stop", "length", "MAX_TOKENS", "max_tokens", "STOP", "end_turn") else "other"
+            if type(count) is int and count >= 0:
+                meta["output_tokens"] = count
+        if finish in ("length", "MAX_TOKENS", "max_tokens"):
+            raise OutputTruncated()
         return self._extract_response_content(response)
 
     def complete_text(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 384) -> str:

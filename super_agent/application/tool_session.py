@@ -22,6 +22,7 @@ class ToolSession:
         self.artifacts = artifacts
         self.calls = 0
         self.audit = []
+        self.planning_errors = []
         self.runs = 0
         self.subject = ""
         self.deadline = monotonic() + 90

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from super_agent.adapters.models import CallableModelGateway
+from super_agent.adapters.models import CallableModelGateway, HttpJsonModelGateway
 from super_agent.application.engine import Engine
 from super_agent.application.evaluation import EvaluationPipeline
 from super_agent.config import Config
@@ -138,13 +138,16 @@ class ToolPlanningTests(unittest.TestCase):
         self.assertEqual(len(self.store.tasks()), 1)
 
     def test_planner_failure_after_tool_does_not_dispatch(self):
-        result = self.send(call("tasks"), TimeoutError(), text="开发报表")
-        self.assertEqual(result["decision"], "clarify")
+        result = self.send(call("tasks"), TimeoutError(), TimeoutError(), text="开发报表")
+        self.assertEqual(result["decision"], "answered")
+        self.assertIn("未派发", result["final_answer"])
+        self.assertEqual(len(self.prompts), 3)
         self.assertFalse(self.store.tasks())
 
     def test_unknown_and_repeated_call_stop(self):
         result = self.send(call("arbitrary_shell"), call("arbitrary_shell"))
-        self.assertEqual(result["decision"], "clarify")
+        self.assertEqual(result["decision"], "answered")
+        self.assertIn("未派发", result["final_answer"])
         self.assertEqual(len(self.prompts), 2)
         self.assertFalse(self.store.tasks())
 
@@ -160,15 +163,62 @@ class ToolPlanningTests(unittest.TestCase):
 
     def test_ambiguous_tool_calls_and_malformed_responses_fail_closed(self):
         for i, extra in enumerate(({"decision": "accepted"}, {"confidence": True}, {"arguments": "raw"})):
-            result = self.send({**call("delegate", mode="create"), **extra}, external_id=str(i), text="开发功能")
-            self.assertEqual(result["decision"], "clarify")
+            bad = {**call("delegate", mode="create"), **extra}
+            result = self.send(bad, bad, bad, external_id=str(i), text="开发功能")
+            self.assertEqual(result["decision"], "answered")
+            self.assertIn("未派发", result["final_answer"])
         self.assertFalse(self.store.tasks())
 
     def test_budget_stops_distinct_calls(self):
         result = self.send(*(call("tasks", subject=str(i)) for i in range(6)), text="查看012345")
         self.assertEqual(len(self.prompts), 6)
-        self.assertEqual(result["decision"], "clarify")
+        self.assertEqual(result["decision"], "answered")
+        self.assertIn("未派发", result["final_answer"])
         self.assertFalse(self.store.tasks())
+
+    def test_correct_fourth_call_without_repeating_tools(self):
+        self.seed()
+        result = self.send(call("tasks"), call("files", id=self.tid),
+                           call("read", id=self.tid, path="src/game/start.py"),
+                           call("delegate", mode="create", plan="private-bad-value"),
+                           call("delegate", mode="create"), text="开发新版应用")
+        self.assertTrue(result["task_id"])
+        self.assertEqual(len(self.prompts), 5)
+        self.assertEqual(self.prompts[3]["observations"], self.prompts[4]["observations"])
+        self.assertIn("mode", self.prompts[-1]["correction"])
+        self.assertNotIn("private-bad-value", str(self.prompts))
+
+    def test_repair_json_and_transport_without_replaying_sandbox(self):
+        self.seed()
+        result = self.send(call("run", id=self.tid, path="src/game/start.py"),
+                           TimeoutError(), "{", call("respond", text="ok"))
+        self.assertEqual(result["final_answer"], "ok")
+        self.client.run_command.assert_called_once()
+        self.assertIn("BOARD-52", str(self.prompts[-1]["observations"]))
+
+    def test_invalid_then_offline_never_dispatches(self):
+        result = self.send("{", RuntimeError("private-error"), text="开发报表")
+        self.assertIn("未派发", result["final_answer"])
+        self.assertFalse(self.store.tasks())
+
+    def test_truncation_doubles_only_this_request_and_rejects_parseable_prefix(self):
+        gateway = HttpJsonModelGateway(self.config)
+        gateway.endpoint = "https://example.invalid"
+        self.engine.router.evaluator.model_gateway = gateway
+        def reply(reason, value):
+            return {"choices": [{"finish_reason": reason, "message": {"content": json.dumps(value)}}],
+                    "usage": {"completion_tokens": 1024}}
+        truncated = reply("length", call("delegate", mode="create"))
+        ok = reply("stop", call("respond", text="ok"))
+        gateway._send_http_request = Mock(side_effect=[truncated, truncated, ok, ok])
+        self.assertEqual(self.send(text="开发报表")["final_answer"], "ok")
+        self.assertEqual(self.send(external_id="next")["final_answer"], "ok")
+        self.assertEqual([json.loads(c.args[2])["max_tokens"] for c in gateway._send_http_request.call_args_list],
+                         [1024, 2048, 4096, 1024])
+        self.assertFalse(self.store.tasks())
+        plan = json.loads(self.store.db.execute("SELECT plan_json FROM evaluations").fetchone()[0])
+        self.assertEqual(plan["planning_errors"][0],
+                         {"call": 1, "stage": "length", "finish": "length", "output_tokens": 1024})
 
     def test_error_then_new_plan_and_legacy_first_turn(self):
         self.seed()

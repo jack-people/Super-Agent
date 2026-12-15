@@ -1,8 +1,10 @@
 """Bounded, provider-neutral JSON tool protocol for addressed model requests."""
 import json
 from time import monotonic
+from urllib.error import URLError
 
-from ..adapters.models import _extract_json_object
+from ..adapters.models import OutputTruncated, _extract_json_object
+from ..ports.models import SlowPathDecision
 from .context_builder import redact_sensitive_text
 
 
@@ -14,7 +16,10 @@ run an appropriate entry if available. Show real output or explain what remains 
 Never fabricate results, links, or execution. If a target is ambiguous, ask. Use the user's language.
 Finish with respond for an answer, ask for missing input, or delegate for explicitly requested work.
 Only delegate changes on explicit user authority. Never convert a question into a write.
-Use the argument names in the catalog. Return a single JSON object following response_schema."""
+Only use the named arguments in each signature. No extra fields. Keep plan at the top level.
+For delegate, arguments must contain ONLY mode. Never include id, plan, instructions or paths there.
+Use previous observations without repeating calls. On correction, return one complete corrected JSON
+call following response_schema."""
 
 _TERMINALS = {
     "respond": "respond(text): final evidence-based answer, up to 2000 characters.",
@@ -24,18 +29,38 @@ _TERMINALS = {
 }
 
 
-def _terminal(name, args, plan, confidence, session):
+def _terminal(name, args, plan, confidence):
     if name == "delegate":
-        if set(args) != {"mode"} or not session.can_delegate():
+        if set(args) != {"mode"}:
             raise ValueError
         intent = {"create": "develop", "resume": "resume", "update": "update", "inspect": "inspect"}[args["mode"]]
         return {"intent": intent, "confidence": confidence, "reason": "Worker plan proposed",
                 "structured_plan": plan}
-    if set(args) != {"text"} or not isinstance(args["text"], str) or not args["text"].strip():
+    if (set(args) != {"text"} or not isinstance(args["text"], str) or not args["text"].strip()
+            or len(args["text"]) > (1000 if name == "ask" else 2000)):
         raise ValueError
     if name == "ask":
         return {"intent": "clarify", "reason": "Missing input", "clarification_prompt": args["text"]}
     return {"intent": "question", "reason": "Planner answer", "final_answer": args["text"]}
+
+
+class PlanningFailure(Exception):
+    def __init__(self, code, message):
+        super().__init__(code)
+        self.code, self.message = code, message
+
+
+def _validate(data):
+    if not isinstance(data, dict):
+        raise ValueError
+    name, args, plan = data["tool"], data["arguments"], data["plan"]
+    confidence = data["confidence"]
+    if (not isinstance(name, str) or not isinstance(args, dict) or not isinstance(plan, str)
+            or not plan.strip() or len(plan) > 2000 or len(json.dumps(args, ensure_ascii=False)) > 2400
+            or type(confidence) not in (int, float) or not 0 <= confidence <= 1
+            or set(data) - {"event_id", "tool", "arguments", "plan", "confidence"}):
+        raise ValueError
+    return name, args, redact_sensitive_text(plan), confidence
 
 
 def plan_with_tools(gateway, bundle, slow_input, session):
@@ -43,38 +68,79 @@ def plan_with_tools(gateway, bundle, slow_input, session):
     catalog.update(_TERMINALS)
     schema = {"type": "object", "required": ["tool", "arguments", "plan", "confidence"],
               "properties": {"tool": {"enum": list(catalog)}, "arguments": {"type": "object"},
-                             "plan": {"type": "string"}, "confidence": {"type": "number"}}}
+                             "plan": {"type": "string", "minLength": 1, "maxLength": 2000},
+                             "confidence": {"type": "number", "minimum": 0, "maximum": 1}},
+              "additionalProperties": False,
+              "allOf": [{"if": {"properties": {"tool": {"const": name}}},
+                         "then": {"properties": {"arguments": {
+                             "type": "object", "required": list(fields), "properties": fields,
+                             "additionalProperties": False}}}}
+                        for name, fields in {
+                            "delegate": {"mode": {"enum": ["create", "resume", "update", "inspect"]}},
+                            "ask": {"text": {"type": "string", "minLength": 1, "maxLength": 1000}},
+                            "respond": {"text": {"type": "string", "minLength": 1, "maxLength": 2000}},
+                        }.items()]}
     payload = json.loads(bundle["user_prompt"])
     payload["response_schema"] = schema
     payload["policy"].pop("allowed_decisions", None)
     history = []
     system = _SYSTEM + "\n" + "\n".join(catalog.values())
     seen = set()
-    for turn in range(6 - session.calls):
-        if monotonic() >= session.deadline:
-            break
-        if turn:
+    retries = 0
+    limit = session.config.evaluator_max_tokens
+    while session.calls < 6 and monotonic() < session.deadline:
+        if history or retries:
             payload["observations"] = history
         payload["remaining_calls"] = 6 - session.calls
-        prompt = dict(bundle, system_prompt=system, response_schema=schema,
-                      user_prompt=json.dumps(payload, ensure_ascii=False))
+        meta = {"call": session.calls + 1}
+        prompt = dict(bundle, system_prompt=system, response_schema=schema, response_meta=meta,
+                      max_tokens_override=limit, user_prompt=json.dumps(payload, ensure_ascii=False))
         session.calls += 1
-        raw = gateway.evaluate_trigger(prompt, slow_input)
-        data = _extract_json_object(raw) if isinstance(raw, str) else raw
-        if not isinstance(data, dict) or "tool" not in data:
-            if turn or session.audit:
-                raise ValueError("missing tool after observation")
-            return raw  # Legacy gateways still return a single decision.
-        name, args, plan = data["tool"], data["arguments"], data["plan"]
-        confidence = data["confidence"]
-        if (not isinstance(name, str) or not isinstance(args, dict) or not isinstance(plan, str)
-                or not plan.strip() or len(plan) > 2000 or len(json.dumps(args, ensure_ascii=False)) > 2400
-                or type(confidence) not in (int, float) or not 0 <= confidence <= 1
-                or set(data) - {"event_id", "tool", "arguments", "plan", "confidence"}):
-            raise ValueError("invalid tool request")
-        plan = redact_sensitive_text(plan)
-        if name in _TERMINALS:
-            return _terminal(name, args, plan, confidence, session)
+        stage = "gateway"
+        try:
+            raw = gateway.evaluate_trigger(prompt, slow_input)
+            if monotonic() >= session.deadline:
+                break
+            stage = "json"
+            data = _extract_json_object(raw) if isinstance(raw, str) else raw
+            if not session.audit and all(e["stage"] == "transport" for e in session.planning_errors) and (
+                    isinstance(data, dict) and "tool" not in data and ("decision" in data or "intent" in data)
+                    or isinstance(data, SlowPathDecision)):
+                return raw  # Legacy gateways still return a single decision.
+            stage = "schema"
+            name, args, plan, confidence = _validate(data)
+            if name in _TERMINALS:
+                if name == "delegate" and not session.can_delegate():
+                    return {"intent": "clarify", "reason": "Delegation requires authorization",
+                            "clarification_prompt": "请确认是否授权修改项目。"}
+                stage = name
+                return _terminal(name, args, plan, confidence)
+        except (TimeoutError, ConnectionError, URLError, ValueError, KeyError, TypeError) as exc:
+            transient = isinstance(exc, (TimeoutError, ConnectionError, URLError))
+            if isinstance(exc, OutputTruncated):
+                stage = "length"
+                limit = max(limit, min(4096, limit * 2))
+            elif transient:
+                stage = "transport"
+            meta["stage"] = stage
+            session.planning_errors.append(meta)
+            if retries >= (1 if transient else 2) or session.calls >= 6 or monotonic() >= session.deadline:
+                if transient and not session.audit and all(e["stage"] == "transport" for e in session.planning_errors):
+                    raise  # Preserve configured offline rules before any tool use.
+                if transient:
+                    raise PlanningFailure("unavailable", "规划模型暂时无法连接，未派发任务。请稍后重试。") from exc
+                raise PlanningFailure("invalid_response", "模型未能生成有效的操作计划，未派发任务。请重试。") from exc
+            retries += 1
+            payload["correction"] = {
+                "length": "Output limit reached. Keep the next JSON call concise.",
+                "delegate": 'Use only mode in arguments. Choose create, resume, update or inspect. Keep plan at root.',
+                "ask": "Provide only a non-empty text argument up to 1000 characters.",
+                "respond": "Provide only a non-empty text argument up to 2000 characters.",
+                "transport": "Retry the current step.",
+            }.get(stage, "Invalid response. Return one JSON object matching response_schema exactly.")
+            continue
+        retries = 0
+        payload.pop("correction", None)
         key = json.dumps([name, args], sort_keys=True)
         if key in seen or session.calls >= 6 or monotonic() >= session.deadline:
             break
@@ -82,5 +148,4 @@ def plan_with_tools(gateway, bundle, slow_input, session):
         observation = session.observe(name, args)
         history.append({"tool": session.audit[-1]["tool"], "plan": plan[:240],
                         "arguments": redact_sensitive_text(key, max_chars=320), "result": observation})
-    return {"intent": "clarify", "reason": "Tool budget reached or repeated call",
-            "clarification_prompt": "未能在有限步骤内验证结果。请指定要查看的任务或文件。"}
+    raise PlanningFailure("invalid_response", "规划达到调用上限、超时或重复请求同一工具，未派发任务。请重试。")

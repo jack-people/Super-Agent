@@ -503,6 +503,9 @@ class Router:
             eval_model = getattr(evaluated, "model", "rule-based-fast-slow-pipeline")
             eval_conf = getattr(evaluated, "confidence", 1.0)
             plan_obj = {"intent": intent or evaluated.decision, "proposal": evaluated.decision}
+            if getattr(evaluated, "planning_errors", ()):
+                plan_obj["planning_errors"] = evaluated.planning_errors
+                plan_obj["model_calls"] = evaluated.model_calls
             if getattr(evaluated, "tool_calls", ()):
                 plan_obj["tools"] = evaluated.tool_calls
                 plan_obj["model_calls"] = evaluated.model_calls

@@ -9,7 +9,7 @@ from ..ports.models import ModelGateway, SlowPathInput
 from .batch_collector import BatchCollector, BatchingPolicy
 from .context_builder import ThreadContextBuilder
 from .intent import local_intent
-from .planning import plan_with_tools
+from .planning import PlanningFailure, plan_with_tools
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class EventDecision:
     model_evaluated: bool = False
     model_calls: int = 0
     tool_calls: tuple = ()
+    planning_errors: tuple = ()
 
 
 class FastPathEvaluator:
@@ -132,8 +133,14 @@ class ModelBackedSemanticEvaluator:
             else:
                 raw_output = plan_with_tools(self.gateway, prompt_bundle, slow_input, session)
             parsed = parse_slow_path_output(raw_output, default_model=getattr(self.gateway, "model_name", "model-gateway"))
+        except PlanningFailure as exc:
+            return EventDecision("answered", f"planning failed ({exc.code})", fallback_code=exc.code,
+                                 final_answer=exc.message)
         except Exception as exc:
-            if raw_output is not None or session and (session.audit or isinstance(exc, (ValueError, KeyError, TypeError))):
+            if session and (session.audit or any(e["stage"] != "transport" for e in session.planning_errors)):
+                return EventDecision("answered", "planning interrupted", fallback_code="unavailable",
+                                     final_answer="规划过程异常中断，未派发任务。请稍后重试。")
+            if raw_output is not None or session and isinstance(exc, (ValueError, KeyError, TypeError)):
                 return EventDecision("clarify" if event["addressed"] else "ignored",
                                      "inconsistent model response", fallback_code="invalid_response", clarification_prompt="请确认要操作的任务及动作。")
             if not getattr(config, "evaluator_fallback_to_rules", True):
@@ -235,5 +242,6 @@ class EvaluationPipeline:
                 session=session,
             )
             return replace(proposal, model_evaluated=True, model_calls=session.calls if session else 1,
-                           tool_calls=tuple(session.audit) if session else ())
+                           tool_calls=tuple(session.audit) if session else (),
+                           planning_errors=tuple(session.planning_errors) if session else ())
         return self.rules_path.evaluate(event, config, thread_context=thread_context)
