@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 .\run.ps1
 ```
 
-安装脚本建立 .venv 并安装项目；Git 克隆会自动启用推送前密钥检查钩子，run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认数据库为 log/super-agent.sqlite。
+安装脚本建立 .venv 并安装项目；Git 克隆会自动启用推送前密钥检查钩子，run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认状态目录为 log，其中 SQLite 数据库位于 log/super-agent.sqlite。
 
 需要 PostgreSQL 或 OpenSandbox 驱动时，安装对应的可选依赖。
 
@@ -89,7 +89,7 @@ python -m pip wheel --no-deps --wheel-dir dist .
 
 将 dist 中的 .whl 文件复制到目标机器，用 python -m pip install 文件路径 安装。默认运行无额外依赖。可选集成依赖需要提前准备。wheel 包含网页资源，可从任意工作目录启动。
 
-服务默认在当前工作目录创建 data，并读取该目录内的 config.local.json。通过 --state-dir 和 --config 指定其它位置。
+服务默认在当前工作目录创建 log 作为状态目录；首次以默认目录启动时，会从旧 data 目录一次性导入数据库、收件箱、通知、执行器模式与快照，历史 Git 工作树仍留在原处。项目根目录的 config.local.json 会被 run.ps1 自动作为 --config 传入；也可通过 --state-dir 和 --config 显式指定其它位置。已有实例若以 --state-dir data 启动，会继续使用 data，不会自动迁移。
 
 ## Docker Compose
 

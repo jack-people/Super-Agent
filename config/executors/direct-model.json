@@ -31,6 +31,7 @@
   "executor_max_tokens": 4096,
   "executor_llm_timeout": 120.0,
   "executor_env_passthrough": [],
+  "mandate_permissions": ["workspace.read", "workspace.write", "checks.run", "commands.run"],
   "workspace_root": "",
   "opensandbox_domain": "http://127.0.0.1:8080",
   "opensandbox_api_key_env": "OPEN_SANDBOX_API_KEY",

@@ -14,7 +14,7 @@ Super-Agent connects a browser conversation dashboard to a task queue, workers, 
 ## Features
 
 - Submit engineering tasks and follow up in the local conversation dashboard.
-- Execute through simulation, a configured CLI, or OpenSandbox.
+- Execute through simulation, a configured CLI, OpenSandbox, or the built-in `direct_model` executor (host-side model API with tools running in OpenSandbox).
 - Store conversations, task attempts, and review artifacts in SQLite or PostgreSQL.
 - Receive GitHub events and optionally connect Feishu notifications.
 - Review generated changes in isolated workspaces.
@@ -55,6 +55,8 @@ Copy a matching template from [config/](config/README.md) to `config.local.json`
 Start `python -m super_agent` and use **系统状态与设置 → 执行模式** in the dashboard. Select your configured executor and click **切换模式**. Login is required.
 
 Single-process services offer simulation and the real executor specified by the local configuration. The selection persists in the state directory. Queued tasks, running tasks, and background jobs must finish before switching.
+
+The `direct_model` executor needs no external coding-agent CLI. The host calls an OpenAI-compatible model API with tool calling, and the model works through registered tools (`list_files`, `read_file`, `search_text`, `write_file`, `edit_file`, `get_diff`, `run_command`) executed in OpenSandbox. Model credentials stay on the host. `run_command` requires both `commands.run` and `workspace.write`; the default permission ceiling does not grant `commands.run`. Old configurations without `commands.run` keep read/write tools but silently lose `run_command`; see [config/README.md](config/README.md) to migrate explicitly.
 
 | Integration | Requirements |
 | --- | --- |

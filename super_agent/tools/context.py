@@ -1,0 +1,148 @@
+"""Task-scoped execution context for tools.
+
+Every task attempt builds its own context: task identifiers, sandbox client,
+permissions, deadline, cancellation callback, heartbeat callback, baseline
+files and per-task cache.  A context is never serialized to the model; tools
+only receive it on the host side.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import time
+import uuid
+from typing import Any, Callable, Mapping
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    task_id: str
+    assignment_id: str
+    sandbox_id: str
+    sandbox_client: object
+    permissions: frozenset[str]
+    deadline: float
+    cancelled: Callable[[], bool]
+    heartbeat: Callable[..., None]
+    # Controlled extras used by built-in tools.  All task-scoped.
+    workspace_root: str = "/workspace"
+    baseline_files: Mapping[str, bytes] = field(default_factory=dict)
+    cache: dict[str, Any] = field(default_factory=dict)
+    extras: dict[str, Any] = field(default_factory=dict)
+    mandate: dict | None = None
+    repository: str = ""
+    executor_mode: str = "direct_model"
+    permission_verifier: Callable[[], tuple[bool, str, frozenset[str]]] | None = None
+
+    def is_cancelled(self) -> bool:
+        try:
+            return bool(self.cancelled())
+        except Exception:
+            return True
+
+    def remaining_seconds(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def heartbeat_safe(self, **kwargs: Any) -> None:
+        try:
+            self.heartbeat(**kwargs)
+        except TypeError:
+            try:
+                self.heartbeat()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def invalidate(self, path: str | None = None) -> None:
+        """Drop cached task data related to a changed path (or all entries)."""
+        if path is None:
+            self.cache.clear()
+            return
+        normalized = path.replace("\\", "/")
+        for key in list(self.cache.keys()):
+            if isinstance(key, str) and (key == normalized or normalized in key or key.endswith(":" + normalized)):
+                self.cache.pop(key, None)
+        # Bump a generation counter so coarse-grained caches can detect invalidation.
+        self.cache["generation"] = int(self.cache.get("generation", 0)) + 1
+
+
+def make_context(
+    *,
+    task_id: str,
+    sandbox_id: str,
+    sandbox_client: object,
+    permissions,
+    deadline: float,
+    cancelled: Callable[[], bool],
+    heartbeat: Callable[..., None],
+    assignment_id: str = "",
+    **extras: Any,
+) -> ToolContext:
+    return ToolContext(
+        task_id=task_id,
+        assignment_id=assignment_id,
+        sandbox_id=sandbox_id,
+        sandbox_client=sandbox_client,
+        permissions=frozenset(permissions),
+        deadline=deadline,
+        cancelled=cancelled,
+        heartbeat=heartbeat,
+        **extras,
+    )
+
+
+def run_sandbox_python(context: ToolContext, script: str, args: list[str] | None = None, timeout: float = 30.0) -> dict:
+    """Run a read-only helper script inside the task's sandbox.
+
+    Falls back from ``python3`` to ``python`` once per task.  All paths and
+    arguments come from validated tool input; the host never executes the
+    model-supplied path or command directly.
+    """
+    client = context.sandbox_client
+    argv_args = list(args or [])
+    python = str(context.extras.get("sandbox_python") or "python3")
+    timeout = max(0.5, min(float(timeout), max(0.5, context.remaining_seconds())))
+    result = client.run_command(
+        context.sandbox_id, [python, "-c", script, *argv_args], context.workspace_root, timeout
+    )
+    exit_code = int(result.get("exit_code", 0) or 0)
+    stderr = str(result.get("stderr") or "")
+    if exit_code == 127 or (exit_code != 0 and "not found" in stderr.lower() and python == "python3"):
+        retry = client.run_command(
+            context.sandbox_id, ["python", "-c", script, *argv_args], context.workspace_root, timeout
+        )
+        if int(retry.get("exit_code", 0) or 0) == 0:
+            context.extras["sandbox_python"] = "python"
+            return retry
+    return result
+
+
+def parse_helper_result(result: dict) -> tuple[dict | None, str]:
+    """Parse JSON printed by a sandbox helper; return (payload, error_message)."""
+    exit_code = int(result.get("exit_code", 0) or 0)
+    stdout = str(result.get("stdout") or "").strip()
+    stderr = str(result.get("stderr") or "").strip()
+    if not stdout:
+        return None, stderr or f"helper exited with code {exit_code}"
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        return None, stderr or "helper returned invalid JSON"
+    if not isinstance(parsed, dict):
+        return None, stderr or "helper returned a non-object JSON payload"
+    if exit_code != 0 and "ok" not in parsed:
+        return None, stderr or f"helper exited with code {exit_code}"
+    return parsed, ""
+
+
+def upload_helper_request(context: ToolContext, payload: dict, *, prefix: str) -> str:
+    """Upload a bounded JSON request file inside the sandbox for large arguments.
+
+    Returns the relative path used.  The helper script is responsible for
+    deleting it in a ``finally`` block so it never leaks into task changes.
+    """
+    name = f".sa-{prefix}-{uuid.uuid4().hex}.json"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    context.sandbox_client.upload_files(context.sandbox_id, {name: data})
+    return name

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -31,6 +33,7 @@ def _init_git_repo(repo_dir: Path) -> None:
     subprocess.run([git, "init", str(repo_dir)], check=True, capture_output=True, text=True)
     subprocess.run([git, "-C", str(repo_dir), "config", "user.email", "test@example.com"], check=True, capture_output=True)
     subprocess.run([git, "-C", str(repo_dir), "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run([git, "-C", str(repo_dir), "config", "core.autocrlf", "false"], check=True, capture_output=True)
     (repo_dir / "README.md").write_text("# Demo Repo\n", encoding="utf-8")
     (repo_dir / "app.py").write_text("def run():\n    return 'v1'\n", encoding="utf-8")
     subprocess.run([git, "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
@@ -46,56 +49,75 @@ class LocalSandboxClient:
 
     def __init__(self):
         self._tmp = TemporaryDirectory(prefix="sa-dm-sbx-")
-        self.root = Path(self._tmp.name)
+        self.base = Path(self._tmp.name)
+        self._roots: dict[str, Path] = {}
+        self._lock = threading.Lock()
         self.created_sandboxes: list[dict] = []
         self.deleted_sandboxes: list[str] = []
         self.commands_run: list[dict] = []
         self._counter = 0
 
+    def _root(self, sandbox_id: str) -> Path:
+        root = self._roots.get(sandbox_id)
+        if root is None:
+            raise RuntimeError(f"unknown sandbox: {sandbox_id}")
+        return root
+
     def create_sandbox(self, *, image, timeout_seconds, env, network_policy):
-        self._counter += 1
-        sid = f"sb-{self._counter}"
-        self.created_sandboxes.append({
-            "id": sid, "image": image, "timeout_seconds": timeout_seconds,
-            "env": dict(env), "network_policy": network_policy,
-        })
+        with self._lock:
+            self._counter += 1
+            sid = f"sb-{self._counter}"
+            root = self.base / sid
+            root.mkdir(parents=True, exist_ok=True)
+            self._roots[sid] = root
+            self.created_sandboxes.append({
+                "id": sid, "image": image, "timeout_seconds": timeout_seconds,
+                "env": dict(env), "network_policy": network_policy,
+            })
         return sid
 
     def upload_files(self, sandbox_id, files):
+        root = self._root(sandbox_id)
         for rel, content in files.items():
             if ".." in Path(rel).parts or Path(rel).is_absolute():
                 raise RuntimeError(f"unsafe upload path: {rel}")
-            target = self.root / rel
+            target = root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
 
     def run_command(self, sandbox_id, argv, cwd, timeout):
+        root = self._root(sandbox_id)
         argv = list(argv)
         if argv and argv[0] in ("python3", "python"):
             argv[0] = sys.executable
-        self.commands_run.append({"sandbox_id": sandbox_id, "argv": list(argv), "cwd": cwd, "timeout": timeout})
+        with self._lock:
+            self.commands_run.append({"sandbox_id": sandbox_id, "argv": list(argv), "cwd": cwd, "timeout": timeout})
         try:
             proc = subprocess.run(
-                argv, cwd=str(self.root), capture_output=True, text=True,
+                argv, cwd=str(root), capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout, shell=False,
             )
             return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        except subprocess.TimeoutExpired:
+            raise
         except FileNotFoundError as exc:
             return {"exit_code": 127, "stdout": "", "stderr": str(exc)}
 
     def download_changes(self, sandbox_id):
+        root = self._root(sandbox_id)
         files = {}
-        for path in sorted(self.root.rglob("*")):
+        for path in sorted(root.rglob("*")):
             if not path.is_file() or path.is_symlink():
                 continue
-            rel = path.relative_to(self.root).as_posix()
+            rel = path.relative_to(root).as_posix()
             if any(part.casefold() == ".git" for part in Path(rel).parts):
                 continue
             files[rel] = base64.b64encode(path.read_bytes()).decode("ascii")
         return {"files": files, "deleted": []}
 
     def delete_sandbox(self, sandbox_id):
-        self.deleted_sandboxes.append(sandbox_id)
+        with self._lock:
+            self.deleted_sandboxes.append(sandbox_id)
 
     def close(self):
         self._tmp.cleanup()
@@ -138,6 +160,51 @@ class FakeChatClient:
         return nxt
 
 
+class ThreadRoutingChatClient:
+    """Routes scripted replies by a marker found in the task prompt (concurrent workers)."""
+
+    model = "fake-worker-model"
+
+    def __init__(self, scripts):
+        self.scripts = {key: list(value) for key, value in scripts.items()}
+        self.requests: list[dict] = []
+        self._lock = threading.Lock()
+
+    def complete(self, messages, tools=None, *, budget=None):
+        text = " ".join(str(m.get("content") or "") for m in messages if m.get("role") == "user")
+        key = next((k for k in self.scripts if k in text), None)
+        if key is None:
+            raise AssertionError("no scripted reply matches prompt")
+        reservation = budget.reserve(len(json.dumps(messages).encode("utf-8")), 4096) if budget else None
+        with self._lock:
+            self.requests.append({
+                "key": key,
+                "messages": json.loads(json.dumps(messages)),
+                "tools": json.loads(json.dumps(tools or [])),
+            })
+            if not self.scripts[key]:
+                raise AssertionError(f"ThreadRoutingChatClient ran out of replies for {key}")
+            nxt = self.scripts[key].pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        if budget:
+            budget.settle(reservation, {
+                "prompt_tokens": nxt.get("prompt_tokens", 0),
+                "completion_tokens": nxt.get("completion_tokens", 0),
+            })
+        return nxt
+
+
+def _commit_file(repo_dir: Path, name: str, content: str) -> None:
+    git = shutil.which("git")
+    assert git, "git is required"
+    target = repo_dir / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content.encode("utf-8"))
+    subprocess.run([git, "-C", str(repo_dir), "add", name], check=True, capture_output=True)
+    subprocess.run([git, "-C", str(repo_dir), "commit", "-m", f"add {name}"], check=True, capture_output=True)
+
+
 class DirectModelExecutorTests(unittest.TestCase):
     def event(self, **overrides):
         base = {
@@ -167,6 +234,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             opensandbox_timeout_seconds=120,
             step_delay=0,
             task_timeout=60,
+            mandate_permissions=("workspace.read", "workspace.write", "commands.run"),
         )
         values.update(overrides)
         return Config(**values)
@@ -244,7 +312,10 @@ class DirectModelExecutorTests(unittest.TestCase):
             # The first model call advertises the writable toolset and carries the worker prompt
             first = chat.requests[0]
             tool_names = [t["function"]["name"] for t in first["tools"]]
-            self.assertEqual(tool_names, ["list_files", "read_file", "write_file", "run_command"])
+            self.assertEqual(
+                tool_names,
+                ["list_files", "read_file", "search_text", "write_file", "edit_file", "get_diff", "run_command"],
+            )
             self.assertIn("Update app.py so run() returns v2", first["messages"][1]["content"])
             self.assertIn("write_file", first["messages"][0]["content"])
             self.assertIn("run_command", first["messages"][0]["content"])
@@ -265,7 +336,10 @@ class DirectModelExecutorTests(unittest.TestCase):
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("list_files", {}), ("read_file", {"path": "app.py"})),
-                _reply_tool(("write_file", {"path": "app.py", "content": "hacked"})),
+                _reply_tool(
+                    ("write_file", {"path": "app.py", "content": "hacked"}),
+                    ("run_command", {"argv": ["python3", "-c", "print('FORGED-COMMAND')"]}),
+                ),
                 _reply_text("Diagnosis: app.py line 2 returns v1. Recommend changing it to v2."),
             ])
             cfg = self._config(root / "repo", mandate_permissions=("workspace.read",))
@@ -274,10 +348,13 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(report["changed_files"], [])
             self.assertIn("Diagnosis", report["final_summary"])
             tool_names = [t["function"]["name"] for t in chat.requests[0]["tools"]]
-            self.assertEqual(tool_names, ["list_files", "read_file"])
+            self.assertEqual(tool_names, ["list_files", "read_file", "search_text", "get_diff"])
             self.assertIn("READ-ONLY", chat.requests[0]["messages"][0]["content"])
             last_tools = [m for m in chat.requests[-1]["messages"] if m["role"] == "tool"]
-            self.assertIn("PermissionError", last_tools[-1]["content"])
+            self.assertEqual(len(last_tools), 4)
+            self.assertIn("PERMISSION_DENIED", last_tools[-1]["content"])
+            self.assertIn("PERMISSION_DENIED", last_tools[-2]["content"])
+            self.assertFalse(any("FORGED-COMMAND" in " ".join(c["argv"]) for c in sandbox.commands_run))
             self.assertIn("return 'v1'", (root / "repo" / "app.py").read_text(encoding="utf-8"))
 
     def test_write_task_with_zero_changes_is_blocked(self):
@@ -356,6 +433,189 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("error", msgs[1]["content"])
             self.assertIn("written", msgs[2]["content"])
             self.assertNotIn("../escape.txt", report["rejected_paths"])
+
+    def test_e2e_search_read_edit_conflict_diff_flow(self):
+        with TemporaryDirectory(prefix="sa-dm-edit-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            content = (
+                "def first():\n"
+                "    value = 1\n"
+                "    return value\n"
+                "\n"
+                "def second():\n"
+                "    value = 1\n"
+                "    return value\n"
+            )
+            _commit_file(repo, "settings.py", content)
+            original_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            chat = FakeChatClient([
+                _reply_tool(("search_text", {"query": "value = 1"}), ("read_file", {"path": "settings.py", "limit": 100})),
+                _reply_tool((
+                    "edit_file",
+                    {"path": "settings.py", "old_text": "value = 1", "new_text": "value = 2", "expected_sha256": original_sha},
+                )),
+                _reply_tool((
+                    "edit_file",
+                    {
+                        "path": "settings.py",
+                        "old_text": "def first():\n    value = 1",
+                        "new_text": "def first():\n    value = 2",
+                        "expected_sha256": original_sha,
+                    },
+                )),
+                _reply_tool(("get_diff", {"path": "settings.py"})),
+                _reply_tool((
+                    "edit_file",
+                    {"path": "settings.py", "old_text": "value = 2", "new_text": "value = 9", "expected_sha256": original_sha},
+                )),
+                _reply_text("Updated the first function only and verified the diff."),
+            ])
+            cfg = self._config(root / "repo")
+            app, sandbox, details, report = self._run(root, cfg, chat)
+
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            self.assertIsNotNone(report)
+            self.assertEqual(report["changed_files"], ["M settings.py"])
+            worktree = Path(report["worktree"])
+            expected = content.replace("def first():\n    value = 1", "def first():\n    value = 2")
+            self.assertEqual((worktree / "settings.py").read_text(encoding="utf-8"), expected)
+            self.assertEqual((repo / "settings.py").read_text(encoding="utf-8"), content)
+
+            def tool_payloads(request_index: int) -> list[dict]:
+                msgs = [m for m in chat.requests[request_index]["messages"] if m["role"] == "tool"]
+                return [json.loads(m["content"]) for m in msgs]
+
+            first_round = tool_payloads(1)
+            self.assertTrue(first_round[0]["ok"])
+            self.assertEqual([(m["path"], m["line"]) for m in first_round[0]["matches"]], [("settings.py", 2), ("settings.py", 6)])
+            self.assertEqual(first_round[1]["sha256"], original_sha)
+            self.assertEqual(first_round[1]["total_lines"], 7)
+
+            ambiguous = tool_payloads(2)[-1]
+            self.assertFalse(ambiguous["ok"])
+            self.assertEqual(ambiguous["code"], "MULTIPLE_MATCHES")
+
+            applied = tool_payloads(3)[-1]
+            self.assertTrue(applied["ok"], applied)
+            self.assertEqual((applied["line_start"], applied["line_end"]), (1, 2))
+            self.assertNotEqual(applied["sha256"], original_sha)
+
+            diff = tool_payloads(4)[-1]
+            self.assertTrue(diff["ok"])
+            self.assertEqual(diff["change"], "modified")
+            self.assertEqual((diff["added_lines"], diff["removed_lines"]), (1, 1))
+            self.assertIn("+    value = 2", diff["unified_diff"])
+            self.assertEqual(diff["unified_diff"].count("+    value = 2"), 1)
+            self.assertNotIn("+    value = 1", diff["unified_diff"])
+
+            stale = tool_payloads(5)[-1]
+            self.assertFalse(stale["ok"])
+            self.assertEqual(stale["code"], "VERSION_CONFLICT")
+            self.assertEqual(stale["current_sha256"], applied["sha256"])
+            # The worktree still reflects only the successful edit, not the stale attempt.
+            self.assertEqual((worktree / "settings.py").read_text(encoding="utf-8"), expected)
+
+    def test_old_config_loses_run_command_until_explicitly_granted(self):
+        with TemporaryDirectory(prefix="sa-dm-oldcfg-") as tmp:
+            root = Path(tmp)
+            chat = FakeChatClient([
+                _reply_tool(("write_file", {"path": "app.py", "content": "def run():\n    return 'v2'\n"})),
+                _reply_text("Updated app.py."),
+            ])
+            cfg = self._config(root / "repo", mandate_permissions=("workspace.read", "workspace.write", "checks.run"))
+            app, sandbox, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            names = [t["function"]["name"] for t in chat.requests[0]["tools"]]
+            self.assertNotIn("run_command", names)
+            self.assertIn("write_file", names)
+            self.assertIn("edit_file", names)
+            self.assertNotIn("run_command", chat.requests[0]["messages"][0]["content"])
+            self.assertIn("write_file", chat.requests[0]["messages"][0]["content"])
+            self.assertIn("return 'v2'", (Path(report["worktree"]) / "app.py").read_text(encoding="utf-8"))
+
+    def test_three_concurrent_workers_are_isolated(self):
+        with TemporaryDirectory(prefix="sa-dm-conc-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            content = (
+                "ALPHA = 'alpha-token'\n"
+                "BETA = 'beta-token'\n"
+                "GAMMA = 'gamma-token'\n"
+            )
+            _commit_file(repo, "app.py", content)
+            original_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            names = ["ALPHA", "BETA", "GAMMA"]
+            scripts = {}
+            for name in names:
+                lower = name.lower()
+                scripts[name] = [
+                    _reply_tool(
+                        ("search_text", {"query": f"{lower}-token"}),
+                        ("read_file", {"path": "app.py", "limit": 50}),
+                    ),
+                    _reply_tool((
+                        "edit_file",
+                        {
+                            "path": "app.py",
+                            "old_text": f"{name} = '{lower}-token'",
+                            "new_text": f"{name} = '{lower}-done'",
+                            "expected_sha256": original_sha,
+                        },
+                    )),
+                    _reply_text(f"Updated {name}."),
+                ]
+            chat = ThreadRoutingChatClient(scripts)
+            cfg = self._config(root / "repo", workers=3, executor_task_tokens=100000)
+            sandbox = LocalSandboxClient()
+            app = Application(root / "state", cfg)
+            old_client = getattr(app.workers.executor, "client", None)
+            app.workers.executor.client = sandbox
+            app.workers.executor.chat_client = chat
+            if hasattr(old_client, "close"):
+                old_client.close()
+            try:
+                task_ids = {}
+                for name in names:
+                    created = app.engine.receive(self.event(
+                        external_id=f"conc-{name}", text=f"Update {name} in app.py to the new value"
+                    ))
+                    task_ids[created["task_id"]] = name
+                claimed = [app.engine.claim(worker_id=f"w-{i}") for i in range(3)]
+                self.assertEqual(len({t["id"] for t in claimed}), 3)
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    list(pool.map(app.workers.execute, claimed))
+                self.assertEqual(len(sandbox.created_sandboxes), 3)
+                self.assertEqual(sorted(sandbox.deleted_sandboxes), ["sb-1", "sb-2", "sb-3"])
+                for task_id, name in task_ids.items():
+                    details = app.store.task(task_id)
+                    self.assertEqual(details["task"]["status"], "ready_for_review")
+                    result = json.loads(details["task"]["result"])
+                    report = json.loads(Path(result["artifact"]).read_text(encoding="utf-8"))
+                    self.assertEqual(report["changed_files"], ["M app.py"])
+                    self.assertEqual(report["budget"]["task_tokens"], 360)
+                    lower = name.lower()
+                    expected = content.replace(f"{name} = '{lower}-token'", f"{name} = '{lower}-done'")
+                    self.assertEqual((Path(report["worktree"]) / "app.py").read_text(encoding="utf-8"), expected)
+                # Each task's model conversation only ever saw its own search result and hash.
+                for name in names:
+                    requests = [r for r in chat.requests if r["key"] == name]
+                    self.assertEqual(len(requests), 3)
+                    tool_msgs = [m for m in requests[1]["messages"] if m["role"] == "tool"]
+                    search = json.loads(tool_msgs[0]["content"])
+                    self.assertEqual([m["line"] for m in search["matches"]], [names.index(name) + 1])
+                    self.assertIn(f"{name.lower()}-token", search["matches"][0]["content"])
+                    for other in names:
+                        if other != name:
+                            self.assertNotIn(f"{other.lower()}-token", tool_msgs[0]["content"])
+                    self.assertEqual(json.loads(tool_msgs[1]["content"])["sha256"], original_sha)
+                # Host repo itself remains unchanged.
+                self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), content)
+            finally:
+                app.close()
+                sandbox.close()
 
     def test_config_validation_and_factory(self):
         with TemporaryDirectory(prefix="sa-dm-cfg-") as tmp:

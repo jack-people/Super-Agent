@@ -28,4 +28,13 @@ Super-Agent 是面向单仓库的 Python 模块化单体，当前包版本为 **
 - 默认 `simulation` 用于验证调度闭环。显式配置可启用 `agy_cli`、`local_process` 或 `opensandbox`。真实执行以 Git Worktree 隔离目标仓库改动，OpenSandbox 提供额外的容器隔离。本地进程仍拥有运行账号的 OS 权限。跨节点恢复可用 SHA-256 校验的工作区快照保留未提交改动。
 - Watchdog 检查心跳、停滞、软循环和可选的语义目标偏离。按策略先发送 `NUDGE` 纠偏，再阻断或在剩余预算内恢复。代码改动停在人工评审环节，RSI 实验同样进入 `needs_human_review`。
 
+## 第四阶段至第六阶段补充
+
+- **分类恢复**：`application/progress_evidence.py` 区分心跳、输出与有效进展；`application/recovery_policy.py` 按失败类别做有上限退避，取消、暂停、待验收、授权失效或执行器仍存活时不重跑，并在任务表持久化 `next_retry_at` 与 `failure_category`。
+- **慢路径批处理**：`application/batching.py` 定义批处理策略，`application/batch_collector.py` 在网关层按权限边界收集并发语义事件，按事件 ID 映射回结果；直通事件与订阅快路径不进入批次。
+- **多对多订阅与链式召回**：`application/subscription_policy.py` 区分共享观察事件与唯一写指令，禁止把写指令广播给多个 Worker；`application/chain_recall.py` 沿引用图逐跳召回，受深度、条数与 Token 上限约束。
+- **路由追踪与依赖探测**：`application/route_trace.py` 记录脱敏后的意图、候选、命中规则、最终决策与耗时；`infrastructure/dependency_probe.py` 提供可注入的服务健康探测，供恢复策略与状态接口使用。
+
+上述能力均有隔离环境测试与合成回放证据；真实渠道、真实模型与业务库指标仍列为待验证，见 `docs/phase5-acceptance.md` 与 `Pending.md`。
+
 本文描述随代码交付的能力。设计依据见《指导思想》第 2、3、4、5、6 节，配置和运行命令见 [README](../../README.md)。

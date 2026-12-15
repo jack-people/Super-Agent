@@ -18,13 +18,22 @@ KNOWN_PERMISSIONS: frozenset[str] = frozenset({
     "simulation.execute",
     "workspace.read",
     "workspace.write",
+    "workspace.delete",
     "checks.run",
+    "commands.run",
+    "mcp.access",
+    "network.access",
 })
 
 
 def default_ceiling_for_mode(executor_mode: str) -> tuple[str, ...]:
     if executor_mode == "simulation":
         return ("simulation.execute",)
+    # New high-privilege permissions (commands.run, workspace.delete,
+    # mcp.access, network.access) are intentionally absent from the default
+    # ceiling: existing configurations that omit them keep their old scope
+    # instead of silently gaining permissions.  They must be granted
+    # explicitly through `mandate_permissions` and the task Mandate.
     return ("workspace.read", "workspace.write", "checks.run")
 
 

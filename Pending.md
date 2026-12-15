@@ -1,6 +1,6 @@
 # Known limitations
 
-Updated 2026-12-11.
+Updated 2026-12-15.
 
 ## Optional service integration
 
@@ -62,3 +62,10 @@ Updated 2026-12-11.
 - 已验证：失败用例是 test_client_maps_sdk_calls_and_network_policy。进度查询专项回归通过，相关改动未修改 SDK 启动代码。
 - 处理：Windows 3.12 复跑仍失败；构造函数等待后台循环发送就绪信号后再返回。
 - 下一步：验证远端 Windows 回归。
+
+## Tool system refactor — first round (Batch 01–05)
+
+- Status — Open (follow-up batches and environment checks remain).
+- Observation — The direct-model executor now uses a task-scoped tool registry. `workspace.write` no longer implies command execution: `run_command` requires `commands.run` plus `workspace.write`, and `checks.run` currently maps to no tool. `config.local.json` files written before this change lose `run_command` until `commands.run` is added explicitly. Controlled checks (`run_check`), `apply_patch`, output artifacts and the evaluation baseline are not implemented yet.
+- Impact — Trusted development configurations need an explicit `commands.run` migration. Read-only and write-only tasks keep file and search tools but cannot run commands.
+- Next step — Add `commands.run` to trusted local configurations as described in `config/README.md`, and continue with Batch 06–10 in the implementation plan.

@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import date
 from decimal import Decimal, ROUND_CEILING
 import sqlite3
+import time
 
 
 class BudgetExceeded(Exception):
@@ -15,15 +16,26 @@ class WorkerBudget:
         self.task_id = task_id
         self.config = config
         path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path)) as db:
-            db.executescript("""
+        schema = """
                 CREATE TABLE IF NOT EXISTS charges (
                     id INTEGER PRIMARY KEY, task TEXT, day TEXT,
                     tokens INTEGER, nano_usd INTEGER, pending INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS charges_task ON charges(task);
                 CREATE INDEX IF NOT EXISTS charges_day ON charges(day);
-            """)
+            """
+        # Concurrent workers can create the shared ledger file at the same
+        # moment; SQLite may briefly report the new database as busy/readonly.
+        for attempt in range(10):
+            try:
+                with closing(sqlite3.connect(path, timeout=10)) as db:
+                    db.executescript(schema)
+                return
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if attempt == 9 or not any(word in message for word in ("locked", "busy", "readonly")):
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def _price(self, inputs, outputs):
         c = self.config

@@ -17,7 +17,15 @@ Merge only the channel fields you need into your existing configuration. Both in
 
 ## Direct model execution
 
-Set an absolute workspace_root in a local copy of the template. Start with an explicit configuration file to select real execution. The host calls the model. The sandbox runs the tools. Keep executor_env_passthrough empty for model credentials. Only grant workspace.write to tasks trusted to execute commands in the sandbox. The current direct executor exposes both write_file and run_command under that grant.
+Set an absolute workspace_root in a local copy of the template. Start with an explicit configuration file to select real execution. The host calls the model. The sandbox runs the tools. Keep executor_env_passthrough empty for model credentials.
+
+Tool permissions are now split. Read tools (`list_files`, `read_file`, `search_text`, `get_diff`) need `workspace.read`. `write_file` needs `workspace.write`; `edit_file` needs `workspace.read` + `workspace.write`. `run_command` needs both `commands.run` and `workspace.write`, because arbitrary commands cannot be enforced read-only. The default ceiling for real executors still grants only `workspace.read`, `workspace.write` and `checks.run`, so an old configuration that omits the new permission silently loses `run_command` instead of keeping the old combined write+command grant. To migrate a trusted development configuration explicitly, add `commands.run` to `mandate_permissions` in `config.local.json`:
+
+```json
+"mandate_permissions": ["workspace.read", "workspace.write", "checks.run", "commands.run"]
+```
+
+Only grant `commands.run` to tasks trusted to execute arbitrary commands in the sandbox. Without it, direct-model tasks can still inspect files, search, and make local edits with `write_file` / `edit_file`. New high-privilege permissions (`commands.run`, `workspace.delete`, `mcp.access`, `network.access`) are never added implicitly by omitted configuration fields.
 
 The Flash example sets evaluator_thinking to false and executor_thinking to true. Omit these fields or use null to leave the provider default unchanged. These switches target DeepSeek-compatible chat completions. Tool turns retain provider reasoning in the active conversation only.
 

@@ -954,7 +954,7 @@ button,input,textarea,select{font:inherit}
 (() => {
   const $ = id => document.getElementById(id);
   const labels = { paused:'已暂停', pausing:'暂停中', accepted:'已验收', queued:'排队中', running:'运行中', awaiting_clarification:'待补充', answered:'已答复', ready_for_review:'待验收', inspection_completed:'检查完成', blocked:'已阻断', failed:'失败', cancelled:'已取消' };
-  const modeLabels = { simulation:'模拟执行', agy_cli:'Antigravity CLI', local_process:'本地进程', opensandbox:'OpenSandbox' };
+  const modeLabels = { simulation:'模拟执行', agy_cli:'Antigravity CLI', local_process:'本地进程', opensandbox:'OpenSandbox', direct_model:'直连模型' };
   const supportedModes = new Set(Object.keys(modeLabels));
   const state = {
     token:'', cookieAuth:false, status:null, tasks:[], selectedId:null, detail:null, detailBundle:null,

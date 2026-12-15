@@ -279,9 +279,9 @@ def run_tool_loop(
                 outcome = json.loads(result)
             except ValueError:
                 outcome = None
-            if not (isinstance(outcome, dict) and (
-                "error" in outcome or (name == "run_command" and outcome.get("exit_code", 0) != 0)
-            )):
+            # Tool-name agnostic failure detection: unified ToolResult failures carry
+            # ok=false and/or an "error" key.
+            if not (isinstance(outcome, dict) and (outcome.get("ok") is False or "error" in outcome)):
                 all_failed = False
             tool_calls_total += 1
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
