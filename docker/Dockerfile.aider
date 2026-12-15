@@ -1,7 +1,7 @@
 # Aider coding-agent image for Super-Agent OpenSandbox executor.
 #
 # Build:
-#   docker build -f docker/Dockerfile.aider -t super-agent-aider:0.16.0 .
+#   docker build -f docker/Dockerfile.aider -t super-agent-aider:0.86.2 .
 #
 # The image is intentionally minimal: aider + git + CA certificates. Model
 # credentials are injected at runtime via executor_env_passthrough and are

@@ -1,3 +1,5 @@
+-- Historical reference file: the authoritative DDL is embedded in
+-- super_agent/infrastructure/postgres_store.py and applied up to schema version 6.
 -- PostgreSQL 19 schema for Super-agent V0.2.
 -- The same idempotent DDL is applied automatically by PostgresStore on first connection.
 

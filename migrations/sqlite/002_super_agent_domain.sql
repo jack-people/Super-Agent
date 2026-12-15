@@ -1,3 +1,5 @@
+-- Historical reference file: the authoritative DDL is embedded in
+-- super_agent/infrastructure/sqlite_store.py and applied up to user_version=6.
 -- Additive schema evolution used by SQLiteStore migration version 2.
 -- Existing events/tasks/logs rows and identifiers are preserved.
 CREATE TABLE IF NOT EXISTS threads (
