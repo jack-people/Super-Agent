@@ -41,6 +41,8 @@ class Element {
   setAttribute(name, value) { this[name] = value; }
   async fire(name) { if (this.events[name]) await this.events[name]({ preventDefault() {}, key: '' }); }
   click() { return this.fire('click'); }
+  showModal() { this.open = true; }
+  close() { this.open = false; return this.fire('close'); }
 }
 
 function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
@@ -81,6 +83,12 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
         else if (payload.kind === 'conversation') tasks = tasks.filter(t => t.thread_id !== payload.id);
         else tasks = tasks.filter(t => (payload.kind === 'work' ? t.work_id : t.id) !== payload.id);
         return result({ok:true});
+      }
+      if (url === '/api/tasks/reviewed/delivery') {
+        assert.equal(payload.digest, 'snapshot-digest');
+        if (payload.action === 'list') return result({files:[{name:'web.py',size:12,kind:'本轮加入'}],baseline:'上一轮快照'});
+        if (payload.action === 'file') return result({text:'<script>untrusted file</script>'});
+        if (payload.action === 'accept') { tasks[0].status = 'accepted'; return result({status:'accepted'}); }
       }
       if (url === '/api/settings/executor-mode') {
         status.mode = payload.mode;
@@ -219,6 +227,27 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
       }
     }
   }
+  const review = mountDashboard(true, false, {rounds:true, initialTasks:[{
+    id:'reviewed', actor:'local-user', thread_id:'one', title:'Review', status:'ready_for_review',
+    result:JSON.stringify({snapshot_id:'snap', snapshot_sha256:'snapshot-digest'})
+  }]});
+  await flush(); await flush();
+  await review.elements.get('task-list').querySelector('.conv-item').click();
+  const bar = review.elements.get('detail-body').querySelector('.delivery-actions');
+  const btn = label => bar.children.find(b => b.textContent === label);
+  await btn('查看文件').click();
+  assert.equal(review.elements.get('review').open, true);
+  assert.equal(review.elements.get('review-panel').children.at(-1).textContent, '<script>untrusted file</script>');
+  await review.elements.get('review-close').click();
+  await btn('要求修改').click();
+  assert.match(review.elements.get('task-text').value, /继续 reviewed/);
+  assert.equal(review.posts.length, 2);
+  review.confirm(false);
+  await btn('验收通过').click();
+  assert.equal(review.posts.length, 2);
+  review.confirm(true);
+  await btn('验收通过').click();
+  assert.equal(review.elements.get('chat-status').textContent, '已验收');
   const settings = mountDashboard(true);
   await flush(); await flush();
   const panel = settings.elements.get('trace-panel');

@@ -438,7 +438,15 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     self.send(200, app.jobs.cancel_job(parts[2]))
                 elif path.startswith("/api/tasks/") and len(path.split("/")) == 5:
                     _, _, _, task_id, action = path.split("/")
-                    if action == "cancel":
+                    if action == "delivery":
+                        with app.engine.execution_operation():
+                            value = app.delivery.handle(task_id, data)
+                        if isinstance(value, bytes):
+                            self.send(200, value, "application/zip",
+                                      extra_headers=[("Content-Disposition", "attachment; filename=delivery.zip")])
+                        else:
+                            self.send(200, value)
+                    elif action == "cancel":
                         self.send(200, app.engine.cancel(task_id))
                     elif action in ("pause", "resume"):
                         self.send(200, app.engine.control(task_id, action))

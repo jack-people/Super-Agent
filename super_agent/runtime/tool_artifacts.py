@@ -24,7 +24,7 @@ class ToolArtifacts:
         self.snapshots = WorkspaceSnapshotStore(Path(root))
         self.executor = executor
 
-    def load(self, ticket, snapshot_id, digest):
+    def manifest(self, ticket, snapshot_id, digest):
         if not re.fullmatch(r"snap-[a-zA-Z0-9_-]+", snapshot_id):
             raise ValueError
         root = self.snapshots.root_dir.resolve()
@@ -35,10 +35,18 @@ class ToolArtifacts:
         if (data["ticket_id"] != ticket or data["snapshot_id"] != snapshot_id or data["sha256"] != digest
                 or self.snapshots._compute_manifest_digest(data["files"], data["deleted"]) != digest):
             raise ValueError
+        return data
+
+    def load(self, ticket, snapshot_id, digest):
+        return self.entries(self.manifest(ticket, snapshot_id, digest))
+
+    @staticmethod
+    def entries(data):
         files = {}
         for name, encoded in data["files"].items():
             rel = safe_relative_posix_path(name)
             if (not rel or rel.as_posix() != name or ":" in name or any(p.startswith(".") for p in rel.parts)
+                    or any(ord(c) < 32 for c in name) or any(p.endswith((" ", ".")) for p in rel.parts)
                     or rel.suffix.lower() not in {".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".txt", ".html",
                                                    ".css", ".java", ".go", ".rs", ".cpp", ".c", ".sql"}
                     or re.search(r"secret|credential|password|private.key|config.local|token", name, re.I)):
@@ -50,16 +58,16 @@ class ToolArtifacts:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
                 continue
-            if "PRIVATE KEY-----" in text or redact_sensitive_text(text, max_chars=0) != text:
+            # A DOM node assigned to a variable called token is not a credential.
+            probe = re.sub(r'\btoken\s*=\s*document\.createElement\(', 'node = document.createElement(', text)
+            if ("PRIVATE KEY-----" in text or redact_sensitive_text(probe, max_chars=0) != probe
+                    or re.search(r"""(?i)["']?(?:api[_-]?key|token|secret|password)["']?\s*[:=]\s*["'][^"'\r\n]{8,}["']""", text)):
                 continue
             files[name] = raw
         return files
 
-    def run(self, files, path, args, stdin):
-        executor = self.executor()
-        if executor.name != "opensandbox":
-            raise ValueError
-        client = executor.client
+    @staticmethod
+    def entry_command(files, path):
         entry = PurePosixPath(path)
         parent = entry.parent
         argv = ["node", "./" + entry.name]
@@ -69,7 +77,16 @@ class ToolArtifacts:
                 parts.insert(0, parent.name)
                 parent = parent.parent
             argv = ["python", "-m", ".".join(parts)] if len(parts) > 1 else ["python", "./" + entry.name]
-        request = {"argv": argv + args, "cwd": str(PurePosixPath("/workspace") / parent), "stdin": stdin}
+        return {"argv": argv, "cwd": str(PurePosixPath("/workspace") / parent)}
+
+    def run(self, files, path, args, stdin):
+        executor = self.executor()
+        if executor.name != "opensandbox":
+            raise ValueError
+        client = executor.client
+        request = self.entry_command(files, path)
+        request["argv"].extend(args)
+        request["stdin"] = stdin
         sid = client.create_sandbox(image=executor.config.opensandbox_image, timeout_seconds=60,
                                     env={}, network_policy="deny_all")
         try:

@@ -746,6 +746,23 @@ button,input,textarea,select{font:inherit}
 .work-report .details{grid-template-columns:78px minmax(0,1fr)}
 .work-rounds{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px;max-height:130px;overflow:auto}
 .work-rounds button:disabled{color:var(--accent);border-color:var(--accent)}
+.delivery-actions,.review-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.delivery-actions{margin:14px 0 6px;padding-top:14px;border-top:1px solid var(--line)}
+.delivery-actions .approve{color:var(--success);border-color:var(--success-border);background:var(--success-soft)}
+#review{width:min(1120px,96vw);height:min(820px,92vh);max-width:96vw;max-height:94vh;margin:auto;padding:0;
+  background:var(--sidebar-bg);color:var(--text);border:1px solid var(--line-strong);border-radius:16px;box-shadow:var(--shadow-md)}
+#review[open]{display:flex;flex-direction:column}
+#review::backdrop{background:#03060bc9}
+.review-bar{padding:12px 18px;border-bottom:1px solid var(--line)}
+.review-bar strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#review-panel{flex:1;min-height:0;display:flex;flex-direction:column;gap:12px;padding:16px;overflow:auto}
+#review-panel select{background:var(--surface);color:var(--text);padding:8px;border:1px solid var(--line-strong);border-radius:8px;width:100%}
+#review-panel pre{margin:0;flex:1;overflow:auto;background:var(--bg);font:13px/1.65 var(--mono);padding:14px;border-radius:10px;tab-size:4}
+#review-panel iframe{width:100%;flex:1;min-height:320px;background:white;border:0;border-radius:10px}
+.review-note{color:var(--text-secondary);font-size:13px;overflow-wrap:anywhere}
+.diff-add,.diff-del{display:block;width:max-content;min-width:100%}
+.diff-add{background:#12433360;color:#8cf2bc}
+.diff-del{background:#5d273260;color:#ffabae}
 @media (max-width: 600px){
   .chat-header{height:auto;min-height:56px;padding:8px 12px;flex-wrap:wrap}
   .chat-header-left{max-width:100%}
@@ -799,6 +816,7 @@ button,input,textarea,select{font:inherit}
             <option value="awaiting_clarification">待补充</option>
             <option value="answered">已答复</option>
             <option value="ready_for_review">待验收</option>
+            <option value="accepted">已验收</option>
             <option value="inspection_completed">检查完成</option>
             <option value="blocked">已阻断</option>
             <option value="failed">失败</option>
@@ -923,6 +941,14 @@ button,input,textarea,select{font:inherit}
   </main>
 </div>
 
+<dialog id="review" aria-labelledby="review-title">
+  <div class="review-bar">
+    <strong id="review-title">交付物</strong>
+    <button type="button" class="btn" id="review-close">关闭</button>
+  </div>
+  <div class="review-bar" id="review-tabs"></div>
+  <div id="review-panel" aria-live="polite"></div>
+</dialog>
 <script>
 'use strict';
 (() => {
@@ -955,6 +981,7 @@ button,input,textarea,select{font:inherit}
     const timeout = setTimeout(() => controller.abort(), opts.timeoutMs || 15000);
     try {
       const response = await fetch(path, options);
+      if (opts.zip && response.ok && response.headers.get('Content-Type') === 'application/zip') return response.blob();
       const raw = await response.text(); let data;
       try { data = raw ? JSON.parse(raw) : {}; } catch (_) { throw new Error('服务返回了非 JSON 响应（HTTP ' + response.status + '）。'); }
       if (!response.ok) throw new Error('HTTP ' + response.status + '：' + text(data.error || data.message || '请求失败'));
@@ -1024,7 +1051,8 @@ button,input,textarea,select{font:inherit}
     modeSelect.disabled = state.modeBusy || !state.status?.executor_modes?.length;
     $('apply-executor-mode').disabled = !authed || modeSelect.disabled || modeSelect.value === state.status.mode;
     $('executor-mode-auth').hidden = authed;
-    $('submit-task').disabled = !authed || !allowed || !modeOk || !$('task-text').value.trim() || state.submitting || Boolean(state.selectedId && !state.detailBundle);
+    const emptyRevision = /^继续 [a-f0-9]{32}，修改要求：\s*$/i.test($('task-text').value);
+    $('submit-task').disabled = !authed || !allowed || !modeOk || !$('task-text').value.trim() || emptyRevision || state.submitting || Boolean(state.selectedId && !state.detailBundle);
     $('submit-task').textContent = state.submitting ? '发送中…' : '发送';
     if ($('example')) $('example').disabled = state.submitting;
     $('actor').disabled = state.submitting || !allowed;
@@ -1219,6 +1247,300 @@ button,input,textarea,select{font:inherit}
     $('list-empty').textContent = state.tasks.length ? '没有匹配筛选条件的对话。' : '暂无对话记录，在右侧输入框发送你的需求即可开始。';
   }
 
+
+  const reviewTabs = {files:'查看文件', diff:'查看变更', run:'运行预览', tests:'查看测试'};
+  let review = null;
+
+  function reviewButton(label, handler, style = '') {
+    const b = node('button', label, 'btn ' + style);
+    b.type = 'button';
+    b.addEventListener('click', handler);
+    return b;
+  }
+
+  function deliveryRequest(ctx, action, data = {}) {
+    return api('/api/tasks/' + encodeURIComponent(ctx.id) + '/delivery',
+      {...data, action, digest:ctx.digest}, {timeoutMs:210000, zip:action === 'zip'});
+  }
+
+  function deliveryActions(container, task) {
+    let result = task.result;
+    if (typeof result === 'string') { try { result = JSON.parse(result); } catch (_) { return; } }
+    if (!result?.snapshot_id || !result.snapshot_sha256) {
+      container.append(node('p', '本轮没有可核验的工作区快照，可在下方查看执行记录。', 'review-note'));
+      return;
+    }
+    const ctx = {id:task.id, title:task.title, digest:result.snapshot_sha256};
+    const bar = node('div', undefined, 'delivery-actions');
+    for (const [key, label] of Object.entries(reviewTabs)) {
+      bar.append(reviewButton(label, () => openReview(ctx, key), key === 'run' ? 'primary' : ''));
+    }
+    bar.append(reviewButton('下载 ZIP', () => downloadDelivery(ctx)));
+    if (task.status === 'ready_for_review') {
+      bar.append(reviewButton('要求修改', () => {
+        const input = $('task-text');
+        if (state.selectedId !== ctx.id || state.submitting) return;
+        if ($('actor').value !== task.actor) {
+          error('action-error', '请切换到该任务的发起人后再要求修改。');
+          return;
+        }
+        const prefix = '继续 ' + task.id + '，修改要求：';
+        if (!input.value.startsWith(prefix)) input.value = prefix + input.value;
+        autoSizeComposer(); controls(); input.focus();
+        $('submit-feedback').textContent = '请补充修改内容，发送后将基于本轮交付继续开发。';
+      }));
+      bar.append(reviewButton('验收通过', async () => {
+        if (!confirm('确认验收「' + task.title + '」本轮快照？此操作只记录验收，不会合并代码或部署。')) return;
+        try {
+          await deliveryRequest(ctx, 'accept');
+          if (state.selectedId === ctx.id) $('action-feedback').textContent = '本轮已验收。';
+          await refresh();
+        } catch (err) { error('action-error', err.message); }
+      }, 'approve'));
+    }
+    for (const b of bar.children) b.disabled = !isAuthed() || state.submitting;
+    container.append(bar);
+  }
+
+  async function downloadDelivery(ctx) {
+    if (!confirm('下载本轮交付 ZIP？包含快照内可导出的文件及继承源码，不包含整个宿主仓库、敏感文件或运行环境。')) return;
+    try {
+      const blob = await deliveryRequest(ctx, 'zip');
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'delivery-' + ctx.id.slice(0,12) + '.zip';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    } catch (err) { error('action-error', err.message); }
+  }
+
+  function stopPreview(ctx) {
+    if (!ctx) return;
+    ctx.port?.close();
+    if (ctx.session) {
+      const session = ctx.session;
+      ctx.session = '';
+      deliveryRequest(ctx, 'stop', {session}).catch(() => {});
+    }
+  }
+  $('review-close').addEventListener('click', () => $('review').close());
+  $('review').addEventListener('close', () => {
+    stopPreview(review);
+    review = null;
+    $('review-panel').replaceChildren();
+  });
+
+  async function openReview(task, tab) {
+    stopPreview(review);
+    const ctx = review = {id:task.id, title:task.title, digest:task.digest};
+    const panel = $('review-panel');
+    $('review-title').textContent = task.title + ' · ' + task.digest.slice(0,10);
+    $('review-tabs').replaceChildren(...Object.entries(reviewTabs).map(([key,label]) =>
+      reviewButton(label, () => openReview(ctx, key), tab === key ? 'primary' : '')),
+      reviewButton('下载 ZIP', () => downloadDelivery(ctx)));
+    panel.replaceChildren(node('p', '正在校验交付快照…', 'review-note'));
+    if (!$('review').open) $('review').showModal();
+    try {
+      const data = await deliveryRequest(ctx, 'list');
+      if (review !== ctx) return;
+      panel.replaceChildren();
+      if (data.excluded) panel.append(node('div', data.excluded + ' 个文件因类型、大小或敏感信息限制未展示，运行可能缺少依赖。', 'review-note'));
+      if (tab === 'files' || tab === 'diff') return showFiles(ctx, data, tab === 'diff');
+      if (tab === 'tests') return showTests(ctx, data);
+      showPreview(ctx, data);
+    } catch (err) {
+      if (review === ctx) panel.replaceChildren(node('p', err.message, 'err'));
+    }
+  }
+
+  function showFiles(ctx, data, diff) {
+    const panel = $('review-panel');
+    const paths = data.files.filter(f => diff || f.size !== null);
+    paths.sort((a,b) => Number(a.kind === '继承') - Number(b.kind === '继承'));
+    if (!paths.length) { panel.append(node('p','没有可查看的文件。')); return; }
+    const select = node('select');
+    select.setAttribute('aria-label', '交付文件路径');
+    const code = node('pre');
+    for (const f of paths) {
+      const opt = node('option', f.kind + '　' + f.name + (f.size === null ? '' : '　' + f.size + ' B'));
+      opt.value = f.name;
+      select.append(opt);
+    }
+    const inherited = paths.filter(f => f.kind === '继承').length;
+    panel.append(node('div', paths.length + ' 项 · 对比基准为' + data.baseline + (inherited ? ' · 继承 ' + inherited + ' 项' : ''), 'review-note'), select, code);
+    let revision = 0;
+    async function loadFile() {
+      const version = ++revision;
+      code.textContent = '正在读取…';
+      try {
+        const result = await deliveryRequest(ctx, diff ? 'diff' : 'file', {path:select.value});
+        if (review !== ctx || version !== revision) return;
+        if (!diff) code.textContent = result.text || '（空文件）';
+        else {
+          const lines = document.createDocumentFragment();
+          for (const line of result.text.split('\n')) {
+            const style = line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : '';
+            lines.append(node('span', line + (style ? '' : '\n'), style));
+          }
+          code.replaceChildren(lines);
+        }
+        code.scrollTop = 0;
+      } catch (err) { if (version === revision) code.textContent = err.message; }
+    }
+    select.addEventListener('change', loadFile);
+    return loadFile();
+  }
+
+  function showTests(ctx, data) {
+    const note = node('div', undefined, 'review-note');
+    const output = node('pre');
+    function display(record) {
+      note.textContent = record ? '最近一次隔离测试 · ' + date(record.checked_at) + ' · 退出码 ' + record.exit_code :
+        '当前快照暂无验收测试记录。';
+      output.textContent = record?.output || '使用 Python unittest 在隔离环境中运行快照内的 test*.py 文件。';
+    }
+    display(data.check);
+    const run = reviewButton('运行测试', async () => {
+      run.disabled = true;
+      note.textContent = '正在隔离环境中运行测试…';
+      try { display(await deliveryRequest(ctx, 'tests')); }
+      catch (err) { note.textContent = err.message; }
+      finally { run.disabled = false; }
+    }, 'primary');
+    run.disabled = !data.runnable || !data.test_dirs.length;
+    if (run.disabled) note.textContent += !data.runnable ? ' 需要 OpenSandbox 和测试权限。' : ' 未发现 Python 测试。';
+    $('review-panel').append(note, run, output);
+  }
+
+  // Executed only in an opaque-origin iframe. A private port carries narrowly
+  // scoped application fetches; no dashboard cookies or tokens are forwarded.
+  function installPreviewFit() {
+    let fit = true;
+    function resize() {
+      if (!document.body) return;
+      document.body.style.zoom = '';
+      if (fit && innerWidth >= 600 && document.body.offsetHeight > innerHeight) {
+        document.body.style.zoom = String(Math.max(.55, (innerHeight - 12) / document.body.offsetHeight));
+      }
+    }
+    window.addEventListener('load', resize);
+    window.addEventListener('resize', resize);
+    window.addEventListener('message', event => {
+      if (event.source !== parent || typeof event.data?.fit !== 'boolean') return;
+      fit = event.data.fit;
+      resize();
+    });
+    window.addEventListener('DOMContentLoaded', () => {
+      const observer = new MutationObserver(() => requestAnimationFrame(resize));
+      observer.observe(document.body, {childList:true, subtree:true});
+    });
+  }
+
+  function installPreviewBridge() {
+    const ready = new Promise(resolve => {
+      function attach(event) {
+        if (event.source !== parent || !event.ports.length) return;
+        window.removeEventListener('message', attach);
+        resolve(event.ports[0]);
+      }
+      window.addEventListener('message', attach);
+    });
+    let seq = 0;
+    window.fetch = async (input, init = {}) => {
+      const url = new URL(String(input), 'https://preview.invalid/');
+      if (url.origin !== 'https://preview.invalid') throw new Error('只支持应用内部请求');
+      const port = await ready;
+      const id = ++seq;
+      return new Promise((resolve, reject) => {
+        function received(event) {
+          if (event.data.id !== id) return;
+          port.removeEventListener('message', received);
+          if (event.data.error) reject(new Error(event.data.error));
+          else resolve(new Response(event.data.body, {status:event.data.status, headers:{'Content-Type':'application/json'}}));
+        }
+        port.addEventListener('message', received);
+        port.start();
+        port.postMessage({id, method:init.method || 'GET', path:url.pathname + url.search, body:init.body || ''});
+      });
+    };
+  }
+
+  function showPreview(ctx, data) {
+    const panel = $('review-panel');
+    if (!data.runnable) { panel.append(node('p', '需要 OpenSandbox 模式及运行测试权限。')); return; }
+    if (!data.entries.length) { panel.append(node('p', '未发现 HTML、Python 或 JavaScript 入口。')); return; }
+    const entry = node('select');
+    entry.setAttribute('aria-label', '预览入口');
+    for (const path of data.entries) {
+      const option = node('option', path); option.value = path; entry.append(option);
+    }
+    const note = node('div', '支持自包含 HTML，或在隔离容器 8000 端口提供首页和 JSON 接口的 Python / Node 服务。预览最长 5 分钟。', 'review-note');
+    const start = reviewButton('启动预览', async () => {
+      entry.disabled = start.disabled = true;
+      note.textContent = '正在启动预览…';
+      try {
+        const page = await deliveryRequest(ctx, 'run', {path:entry.value});
+        ctx.session = page.session;
+        if (review !== ctx) { stopPreview(ctx); return; }
+        const frame = node('iframe');
+        frame.title = '交付物隔离预览';
+        frame.setAttribute('sandbox', 'allow-scripts');
+        frame.setAttribute('referrerpolicy', 'no-referrer');
+        const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; form-action 'none'; base-uri 'none'";
+        let bridge = '<script>(' + installPreviewFit.toString() + ')();<\/script>';
+        if (ctx.session) {
+          const channel = new MessageChannel();
+          ctx.port = channel.port1;
+          ctx.port.onmessage = async ({data:q}) => {
+            if (review !== ctx || !ctx.session || !Number.isSafeInteger(q?.id)) return;
+            try {
+              const result = await deliveryRequest(ctx, 'request', {session:ctx.session, method:q.method, path:q.path, body:q.body});
+              ctx.port.postMessage({id:q.id, status:result.status, body:result.body});
+            } catch (err) { ctx.port.postMessage({id:q.id, error:err.message}); }
+          };
+          frame.addEventListener('load', () => frame.contentWindow.postMessage('preview', '*', [channel.port2]), {once:true});
+          bridge += '<script>(' + installPreviewBridge.toString() + ')();<\/script>';
+        }
+        frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + policy + '">' + bridge + page.html;
+        note.textContent = ctx.session ? '隔离预览 · 关闭窗口将停止服务，5 分钟后自动过期。' : '静态预览 · 外部网络与脚本资源已禁用。';
+        let fit = true;
+        const toggle = reviewButton('原始大小', () => {
+          fit = !fit;
+          frame.contentWindow.postMessage({fit}, '*');
+          toggle.textContent = fit ? '原始大小' : '适应窗口';
+        });
+        const tools = node('div', undefined, 'delivery-actions');
+        tools.style.cssText = 'margin:0;padding:0;border:none';
+        tools.append(note, toggle, reviewButton('停止预览', () => openReview(ctx, 'run')));
+        panel.replaceChildren(tools, frame);
+      } catch (err) {
+        stopPreview(ctx);
+        entry.disabled = start.disabled = false;
+        note.textContent = err.message;
+      }
+    }, 'primary');
+    const terminal = node('details');
+    const stdin = node('textarea');
+    stdin.placeholder = '可选的标准输入，每行一条，最多 512 字符';
+    stdin.maxLength = 512;
+    stdin.style.width = '100%';
+    const output = node('pre');
+    const execute = reviewButton('运行命令行入口', async () => {
+      execute.disabled = entry.disabled = start.disabled = true;
+      output.textContent = '正在隔离运行…';
+      try {
+        const r = await deliveryRequest(ctx, 'console', {path:entry.value, stdin:stdin.value});
+        output.textContent = '退出码 ' + r.exit_code + '\n' + r.output;
+      } catch (err) { output.textContent = err.message; }
+      finally { execute.disabled = entry.disabled = start.disabled = false; }
+    });
+    terminal.append(node('summary','命令行程序 · 查看运行输出'), stdin, execute, output);
+    const updateEntry = () => { terminal.hidden = entry.value.endsWith('.html'); output.textContent = ''; };
+    entry.addEventListener('change', updateEntry);
+    updateEntry();
+    panel.append(note, entry, start, terminal);
+  }
+
   function renderWelcome() {
     $('round-picker').hidden = true;
     $('chat-title').textContent = '新对话';
@@ -1360,6 +1682,7 @@ button,input,textarea,select{font:inherit}
       if (['running','pausing'].includes(task.status)) addFact('执行心跳', progress.heartbeat_at && date(progress.heartbeat_at));
       addFact('下一步', progress.next_action);
       report.append(facts);
+      if (['ready_for_review','accepted'].includes(task.status)) deliveryActions(report, task);
       if (history.length > 1 && picker.hidden) {
         const rounds = node('nav', undefined, 'work-rounds');
         history.forEach((r,i) => {
@@ -1391,6 +1714,7 @@ button,input,textarea,select{font:inherit}
       if (typeof result === 'string') { try { result = JSON.parse(result); } catch (_) {} }
       const resultBlock = node('div', undefined, 'result-block');
       const isSim = result && typeof result === 'object' && result.mode === 'simulation';
+      if (!progress && ['ready_for_review','accepted'].includes(task.status)) deliveryActions(resultBlock, task);
       resultBlock.append(node('h4', isSim ? '执行结果（模拟）' : '执行结果与产物'));
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         const resultDetails = node('dl', undefined, 'details');

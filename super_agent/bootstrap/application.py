@@ -71,6 +71,8 @@ class Application:
             self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir)
             from ..runtime.tool_artifacts import ToolArtifacts
             self.engine.router.artifacts = ToolArtifacts(snapshot_dir, lambda: self.workers.executor)
+            from ..application.delivery import DeliveryReview
+            self.delivery = DeliveryReview(self.engine)
             self._executors = {config.executor_mode: self.workers.executor}
             self.thread_manager = ThreadManager(self.store)
             self.dependency_probe = DependencyProbe(config, database_url=database_url)
@@ -151,6 +153,7 @@ class Application:
             self.workers.start()
 
     def close(self):
+        self.delivery.sandbox.close()
         self.github_poller.close()
         self.watchdog.close()
         self.outbox.close()
