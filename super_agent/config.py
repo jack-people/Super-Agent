@@ -42,7 +42,10 @@ class Config:
     executor_stall_limit: int = 4
     executor_max_steps: int = 24
     executor_max_tokens: int = 4096
-    executor_llm_timeout: float = 120.0
+    executor_llm_timeout: float | None = 120.0
+    executor_endpoint: str = ""
+    executor_api_key_env: str = ""
+    executor_review_enabled: bool = False
     watchdog_interval: float = 2.0
     heartbeat_timeout: float = 20.0
     # V0.3 Mandate boundaries
@@ -208,12 +211,27 @@ class Config:
             raise UserError("agy_cli requires workspace_root; it remains opt-in")
         if self.executor_mode == "opensandbox" and (not self.executor_command or not self.workspace_root.strip()):
             raise UserError("opensandbox requires executor_command and workspace_root; it remains opt-in")
+        if not isinstance(self.executor_endpoint, str) or (self.executor_endpoint and (
+            not self.executor_endpoint.startswith(("http://", "https://")) or
+            len(self.executor_endpoint) > 500 or "\x00" in self.executor_endpoint
+        )):
+            raise UserError("executor_endpoint must be empty or an HTTP(S) URL")
+        if not isinstance(self.executor_api_key_env, str) or (self.executor_api_key_env and (
+            not _ENV_NAME_RE.fullmatch(self.executor_api_key_env) or len(self.executor_api_key_env) > 128
+            or not self.executor_endpoint
+        )):
+            raise UserError("executor_api_key_env requires a valid variable name and executor_endpoint")
+        if type(self.executor_review_enabled) is not bool:
+            raise UserError("executor_review_enabled must be boolean")
+        if self.executor_mode == "direct_model" and self.executor_review_enabled and (self.evaluator_mode != "model_gateway"
+                or not self.evaluator_endpoint.strip() or not self.evaluator_model.strip()):
+            raise UserError("executor_review_enabled requires a configured model_gateway evaluator")
         if self.executor_mode == "direct_model":
             if not self.workspace_root.strip():
                 raise UserError("direct_model requires workspace_root; it remains opt-in")
-            if self.evaluator_provider != "openai_compatible":
+            if not self.executor_endpoint and self.evaluator_provider != "openai_compatible":
                 raise UserError("direct_model supports evaluator_provider=openai_compatible only")
-            if not self.evaluator_endpoint.strip():
+            if not self.executor_endpoint and not self.evaluator_endpoint.strip():
                 raise UserError("direct_model requires evaluator_endpoint for the worker model API")
             if not (self.executor_model.strip() or self.evaluator_model.strip()):
                 raise UserError("direct_model requires executor_model or evaluator_model")
@@ -236,8 +254,10 @@ class Config:
             raise UserError("executor_max_steps must be between 1 and 100")
         if type(self.executor_max_tokens) is not int or not 256 <= self.executor_max_tokens <= 32768:
             raise UserError("executor_max_tokens must be between 256 and 32768")
-        if isinstance(self.executor_llm_timeout, bool) or not isinstance(self.executor_llm_timeout, (int, float)) or math.isnan(self.executor_llm_timeout) or not 5 <= self.executor_llm_timeout <= 600:
-            raise UserError("executor_llm_timeout must be between 5 and 600 seconds")
+        if self.executor_llm_timeout is not None and (
+            type(self.executor_llm_timeout) not in (int, float) or not 5 <= self.executor_llm_timeout <= 600
+        ):
+            raise UserError("executor_llm_timeout must be null or between 5 and 600 seconds")
         if not isinstance(self.executor_model, str) or len(self.executor_model) > 120 or "\x00" in self.executor_model:
             raise UserError("executor_model must be a string of at most 120 characters")
         if not isinstance(self.executor_effort, str) or self.executor_effort not in ("", "low", "medium", "high", "xhigh", "max"):

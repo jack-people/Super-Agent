@@ -1,5 +1,9 @@
 # Configuration templates
 
+For a separate OpenAI-compatible Worker, set `executor_endpoint` and `executor_model` in the direct-model configuration. A separate endpoint uses only `executor_api_key_env` and sends no key when that field is empty. With no separate endpoint the Worker uses the evaluator address and credentials. Set `executor_llm_timeout` to `null` to wait indefinitely for an individual Worker response. Task and sandbox limits still apply.
+
+Set `executor_review_enabled` to `true` to request a second review from the configured `model_gateway` evaluator after local checks. This sends bounded, redacted excerpts of the task, changed paths, Git diff, verification evidence and Worker summary to that service. The diff preview may omit new files. A rejection, unavailable evaluator or invalid verdict blocks delivery.
+
 Start from one executor template. Copy it to `config.local.json` at the project root only if that file does not already exist. Edit the target repository, workspace and allowed users before enabling execution. For real executors, replace the blank or example `workspace_root` with the absolute path of a Git checkout you control. Keep credentials in the environment.
 
 | Template | Purpose |

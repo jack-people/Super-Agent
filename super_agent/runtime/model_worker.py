@@ -81,14 +81,14 @@ class OpenAICompatibleChatClient:
         api_key: str,
         model: str,
         max_tokens: int = 4096,
-        timeout: float = 120.0,
+        timeout: float | None = 120.0,
         thinking: bool | None = None,
     ):
         self.endpoint = (endpoint or "").strip()
         self.api_key = (api_key or "").strip()
         self.model = (model or "").strip()
         self.max_tokens = int(max_tokens)
-        self.timeout = float(timeout)
+        self.timeout = None if timeout is None else float(timeout)
         self.thinking = thinking
 
     def resolve_url(self) -> str:

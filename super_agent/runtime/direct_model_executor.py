@@ -179,17 +179,19 @@ class DirectModelExecutor(OpenSandboxExecutor):
         self.context_store = context_store
         model = (getattr(config, "executor_model", "") or "").strip() or (getattr(config, "evaluator_model", "") or "").strip()
         if chat_client is None:
-            endpoint = (getattr(config, "evaluator_endpoint", "") or "").strip()
+            endpoint = (config.executor_endpoint or config.evaluator_endpoint).strip()
             if not endpoint or not model:
                 raise UserError("direct_model requires evaluator_endpoint and executor_model (or evaluator_model)")
-            api_key = os.environ.get(getattr(config, "evaluator_api_key_env", "SUPER_AGENT_LLM_API_KEY"), "").strip()
+            # A separate Worker endpoint must never inherit evaluator credentials.
+            key_env = config.executor_api_key_env if config.executor_endpoint else config.evaluator_api_key_env
+            api_key = os.environ.get(key_env, "").strip() if key_env else ""
             chat_client = OpenAICompatibleChatClient(
                 endpoint=endpoint,
                 thinking=config.executor_thinking,
                 api_key=api_key,
                 model=model,
                 max_tokens=int(getattr(config, "executor_max_tokens", 4096)),
-                timeout=float(getattr(config, "executor_llm_timeout", 120.0)),
+                timeout=config.executor_llm_timeout,
             )
         self.chat_client = chat_client
 
@@ -809,8 +811,17 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if violation is not None:
             return violation
 
+        review = None
+        if self.config.executor_review_enabled and not completion_error and not loop_error:
+            from .delivery_review import review_delivery
+            review = review_delivery(self.config, task, git_changes, report_verification, final_text)
+            if not review["approved"]:
+                stop_reason = "evaluator_review_failed"
+                completion_error = "交付复核未通过：" + review["reason"]
+
         report = {
             "mode": self.name,
+            "evaluator_review": review,
             "verification": report_verification,
             "task_id": task["id"],
             "attempt": task["attempt"],

@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+from unittest.mock import patch
 
 from super_agent.bootstrap.application import Application
 from super_agent.config import Config
@@ -732,6 +733,48 @@ class DirectModelExecutorTests(unittest.TestCase):
             finally:
                 app.close()
                 sandbox.close()
+
+    def test_worker_endpoint_isolates_evaluator_key_and_timeout(self):
+        with TemporaryDirectory() as tmp:
+            _init_git_repo(Path(tmp))
+            sandbox = LocalSandboxClient()
+            self.addCleanup(sandbox.close)
+            cfg = self._config(Path(tmp), executor_endpoint="http://127.0.0.1:1234/v1",
+                               evaluator_api_key_env="PATH", executor_llm_timeout=None)
+            client = create_executor(cfg, client=sandbox).chat_client
+            self.assertEqual(client.resolve_url(), "http://127.0.0.1:1234/v1/chat/completions")
+            self.assertEqual(client.api_key, "")
+            self.assertIsNone(client.timeout)
+            legacy = create_executor(self._config(Path(tmp), evaluator_api_key_env="PATH"), client=sandbox).chat_client
+            self.assertTrue(legacy.api_key)
+            self.assertEqual(legacy.timeout, 120)
+            with self.assertRaises(UserError):
+                self._config(Path(tmp), executor_review_enabled=True)
+
+    def test_evaluator_reviews_only_successful_worker_delivery(self):
+        for response, expected in (
+            ('{"approved":true,"reason":"checked"}', "ready_for_review"),
+            ('{"approved":false,"reason":"missing tests"}', "blocked"),
+            ('{"approved":"false","reason":"invalid"}', "blocked"),
+            (TimeoutError(), "blocked"),
+        ):
+            with self.subTest(response=response), TemporaryDirectory() as tmp, patch(
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[response]
+            ) as reviewer, patch(
+                "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
+            ):
+                root = Path(tmp)
+                cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True)
+                chat = FakeChatClient([
+                    _reply_tool(("write_file", {"path": "app.py", "content": "def run(): return 'v2'\n"})),
+                    _reply_text("Updated app.py"),
+                ])
+                _, _, details, report = self._run(root, cfg, chat)
+                self.assertEqual(details["task"]["status"], expected)
+                self.assertEqual(report["evaluator_review"]["model"], cfg.evaluator_model)
+                self.assertIn("app.py", reviewer.call_args.args[1])
+                if expected == "blocked":
+                    self.assertTrue(report["completion_error"])
 
     def test_config_validation_and_factory(self):
         with TemporaryDirectory(prefix="sa-dm-cfg-") as tmp:
