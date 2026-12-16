@@ -86,6 +86,8 @@ print(h.hexdigest())
 def cached_execute(context, tool, args):
     if not tool.read_only:
         context.invalidate()
+        # Snapshot-bound check records stay in extras so the manager can classify
+        # the evidence as stale (instead of silently missing) after a write.
         context.extras.pop("verification", None)
         return tool.execute(context, args)
     if tool.name not in ("list_files", "read_file", "search_text"):

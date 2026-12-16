@@ -9,6 +9,7 @@ Design:
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from ..domain.errors import UserError
@@ -126,8 +127,30 @@ class MemoryService:
             self.sync_markdown_file()
         return {"id": entry_id, "status": status, "repository": repo}
 
+    def _candidate_source_problem(self, candidate: dict[str, Any]) -> str:
+        """Verify a context candidate still points at its recorded source snapshot."""
+        version = str(candidate.get("source_version") or "").strip()
+        refs = [str(item) for item in (candidate.get("evidence_refs") or [])]
+        looks_like_snapshot = bool(re.fullmatch(r"[0-9a-f]{8,64}", version)) or any(
+            ref.startswith("snapshot:") for ref in refs)
+        if not looks_like_snapshot:
+            return ""
+        if self.context_store is None:
+            return "candidate source cannot be verified: context store unavailable"
+        task_id = str(candidate.get("task_id") or "")
+        if not task_id or self.context_store.get_state(task_id) is None:
+            return "candidate source task state is missing"
+        checkpoint = self.context_store.get_checkpoint(task_id)
+        snapshot = str(getattr(checkpoint, "snapshot_sha256", "") or "") if checkpoint is not None else ""
+        if not snapshot:
+            return "candidate source snapshot is missing"
+        if not snapshot.startswith(version):
+            return "candidate source version is stale: source snapshot changed after candidate was created"
+        return ""
+
     def approve(self, entry_id: str) -> dict[str, Any]:
         promoted = None
+        deduped = False
         if self.context_store is not None:
             candidates = [item for item in self.context_store.candidates()
                           if item.get("candidate_id") == entry_id]
@@ -135,12 +158,30 @@ class MemoryService:
                 candidate = candidates[0]
                 if candidate.get("status") not in ("pending_review", "approved"):
                     raise UserError(f"candidate cannot be approved from status {candidate['status']}")
+                source_problem = self._candidate_source_problem(candidate)
+                if source_problem:
+                    raise UserError(source_problem)
+                repository = str(candidate.get("project") or self.config.repository)
+                title = redact_sensitive_text(str(candidate.get("title") or "Worker result"), max_chars=200)
+                content = redact_sensitive_text(str(candidate.get("content") or ""), max_chars=4000)
+                if candidate.get("status") == "approved":
+                    # Idempotent approval: reuse the already promoted project memory entry.
+                    existing = [
+                        item for item in self.store.list_memory_entries(
+                            repository=repository, status="approved", limit=200)
+                        if item.get("title") == title and item.get("content") == content
+                        and item.get("kind") == "lesson"
+                    ]
+                    if existing:
+                        self.sync_markdown_file()
+                        return {**existing[0], "promoted_from_context_candidate": True,
+                                "deduped": True}
                 self.context_store.update_candidate_status(entry_id, "approved")
                 promoted = self.store.create_memory_entry(
-                    repository=str(candidate.get("project") or self.config.repository),
+                    repository=repository,
                     kind="lesson",
-                    title=redact_sensitive_text(str(candidate.get("title") or "Worker result"), max_chars=200),
-                    content=redact_sensitive_text(str(candidate.get("content") or ""), max_chars=4000),
+                    title=title,
+                    content=content,
                     tags="jit-context",
                     source_ticket_id=None,
                     source_thread_id=None,
@@ -149,7 +190,47 @@ class MemoryService:
                 entry_id = promoted
         item = self.store.update_memory_status(entry_id, "approved")
         self.sync_markdown_file()
-        return {**item, "promoted_from_context_candidate": bool(promoted)}
+        return {**item, "promoted_from_context_candidate": bool(promoted), "deduped": deduped}
+
+    def reject(self, entry_id: str) -> dict[str, Any]:
+        """Reject a pending context candidate so it can never be approved later."""
+        if self.context_store is not None:
+            candidates = [item for item in self.context_store.candidates()
+                          if item.get("candidate_id") == entry_id]
+            if candidates:
+                candidate = candidates[0]
+                if candidate.get("status") not in ("pending_review", "rejected"):
+                    raise UserError(f"candidate cannot be rejected from status {candidate['status']}")
+                self.context_store.update_candidate_status(entry_id, "rejected")
+                return {"candidate_id": entry_id, "status": "rejected"}
+        item = self.store.update_memory_status(entry_id, "rejected")
+        self.sync_markdown_file()
+        return item
+
+    def revoke(self, entry_id: str) -> dict[str, Any]:
+        """Revoke an approved entry/candidate; approved knowledge stops being recalled."""
+        if self.context_store is not None:
+            candidates = [item for item in self.context_store.candidates()
+                          if item.get("candidate_id") == entry_id]
+            if candidates:
+                candidate = candidates[0]
+                self.context_store.update_candidate_status(entry_id, "revoked")
+                repository = str(candidate.get("project") or self.config.repository)
+                title = redact_sensitive_text(str(candidate.get("title") or "Worker result"), max_chars=200)
+                content = redact_sensitive_text(str(candidate.get("content") or ""), max_chars=4000)
+                revoked = []
+                for item in self.store.list_memory_entries(
+                        repository=repository, status="approved", limit=200):
+                    if item.get("title") == title and item.get("content") == content \
+                            and item.get("kind") == "lesson":
+                        self.store.update_memory_status(item["id"], "archived")
+                        revoked.append(item["id"])
+                self.sync_markdown_file()
+                return {"candidate_id": entry_id, "status": "revoked",
+                        "revoked_memory_entries": revoked}
+        item = self.store.update_memory_status(entry_id, "archived")
+        self.sync_markdown_file()
+        return item
 
     def archive(self, entry_id: str) -> dict[str, Any]:
         item = self.store.update_memory_status(entry_id, "archived")
@@ -184,7 +265,8 @@ class MemoryService:
             exclude_thread_id=exclude_thread_id,
             limit=max_items,
         )
-        markdown_excerpt = self.read_markdown_memory()
+        # Project-scoped Markdown memory belongs to the configured repository only.
+        markdown_excerpt = self.read_markdown_memory() if repository == self.config.repository else ""
 
         if not memories and not related_tickets and not markdown_excerpt:
             return None

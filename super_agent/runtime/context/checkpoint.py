@@ -23,6 +23,12 @@ class CheckpointManager:
              snapshot_ref: str, pending: list[dict[str, Any]] | None = None,
              evidence: list[dict[str, Any]] | None = None,
              budget_ref: str = "", lease_until: str = "") -> Checkpoint:
+        # The execution lease owner is authoritative: an old holder whose lease
+        # was taken over must not write a checkpoint even if its checkpoint row
+        # timestamp has already expired.
+        lease = self.store.lease_state(state.task_id)
+        if lease.get("lease_owner") and lease["lease_owner"] != self.owner:
+            raise LeaseConflict(f"task leased by {lease['lease_owner']}")
         previous = self.store.get_checkpoint(state.task_id)
         if previous and previous.lease_owner and previous.lease_until > now() and previous.lease_owner != self.owner:
             raise LeaseConflict(f"checkpoint leased by {previous.lease_owner}")
@@ -55,11 +61,14 @@ class CheckpointManager:
         state = self.store.get_state(task_id)
         if state is None:
             return {"status": "missing_state"}
-        if checkpoint.pending:
+        unresolved_intents = [item for item in self.store.intents(task_id)
+                              if item.get("status") != "confirmed"]
+        if checkpoint.pending or unresolved_intents:
             unresolved = [item for item in checkpoint.pending if item.get("status") != "confirmed"]
-            if unresolved:
+            if unresolved or unresolved_intents:
                 return {"status": "needs_verification", "checkpoint": checkpoint.to_dict(),
-                        "pending": unresolved, "state": state.projection()}
+                        "pending": unresolved, "intents": unresolved_intents,
+                        "state": state.projection()}
         return {"status": "resumed", "checkpoint": checkpoint.to_dict(), "state": state.projection()}
 
     def record_intent(self, task_id: str, intent_key: str, payload: dict[str, Any]) -> bool:

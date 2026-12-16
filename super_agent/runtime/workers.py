@@ -117,6 +117,8 @@ class Workers:
                 handle.write(json.dumps(item, ensure_ascii=False) + "\n")
 
     def execute(self, task):
+        import inspect
+
         directory = self.directory / task["id"] / f"attempt-{task['attempt']}"
         assignment_id = task.get("assignment_id")
         if "checkpoint_stage" in task:
@@ -125,20 +127,48 @@ class Workers:
                 db.execute("UPDATE tasks SET workspace=? WHERE id=? AND status IN ('running','pausing')",
                            (str(directory), task["id"]))
         inbox_events: list[dict] = []
-        consumed_seqs: set[int] = set()
-        flushed_seqs: set[int] = set()
+        consumed_keys: set[tuple] = set()
+        flushed_keys: set[tuple] = set()
+        try:
+            accepts_ack = "ack_inbox" in inspect.signature(self.executor.execute).parameters
+        except (TypeError, ValueError):
+            accepts_ack = False
+
+        def event_key(ev: dict) -> tuple:
+            return (str(ev.get("thread_id") or ""), int(ev.get("seq") or 0))
+
+        def ack_event(ev: dict) -> None:
+            if not assignment_id or not hasattr(self.engine.store, "ack_assignment_events"):
+                return
+            try:
+                self.engine.store.ack_assignment_events(
+                    assignment_id, ev.get("thread_id") or "", ev.get("seq") or 0,
+                )
+            except Exception:
+                pass
 
         def drain_subscription() -> list[dict]:
             if not assignment_id:
                 return []
-            pulled = self.engine.store.poll_assignment_events(assignment_id)
+            # Peek first; the cursor advances only after durable ingestion (ack).
+            try:
+                pulled = self.engine.store.poll_assignment_events(assignment_id, acknowledge=False)
+            except TypeError:
+                pulled = self.engine.store.poll_assignment_events(assignment_id)
             if pulled:
-                inbox_events.extend(pulled)
-            unflushed = [ev for ev in inbox_events if ev["seq"] not in flushed_seqs]
+                known = {event_key(ev) for ev in inbox_events}
+                for ev in pulled:
+                    key = event_key(ev)
+                    if key not in known:
+                        inbox_events.append(ev)
+                        known.add(key)
+            unflushed = [ev for ev in inbox_events if event_key(ev) not in flushed_keys]
             if unflushed and directory.exists():
                 self._append_inbox(directory, unflushed)
                 for ev in unflushed:
-                    flushed_seqs.add(ev["seq"])
+                    flushed_keys.add(event_key(ev))
+                    if not accepts_ack:
+                        ack_event(ev)
             return pulled
 
         hb_ticks = 0
@@ -171,10 +201,10 @@ class Workers:
 
         def poll_inbox() -> list[dict]:
             drain_subscription()
-            fresh = [ev for ev in inbox_events if ev["seq"] not in consumed_seqs]
+            fresh = [ev for ev in inbox_events if event_key(ev) not in consumed_keys]
             if fresh:
                 for ev in fresh:
-                    consumed_seqs.add(ev["seq"])
+                    consumed_keys.add(event_key(ev))
                 seqs = [ev["seq"] for ev in fresh]
                 try:
                     with self.engine.store.tx() as db:
@@ -193,6 +223,11 @@ class Workers:
                     })
             return fresh
 
+        def ack_inbox(events: list[dict]) -> None:
+            for ev in events or []:
+                if isinstance(ev, dict):
+                    ack_event(ev)
+
         def _invoke_executor(current_task):
             try:
                 return self.executor.execute(
@@ -202,9 +237,20 @@ class Workers:
                     cancelled=cancelled,
                     stopping=self.stop,
                     poll_inbox=poll_inbox,
+                    ack_inbox=ack_inbox,
                 )
             except TypeError as exc:
-                if "poll_inbox" not in str(exc):
+                message = str(exc)
+                if "ack_inbox" in message and "poll_inbox" not in message:
+                    return self.executor.execute(
+                        current_task,
+                        directory,
+                        heartbeat=heartbeat,
+                        cancelled=cancelled,
+                        stopping=self.stop,
+                        poll_inbox=poll_inbox,
+                    )
+                if "poll_inbox" not in message:
                     raise
                 return self.executor.execute(
                     current_task,
@@ -218,9 +264,20 @@ class Workers:
         drain_subscription()
         if inbox_events:
             task = dict(task)
-            task["follow_up_events"] = task.get("follow_up_events", []) + list(inbox_events)
+            existing = [ev for ev in (task.get("follow_up_events") or []) if isinstance(ev, dict)]
+            seen = {event_key(ev) for ev in existing}
+            added = []
             for ev in inbox_events:
-                consumed_seqs.add(ev["seq"])
+                key = event_key(ev)
+                if key not in seen:
+                    added.append(ev)
+                    seen.add(key)
+            if added:
+                task["follow_up_events"] = existing + added
+            for ev in inbox_events:
+                consumed_keys.add(event_key(ev))
+                if not accepts_ack:
+                    ack_event(ev)
 
         max_waves = int(getattr(self.engine.config, "max_followup_waves", 2))
         wave = 0
@@ -232,23 +289,25 @@ class Workers:
                 break
             result = _invoke_executor(task)
             # Flush any events pulled before workspace existed
-            unflushed = [ev for ev in inbox_events if ev["seq"] not in flushed_seqs]
+            unflushed = [ev for ev in inbox_events if event_key(ev) not in flushed_keys]
             if unflushed and directory.exists():
                 self._append_inbox(directory, unflushed)
                 for ev in unflushed:
-                    flushed_seqs.add(ev["seq"])
+                    flushed_keys.add(event_key(ev))
+                    if not accepts_ack:
+                        ack_event(ev)
 
             if result.get("status") != "ready_for_review" or cancelled() or self.stop.is_set():
                 break
 
             drain_subscription()
-            unconsumed = [ev for ev in inbox_events if ev["seq"] not in consumed_seqs]
+            unconsumed = [ev for ev in inbox_events if event_key(ev) not in consumed_keys]
             if not unconsumed or wave >= max_waves or pausing():
                 break
 
             wave += 1
             for ev in unconsumed:
-                consumed_seqs.add(ev["seq"])
+                consumed_keys.add(event_key(ev))
 
             task = dict(task)
             task["reuse_existing_workspace"] = True
@@ -271,6 +330,6 @@ class Workers:
             task["id"], result.get("status", "failed"),
             result=result.get("result"), error=result.get("error"),
             workspace=result.get("workspace"),
-            cursor_seq=max(consumed_seqs, default=task.get("start_seq", 0)),
+            cursor_seq=max([key[1] for key in consumed_keys] or [task.get("start_seq", 0)]),
             stage=result.get("stage", task.get("checkpoint_stage", 0)),
         )

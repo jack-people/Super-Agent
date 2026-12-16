@@ -385,6 +385,18 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         self.send(404, {"error": "not found"})
                         return
                     self.send(200, app.memory.approve(parts[2]))
+                elif path.startswith("/api/memory/") and path.endswith("/reject"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.send(200, app.memory.reject(parts[2]))
+                elif path.startswith("/api/memory/") and path.endswith("/revoke"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.send(200, app.memory.revoke(parts[2]))
                 elif path.startswith("/api/memory/") and path.endswith("/archive"):
                     parts = path.strip("/").split("/")
                     if len(parts) != 4:

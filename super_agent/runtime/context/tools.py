@@ -121,6 +121,7 @@ class MemorySaveTool(JITTool):
         )
         manager.add_dependency(src=str(arguments.get("scope") or "current"), dst=result["id"],
                                relation="derived_from", origin="model", reason=source)
+        manager.record_conclusion_source(result["id"], str(arguments.get("scope") or ""))
         return ToolResult.success(result)
 
 
@@ -172,6 +173,7 @@ class MemoryReleaseTool(JITTool):
         result = manager.memory.release(manager.task_id, str(arguments["id"]))
         if not result.get("ok"):
             return ToolResult.failure(str(result.get("code") or "PERMISSION_DENIED"), str(result.get("error") or ""))
+        manager.builder.pressure.release(manager.task_id, str(arguments["id"]))
         return ToolResult.success(result)
 
 

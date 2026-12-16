@@ -13,7 +13,10 @@ Boundaries preserved from OpenSandboxExecutor:
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -53,6 +56,40 @@ _PROMPT_HEADER = (
     "the repository checkout is at /workspace and every tool path is relative to /workspace."
 )
 
+_GENERIC_RECEIPT_TOKENS = (
+    "任务已完成", "已完成", "全部完成", "完成", "done", "completed", "complete",
+    "task complete", "task is complete", "finished", "success", "成功",
+)
+
+
+def _reusable_conclusions(jit_manager) -> list[dict[str, str]]:
+    """Collect source-attributed conclusions saved via memory_save for long-term candidates.
+
+    Generic "task done" receipts are never promoted into project knowledge: only
+    substantive saved conclusions with their info ids become candidate evidence.
+    """
+    try:
+        items = jit_manager.store.list_info(jit_manager.task_id, info_type="decision")
+    except Exception:
+        return []
+    reusable: list[dict[str, str]] = []
+    for info in items:
+        if str(getattr(info, "status", "valid")) != "valid":
+            continue
+        text = str(getattr(info, "content", "") or "")
+        for prefix in ("[observation] ", "[inference][needs_review] "):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+        text = text.strip()
+        if len(text) < 12:
+            continue
+        lowered = text.lower().strip(" .!。！")
+        if any(lowered == token or (lowered.startswith(token) and len(lowered) <= len(token) + 8)
+               for token in _GENERIC_RECEIPT_TOKENS):
+            continue
+        reusable.append({"id": str(getattr(info, "object_id", "")), "text": text})
+    return reusable
+
 _PROMPT_WRITABLE_RULES = (
     "Rules:\n"
     "- Use the tools to inspect the repository, make the smallest correct change, and verify it before finishing.\n"
@@ -73,6 +110,49 @@ _PROMPT_READONLY_RULES = (
     "Inspect the codebase and reply with a clear diagnosis and evidence report: cite file paths and line numbers, "
     "state what you verified, and list concrete recommended changes."
 )
+
+
+def _compact_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Shrink model-facing tool definitions while preserving names, parameters and enums."""
+    compact: list[dict[str, Any]] = []
+    for spec in tools:
+        if not isinstance(spec, dict) or not isinstance(spec.get("function"), dict):
+            compact.append(spec)
+            continue
+        function = dict(spec["function"])
+        # Names and parameter shapes preserve discovery; long prose descriptions are
+        # removed in compact mode to cut fixed per-request cost.
+        function["description"] = ""
+        parameters = json.loads(json.dumps(function.get("parameters") or {}, ensure_ascii=False))
+
+        def compact_prop(prop: Any) -> Any:
+            if not isinstance(prop, dict):
+                return prop
+            slim: dict[str, Any] = {}
+            if "type" in prop:
+                slim["type"] = prop["type"]
+            if "enum" in prop:
+                slim["enum"] = prop["enum"]
+            if isinstance(prop.get("items"), dict):
+                slim["items"] = compact_prop(prop["items"])
+            if "anyOf" in prop and isinstance(prop["anyOf"], list):
+                slim["anyOf"] = [compact_prop(item) for item in prop["anyOf"]]
+            if isinstance(prop.get("properties"), dict):
+                slim["properties"] = {k: compact_prop(v) for k, v in prop["properties"].items()}
+            if isinstance(prop.get("required"), list):
+                slim["required"] = prop["required"]
+            return slim
+
+        slim_params: dict[str, Any] = {"type": "object"}
+        if isinstance(parameters.get("properties"), dict):
+            slim_params["properties"] = {
+                key: compact_prop(value) for key, value in parameters["properties"].items()
+            }
+        if isinstance(parameters.get("required"), list):
+            slim_params["required"] = parameters["required"]
+        function["parameters"] = slim_params
+        compact.append({**spec, "function": function})
+    return compact
 
 
 def _build_system_prompt(tools: list[dict[str, Any]], *, writable: bool) -> str:
@@ -140,16 +220,128 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
         return verify
 
-    def execute(self, task, workspace: Path, *, heartbeat, cancelled, stopping, poll_inbox=None):
+    def _reset_worktree(self, repo_worktree: Path) -> None:
+        """Drop any partial uncommitted state left by an interrupted executor."""
+        for args in (["checkout", "--", "."], ["clean", "-fd"]):
+            try:
+                subprocess.run(
+                    [self.git, "-C", str(repo_worktree), *args],
+                    capture_output=True, text=True, timeout=15, shell=False,
+                )
+            except Exception:
+                pass
+
+    def _restore_resume_state(self, jit_manager, repo_worktree: Path) -> None:
+        """Verify shared snapshot and budget continuity before a resumed executor may continue."""
+        state = jit_manager.state
+        checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
+        latest = (state.completed_steps or [{}])[-1] if state.completed_steps else {}
+        latest_snapshot = str(latest.get("snapshot_sha256") or "")
+        latest_ref = str(latest.get("snapshot_ref") or "")
+        ref = str(checkpoint.snapshot_ref or "") if checkpoint is not None else ""
+        expected = str(checkpoint.snapshot_sha256 or "") if checkpoint is not None else ""
+        reconciled = False
+        if latest_snapshot and latest_ref.startswith("workspace_snapshot:") and latest_snapshot != expected:
+            # The state committed a step but the process died before the checkpoint row
+            # was updated; the committed step carries the restorable shared snapshot.
+            ref = latest_ref
+            expected = latest_snapshot
+            reconciled = True
+        if checkpoint is None and not ref:
+            # Interrupted before the first checkpoint: only verify budget continuity.
+            budget_ref = str(getattr(state, "budget_ref", "") or "")
+            if budget_ref:
+                self._verify_budget_ledger(budget_ref)
+            return
+        if ref.startswith("workspace_snapshot:"):
+            snapshot_id = ref.split(":", 1)[1]
+            if self.snapshot_store is None:
+                raise RuntimeError(
+                    "context_resume_blocked[snapshot_mismatch]: shared snapshot store is not configured")
+            self._reset_worktree(repo_worktree)
+            try:
+                self.snapshot_store.restore(snapshot_id, repo_worktree)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"context_resume_blocked[snapshot_mismatch]: {exc}") from exc
+            restored = snapshot(self._collect_upload_files(repo_worktree))
+            if expected and restored != expected:
+                raise RuntimeError(
+                    "context_resume_blocked[snapshot_mismatch]: restored snapshot does not match checkpoint hash")
+        else:
+            current = snapshot(self._collect_upload_files(repo_worktree))
+            if expected and current != expected:
+                raise RuntimeError(
+                    "context_resume_blocked[snapshot_mismatch]: workspace does not match checkpoint hash")
+        budget_ref = str((checkpoint.budget_ref if checkpoint is not None else "")
+                         or getattr(state, "budget_ref", "") or "")
+        if budget_ref:
+            self._verify_budget_ledger(budget_ref)
+        if reconciled:
+            jit_manager.save_checkpoint(
+                snapshot_sha256=expected, snapshot_ref=ref,
+                evidence=list((checkpoint.evidence if checkpoint is not None else []) or []),
+                pending=[], budget_ref=budget_ref,
+            )
+
+    def _verify_budget_ledger(self, budget_ref: str) -> None:
+        import sqlite3
+        ledger = Path(budget_ref)
+        if not ledger.is_file():
+            raise RuntimeError(
+                f"context_resume_blocked[budget_unavailable]: shared budget ledger missing: {ledger}")
+        connection = None
+        try:
+            connection = sqlite3.connect(f"file:{ledger}?mode=rw", uri=True, timeout=5)
+            connection.execute("SELECT count(*) FROM charges").fetchone()
+        except Exception as exc:
+            raise RuntimeError(
+                f"context_resume_blocked[budget_unavailable]: {exc}") from exc
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def _verify_pending_intents(self, jit_manager, sandbox_id: str) -> list[dict[str, Any]]:
+        """Settle intents left pending by an interrupted executor; block unknown side effects."""
+        files = decode_files(self.client.download_changes(sandbox_id))
+        verified: list[dict[str, Any]] = []
+        for item in jit_manager.pending_intents():
+            payload = item.get("payload") or {}
+            tool = str(payload.get("tool") or "")
+            args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+            key = str(item.get("intent_key") or "")
+            if tool == "write_file":
+                path = str(args.get("path") or "")
+                expected = str(args.get("content") or "").encode("utf-8")
+                applied = files.get(path) == expected
+            elif tool == "delete_file":
+                path = str(args.get("path") or "")
+                applied = path not in files
+            else:
+                raise RuntimeError(
+                    "context_resume_blocked[INTENT_UNVERIFIED]: unconfirmed non-idempotent "
+                    f"side effect {tool or 'unknown'} ({key}) cannot be verified on site")
+            jit_manager.confirm_side_effect(key, {
+                "tool": tool, "applied": bool(applied), "ok": bool(applied),
+                "verified": True, "resume": "verified_on_site",
+            })
+            verified.append({"intent_key": key, "tool": tool, "applied": bool(applied)})
+        return verified
+
+    def execute(self, task, workspace: Path, *, heartbeat, cancelled, stopping, poll_inbox=None,
+                ack_inbox=None):
         perms = self._effective_permissions(task)
         budget = None
+        ledger = None
         if self.config.executor_task_tokens or self.config.executor_task_usd or self.config.executor_daily_usd:
             # Workers allocate <state>/workspaces/<task>/<attempt> across retries and continuations.
+            # The ledger object is created only after resume verification so a missing
+            # shared ledger is detected instead of being silently recreated.
             ledger = getattr(self, "budget_path", workspace.parent / "worker-budget.sqlite")
-            budget = WorkerBudget(ledger, task["id"], self.config)
         writable = "workspace.write" in perms
         jit_enabled = bool(getattr(self.config, "context_management_enabled", False))
         jit_manager = None
+        resume_plan: dict[str, Any] = {"status": "disabled"}
         if jit_enabled:
             state_dir = workspace.parent.parent
             store = self.context_store
@@ -159,25 +351,53 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if legacy_file.exists():
                 store.import_legacy_sqlite(legacy_file)
             owner = str(task.get("assignment_id") or f"{task['id']}:{task.get('attempt', 0)}")
+            settings = settings_from_config(self.config)
             jit_manager = JITContextManager(
-                store, settings_from_config(self.config),
+                store, settings,
                 task_id=task["id"], owner=owner,
                 project=task.get("repository") or self.config.repository,
+                lease_seconds=float(getattr(settings, "lease_seconds", 7200.0)),
             )
             resumed = jit_manager.resume()
-            if resumed.get("status") not in ("resumed", "needs_verification"):
-                wave = int(task.get("continuation_wave") or 0)
-                jit_manager.start_task(
-                    task_id=task["id"], goal=str(task.get("title") or task.get("text") or ""),
-                    constraints=[f"mandate={','.join(sorted(perms))}", "no commit/push/deploy"],
-                    acceptance=[str(x) for x in (task.get("acceptance") or [])],
-                    user_prompt=str(task.get("text") or ""),
-                    instruction_event_id=f"task:{task['id']}:attempt:{task.get('attempt', 0)}:wave:{wave}",
-                    first_step={"id": "S1", "objective": str(task.get("title") or task.get("text") or ""),
-                                "requires": [], "checks": []},
-                    budget_ref=str(ledger) if budget else "",
-                )
+            resume_status = str(resumed.get("status") or "")
+            if resume_status == "no_checkpoint":
+                if store.get_state(task["id"]) is None:
+                    wave = int(task.get("continuation_wave") or 0)
+                    required_checks = task.get("required_checks")
+                    if required_checks is None:
+                        required_checks = list(getattr(self.config, "context_required_checks", ()) or ())
+                    jit_manager.start_task(
+                        task_id=task["id"], goal=str(task.get("title") or task.get("text") or ""),
+                        constraints=[f"mandate={','.join(sorted(perms))}", "no commit/push/deploy"],
+                        acceptance=[str(x) for x in (task.get("acceptance") or [])],
+                        user_prompt=str(task.get("text") or ""),
+                        instruction_event_id=f"task:{task['id']}:attempt:{task.get('attempt', 0)}:wave:{wave}",
+                        first_step={"id": "S1", "objective": str(task.get("title") or task.get("text") or ""),
+                                    "requires": [], "checks": []},
+                        budget_ref=str(ledger) if ledger is not None else "",
+                        required_checks=[str(item) for item in required_checks if str(item or "").strip()],
+                    )
+                    resume_plan = {"status": "initialized"}
+                else:
+                    # Interrupted before the first checkpoint: never re-initialize, take over the state.
+                    if not store.acquire_lease(task["id"], owner, jit_manager._lease_until()):
+                        raise RuntimeError(
+                            "context_resume_blocked[lease_held]: active lease belongs to another executor")
+                    resume_plan = {"status": "resumed", "needs_verification": True,
+                                   "no_checkpoint": True}
+            elif resume_status in ("resumed", "needs_verification"):
+                # Take over execution atomically; an active lease held by another executor blocks.
+                if not store.acquire_lease(task["id"], owner, jit_manager._lease_until()):
+                    raise RuntimeError(
+                        "context_resume_blocked[lease_held]: active lease belongs to another executor")
+                resume_plan = {"status": "resumed",
+                               "needs_verification": resume_status == "needs_verification"}
+            else:
+                raise RuntimeError(
+                    f"context_resume_blocked[{resume_status}]: {resumed.get('reason') or resume_status}")
         repo_worktree, branch = self._prepare_worktree(task, workspace)
+        if jit_manager is not None and resume_plan.get("status") == "resumed":
+            self._restore_resume_state(jit_manager, repo_worktree)
         user_prompt = self._build_prompt(task, workspace=workspace)
         env = self._build_env()
         upload_bundle = self._collect_upload_files(repo_worktree)
@@ -214,6 +434,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if cancelled() or stopping.is_set():
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             self.client.upload_files(sandbox_id, upload_bundle)
+            if jit_manager is not None and resume_plan.get("needs_verification"):
+                self._verify_pending_intents(jit_manager, sandbox_id)
             try:
                 heartbeat(output_bytes=64, force_progress=True)
             except TypeError:
@@ -245,58 +467,198 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if jit_manager is not None:
                 register_context_tools(registry, manager=jit_manager, context=context)
             tools = registry.get_tool_schemas(context)
+            if jit_manager is not None and getattr(self.config, "context_compact_tool_schemas", True):
+                tools = _compact_tool_schemas(tools)
             system_prompt = _build_system_prompt(tools, writable=writable)
+
+            def _file_hashes(files: dict[str, bytes]) -> dict[str, str]:
+                return {path: hashlib.sha256(raw).hexdigest() for path, raw in files.items()}
+
+            known_hashes = {path: hashlib.sha256(raw).hexdigest()
+                            for path, raw in upload_bundle.items()}
 
             def execute_tool(name: str, args: dict[str, Any]) -> str:
                 if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
                     raise RuntimeError("Unsafe patch state; no further tools allowed")
                 if jit_manager is not None and is_side_effect_tool(name):
                     context.extras.pop("verification", None)
-                return serialize_for_model(registry.execute(name, args, context))
+                raw_result = registry.execute(name, args, context)
+                serialized = serialize_for_model(raw_result)
+                if jit_manager is not None:
+                    try:
+                        parsed_ok = bool(getattr(raw_result, "ok", True))
+                        if is_side_effect_tool(name):
+                            jit_manager.note_mutation(name, ok=parsed_ok)
+                        step_id = str(jit_manager.state.current_step.get("id") or "S1")
+                        changed: list[str] | None = None
+                        hashes: dict[str, str] | None = None
+                        if is_side_effect_tool(name) and parsed_ok:
+                            # Observe the real workspace diff after the side effect so
+                            # writes/edits/patches/deletes/commands all invalidate
+                            # version-bound observations and dependencies.
+                            current_files = decode_files(self.client.download_changes(sandbox_id))
+                            hashes = {path: hashlib.sha256(raw).hexdigest()
+                                      for path, raw in current_files.items()}
+                            changed = [path for path, value in hashes.items()
+                                       if known_hashes.get(path) != value]
+                            changed.extend(path for path in known_hashes if path not in hashes)
+                            known_hashes.clear()
+                            known_hashes.update(hashes)
+                        jit_manager.observe_tool_result(
+                            name=name, args=args if isinstance(args, dict) else {},
+                            result=serialized, step_id=step_id,
+                            changed_files=changed, file_hashes=hashes,
+                        )
+                    except Exception:
+                        # Observation/invalidation must never change a tool's result.
+                        pass
+                return serialized
 
             def snapshot_in_sandbox() -> str:
                 return snapshot(decode_files(self.client.download_changes(sandbox_id)))
 
+            def verify_intent(intent: dict[str, Any]) -> dict[str, Any]:
+                payload = intent.get("payload") if isinstance(intent.get("payload"), dict) else {}
+                tool = str(payload.get("tool") or "")
+                args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+                files = decode_files(self.client.download_changes(sandbox_id))
+                if tool == "write_file":
+                    path = str(args.get("path") or "")
+                    expected = str(args.get("content") or "").encode("utf-8")
+                    return {"verifiable": True, "applied": files.get(path) == expected}
+                if tool == "delete_file":
+                    return {"verifiable": True, "applied": str(args.get("path") or "") not in files}
+                return {"verifiable": False, "applied": False}
+
+            def prepare_step_commit(evidence: dict[str, Any]) -> str:
+                """Sync the sandbox worktree and capture the shared snapshot BEFORE state commit.
+
+                The committed step records this snapshot ref, so a crash between the state
+                commit and the checkpoint row update can still be restored exactly.
+                """
+                if self.snapshot_store is None:
+                    return ""
+                files = decode_files(self.client.download_changes(sandbox_id))
+                root = Path(repo_worktree).resolve()
+                for rel, raw in files.items():
+                    candidate = (root / rel).resolve()
+                    if not candidate.is_relative_to(root):
+                        continue
+                    candidate.parent.mkdir(parents=True, exist_ok=True)
+                    candidate.write_bytes(raw)
+                for rel in upload_bundle:
+                    if rel in files:
+                        continue
+                    candidate = (root / rel).resolve()
+                    if candidate.is_relative_to(root) and candidate.is_file() and not candidate.is_symlink():
+                        candidate.unlink()
+                changes = self._collect_git_changes(repo_worktree)
+                report_stub: dict[str, Any] = {}
+                meta_stub: dict[str, Any] = {}
+                self._maybe_capture_snapshot(task, repo_worktree, changes, report_stub, meta_stub)
+                snapshot_id = report_stub.get("snapshot_id")
+                return f"workspace_snapshot:{snapshot_id}" if snapshot_id else ""
+
+            def commit_step_snapshot(finalized: dict[str, Any]) -> None:
+                """Persist the committed step's snapshot reference in the checkpoint row."""
+                ref = str(finalized.get("snapshot_ref") or "")
+                evidence = finalized.get("evidence") if isinstance(finalized.get("evidence"), dict) else {}
+                if not ref or not str(evidence.get("snapshot_sha256") or ""):
+                    return
+                jit_manager.save_checkpoint(
+                    snapshot_sha256=str(evidence.get("snapshot_sha256") or ""),
+                    snapshot_ref=ref,
+                    evidence=[{"step_id": finalized.get("step_id"), **evidence}],
+                    pending=[], budget_ref=jit_manager.state.budget_ref,
+                )
+
             def verify_step(request: dict[str, Any]) -> dict[str, Any]:
                 files = decode_files(self.client.download_changes(sandbox_id))
                 current_snapshot = snapshot(files)
-                evidence = dict(context.extras.get("verification") or {})
+                state = jit_manager.state
+                records: list[dict[str, Any]] = []
+                for record in context.extras.get("verification_records") or []:
+                    if isinstance(record, dict) and record.get("profile") not in {
+                        r.get("profile") for r in records
+                    }:
+                        records.append(dict(record))
+                single = context.extras.get("verification")
+                if isinstance(single, dict) and single.get("profile") not in {
+                    r.get("profile") for r in records
+                }:
+                    records.append(dict(single))
+                required: list[str] = []
+                for value in [*state.required_checks, *(request.get("pending_checks") or [])]:
+                    text = str(value or "").strip()
+                    if text and text not in required:
+                        required.append(text)
                 missing = [str(ref) for ref in (request.get("artifact_refs") or [])
                            if str(ref) not in files and not any(path.endswith("/" + str(ref)) for path in files)]
-                if missing:
-                    evidence = {"status": "not_verified", "reason": "missing artifact refs: " + ",".join(missing)}
-                elif not evidence:
-                    if jit_manager.state.readonly and not (request.get("pending_checks") or []):
-                        evidence = {"status": "not_applicable",
-                                    "reason": "read-only analysis with bounded source evidence",
-                                    "profile": "program_decision"}
+                scope_hashes: dict[str, str] = {}
+                for ref in request.get("artifact_refs") or []:
+                    text = str(ref)
+                    if text in files:
+                        scope_hashes[text] = hashlib.sha256(files[text]).hexdigest()
                     else:
-                        evidence = {"status": "not_verified", "reason": "no program check evidence"}
-                evidence["snapshot_sha256"] = current_snapshot
+                        matched = next((path for path in files if path.endswith("/" + text)), "")
+                        if matched:
+                            scope_hashes[matched] = hashlib.sha256(files[matched]).hexdigest()
+                statuses = {str(r.get("status") or "not_verified") for r in records}
+                if missing:
+                    status, reason = "not_verified", "missing artifact refs: " + ",".join(missing)
+                elif records and statuses == {"passed"}:
+                    status, reason = "passed", ""
+                elif "failed" in statuses:
+                    status, reason = "failed", "a program check failed"
+                elif records:
+                    status, reason = "not_verified", "program check did not pass"
+                else:
+                    status, reason = "not_verified", "no program check evidence"
                 context.extras.pop("verification", None)
-                return evidence
+                return {
+                    "status": status, "task_id": task["id"],
+                    "step_id": request.get("step_id"), "scope": request.get("step_id"),
+                    "profile": records[0].get("profile") if records else "",
+                    "check_id": records[0].get("check_id") if records else "",
+                    "checks": records, "required_checks": required,
+                    "snapshot_sha256": current_snapshot, "scope_hashes": scope_hashes,
+                    "instruction_version": state.instruction_version,
+                    "source": "trusted_check_runner", "reason": reason,
+                }
 
             def gate_in_sandbox() -> dict[str, Any]:
-                current_snapshot = snapshot_in_sandbox()
-                gate = jit_manager.final_gate(snapshot_sha256=current_snapshot)
+                files = decode_files(self.client.download_changes(sandbox_id))
+                current_snapshot = snapshot(files)
+                gate = jit_manager.final_gate(snapshot_sha256=current_snapshot,
+                                              file_hashes=_file_hashes(files))
                 context.extras["final_gate"] = gate
                 return gate
 
+            initial_events = [dict(item) for item in (task.get("follow_up_events") or [])
+                              if isinstance(item, dict)]
+            initial_served = {"done": False}
+
             def deliver_inbox() -> list[dict[str, Any]]:
-                if poll_inbox is None or jit_manager is None:
-                    return []
-                fresh = list(poll_inbox() or [])
+                fresh: list[dict[str, Any]] = []
+                if not initial_served["done"]:
+                    initial_served["done"] = True
+                    fresh.extend(initial_events)
+                if poll_inbox is not None:
+                    fresh.extend(list(poll_inbox() or []))
+                acked: list[dict[str, Any]] = []
                 for item in fresh:
-                    text = str(item.get("text") or item.get("message") or item.get("content") or "")
-                    if not text:
-                        continue
-                    jit_manager.append_instruction(
-                        event_id=f"inbox:{task['id']}:{item.get('seq') or item.get('id')}",
-                        text=text, author=str(item.get("actor") or "user"),
-                        supersedes=str(item.get("supersedes") or ""),
-                    )
+                    if jit_manager is not None:
+                        jit_manager.ingest_event(item, source="inbox")
+                    acked.append(item)
+                if ack_inbox is not None and acked:
+                    try:
+                        ack_inbox(acked)
+                    except Exception:
+                        pass
                 return fresh
 
+            if ledger is not None:
+                budget = WorkerBudget(ledger, task["id"], self.config)
             with self._command_heartbeat(heartbeat):
                 try:
                     loop_result = run_tool_loop(
@@ -317,6 +679,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         verify_step=verify_step if jit_manager is not None else None,
                         final_gate=gate_in_sandbox if jit_manager is not None else None,
                         poll_inbox=deliver_inbox,
+                        verify_intent=verify_intent if jit_manager is not None else None,
+                        on_step_committed=commit_step_snapshot if jit_manager is not None else None,
+                        prepare_step_commit=prepare_step_commit if jit_manager is not None else None,
                     )
                 except (ModelWorkerError, ModelOutputTruncated) as exc:
                     loop_error = str(exc)
@@ -352,31 +717,51 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 pass
 
         delivery_gate: dict[str, Any] | None = None
+        report_verification: dict[str, Any] = {"status": "not_verified"}
         if jit_manager is not None:
-            final_snapshot = snapshot(self._collect_upload_files(repo_worktree))
+            worktree_files = self._collect_upload_files(repo_worktree)
+            final_snapshot = snapshot(worktree_files)
+            final_hashes = {path: hashlib.sha256(raw).hexdigest() for path, raw in worktree_files.items()}
             if jit_manager.pending_completion:
                 # Defensive fallback: the loop normally finalizes while the sandbox is live.
+                state = jit_manager.state
+                request = dict(state.pending_completion)
+                fallback = {
+                    "status": "not_verified", "task_id": task["id"],
+                    "step_id": request.get("step_id"), "scope": request.get("step_id"),
+                    "checks": [], "required_checks": list(state.required_checks),
+                    "snapshot_sha256": final_snapshot, "scope_hashes": {},
+                    "instruction_version": state.instruction_version,
+                    "source": "trusted_check_runner",
+                    "reason": "completion request was not settled in-loop",
+                }
                 jit_completion = jit_manager.finalize_step(
-                    verification=verification or {"status": "not_verified",
-                                                  "reason": "completion request was not settled in-loop"},
-                    snapshot_sha256=final_snapshot,
+                    verification=fallback, snapshot_sha256=final_snapshot,
                 )
-            delivery_gate = (context.extras.get("final_gate") if context is not None else None)
-            if not delivery_gate or delivery_gate.get("snapshot_sha256") != final_snapshot:
-                delivery_gate = jit_manager.final_gate(snapshot_sha256=final_snapshot)
+            # Always re-validate at the delivery boundary: a concurrent instruction
+            # or state change since the in-loop gate must not survive as ready_for_review.
+            delivery_gate = jit_manager.final_gate(
+                snapshot_sha256=final_snapshot, file_hashes=final_hashes,
+            )
+            report_verification = jit_manager.verification_report()
             jit_manager.save_checkpoint(
                 snapshot_sha256=final_snapshot, snapshot_ref=f"worktree:{branch}",
-                evidence=[verification or {"status": "not_verified"}],
+                evidence=[report_verification],
                 pending=[{"status": "confirmed" if delivery_gate.get("ok") else "unverified",
                           "result": delivery_gate}],
             )
-            if delivery_gate.get("ok") and loop_result and loop_result.get("final_text"):
-                jit_manager.submit_candidate(
-                    title=str(task.get("title") or "worker result")[:200],
-                    content=str(loop_result["final_text"])[:4000],
-                    source_version=final_snapshot[:12],
-                    evidence_refs=[f"worktree:{branch}", f"snapshot:{final_snapshot[:12]}"],
-                )
+            if delivery_gate.get("ok") and delivery_gate.get("committed") and loop_result:
+                conclusions = _reusable_conclusions(jit_manager)
+                if conclusions:
+                    jit_manager.submit_candidate(
+                        title=str(task.get("title") or "worker result")[:200],
+                        content="\n".join(item["text"] for item in conclusions)[:4000],
+                        source_version=final_snapshot[:12],
+                        evidence_refs=[f"worktree:{branch}", f"snapshot:{final_snapshot[:12]}"]
+                                      + [f"info:{item['id']}" for item in conclusions],
+                    )
+        else:
+            report_verification = verification or {"status": "not_verified"}
 
         (workspace / "executor.stdout.log").write_text(stdout, encoding="utf-8", errors="replace")
         (workspace / "executor.stderr.log").write_text(stderr, encoding="utf-8", errors="replace")
@@ -391,7 +776,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
         stop_reason = loop_result.get("error") if loop_result and loop_result["status"] == "blocked" else None
         usage = budget.snapshot() if budget else {}
         if delivery_gate is not None and not delivery_gate.get("ok") and not stop_reason:
-            stop_reason = f"final_gate: {delivery_gate.get('reason') or delivery_gate.get('status')}"
+            code = str(delivery_gate.get("reason_code") or "")
+            detail = delivery_gate.get("reason") or delivery_gate.get("status")
+            stop_reason = f"final_gate[{code}]: {detail}" if code else f"final_gate: {detail}"
         if loop_error:
             returncode = 1
             completion_error = None
@@ -419,7 +806,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
         report = {
             "mode": self.name,
-            "verification": verification or {"status": "not_verified"},
+            "verification": report_verification,
             "task_id": task["id"],
             "attempt": task["attempt"],
             "return_code": returncode,

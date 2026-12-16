@@ -13,9 +13,9 @@ Super-Agent connects a browser conversation dashboard to a task queue, workers, 
 
 ## Just-in-time context management
 
-Super-Agent treats the context window as working memory. Structured task state keeps the goal, constraints, and next action in view. In the design under development, the runtime first removes duplicates. At 80% of the input budget, the worker decides what to keep, summarize, or archive for later retrieval.
+Super-Agent treats the context window as working memory. Structured task state keeps the goal, constraints, and next action in view. With experimental context management enabled, the runtime removes duplicates before each model request. At 80% of the input budget, the worker decides what to keep, summarize, or archive for later retrieval.
 
-[Design and examples (中文)](docs/即时上下文.md) · The existing experimental context manager is off by default.
+[Design and examples (中文)](docs/即时上下文.md) · The experimental context manager is off by default.
 
 ## Features
 

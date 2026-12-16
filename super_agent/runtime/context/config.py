@@ -1,7 +1,8 @@
 """Experimental settings for just-in-time context management.
 
 Defaults mirror the hand-off document: the mechanism is OFF, 16K is an input
-soft target, 4K is reserved for output and reclamation starts at 12K.  All
+soft target, 4K is reserved for output. The live pressure hook uses 80% of the
+calibrated input target; soft_limit_tokens remains a legacy diagnostic.  All
 numbers are tokens; a provider window smaller than target + reserve + safety
 margin wins.  No char/byte/token units are mixed here.
 """
@@ -24,6 +25,10 @@ class ContextSettings:
     provider_window_tokens: int = 0
     # Hard ceiling for dynamic step splitting; zero disables splitting.
     max_step_splits: int = 2
+    # T07/T08: emit a compact working-state projection to the model.
+    compact_state: bool = True
+    # Execution lease duration; short leases allow crash takeover after expiry.
+    lease_seconds: float = 7200.0
 
     def effective_target(self) -> int:
         """Input ceiling: the smaller of the target and the provider-safe window."""
@@ -60,4 +65,6 @@ def settings_from_config(config: Any) -> ContextSettings:
         tool_preview_chars=int(flag("context_tool_preview_chars", 3000)),
         max_pinned_tokens=int(flag("context_max_pinned_tokens", 4000)),
         provider_window_tokens=int(flag("context_provider_window_tokens", 0)),
+        compact_state=bool(flag("context_compact_state", True)),
+        lease_seconds=float(flag("context_lease_seconds", 7200.0)),
     )

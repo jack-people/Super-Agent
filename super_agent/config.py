@@ -121,6 +121,12 @@ class Config:
     context_tool_preview_chars: int = 3000
     context_max_pinned_tokens: int = 4000
     context_provider_window_tokens: int = 0
+    # Trusted task configuration: executable check IDs that cannot be waived by the model.
+    context_required_checks: tuple[str, ...] = ()
+    # T07/T08 management-cost controls (compact schemas / state view when JIT is on).
+    context_compact_tool_schemas: bool = True
+    context_compact_state: bool = True
+    context_lease_seconds: float = 7200.0
     # V0.5 Section 5 Separation of Compute, State, and Environment
     runtime_role: str = "all"
     artifact_store_dir: str = ""
@@ -382,6 +388,19 @@ class Config:
                 raise UserError(f"{name} must be an integer between {low} and {high}")
         if self.context_soft_limit_tokens >= self.context_target_tokens:
             raise UserError("context_soft_limit_tokens must be smaller than context_target_tokens")
+        for name in ("context_compact_tool_schemas", "context_compact_state"):
+            if type(getattr(self, name)) is not bool:
+                raise UserError(f"{name} must be boolean")
+        lease = self.context_lease_seconds
+        if type(lease) not in (int, float) or isinstance(lease, bool) or not math.isfinite(lease) \
+                or not 0 < lease <= 86400:
+            raise UserError("context_lease_seconds must be a number in (0, 86400]")
+        required_checks = self.context_required_checks
+        if isinstance(required_checks, str) or not isinstance(required_checks, (tuple, list)):
+            raise UserError("context_required_checks must be a list of check profile IDs")
+        for item in required_checks:
+            if not isinstance(item, str) or not item.strip() or len(item) > 80:
+                raise UserError("context_required_checks entries must be non-empty strings of at most 80 characters")
         if self.runtime_role not in ("all", "control-plane", "worker"):
             raise UserError("runtime_role must be all, control-plane, or worker")
         if not isinstance(self.artifact_store_dir, str) or len(self.artifact_store_dir) > 500 or "\x00" in self.artifact_store_dir:

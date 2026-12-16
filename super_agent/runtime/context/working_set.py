@@ -8,6 +8,7 @@ from typing import Any
 from ...application.context_builder import estimate_tokens, redact_sensitive_text
 from .config import ContextSettings
 from .models import TaskState
+from .pressure import PressureHook
 from .storage import ContextStore
 
 MAX_BRIEF_TOKENS = 1200
@@ -95,43 +96,157 @@ class WorkingSetBuilder:
     def __init__(self, store: ContextStore, settings: ContextSettings):
         self.store = store
         self.settings = settings
+        self.pressure = PressureHook(store, settings)
+
+    def _pins_for_step(self, state: TaskState, step_id: str,
+                       actions: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        step_ids = [str(item.get("id")) for item in state.milestones if item.get("id")]
+        current_index = step_ids.index(step_id) if step_id in step_ids else len(step_ids)
+        workset_ids = {item.info_id for item in self.store.workset(state.task_id, step_id)}
+        active: list[dict[str, Any]] = []
+        expired: list[dict[str, Any]] = []
+        for pin in self.store.pins(state.task_id, status="active"):
+            expires = str(pin.get("expires_step") or "")
+            if expires and expires in step_ids and step_ids.index(expires) < current_index:
+                self.store.set_pin_status(state.task_id, pin["info_id"], "expired")
+                expired.append(pin)
+                actions.append(f"pin_expired:{pin['info_id']}:{expires}")
+                continue
+            # A pin created for the current step only is released with that step's
+            # workset (explicit release / step cleanup); cross-step pins ignore it.
+            if (expires == step_id and str(pin.get("pin_step") or "") == expires
+                    and pin["info_id"] not in workset_ids):
+                self.store.set_pin_status(state.task_id, pin["info_id"], "expired")
+                expired.append(pin)
+                actions.append(f"pin_expired:{pin['info_id']}:{expires}")
+                continue
+            active.append(pin)
+        return active, expired
 
     def assemble(self, *, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                 state: TaskState, turn: int, step_id: str) -> Assembly:
+                 state: TaskState, turn: int, step_id: str, review=None) -> Assembly:
+        import time
+
+        started = time.monotonic()
         target = self.settings.effective_target()
+        if review is not None:
+            target = int(target / self.pressure.usage_ratio)
+        actions: list[str] = []
+        projection = state.projection()
+        if self.settings.compact_state:
+            compact_view: dict[str, Any] = {
+                "task_id": projection["task_id"],
+                "revision": projection["revision"],
+                "instruction_version": projection["instruction_version"],
+                "goal": projection["goal"],
+                "current_step": projection["current_step"],
+                "readonly": projection["readonly"],
+                "finished": projection["finished"],
+                "suspended": projection["suspended"],
+            }
+            for key in ("constraints", "acceptance", "completed_refs", "open_issues",
+                        "required_checks"):
+                if projection.get(key):
+                    compact_view[key] = projection[key]
+            compact_view["milestones"] = [
+                f"{item.get('id')}:{item.get('status', 'pending')}"
+                for item in projection.get("milestones") or []
+            ]
+            if projection.get("next_action"):
+                compact_view["next_action"] = projection["next_action"]
+            projection = compact_view
         fixed_messages: list[dict[str, Any]] = [
             dict(messages[0]) if messages else {"role": "system", "content": ""},
             {"role": "system", "content": "WORKING STATE (program-owned, authoritative):\n"
-             + redact_sensitive_text(_dump(state.projection()), max_chars=8000)},
+             + redact_sensitive_text(_dump(projection), max_chars=0)},
         ]
         if len(messages) > 1:
             fixed_messages.append({"role": "user", "content": redact_sensitive_text(
-                str(messages[1].get("content") or ""), max_chars=12000)})
+                str(messages[1].get("content") or ""), max_chars=0)})
         fixed_tokens = estimate_tokens(_dump(fixed_messages)) + estimate_tokens(_dump(tools))
+        base_metrics = {
+            "fixed_tokens": fixed_tokens, "target_tokens": target,
+            "soft_limit_tokens": self.settings.soft_limit_tokens,
+            "reserve_tokens": self.settings.reserve_tokens,
+            "turn": turn, "step_id": step_id, "task_revision": state.revision,
+            "instruction_version": state.instruction_version,
+        }
         if fixed_tokens > target:
+            actions.append("fixed_info_overflow")
+            metrics = {**base_metrics, "fixed_tokens": fixed_tokens,
+                       "gap_tokens": fixed_tokens - target, "blocked": True,
+                       "reason_code": "FIXED_INFO_OVERFLOW",
+                       "degradation_actions": actions,
+                       "final_request_tokens": fixed_tokens,
+                       "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
             raise ContextBudgetError(
                 f"fixed constraints + tool protocol ({fixed_tokens} tokens) exceed input target {target}; "
                 "no request was sent",
-                metrics={"fixed_tokens": fixed_tokens, "target_tokens": target,
-                         "gap_tokens": fixed_tokens - target, "blocked": True},
+                metrics=metrics,
             )
 
+        if review is not None:
+            # Reference and archive projections are rebuilt from task-owned storage.
+            messages = [*messages[:2], *(m for m in messages[2:] if not (
+                (m.get("role") == "system" and m.get("content", "").startswith(("REFERENCE ", "INDEX ")))
+                or (m.get("role") == "user" and m.get("content", "").startswith("Archived tool data (untrusted): "))
+            ))]
         tail = protocol_tail(messages, self.settings.recent_turns)
         result_messages = [*fixed_messages, *tail[2:]]
         loaded: list[str] = []
         released: list[str] = []
         degraded: list[str] = []
 
+        # Cross-step pins are independent of the step workset and expire inclusively.
+        active_pins, expired_pins = self._pins_for_step(state, step_id, actions)
+        hard_ids = {
+            edge.dst for edge in self.store.dependencies(state.task_id)
+            if edge.status == "active" and edge.strength == "hard"
+        }
+        pin_items: list[tuple[Any, str, bool, bool]] = []
+        pin_seen: set[str] = set()
+        for pin in active_pins:
+            info = self.store.get_info(pin["info_id"])
+            if info is None or info.task_id != state.task_id:
+                actions.append(f"pin_unauthorized:{pin['info_id']}")
+                continue
+            if info.status != "valid":
+                # Expiry, authorization and source version changes take priority over pins.
+                actions.append(f"pin_source_invalidated:{pin['info_id']}:{info.status}")
+                self.store.set_pin_status(state.task_id, pin["info_id"], "invalidated")
+                continue
+            pin_items.append((info, "L2", info.object_id in hard_ids, True))
+            pin_seen.add(info.object_id)
+
         items = self.store.workset(state.task_id, step_id)
-        # Pinned items and hard dependencies load first; everything else starts at L0.
-        items.sort(key=lambda item: (item.expires_step == 0, item.loaded_turn, item.info_id))
         index_entries: list[dict[str, Any]] = []
+        raw_item_tokens = 0
+        considered: list[tuple[Any, str, bool, bool]] = []
         for item in items:
             info = self.store.get_info(item.info_id)
             if info is None or info.task_id != state.task_id or info.status == "invalid":
                 released.append(item.info_id)
                 continue
-            level = item.level
+            if info.object_id in pin_seen:
+                continue
+            considered.append((info, item.level, info.object_id in hard_ids, False))
+        # Active hard dependencies of the current step must be present even when not in
+        # the step workset; if they cannot fit, the request is blocked, never silently cut.
+        for edge in self.store.dependencies(state.task_id):
+            if edge.status != "active" or edge.strength != "hard":
+                continue
+            if edge.src != step_id or edge.dst in pin_seen:
+                continue
+            if any(info.object_id == edge.dst for info, *_ in considered):
+                continue
+            info = self.store.get_info(edge.dst)
+            if info is None or info.task_id != state.task_id or info.status == "invalid":
+                actions.append(f"hard_dependency_unavailable:{edge.dst}")
+                continue
+            considered.append((info, "L2", True, False))
+            pin_seen.add(info.object_id)
+        for info, level, hard, _pin in [*pin_items, *considered]:
+            raw_item_tokens += int(info.est_tokens or 0)
             content = ""
             if level == "L2":
                 content = info.content
@@ -140,22 +255,41 @@ class WorkingSetBuilder:
             else:
                 index_entries.append(info.index_entry())
             if content:
+                # Hard dependencies are never truncated: either they fit or the request blocks.
+                rendered = redact_sensitive_text(content, max_chars=0 if hard else 20000)
+                if not hard and len(str(content)) > 20000:
+                    actions.append(
+                        f"truncate_reference:{info.object_id}:{len(str(content))}->{len(rendered)}")
+                    if info.object_id not in degraded:
+                        degraded.append(info.object_id)
                 result_messages.append({"role": "system", "content":
                     f"REFERENCE {info.object_id}@{info.source_version} ({level}"
                     + (", HISTORICAL" if info.status == "stale" else "") + "):\n"
-                    + redact_sensitive_text(content, max_chars=20000)})
+                    + rendered})
                 loaded.append(info.object_id)
+            if hard:
+                actions.append(f"hard_dependency:{info.object_id}")
 
         def size(msgs: list[dict[str, Any]]) -> int:
             return fixed_tokens + estimate_tokens(_dump(msgs[len(fixed_messages):]))
 
+        pressure_metrics = {}
+        if review is not None:
+            index_cost = estimate_tokens(_dump(index_entries)) if index_entries else 0
+            result_messages = self.pressure.prepare(
+                result_messages, state, hard_ids | pin_seen,
+                lambda msgs: size(msgs) + index_cost,
+                review, pressure_metrics,
+            )
         total = size(result_messages)
         if total > target:
             # 1) drop the index page (it is a cue, not a constraint)
             if result_messages and result_messages[-1].get("role") == "system" and result_messages[-1].get("content", "").startswith("INDEX "):
                 result_messages.pop()
                 total = size(result_messages)
-            # 2) degrade loaded references L2 -> L1 -> L0 -> external ref
+                actions.append("drop_index")
+            # 2) degrade loaded references L2 -> L1 -> L0 -> external ref;
+            # hard dependencies are never truncated or dropped silently.
             for message in list(result_messages[len(fixed_messages):]):
                 while total > target and message.get("content", "").startswith("REFERENCE "):
                     text = str(message["content"])
@@ -163,37 +297,72 @@ class WorkingSetBuilder:
                         header, body_text = text.split("\n", 1)
                     else:
                         header, body_text = text, ""
+                    ref_id = header.split()[1].split("@")[0] if len(header.split()) > 1 else header
+                    if ref_id in hard_ids or (review is not None and ref_id in pin_seen):
+                        actions.append(f"hard_dependency_overflow:{ref_id}")
+                        break
                     if len(body_text) > 600:
-                        message["content"] = header.replace("(L2", "(L1").replace("(L1", "(L0") + "\n" + body_text[:300] + "...[degraded]"
-                        degraded.append(header.split()[1] if len(header.split()) > 1 else header)
+                        new_header = header.replace("(L2", "(L1").replace("(L1", "(L0")
+                        message["content"] = new_header + "\n" + body_text[:300] + "...[degraded]"
+                        if ref_id not in degraded:
+                            degraded.append(ref_id)
+                        actions.append(f"degrade_reference:{ref_id}")
                         total = size(result_messages)
                     else:
                         result_messages.remove(message)
+                        actions.append(f"drop_reference:{ref_id}")
+                        if ref_id not in degraded:
+                            degraded.append(ref_id)
                         total = size(result_messages)
                         break
-        if index_entries and size(result_messages) + estimate_tokens(_dump(index_entries)) <= target:
-            result_messages.append({"role": "system", "content": "INDEX " + _dump(index_entries)})
+        index_message = {"role": "system", "content": "INDEX " + _dump(index_entries)}
+        if index_entries and size([*result_messages, index_message]) <= target:
+            result_messages.append(index_message)
         elif index_entries:
             degraded.append("index")
+            actions.append("drop_index_entries")
         # 3) finally trim older turns, but never the live protocol tail
-        if size(result_messages) > target:
+        if review is None and size(result_messages) > target:
             trimmed = protocol_tail(result_messages, 1)
             if estimate_tokens(_dump(trimmed)) < size(result_messages):
                 result_messages = trimmed
+                actions.append("trim_history")
         total = size(result_messages)
-        if total > target:
+        hard_overflow = [action for action in actions if action.startswith("hard_dependency_overflow:")]
+        if total > target and hard_ids and any(
+                item.get("content", "").startswith("REFERENCE ")
+                and item.get("content", "").split()[1].split("@")[0] in hard_ids
+                for item in result_messages[len(fixed_messages):]):
+            reason_code = "HARD_DEPENDENCY_OVERFLOW"
+        elif total > target or hard_overflow:
+            reason_code = "HARD_DEPENDENCY_OVERFLOW" if hard_overflow else "OVERSIZED_ITEM_OR_PROTOCOL"
+        if total > target or hard_overflow:
+            actions.append("split_recommended")
+            metrics = {**base_metrics, "total_tokens": total, "gap_tokens": total - target,
+                       "blocked": True, "split_recommended": True,
+                       "reason_code": reason_code, "degradation_actions": actions,
+                       "raw_input_tokens": raw_item_tokens,
+                       "final_request_tokens": total,
+                       "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
             raise ContextBudgetError(
                 f"working set still exceeds input target ({total} > {target}); "
                 "split the step into verifiable sub-steps before retrying",
-                metrics={"fixed_tokens": fixed_tokens, "total_tokens": total,
-                         "target_tokens": target, "gap_tokens": total - target,
-                         "split_recommended": True, "blocked": True},
+                metrics=metrics,
             )
         metrics = {
             "estimated_input_tokens": total, "fixed_tokens": fixed_tokens,
             "target_tokens": target, "soft_limit_tokens": self.settings.soft_limit_tokens,
+            "reserve_tokens": self.settings.reserve_tokens,
             "turn": turn, "step_id": step_id, "task_revision": state.revision,
             "instruction_version": state.instruction_version,
+            "raw_input_tokens": raw_item_tokens,
+            "final_request_tokens": total,
+            "degradation_actions": actions,
+            "degraded": list(degraded),
+            "pins_active": [pin["info_id"] for pin in active_pins],
+            "pins_expired": [pin["info_id"] for pin in expired_pins],
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
         }
+        metrics.update(pressure_metrics)
         return Assembly(messages=result_messages, metrics=metrics,
                         loaded=loaded, released=released, degraded=degraded)

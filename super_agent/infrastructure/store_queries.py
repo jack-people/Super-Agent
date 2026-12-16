@@ -408,15 +408,17 @@ class StoreQueries:
                 items.append(item)
             return items
 
-    def poll_assignment_events(self, assignment_id):
-        """Return new Thread events for an active assignment and advance its cursor atomically.
+    def poll_assignment_events(self, assignment_id, *, acknowledge: bool = True):
+        """Return new Thread events for an active assignment.
 
-        An assignment may hold several active subscriptions (one per Thread). Each
-        subscription keeps its own cursor and advances it in this same transaction,
-        so an event is delivered at most once. Only a write instruction whose
-        target is this assignment's ticket is delivered; other events in a
-        subscribed Thread merely advance the cursor and are never broadcast to
-        the Worker's inbox.
+        With ``acknowledge=True`` (default) each subscription cursor advances in
+        the same transaction, preserving the historical at-most-once delivery.
+        With ``acknowledge=False`` the call is a pure peek: the caller must
+        durably ingest the events and then call :meth:`ack_assignment_events`
+        for each ``(thread_id, seq)``. Only a write instruction whose target is
+        this assignment's ticket is delivered; other events in a subscribed
+        Thread merely advance the cursor and are never broadcast to the
+        Worker's inbox.
         """
         with self.tx() as db:
             subs = db.execute(
@@ -430,15 +432,26 @@ class StoreQueries:
                     "JOIN events e ON e.id=te.event_id WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
                     (sub["thread_id"], sub["last_event_seq"]),
                 ).fetchall()
-                if rows:
+                if rows and acknowledge:
                     db.execute("UPDATE subscriptions SET last_event_seq=? WHERE id=?", (rows[-1]["seq"], sub["id"]))
                 for row in rows:
                     event = dict(row)
                     target = event.pop("task_id")
+                    event["thread_id"] = sub["thread_id"]
                     if event.pop("decision") == "continued" and target == sub["ticket_id"]:
                         pending.append(event)
             pending.sort(key=lambda ev: ev["seq"])
             return pending
+
+    def ack_assignment_events(self, assignment_id, thread_id, seq) -> bool:
+        """Advance one subscription cursor after its events were durably ingested."""
+        with self.tx() as db:
+            cursor = db.execute(
+                "UPDATE subscriptions SET last_event_seq=? WHERE assignment_id=? AND thread_id=? "
+                "AND status='active' AND last_event_seq < ?",
+                (int(seq), assignment_id, str(thread_id or ""), int(seq)),
+            )
+            return bool(cursor.rowcount and cursor.rowcount > 0)
 
     def subscribe(self, db, assignment_id, thread_id, *, event_filter="*", cursor_seq=None) -> str:
         """Idempotently subscribe a running assignment to a Thread.

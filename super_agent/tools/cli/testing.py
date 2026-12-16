@@ -40,11 +40,16 @@ class RunCheckTool(ToolBase):
         "profile": {"type": "string", "enum": list(PROFILES)}}, "required": ["profile"]}
 
     def execute(self, context, arguments):
-        context.extras.pop("verification", None)
         if set(arguments) != {"profile"}:
             raise ValueError("Only a check profile is accepted")
         started = time.monotonic()
         profile = arguments["profile"]
+        # A fresh attempt for the same profile replaces its earlier record on this snapshot;
+        # records for other profiles stay so multiple required checks can all be satisfied.
+        records = [r for r in context.extras.get("verification_records", [])
+                   if isinstance(r, dict) and r.get("profile") != profile]
+        context.extras["verification_records"] = records
+        context.extras.pop("verification", None)
         client = context.sandbox_client
         files = decode_files(client.download_changes(context.sandbox_id))
         if not any(name.endswith(".py") for name in files):
@@ -71,16 +76,29 @@ class RunCheckTool(ToolBase):
             count = int(counts[-1]) if counts else 0
             skipped = re.findall(r"skipped=(\d+)", output)
             verified = verified and count > (int(skipped[-1]) if skipped else 0)
-        info = {"profile": profile, "snapshot_sha256": digest, "exit_code": code,
-                "test_count": count, "passed": verified}
-        info["status"] = "passed" if verified else ("failed" if code not in (0, 5, None) else "not_verified")
+        if verified:
+            status = "passed"
+        elif profile == "python_unittest" and (code == 5 or (count == 0 and code in (0, None))):
+            status = "zero_tests"
+        elif code in (124,) or "timed out" in output.lower():
+            status = "timeout"
+        elif re.search(r"ModuleNotFoundError|ImportError|No module named", output):
+            status = "dependency_missing"
+        else:
+            status = "failed"
+        info = {"profile": profile, "check_id": profile, "task_id": context.task_id,
+                "snapshot_sha256": digest, "exit_code": code,
+                "test_count": count, "passed": verified, "status": status,
+                "source": "trusted_check_runner"}
         info["duration_ms"] = round((time.monotonic() - started) * 1000)
         info["output_sha256"] = hashlib.sha256(output.encode()).hexdigest()
         info["argv"] = list(PROFILES[profile])
         if context.remaining_seconds() > 0 and not context.is_cancelled() and time.monotonic() - started < self.timeout_seconds:
+            records.append(dict(info))
+            context.extras["verification_records"] = records
             context.extras["verification"] = info
         data = dict(info, output=output)
         if not verified:
-            return ToolResult.failure("COMMAND_FAILED" if code and code != 5 else "NOT_VERIFIED",
+            return ToolResult.failure("COMMAND_FAILED" if code and code not in (5,) else "NOT_VERIFIED",
                                       "Check failed or no tests executed", data=data)
         return ToolResult.success(data)

@@ -37,6 +37,7 @@ _DDL = (
     "task_id TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,"
     " text TEXT NOT NULL, author TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL,"
     " applied INTEGER NOT NULL DEFAULT 0, supersedes TEXT NOT NULL DEFAULT '',"
+    " kind TEXT NOT NULL DEFAULT 'text', delta_json TEXT NOT NULL DEFAULT '',"
     " PRIMARY KEY(task_id,seq))",
     "CREATE INDEX IF NOT EXISTS ctx_instructions_pending ON ctx_instructions(task_id,applied,seq)",
     "CREATE TABLE IF NOT EXISTS ctx_info ("
@@ -58,8 +59,14 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS ctx_workset ("
     "task_id TEXT NOT NULL, step_id TEXT NOT NULL, info_id TEXT NOT NULL,"
     " level TEXT NOT NULL DEFAULT 'L0', loaded_turn INTEGER NOT NULL DEFAULT 0,"
-    " est_tokens INTEGER NOT NULL DEFAULT 0, expires_step INTEGER NOT NULL DEFAULT 0,"
+    " est_tokens INTEGER NOT NULL DEFAULT 0, expires_step TEXT NOT NULL DEFAULT '',"
     " PRIMARY KEY(task_id,step_id,info_id))",
+    "CREATE TABLE IF NOT EXISTS ctx_pins ("
+    "task_id TEXT NOT NULL, info_id TEXT NOT NULL, pin_step TEXT NOT NULL DEFAULT '',"
+    " expires_step TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',"
+    " est_tokens INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active',"
+    " created_at TEXT NOT NULL, PRIMARY KEY(task_id,info_id))",
+    "CREATE INDEX IF NOT EXISTS ctx_pins_task ON ctx_pins(task_id,status)",
     "CREATE TABLE IF NOT EXISTS ctx_checkpoints ("
     "task_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,"
     " lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '',"
@@ -88,12 +95,53 @@ def migrate_context_schema(db: Any, backend: str = "sqlite") -> int:
     """Idempotent incremental migration; safe to call on every startup."""
     for statement in _DDL:
         db.execute(statement)
+    _ensure_columns(db, backend)
     db.execute(
         "INSERT INTO ctx_schema_version(version,applied_at) VALUES(?,?) "
         "ON CONFLICT(version) DO NOTHING",
         (SCHEMA_VERSION, now()),
     )
     return SCHEMA_VERSION
+
+
+def _ensure_columns(db: Any, backend: str) -> None:
+    """Add round-2 columns/tables to pre-existing databases without data loss."""
+    try:
+        if backend in ("postgresql", "postgres"):
+            rows = db.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name='ctx_instructions'"
+            ).fetchall()
+            existing = {_row_dict(row).get("column_name") for row in rows}
+        else:
+            rows = db.execute("PRAGMA table_info(ctx_instructions)").fetchall()
+            existing = {_row_dict(row).get("name") for row in rows}
+    except Exception:
+        return
+    for name, ddl in (
+        ("kind", "ALTER TABLE ctx_instructions ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'"),
+        ("delta_json", "ALTER TABLE ctx_instructions ADD COLUMN delta_json TEXT NOT NULL DEFAULT ''"),
+    ):
+        if existing and name not in existing:
+            try:
+                db.execute(ddl)
+            except Exception:
+                pass
+    try:
+        if backend in ("postgresql", "postgres"):
+            rows = db.execute(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name='ctx_workset' AND column_name='expires_step'"
+            ).fetchall()
+            if rows and str(_row_dict(rows[0]).get("data_type") or "").lower() not in ("text", "character varying"):
+                db.execute("ALTER TABLE ctx_workset ALTER COLUMN expires_step TYPE TEXT USING expires_step::text")
+        else:
+            rows = db.execute("PRAGMA table_info(ctx_workset)").fetchall()
+            info = [_row_dict(row) for row in rows]
+            if info and str(info[0].get("type") or "").upper().startswith("INT") and False:
+                pass
+    except Exception:
+        pass
 
 
 def _first(row: Any) -> Any:
@@ -181,9 +229,19 @@ class ContextStore:
                 if self.create_state(state):
                     imported["states"] += 1
             for row in legacy.execute("SELECT * FROM ctx_instructions ORDER BY seq"):
+                keys = set(row.keys())
+                kind = row["kind"] if "kind" in keys else "text"
+                delta_json = row["delta_json"] if "delta_json" in keys else ""
+                try:
+                    delta = json.loads(delta_json) if delta_json else None
+                except ValueError:
+                    delta = None
                 if self.append_instruction(row["task_id"], row["event_id"], row["text"],
-                                           row["author"], row["supersedes"]):
+                                           row["author"], row["supersedes"],
+                                           kind=kind, delta=delta):
                     imported["instructions"] += 1
+                if row["applied"]:
+                    self.mark_instruction(row["task_id"], int(row["seq"]))
             for row in legacy.execute("SELECT * FROM ctx_info"):
                 self.upsert_info(InfoObject.from_row(_row_dict(row)))
                 imported["info"] += 1
@@ -192,7 +250,9 @@ class ContextStore:
                 imported["dependencies"] += 1
             grouped: dict[tuple[str, str], list[WorkItem]] = {}
             for row in legacy.execute("SELECT * FROM ctx_workset"):
-                grouped.setdefault((row["task_id"], row["step_id"]), []).append(WorkItem(**_row_dict(row)))
+                raw_item = _row_dict(row)
+                raw_item["expires_step"] = str(raw_item.get("expires_step") or "")
+                grouped.setdefault((row["task_id"], row["step_id"]), []).append(WorkItem(**raw_item))
             for (task_id, step_id), items in grouped.items():
                 if not self.workset(task_id, step_id):
                     self.replace_workset(task_id, step_id, items)
@@ -286,7 +346,9 @@ class ContextStore:
 
     # -- instructions -----------------------------------------------------
     def append_instruction(self, task_id: str, event_id: str, text: str,
-                           author: str = "user", supersedes: str = "") -> dict[str, Any] | None:
+                           author: str = "user", supersedes: str = "",
+                           *, kind: str = "text",
+                           delta: dict[str, Any] | None = None) -> dict[str, Any] | None:
         with self.tx() as db:
             if db.execute("SELECT 1 FROM ctx_instructions WHERE event_id=?", (event_id,)).fetchone():
                 return None
@@ -294,11 +356,13 @@ class ContextStore:
                 "SELECT COALESCE(MAX(seq),0) AS max_seq FROM ctx_instructions WHERE task_id=?", (task_id,)
             ).fetchone())) + 1
             db.execute(
-                "INSERT INTO ctx_instructions(task_id,seq,event_id,text,author,created_at,applied,supersedes) "
-                "VALUES(?,?,?,?,?,?,0,?)",
-                (task_id, seq, event_id, text, author, now(), supersedes),
+                "INSERT INTO ctx_instructions(task_id,seq,event_id,text,author,created_at,applied,"
+                "supersedes,kind,delta_json) VALUES(?,?,?,?,?,?,0,?,?,?)",
+                (task_id, seq, event_id, text, author, now(), supersedes, kind,
+                 compact_json(delta) if delta else ""),
             )
-            return {"seq": seq, "event_id": event_id, "text": text, "version": seq + 1}
+            return {"seq": seq, "event_id": event_id, "text": text, "version": seq + 1,
+                    "kind": kind, "delta": dict(delta) if delta else {}}
 
     def pending_instructions(self, task_id: str, cursor: int) -> list[dict[str, Any]]:
         with self.tx(write=False) as db:
@@ -306,11 +370,64 @@ class ContextStore:
                 "SELECT * FROM ctx_instructions WHERE task_id=? AND applied=0 AND seq>? ORDER BY seq",
                 (task_id, cursor),
             ).fetchall()
-        return [_row_dict(row) for row in rows]
+        out = []
+        for row in rows:
+            item = _row_dict(row)
+            try:
+                item["delta"] = json.loads(item.get("delta_json") or "{}") if item.get("delta_json") else {}
+            except ValueError:
+                item["delta"] = {}
+            out.append(item)
+        return out
+
+    def instructions(self, task_id: str) -> list[dict[str, Any]]:
+        with self.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM ctx_instructions WHERE task_id=? ORDER BY seq", (task_id,)
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = _row_dict(row)
+            try:
+                item["delta"] = json.loads(item.get("delta_json") or "{}") if item.get("delta_json") else {}
+            except ValueError:
+                item["delta"] = {}
+            out.append(item)
+        return out
+
+    def get_instruction(self, task_id: str, *, event_id: str = "", seq: int | None = None) -> dict[str, Any] | None:
+        with self.tx(write=False) as db:
+            if event_id:
+                row = db.execute(
+                    "SELECT * FROM ctx_instructions WHERE task_id=? AND event_id=?", (task_id, event_id)
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT * FROM ctx_instructions WHERE task_id=? AND seq=?", (task_id, int(seq or 0))
+                ).fetchone()
+        if row is None:
+            return None
+        item = _row_dict(row)
+        try:
+            item["delta"] = json.loads(item.get("delta_json") or "{}") if item.get("delta_json") else {}
+        except ValueError:
+            item["delta"] = {}
+        return item
 
     def mark_instruction(self, task_id: str, seq: int) -> None:
         with self.tx() as db:
             db.execute("UPDATE ctx_instructions SET applied=1 WHERE task_id=? AND seq=?", (task_id, seq))
+
+    def lease_state(self, task_id: str) -> dict[str, str]:
+        with self.tx(write=False) as db:
+            row = db.execute(
+                "SELECT lease_owner,lease_until FROM ctx_task_states WHERE task_id=?", (task_id,)
+            ).fetchone()
+        if row is None:
+            return {"lease_owner": "", "lease_until": ""}
+        data = _row_dict(row)
+        return {"lease_owner": str(data.get("lease_owner") or ""),
+                "lease_until": str(data.get("lease_until") or "")}
 
     # -- information objects ---------------------------------------------
     def upsert_info(self, info: InfoObject) -> None:
@@ -331,6 +448,23 @@ class ContextStore:
         with self.tx(write=False) as db:
             row = db.execute("SELECT * FROM ctx_info WHERE object_id=?", (object_id,)).fetchone()
         return InfoObject.from_row(_row_dict(row)) if row else None
+
+    def active_previews(self, task_id: str, keys: list[str], limit: int) -> dict[str, str]:
+        """Fetch only live material in bounded batches, never entire archived logs."""
+        previews = {}
+        with self.tx(write=False) as db:
+            for pos in range(0, len(keys), 400):
+                batch = keys[pos:pos + 400]
+                marks = ",".join("?" for _ in batch)
+                rows = db.execute(
+                    "SELECT object_id, substr(content,1,?) AS preview FROM ctx_info "
+                    "WHERE task_id=? AND status='valid' AND recoverable=1 "
+                    f"AND object_id IN ({marks})", (limit, task_id, *batch),
+                ).fetchall()
+                for row in rows:
+                    entry = _row_dict(row)
+                    previews[entry["object_id"]] = entry["preview"]
+        return previews
 
     def list_info(self, task_id: str, *, info_type: str = "", status: str = "") -> list[InfoObject]:
         sql = "SELECT * FROM ctx_info WHERE task_id=?"
@@ -430,6 +564,44 @@ class ContextStore:
         with self.tx() as db:
             db.execute("DELETE FROM ctx_workset WHERE task_id=? AND info_id=?", (task_id, info_id))
 
+    # -- cross-step pins --------------------------------------------------
+    def add_pin(self, task_id: str, info_id: str, *, pin_step: str, expires_step: str,
+                reason: str, est_tokens: int) -> dict[str, Any]:
+        with self.tx() as db:
+            db.execute(
+                "INSERT INTO ctx_pins(task_id,info_id,pin_step,expires_step,reason,est_tokens,status,created_at) "
+                "VALUES(?,?,?,?,?,?,'active',?) ON CONFLICT(task_id,info_id) DO UPDATE SET "
+                "pin_step=excluded.pin_step,expires_step=excluded.expires_step,reason=excluded.reason,"
+                "est_tokens=excluded.est_tokens,status='active',created_at=excluded.created_at",
+                (task_id, info_id, pin_step, str(expires_step or ""), reason, int(est_tokens), now()),
+            )
+        return {"task_id": task_id, "info_id": info_id, "pin_step": pin_step,
+                "expires_step": str(expires_step or ""), "reason": reason,
+                "est_tokens": int(est_tokens), "status": "active"}
+
+    def pins(self, task_id: str, *, status: str = "") -> list[dict[str, Any]]:
+        sql = "SELECT * FROM ctx_pins WHERE task_id=?"
+        params: list[Any] = [task_id]
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        with self.tx(write=False) as db:
+            rows = db.execute(sql + " ORDER BY created_at,info_id", params).fetchall()
+        return [_row_dict(row) for row in rows]
+
+    def release_pin(self, task_id: str, info_id: str, *, status: str = "released") -> bool:
+        with self.tx() as db:
+            cursor = db.execute(
+                "UPDATE ctx_pins SET status=? WHERE task_id=? AND info_id=? AND status='active'",
+                (status, task_id, info_id),
+            )
+            return bool(getattr(cursor, "rowcount", 0))
+
+    def set_pin_status(self, task_id: str, info_id: str, status: str) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE ctx_pins SET status=? WHERE task_id=? AND info_id=?",
+                       (status, task_id, info_id))
+
     # -- checkpoints ------------------------------------------------------
     def save_checkpoint(self, checkpoint: Checkpoint) -> None:
         payload = checkpoint.to_dict()
@@ -466,13 +638,15 @@ class ContextStore:
             )
             return True
 
-    def events(self, task_id: str) -> list[dict[str, Any]]:
+    def events(self, task_id: str, *, kind: str = "") -> list[dict[str, Any]]:
         import json
 
         with self.tx(write=False) as db:
-            rows = db.execute(
-                "SELECT * FROM ctx_events WHERE task_id=? ORDER BY created_at,event_id", (task_id,)
-            ).fetchall()
+            sql = "SELECT * FROM ctx_events WHERE task_id=?"
+            if kind:
+                sql += " AND kind=?"
+            rows = db.execute(sql + " ORDER BY created_at,event_id",
+                              (task_id, kind) if kind else (task_id,)).fetchall()
         return [
             {**_row_dict(row), "payload": json.loads(row["payload_json"])}
             for row in rows

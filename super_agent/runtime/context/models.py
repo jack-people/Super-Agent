@@ -41,6 +41,9 @@ class TaskState:
     readonly: bool = False
     budget_ref: str = ""
     verification: dict[str, Any] = field(default_factory=dict)
+    required_checks: list[str] = field(default_factory=list)
+    mutation_count: int = 0
+    suspended: bool = False
     completed_steps: list[dict[str, Any]] = field(default_factory=list)
     pending_completion: dict[str, Any] = field(default_factory=dict)
     finished: bool = False
@@ -65,6 +68,9 @@ class TaskState:
             "readonly": self.readonly,
             "budget_ref": self.budget_ref,
             "verification": dict(self.verification),
+            "required_checks": list(self.required_checks),
+            "mutation_count": int(self.mutation_count),
+            "suspended": bool(self.suspended),
             "completed_steps": [dict(item) for item in self.completed_steps],
             "pending_completion": dict(self.pending_completion),
             "finished": bool(self.finished),
@@ -91,6 +97,9 @@ class TaskState:
             readonly=bool(payload.get("readonly")),
             budget_ref=str(payload.get("budget_ref") or ""),
             verification=dict(payload.get("verification") or {}),
+            required_checks=[str(x) for x in payload.get("required_checks") or [] if str(x).strip()],
+            mutation_count=int(payload.get("mutation_count") or 0),
+            suspended=bool(payload.get("suspended")),
             completed_steps=[dict(x) for x in payload.get("completed_steps") or [] if isinstance(x, dict)],
             pending_completion=dict(payload.get("pending_completion") or {}),
             finished=bool(payload.get("finished")),
@@ -114,6 +123,8 @@ class TaskState:
             "next_action": self.next_action,
             "readonly": self.readonly,
             "finished": self.finished,
+            "suspended": self.suspended,
+            "required_checks": list(self.required_checks),
         }
 
 
@@ -215,7 +226,7 @@ class WorkItem:
     level: str = "L0"
     loaded_turn: int = 0
     est_tokens: int = 0
-    expires_step: int = 0
+    expires_step: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -198,6 +198,12 @@ def is_side_effect_tool(name: str) -> bool:
 _is_side_effect_tool = is_side_effect_tool
 
 
+def _gate_block_message(gate: dict[str, Any]) -> str:
+    code = str(gate.get("reason_code") or "")
+    reason = gate.get("reason") or gate.get("status")
+    return f"final_gate[{code}]: {reason}" if code else f"final_gate: {reason}"
+
+
 def run_tool_loop(
     *,
     client: OpenAICompatibleChatClient,
@@ -217,6 +223,9 @@ def run_tool_loop(
     verify_step: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     final_gate: Callable[[], dict[str, Any]] | None = None,
     poll_inbox: Callable[[], list[dict[str, Any]]] | None = None,
+    verify_intent: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    on_step_committed: Callable[[dict[str, Any]], None] | None = None,
+    prepare_step_commit: Callable[[dict[str, Any]], str] | None = None,
 ) -> dict[str, Any]:
     """Drive model -> tool -> model turns until a final answer, step cap, deadline or cancel.
 
@@ -236,6 +245,20 @@ def run_tool_loop(
     error: str | None = None
     step_transitions: list[dict[str, Any]] = []
 
+    def review_context(request):
+        nonlocal steps, prompt_tokens, completion_tokens
+        # Leave one turn for the task. No tools, no side effects and no private
+        # thinking transcript in the compaction request or its persisted result.
+        if steps + 1 >= max_steps or time.monotonic() > deadline or (cancelled and cancelled()):
+            return None
+        answer = client.complete(request, [], budget=budget) if budget else client.complete(request, [])
+        steps += 1
+        prompt_tokens += answer.get("prompt_tokens", 0)
+        completion_tokens += answer.get("completion_tokens", 0)
+        if answer.get("tool_calls"):
+            return None
+        return answer.get("content")
+
     previous = None
     repeats = failures = 0
     while steps < max_steps:
@@ -248,23 +271,28 @@ def run_tool_loop(
         if poll_inbox is not None:
             try:
                 for item in poll_inbox() or []:
-                    text = str(item.get("text") or item.get("message") or item.get("content") or "")
-                    if not text:
-                        continue
-                    event_id = f"inbox:{item.get('seq') or item.get('id') or len(messages)}"
                     if context_manager is not None:
-                        context_manager.append_instruction(
-                            event_id=event_id, text=text,
-                            author=str(item.get("actor") or "user"),
-                            supersedes=str(item.get("supersedes") or ""),
-                        )
+                        context_manager.ingest_event(item, source="inbox")
             except Exception as exc:  # message channel failures must not be silently ignored
                 status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
                 break
         if context_manager is not None:
             try:
-                assembly = context_manager.before_request(messages, tools, steps + 1)
+                context_manager.sync_instructions()
+            except Exception:
+                pass
+        if context_manager is not None:
+            try:
+                prior = steps
+                assembly = context_manager.before_request(messages, tools, steps + 1, review=review_context)
                 messages = assembly.messages
+                assembly.metrics["review_calls"] = steps - prior
+                if steps != prior:
+                    # Re-poll user instructions, cancellation and deadline before working.
+                    continue
+            except BudgetExceeded as exc:
+                status, error = "blocked", str(exc)
+                break
             except Exception as exc:
                 from .context.working_set import ContextBudgetError
 
@@ -279,6 +307,9 @@ def run_tool_loop(
         except BudgetExceeded as exc:
             status, error = "blocked", str(exc)
             break
+        if context_manager is not None:
+            context_manager.builder.pressure.calibrate(
+                reply.get("prompt_tokens", 0), assembly.metrics["final_request_tokens"])
         steps += 1
         prompt_tokens += reply.get("prompt_tokens", 0)
         completion_tokens += reply.get("completion_tokens", 0)
@@ -297,35 +328,54 @@ def run_tool_loop(
                 }
                 for call in calls
             ]
+        if calls and content and context_manager is not None:
+            context_manager.record_visible_note(calls[0]["id"], content)
         messages.append(assistant_message)
         if not calls:
             final_text = (content or "").strip()
             if context_manager is not None and final_gate is not None:
                 gate = final_gate()
                 if not gate.get("ok"):
-                    status, error = "blocked", f"final_gate: {gate.get('reason') or gate.get('status')}"
+                    status, error = "blocked", _gate_block_message(gate)
                     break
             status = "completed"
             break
         signature = []
         all_failed = True
         completion_requested = False
+        executed_side_effects: list[str] = []
         for call in calls:
             name = call["name"]
+            if poll_inbox is not None:
+                try:
+                    for item in poll_inbox() or []:
+                        if context_manager is not None:
+                            context_manager.ingest_event(item, source="inbox")
+                except Exception as exc:
+                    status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
+                    break
+            if context_manager is not None:
+                try:
+                    context_manager.sync_instructions()
+                except Exception:
+                    pass
             raw_args = call.get("arguments") or "{}"
             args: Any = None
             try:
                 args = json.loads(raw_args) if raw_args.strip() else {}
             except ValueError:
                 args = None
+            side_effect = _is_side_effect_tool(name)
             skipped = ""
             if context_manager is not None:
                 current = context_manager.state
-                if current.instruction_version != version_at_request:
-                    skipped = "instruction changed while the tool batch was running"
-                elif (readonly_at_request or current.readonly) and _is_side_effect_tool(name):
-                    skipped = "read-only instruction: side effect not executed"
-                elif (completion_requested or current.pending_completion) and _is_side_effect_tool(name):
+                if side_effect and current.suspended:
+                    skipped = "instruction suspended pending review: side effect not executed"
+                elif side_effect and (current.instruction_version != version_at_request
+                                      or current.readonly or readonly_at_request):
+                    skipped = "read-only or updated instruction: side effect not executed"
+                elif side_effect and (completion_requested or current.pending_completion
+                                      or current.finished):
                     skipped = "completion requested: artifact version frozen"
             if skipped:
                 # Still emit exactly one result per call ID to keep the protocol chain legal.
@@ -333,10 +383,111 @@ def run_tool_loop(
             elif not isinstance(args, dict):
                 result = json.dumps({"error": "tool arguments must be a JSON object"}, ensure_ascii=False)
             else:
-                try:
-                    result = execute_tool(name, args)
-                except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
-                    result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+                result = None
+                intent = None
+                if side_effect and context_manager is not None:
+                    try:
+                        intent = context_manager.begin_side_effect(
+                            step_id=str(context_manager.state.current_step.get("id") or "S1"),
+                            tool=name, args=args,
+                        )
+                    except Exception:
+                        intent = None
+                if intent and intent.get("duplicate"):
+                    if intent.get("status") == "confirmed":
+                        recorded = intent.get("result") or {}
+                        result = json.dumps({
+                            "ok": bool(recorded.get("ok", True)), "deduplicated": True,
+                            "intent_key": intent.get("intent_key"), "recorded": recorded,
+                        }, ensure_ascii=False)
+                    elif intent.get("status") == "confirmed_other_owner":
+                        # A confirmed effect recorded by another executor/lease is only trusted
+                        # when the restored workspace actually contains it; otherwise it is
+                        # re-applied once (verifiable tools) or safely blocked (unknown ops).
+                        verdict = verify_intent(intent) if verify_intent is not None else {"verifiable": False}
+                        if verdict.get("verifiable") and verdict.get("applied"):
+                            context_manager.confirm_side_effect(
+                                intent["intent_key"],
+                                {"tool": name, "ok": True, "applied": True, "verified": True,
+                                 "adopted": True},
+                            )
+                            result = json.dumps({
+                                "ok": True, "deduplicated": True, "verified_applied": True,
+                                "intent_key": intent.get("intent_key"),
+                            }, ensure_ascii=False)
+                        elif verdict.get("verifiable") and verdict.get("applied") is False:
+                            context_manager.confirm_side_effect(
+                                intent["intent_key"],
+                                {"tool": name, "ok": False, "applied": False,
+                                 "verified": True, "reapplied": True},
+                            )
+                            try:
+                                intent = context_manager.begin_side_effect(
+                                    step_id=str(context_manager.state.current_step.get("id") or "S1"),
+                                    tool=name, args=args,
+                                )
+                            except Exception:
+                                intent = None
+                        else:
+                            result = json.dumps({
+                                "ok": False, "code": "INTENT_UNVERIFIED",
+                                "error": "unconfirmed side effect from another executor cannot be verified on site; refusing to repeat",
+                                "intent_key": intent.get("intent_key"),
+                            }, ensure_ascii=False)
+                    else:
+                        verdict = verify_intent(intent) if verify_intent is not None else {"verifiable": False}
+                        if verdict.get("verifiable") and verdict.get("applied"):
+                            context_manager.confirm_side_effect(
+                                intent["intent_key"],
+                                {"tool": name, "ok": True, "applied": True, "verified": True},
+                            )
+                            result = json.dumps({
+                                "ok": True, "deduplicated": True, "verified_applied": True,
+                                "intent_key": intent.get("intent_key"),
+                            }, ensure_ascii=False)
+                        elif verdict.get("verifiable") and verdict.get("applied") is False:
+                            context_manager.confirm_side_effect(
+                                intent["intent_key"],
+                                {"tool": name, "ok": False, "applied": False, "verified": True},
+                            )
+                            try:
+                                intent = context_manager.begin_side_effect(
+                                    step_id=str(context_manager.state.current_step.get("id") or "S1"),
+                                    tool=name, args=args,
+                                )
+                            except Exception:
+                                intent = None
+                        else:
+                            result = json.dumps({
+                                "ok": False, "code": "INTENT_UNVERIFIED",
+                                "error": "unconfirmed side effect cannot be verified on site; refusing to repeat",
+                                "intent_key": intent.get("intent_key"),
+                            }, ensure_ascii=False)
+                if result is None and side_effect and context_manager is not None and intent is None:
+                    # Fail closed: never run an unguarded side effect when its intent
+                    # could not be persisted.
+                    result = json.dumps({
+                        "ok": False, "code": "INTENT_UNAVAILABLE",
+                        "error": "side effect intent could not be persisted; refusing to execute",
+                    }, ensure_ascii=False)
+                if result is None:
+                    try:
+                        result = execute_tool(name, args)
+                        if side_effect:
+                            executed_side_effects.append(name)
+                        if intent and intent.get("intent_key"):
+                            try:
+                                parsed = json.loads(result)
+                                ok_value = bool(parsed.get("ok", True)) if isinstance(parsed, dict) else True
+                            except ValueError:
+                                ok_value = True
+                            context_manager.confirm_side_effect(
+                                intent["intent_key"],
+                                {"tool": name, "ok": ok_value, "applied": ok_value,
+                                 "step_id": str(context_manager.state.current_step.get("id") or "S1")},
+                            )
+                    except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
+                        result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
             result = str(result)
             if context_manager is not None and not skipped:
                 try:
@@ -387,13 +538,26 @@ def run_tool_loop(
             if time.monotonic() > deadline:
                 status = "timed_out"
                 break
-        if status in ("cancelled", "timed_out"):
+        if status in ("cancelled", "timed_out", "blocked"):
             break
+        if context_manager is not None and executed_side_effects:
+            try:
+                if context_manager.state.instruction_version != version_at_request:
+                    context_manager.note_late_instruction(executed_side_effects)
+            except Exception:
+                pass
         if context_manager is not None and verify_step is not None and context_manager.pending_completion:
             request = context_manager.pending_completion
             evidence = verify_step(request)
+            snapshot_ref = ""
+            if prepare_step_commit is not None:
+                try:
+                    snapshot_ref = str(prepare_step_commit(evidence) or "")
+                except Exception:
+                    snapshot_ref = ""
             finalized = context_manager.finalize_step(
                 verification=evidence, snapshot_sha256=str(evidence.get("snapshot_sha256") or ""),
+                snapshot_ref=snapshot_ref,
             )
             messages.append({
                 "role": "system",
@@ -406,25 +570,26 @@ def run_tool_loop(
             step_transitions.append({
                 "turn": steps, "request": request, "evidence": evidence, "finalized": finalized,
             })
+            if finalized.get("ok"):
+                # A real business step boundary: keep the task, turn counter and budget;
+                # discard the completed step's temporary conversation work set.
+                if on_step_committed is not None:
+                    try:
+                        on_step_committed(finalized)
+                    except Exception:
+                        pass
+                messages = messages[:2]
+                if log is not None:
+                    log(f"[step {steps}] advanced to {context_manager.state.current_step.get('id') or 'final answer'}")
             if finalized.get("ok") and context_manager.state.finished:
                 if final_gate is not None:
                     gate = final_gate()
                     if not gate.get("ok"):
-                        status, error = "blocked", f"final_gate: {gate.get('reason') or gate.get('status')}"
+                        status, error = "blocked", _gate_block_message(gate)
                         break
-                status, final_text = "completed", "所有业务步骤已完成并通过程序验收。"
-                break
-            if finalized.get("ok"):
-                # A real business step boundary: keep the task, turn counter and budget;
-                # discard the completed step's temporary conversation work set.
-                messages = messages[:2]
-                if log is not None:
-                    log(f"[step {steps}] advanced to {context_manager.state.current_step.get('id')}")
-        if context_manager is not None and context_manager.state.finished and final_gate is not None:
-            gate = final_gate()
-            if not gate.get("ok"):
-                status, error = "blocked", f"final_gate: {gate.get('reason') or gate.get('status')}"
-                break
+                # The final answer is still produced by the model after the last
+                # committed step; a new instruction may arrive before it.
+                status = "max_steps"
         repeats = repeats + 1 if signature == previous else 1
         previous = signature
         failures = failures + 1 if all_failed else 0
