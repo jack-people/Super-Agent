@@ -29,3 +29,18 @@ python scripts/push_both.py --private /path/to/Agent --public /path/to/Super-Age
 检查报错也会阻止推送。不要使用 --no-verify 绕过，也不要将真实密钥加入例外。若历史中出现真实凭据，应先停止推送并通知维护者，再处理涉及的提交。
 
 GitHub CI 另运行历史扫描，作为远端补充检查。CI 无法读取开发者本机的凭据，推送前的本地检查仍需执行。
+
+## GitHub Actions 如何选择检查
+
+每次推送或提交拉取请求，`checks` 都先运行密钥扫描。随后[分流脚本](../scripts/ci_changes.py)比较本次提交与变更前的版本，按下表选择附加检查。
+
+| 改动范围 | 附加检查 |
+| --- | --- |
+| `Pending.md`、`.plan/` | 无 |
+| README 与其他 Markdown | 校验改动文档中指向仓库内文件和图片的链接，不访问外部网址，不校验页内锚点 |
+| `web/`、`tests/test_dashboard.cjs` | Node.js 控制台测试及启动、侧边栏、交付和直接答复的 HTTP 集成测试 |
+| Dockerfile、Compose、`docker/`、`.dockerignore` | 构建并启动 Docker 服务，检查控制台和数据库 |
+| 安装脚本、`MANIFEST.in` | Windows 与 Linux 安装、打包和启动检查，以及 Docker 检查 |
+| Python、工作流及未分类的项目文件 | 完整跨平台回归和 Docker 检查 |
+
+同一次提交涉及多个范围时合并检查，完整回归已覆盖前端测试。重命名同时考虑旧路径和新路径。首次推送分支或缺少可用基线时执行完整回归。GitHub 上显示为 `Skipped` 的任务可能是分流规则主动跳过的。
