@@ -33,11 +33,11 @@ Watch how the follow-up stays with the original task. **The example runs in simu
 
 ## Just-in-time context management
 
-Structured task state keeps the goal, constraints, and next action in view. When investigating a login bug, a worker might keep the authentication function open, summarize the token refresh path, and archive a long debug log for retrieval later.
+**Each piece of information has its own lifecycle.** Structured task state keeps the goal, constraints, and next action in view. A worker investigating a login failure might keep the full log while tracing the error, retain a summary once it finds the cause, then archive the log after the fix. If the bug returns, the worker can retrieve the original by reference.
 
-The runtime removes duplicates first. If input still reaches **80% of the budget**, the same worker decides what to keep, summarize, or archive. This feature is experimental and off by default. Set `"context_management_enabled": true` in a `direct_model` configuration to try it.
+The runtime removes duplicates first. If input still reaches **80% of the budget**, the same worker decides what to keep, summarize, or archive based on the task at hand. This feature is experimental and off by default. Set `"context_management_enabled": true` in a `direct_model` configuration to try it.
 
-[Design, examples, and offline tests (中文) →](docs/即时上下文.md)
+[Information lifecycle (中文)](docs/即时上下文.md#信息生命周期) · [Design, examples, and offline tests (中文) →](docs/即时上下文.md)
 
 ## Real execution
 
