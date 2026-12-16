@@ -238,6 +238,9 @@ class ConfiguredProcessExecutor:
             check = verify_mandate(mandate, repository=repo_scope, executor_mode=self.config.executor_mode)
             if not check.valid:
                 raise UserError(f"Mandate rejected execution: {check.reason}")
+            if self.config.executor_mode == "direct_model" and self.config.worker_permissions is not None:
+                ceiling = effective_permission_ceiling(self.config)
+                return tuple(p for p in check.permissions if p in ceiling)
             return check.permissions
         return effective_permission_ceiling(self.config)
 

@@ -270,7 +270,8 @@ class ThreadContextBuilder:
                 "type": "array",
                 "items": {
                     "type": "string",
-                    "enum": ["simulation.execute", "workspace.read", "workspace.write", "checks.run"],
+                    "enum": ["simulation.execute", "workspace.read", "workspace.write", "checks.run",
+                             "workspace.delete", "commands.run", "mcp.access", "network.access"],
                 },
             },
             "clarification_prompt": {"type": "string", "maxLength": 1000},

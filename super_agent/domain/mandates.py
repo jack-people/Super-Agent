@@ -39,6 +39,9 @@ def default_ceiling_for_mode(executor_mode: str) -> tuple[str, ...]:
 
 def effective_permission_ceiling(config) -> tuple[str, ...]:
     configured = getattr(config, "mandate_permissions", ())
+    worker = getattr(config, "worker_permissions", None)
+    if worker is not None and config.executor_mode == "direct_model":
+        return tuple(p for p in worker if not configured or p in configured)
     if configured:
         return tuple(configured)
     return default_ceiling_for_mode(config.executor_mode)

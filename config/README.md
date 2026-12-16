@@ -4,7 +4,25 @@ Set `task_timeout` to `null` to remove the task deadline and `opensandbox_timeou
 
 For a separate OpenAI-compatible Worker, set `executor_endpoint` and `executor_model` in the direct-model configuration. A separate endpoint uses only `executor_api_key_env` and sends no key when that field is empty. With no separate endpoint the Worker uses the evaluator address and credentials. Set `executor_llm_timeout` to `null` to wait indefinitely for an individual Worker response. Task and sandbox limits still apply.
 
-Set `executor_review_enabled` to `true` to request a second review from the configured `model_gateway` evaluator after local checks. This sends bounded, redacted excerpts of the task, changed paths, Git diff, verification evidence and Worker summary to that service. The diff preview may omit new files. A rejection, unavailable evaluator or invalid verdict blocks delivery.
+### Routing, execution and verification
+
+For `direct_model`, enable `executor_review_enabled` with a `model_gateway` evaluator. The following example keeps routing read-only and enables two rounds of corrections.
+
+```json
+{
+  "router_permissions": ["workspace.read"],
+  "worker_permissions": ["workspace.read", "workspace.write", "checks.run"],
+  "verifier_permissions": ["workspace.read", "checks.run"],
+  "executor_review_enabled": true,
+  "verifier_max_revisions": 2
+}
+```
+
+The router can look up tasks and status. Read access adds historical task artifacts. Only granting both read and checks allows isolated artifact execution. Worker tools follow the task grant and the configured ceiling. An explicit `mandate_permissions` also restricts the role settings.
+
+The verifier defaults to the evaluator model. Set `verifier_model` to select another model on that service. It receives a fresh context with bounded, redacted task evidence and can request two additional chunks from changed or inspected text files. With task and verifier check grants, a separate offline sandbox compiles changed Python files and runs unittest discovery when matching tests exist under tests/. Other languages receive evidence review only. Failed checks override model approval.
+
+An explicit rejection returns feedback to the Worker in the same worktree under the original task deadline, permissions and token budget. Each round has its own step limit. `verifier_max_revisions` accepts 0–5 and defaults to 0. Exhausted revisions, service failures, stale evidence and invalid verdicts block delivery. See `review_history` in the task report.
 
 Start from one executor template. Copy it to `config.local.json` at the project root only if that file does not already exist. Edit the target repository, workspace and allowed users before enabling execution. For real executors, replace the blank or example `workspace_root` with the absolute path of a Git checkout you control. Keep credentials in the environment.
 

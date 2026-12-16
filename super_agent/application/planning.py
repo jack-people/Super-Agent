@@ -90,6 +90,8 @@ def plan_with_tools(gateway, bundle, slow_input, session):
     payload["policy"].pop("allowed_decisions", None)
     history = []
     system = _SYSTEM + "\n" + "\n".join(catalog.values())
+    if "run" not in catalog:
+        system += "\nYou cannot execute artifacts. Route execution requests to the Worker. Do not claim tests ran."
     seen = set()
     retries = 0
     limit = session.config.evaluator_max_tokens

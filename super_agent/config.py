@@ -46,6 +46,11 @@ class Config:
     executor_endpoint: str = ""
     executor_api_key_env: str = ""
     executor_review_enabled: bool = False
+    router_permissions: tuple[str, ...] | None = None
+    worker_permissions: tuple[str, ...] | None = None
+    verifier_permissions: tuple[str, ...] = ("workspace.read",)
+    verifier_model: str = ""
+    verifier_max_revisions: int = 0
     watchdog_interval: float = 2.0
     heartbeat_timeout: float = 20.0
     # V0.3 Mandate boundaries
@@ -283,6 +288,24 @@ class Config:
             raise UserError("heartbeat_timeout must be between 2 and 3600 seconds")
 
         # Validate V0.3 Mandate options
+        for role in ("router", "worker", "verifier"):
+            key = role + "_permissions"
+            grants = getattr(self, key)
+            if grants is None and role != "verifier":
+                continue
+            allowed = (KNOWN_PERMISSIONS - {"simulation.execute"} if role == "worker"
+                       else {"workspace.read", "checks.run"})
+            if not isinstance(grants, (list, tuple)) or any(
+                not isinstance(p, str) or p not in allowed for p in grants
+            ):
+                raise UserError(f"Invalid permissions for {role}")
+            if "workspace.read" not in grants and (role != "router" or grants):
+                raise UserError(f"{key} requires workspace.read")
+            object.__setattr__(self, key, tuple(dict.fromkeys(grants)))
+        if not isinstance(self.verifier_model, str) or len(self.verifier_model) > 120 or "\x00" in self.verifier_model:
+            raise UserError("Invalid verifier_model")
+        if type(self.verifier_max_revisions) is not int or not 0 <= self.verifier_max_revisions <= 5:
+            raise UserError("verifier_max_revisions must be between 0 and 5")
         if not isinstance(self.mandate_permissions, (list, tuple)) or any(not isinstance(p, str) or p not in KNOWN_PERMISSIONS for p in self.mandate_permissions):
             raise UserError("mandate_permissions must be a list of known permission identifiers")
         object.__setattr__(self, "mandate_permissions", tuple(dict.fromkeys(self.mandate_permissions)))

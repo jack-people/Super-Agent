@@ -822,6 +822,92 @@ class DirectModelExecutorTests(unittest.TestCase):
             gateway.evaluate_trigger({"system_prompt": "system", "user_prompt": "input"}, None)
             self.assertEqual([call.args[3] for call in send.call_args_list], [3600, 3600])
 
+    def test_split_roles_and_mandate_ceiling(self):
+        from super_agent.application.tool_session import ToolSession
+        from super_agent.domain.mandates import effective_permission_ceiling
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            cfg = self._config(root, router_permissions=["workspace.read"],
+                               worker_permissions=["workspace.read", "workspace.write", "workspace.delete"],
+                               verifier_permissions=["workspace.read", "checks.run"])
+            session = ToolSession(None, cfg, self.event(), {}, artifacts=object())
+            self.assertEqual(set(session.tools), {"tasks", "status", "files", "read"})
+            self.assertEqual(effective_permission_ceiling(cfg), ("workspace.read", "workspace.write"))
+            for key in ("router_permissions", "verifier_permissions"):
+                with self.assertRaises(UserError):
+                    self._config(root, **{key: ["workspace.read", "commands.run"]})
+            with self.assertRaises(UserError):
+                self._config(root, verifier_max_revisions=6)
+
+    def test_independent_failure_repaired_in_same_worktree(self):
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=['{"approved":true,"reason":"looks fine"}',
+                         '{"read":"added.py","offset":0}', '{"approved":true,"reason":"verified"}']
+        ) as reviewer, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
+        ):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               verifier_model="review-only", verifier_max_revisions=2,
+                               verifier_permissions=["workspace.read", "checks.run"],
+                               mandate_permissions=["workspace.read", "workspace.write", "checks.run"])
+            chat = FakeChatClient([
+                _reply_tool(("write_file", {"path": "added.py", "content": "bad syntax!"})),
+                _reply_text("Done"),
+                _reply_tool(("read_file", {"path": "added.py"})),
+                _reply_tool(("write_file", {"path": "added.py", "content": "x = 2\n"})),
+                _reply_text("Fixed"),
+            ])
+            _, sandbox, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            self.assertEqual([r["status"] for r in report["review_history"]], ["rejected", "approved"])
+            self.assertEqual(report["evaluator_review"]["model"], "review-only")
+            self.assertIn("python_compile", chat.requests[2]["messages"][1]["content"])
+            self.assertIn("bad syntax!", str(chat.requests[3]["messages"]))
+            self.assertIn("x = 2", reviewer.call_args.args[1])
+            self.assertEqual(report["prompt_tokens"], 500)
+            self.assertEqual(len(sandbox.created_sandboxes), 4)
+            self.assertEqual(len(sandbox.deleted_sandboxes), 4)
+            for sb in sandbox.created_sandboxes[1::2]:
+                self.assertEqual((sb["network_policy"], sb["env"]), ("deny_all", {}))
+
+    def test_review_rejection_retries_once_but_invalid_verdict_blocks_immediately(self):
+        for verdict, count in [('{"approved":false,"reason":"return v2"}', 2), ("{}", 1),
+                               ('{"read":"../secret"}', 1), (TimeoutError(), 1)]:
+            with self.subTest(verdict=verdict), TemporaryDirectory() as tmp, patch(
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[verdict] * count
+            ) as reviewer, patch(
+                "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
+            ):
+                root = Path(tmp)
+                cfg = self._config(root / "repo", evaluator_mode="model_gateway",
+                                   executor_review_enabled=True, verifier_max_revisions=1)
+                chat = FakeChatClient([
+                    _reply_tool(("write_file", {"path": "app.py", "content": "x = 3"})),
+                    _reply_text("Done"), _reply_text("Still done"),
+                ])
+                _, _, details, report = self._run(root, cfg, chat)
+                self.assertEqual(details["task"]["status"], "blocked")
+                self.assertEqual(reviewer.call_count, count)
+                self.assertEqual(len(report["review_history"]), count)
+                if count == 2:
+                    self.assertIn("return v2", chat.requests[-1]["messages"][1]["content"])
+
+    def test_missing_changes_cannot_pass_on_verifier_approval(self):
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            return_value='{"approved":true,"reason":"ok"}',
+        ), patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway",
+                               executor_review_enabled=True, verifier_max_revisions=1)
+            chat = FakeChatClient([_reply_text("Done"), _reply_text("Done")])
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "blocked")
+            self.assertEqual([r["status"] for r in report["review_history"]], ["rejected", "rejected"])
+
     def test_config_validation_and_factory(self):
         with TemporaryDirectory(prefix="sa-dm-cfg-") as tmp:
             repo = Path(tmp) / "repo"

@@ -31,7 +31,11 @@ class ToolSession:
             "tasks": Tool("tasks(): find own work in current conversation. Optional subject must appear verbatim in the new trigger. Returns ids and states.", self.tasks),
             "status": Tool("status(id): verified task progress and evidence.", self.status),
         }
-        perms = effective_permission_ceiling(config)
+        perms = getattr(config, "router_permissions", None)
+        if perms is None:
+            perms = effective_permission_ceiling(config)
+        elif config.mandate_permissions:
+            perms = set(perms).intersection(config.mandate_permissions)
         if artifacts and "workspace.read" in perms:
             self.tools.update({
                 "files": Tool("files(id): list available changed text files in a completed task snapshot.", self.files),
@@ -75,7 +79,7 @@ class ToolSession:
                              (task_id,)).fetchone()
             check = verify_mandate(dict(row) if row else None, repository=self.config.repository,
                                    executor_mode=self.config.executor_mode)
-            if not check.valid or (execute and "checks.run" not in check.permissions):
+            if not check.valid or "workspace.read" not in check.permissions or (execute and "checks.run" not in check.permissions):
                 raise ValueError
             result = json.loads(db.execute("SELECT result FROM tasks WHERE id=?", (task_id,)).fetchone()["result"])
         return self.artifacts.load(task_id, result["snapshot_id"], result["snapshot_sha256"])
