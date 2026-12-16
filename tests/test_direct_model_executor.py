@@ -207,6 +207,21 @@ def _commit_file(repo_dir: Path, name: str, content: str) -> None:
     subprocess.run([git, "-C", str(repo_dir), "commit", "-m", f"add {name}"], check=True, capture_output=True)
 
 
+def _plan(*methods):
+    return json.dumps({"allow_checks": True, "criteria": [
+        {"expected": f"goal {i}", "method": method, "verify": f"check {i}"}
+        for i, method in enumerate(methods, 1)]})
+
+
+def _judgment(status="passed", fix="", ref="diff", number=1):
+    return {"id": f"AC{number:02}", "status": status, "actual": "observed",
+            "evidence": [ref] if ref else [], "fix": fix}
+
+
+def _verdict(*items):
+    return json.dumps({"items": list(items)})
+
+
 class DirectModelExecutorTests(unittest.TestCase):
     def event(self, **overrides):
         base = {
@@ -753,13 +768,13 @@ class DirectModelExecutorTests(unittest.TestCase):
 
     def test_evaluator_reviews_only_successful_worker_delivery(self):
         for response, expected in (
-            ('{"approved":true,"reason":"checked"}', "ready_for_review"),
-            ('{"approved":false,"reason":"missing tests"}', "blocked"),
+            (_verdict(_judgment()), "ready_for_review"),
+            (_verdict(_judgment("failed", "missing tests")), "blocked"),
             ('{"approved":"false","reason":"invalid"}', "blocked"),
             (TimeoutError(), "blocked"),
         ):
             with self.subTest(response=response), TemporaryDirectory() as tmp, patch(
-                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[response]
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[_plan("inspect"), response]
             ) as reviewer, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
             ):
@@ -843,8 +858,8 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_independent_failure_repaired_in_same_worktree(self):
         with TemporaryDirectory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=['{"approved":true,"reason":"looks fine"}',
-                         '{"read":"added.py","offset":0}', '{"approved":true,"reason":"verified"}']
+            side_effect=[_plan("inspect"), _verdict(_judgment(ref="file:added.py")),
+                         '{"read":"added.py","offset":0}', _verdict(_judgment(ref="chunk:1"))]
         ) as reviewer, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
         ):
@@ -874,10 +889,10 @@ class DirectModelExecutorTests(unittest.TestCase):
                 self.assertEqual((sb["network_policy"], sb["env"]), ("deny_all", {}))
 
     def test_review_rejection_retries_once_but_invalid_verdict_blocks_immediately(self):
-        for verdict, count in [('{"approved":false,"reason":"return v2"}', 2), ("{}", 1),
+        for verdict, count in [(_verdict(_judgment("failed", "return v2")), 2), ("{}", 1),
                                ('{"read":"../secret"}', 1), (TimeoutError(), 1)]:
             with self.subTest(verdict=verdict), TemporaryDirectory() as tmp, patch(
-                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[verdict] * count
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[_plan("inspect")] + [verdict] * count
             ) as reviewer, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
             ):
@@ -890,7 +905,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                 ])
                 _, _, details, report = self._run(root, cfg, chat)
                 self.assertEqual(details["task"]["status"], "blocked")
-                self.assertEqual(reviewer.call_count, count)
+                self.assertEqual(reviewer.call_count, count + 1)
                 self.assertEqual(len(report["review_history"]), count)
                 if count == 2:
                     self.assertIn("return v2", chat.requests[-1]["messages"][1]["content"])
@@ -898,7 +913,7 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_missing_changes_cannot_pass_on_verifier_approval(self):
         with TemporaryDirectory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            return_value='{"approved":true,"reason":"ok"}',
+            side_effect=[_plan("inspect")] + [_verdict(_judgment("failed", "missing", ""))] * 2,
         ), patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError):
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway",
@@ -907,6 +922,39 @@ class DirectModelExecutorTests(unittest.TestCase):
             _, _, details, report = self._run(root, cfg, chat)
             self.assertEqual(details["task"]["status"], "blocked")
             self.assertEqual([r["status"] for r in report["review_history"]], ["rejected", "rejected"])
+
+    def test_all_batches_reach_worker_in_one_revision_report(self):
+        def batch(numbers, status):
+            return _verdict(*[_judgment(status, f"issue-{n}", number=n) for n in numbers])
+
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[_plan(*(["inspect"] * 4)), batch([1, 2, 3], "failed"), batch([4], "failed"),
+                         batch([1, 2, 3], "passed"), batch([4], "passed")],
+        ) as gateway, patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger",
+                            side_effect=TimeoutError):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway",
+                               executor_review_enabled=True, verifier_max_revisions=2)
+            chat = FakeChatClient([
+                _reply_tool(("write_file", {"path": "app.py", "content": "x = 1"})), _reply_text("First"),
+                _reply_tool(("write_file", {"path": "app.py", "content": "x = 2"})), _reply_text("Fixed"),
+            ])
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            self.assertEqual(gateway.call_count, 5)
+            self.assertEqual(len(report["review_history"]), 2)
+            before, after = report["review_history"]
+            self.assertEqual(before["plan"]["version"], after["plan"]["version"])
+            self.assertNotEqual(before["snapshot_sha256"], after["snapshot_sha256"])
+            prompt = chat.requests[2]["messages"][1]["content"]
+            self.assertEqual(prompt.count("[Independent review - revision required]"), 1)
+            self.assertIn(before["reason"], prompt)
+            for n in range(1, 5):
+                self.assertIn(f"issue-{n}", prompt)
+            for n in (1, 2):
+                path = Path(report["worktree"]).parent / f"review-0-{n}.json"
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), report["review_history"][n-1])
 
     def test_config_validation_and_factory(self):
         with TemporaryDirectory(prefix="sa-dm-cfg-") as tmp:

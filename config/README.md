@@ -20,7 +20,11 @@ For `direct_model`, enable `executor_review_enabled` with a `model_gateway` eval
 
 The router can look up tasks and status. Read access adds historical task artifacts. Only granting both read and checks allows isolated artifact execution. Worker tools follow the task grant and the configured ceiling. An explicit `mandate_permissions` also restricts the role settings.
 
-The verifier defaults to the evaluator model. Set `verifier_model` to select another model on that service. It receives a fresh context with bounded, redacted task evidence and can request two additional chunks from changed or inspected text files. With task and verifier check grants, a separate offline sandbox compiles changed Python files and runs unittest discovery when matching tests exist under tests/. Other languages receive evidence review only. Failed checks override model approval.
+The router model creates numbered acceptance criteria before execution. The Worker sees the expected outcomes and verification procedures. Absorbed changes to the requirements update the plan version. The verifier defaults to the evaluator model. Set `verifier_model` to select another model on that service. It receives bounded, redacted evidence and can request two more chunks from changed or inspected text files.
+
+With execution permission, separate offline sandboxes compile changed Python files and run applicable unittest discovery. Behavior criteria require references to specific successful cases. Compilation, zero tests, entirely skipped suites and unsupported runtimes cannot establish functional success. Inspection can use text evidence alone. The current built-in runner supports Python only.
+
+Checks and criterion batches finish before one combined report goes back to the Worker. Inspect `acceptance.json` and `review-<wave>-<round>.json` alongside the task report. Each record links the requirement version and snapshot to observations, evidence and corrections.
 
 An explicit rejection returns feedback to the Worker in the same worktree under the original task deadline, permissions and token budget. Each round has its own step limit. `verifier_max_revisions` accepts 0–5 and defaults to 0. Exhausted revisions, service failures, stale evidence and invalid verdicts block delivery. See `review_history` in the task report.
 
