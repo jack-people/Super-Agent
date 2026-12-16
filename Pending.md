@@ -70,3 +70,20 @@ Updated 2026-12-15.
 - Impact — Trusted development configurations need an explicit `commands.run` migration. Read-only and write-only tasks keep file and search tools but cannot run commands.
 - Next step — Add `commands.run` to trusted local configurations as described in `config/README.md`, and continue with Batch 06–10 in the implementation plan.
 - 同步与验证（2026-12-15）：私有 main `efecbd7` 与公共 main `1d381f0` 已推送；公共仓库 Python 450 项通过、4 项跳过（3 项 Windows 符号链接权限、1 项未设置 `SUPER_AGENT_TEST_DATABASE_URL`），`node tests/test_dashboard.cjs` PASS；远端 CI 运行 49520057342（代码提交 1d381f0）、49521318050（记录提交 6680cec）与 49528072654（最终 head f949fd0）的 tests（ubuntu/windows × Python 3.10/3.12）与 docker 全部 success；私有仓库最终 head 为 809ef4e（CI 运行 49528043531 全 success）。
+
+## 直连模型输出截断导致整轮执行作废
+
+- 状态：代码已修复，待重启服务后用真实模型确认
+- 更新日期：2026-12-16
+- 现象：直连模型执行器的一次回复在输出上限处被截断且没有工具调用时，整个任务立即失败，此前完成的轮次全部作废；执行报告中的步数、工具调用次数和 Token 用量全部记为 0。
+- 已验证原因：工具循环对这种回复直接抛出异常；执行器只在循环正常返回时读取步数与用量。
+- 处理：截断回复不再终止任务，程序丢弃不完整内容并提示模型拆分大文件后继续，连续两次截断才阻断；模型请求异常时保留已完成轮次与用量；工具参数被截断时返回 `OUTPUT_TRUNCATED` 错误码。开启思考模式或需要一次写入较大文件时，建议把 `executor_max_tokens` 调高（默认 4096，上限 32768）。
+- 验证依据：新增 4 项测试；`python -B -m unittest discover -s tests` 498 项通过（7 项跳过）；`node tests/test_dashboard.cjs` 通过。全部使用模拟模型与本地沙箱替身。
+
+## run_check 把「启动目录不存在」归类为依赖缺失
+
+- 状态：待处理
+- 更新日期：2026-12-16
+- 现象：工作区根目录没有 `tests/` 时，`run_check(python_unittest)` 返回 `dependency_missing`，检查结论失真。
+- 已验证原因：固定检查命令 `python3 -B -m unittest discover -s tests` 在工作区根目录执行，启动目录不存在时抛出 `ImportError: Start directory is not importable`，被关键词归类判为依赖缺失。
+- 下一步：让固定检查在项目子目录执行，或把「启动目录不存在」与「依赖缺失」分开归类；非 Python 任务需要不依赖 Python 单元测试的验收方式。

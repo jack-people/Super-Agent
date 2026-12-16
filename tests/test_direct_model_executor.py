@@ -23,6 +23,7 @@ from super_agent.runtime.model_worker import (
     ModelOutputTruncated,
     ModelWorkerError,
     OpenAICompatibleChatClient,
+    run_tool_loop,
 )
 
 
@@ -412,6 +413,99 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("HTTP 401", report["stderr"])
             self.assertIn("HTTP 401", report["notice"])
             self.assertEqual(sandbox.deleted_sandboxes, ["sb-1"])
+
+    def _cut_off_reply(self, prompt_tokens=7000, completion_tokens=4096):
+        return ModelOutputTruncated("worker model output was truncated at max_tokens", {
+            "content": "Here is the complete chess game:\n```html", "tool_calls": [],
+            "finish_reason": "length", "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        })
+
+    def test_cut_off_reply_keeps_earlier_turns_and_the_task_continues(self):
+        with TemporaryDirectory(prefix="sa-dm-cut-") as tmp:
+            root = Path(tmp)
+            chat = FakeChatClient([
+                _reply_tool(("read_file", {"path": "app.py"})),
+                self._cut_off_reply(),
+                _reply_tool(("write_file", {"path": "app.py", "content": "def run():\n    return 'v2'\n"})),
+                _reply_text("Updated app.py."),
+            ])
+            app, sandbox, details, report = self._run(root, self._config(root / "repo"), chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            # Turns and tokens completed before the cut-off reply stay in the report.
+            self.assertEqual(report["steps"], 4)
+            self.assertEqual(report["tool_calls"], 2)
+            self.assertEqual(report["prompt_tokens"], 7300)
+            self.assertEqual(report["completion_tokens"], 4156)
+            self.assertEqual(report["stop_reason"], None)
+            self.assertEqual((Path(report["worktree"]) / "app.py").read_text(), "def run():\n    return 'v2'\n")
+            follow_up = chat.requests[2]["messages"][-1]
+            self.assertEqual(follow_up["role"], "user")
+            self.assertIn("cut off at the model output limit", follow_up["content"])
+            # The incomplete reply is never passed back to the provider.
+            sent = json.dumps(chat.requests[2]["messages"], ensure_ascii=False)
+            self.assertNotIn("chess game", sent)
+            self.assertIn("cut off at the model output limit before any tool call", report["stdout"])
+
+    def test_repeated_cut_off_replies_block_with_real_metrics(self):
+        with TemporaryDirectory(prefix="sa-dm-cut2-") as tmp:
+            root = Path(tmp)
+            chat = FakeChatClient([
+                _reply_tool(("read_file", {"path": "app.py"})),
+                self._cut_off_reply(prompt_tokens=5000, completion_tokens=4096),
+                self._cut_off_reply(prompt_tokens=6000, completion_tokens=4096),
+            ])
+            app, sandbox, details, report = self._run(root, self._config(root / "repo"), chat)
+            self.assertEqual(details["task"]["status"], "blocked")
+            self.assertEqual(report["return_code"], 0)
+            self.assertEqual(report["stop_reason"], "output_truncated")
+            self.assertEqual(report["steps"], 3)
+            self.assertEqual(report["tool_calls"], 1)
+            self.assertEqual(report["prompt_tokens"], 11100)
+            self.assertEqual(report["completion_tokens"], 8212)
+            result = json.loads(details["task"]["result"])
+            self.assertEqual(result.get("block_reason"), "output_truncated")
+            self.assertEqual(len(chat.requests), 3)
+
+    def test_endpoint_failure_after_tool_calls_keeps_real_metrics(self):
+        with TemporaryDirectory(prefix="sa-dm-fail2-") as tmp:
+            root = Path(tmp)
+            chat = FakeChatClient([
+                _reply_tool(("list_files", {})),
+                _reply_tool(("read_file", {"path": "app.py"})),
+                ModelWorkerError("worker model HTTP 500: upstream error"),
+            ])
+            app, sandbox, details, report = self._run(root, self._config(root / "repo"), chat)
+            self.assertEqual(details["task"]["status"], "failed")
+            self.assertEqual(report["return_code"], 1)
+            # Two replies completed; the third request failed and is not a completed turn.
+            self.assertEqual(report["steps"], 2)
+            self.assertEqual(report["tool_calls"], 2)
+            self.assertEqual(report["prompt_tokens"], 200)
+            self.assertEqual(report["completion_tokens"], 40)
+            self.assertIn("HTTP 500", report["stderr"])
+            result = json.loads(details["task"]["result"])
+            self.assertIn("已完成 2 轮，调用工具 2 次", result["summary"])
+            self.assertEqual(result["steps"], 2)
+            self.assertEqual(report["changed_files"], [])
+
+    def test_cut_off_tool_arguments_report_the_output_limit(self):
+        seen = []
+        chat = FakeChatClient([
+            {"content": "", "tool_calls": [{"id": "c1", "name": "write_file",
+                                            "arguments": '{"path": "game.js", "content": "<html'}],
+             "finish_reason": "length", "prompt_tokens": 10, "completion_tokens": 30},
+            _reply_text("Split into smaller writes."),
+        ])
+        result = run_tool_loop(client=chat, system_prompt="s", user_prompt="u", tools=[],
+                               execute_tool=lambda *args: seen.append(args) or "{}", max_steps=5,
+                               deadline=float("inf"))
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(seen, [])
+        delivered = json.loads(result["messages"][-2]["content"])
+        self.assertEqual(result["messages"][-2]["role"], "tool")
+        self.assertEqual(delivered["code"], "OUTPUT_TRUNCATED")
+        self.assertIn("output limit", delivered["error"])
 
     def test_write_file_rejects_escaping_and_git_paths(self):
         with TemporaryDirectory(prefix="sa-dm-path-") as tmp:

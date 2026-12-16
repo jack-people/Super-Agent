@@ -30,7 +30,31 @@ class ModelWorkerError(RuntimeError):
 
 
 class ModelOutputTruncated(ModelWorkerError):
-    """The provider stopped at max_tokens before the model finished its turn."""
+    """The provider stopped at max_tokens before the model finished its turn.
+
+    ``result`` carries the parsed reply (usage, finish reason) so a caller that
+    recovers from the truncation can still account for the tokens it consumed.
+    """
+
+    def __init__(self, message: str = "worker model output was truncated at max_tokens",
+                 result: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.result: dict[str, Any] = dict(result or {})
+
+
+# Consecutive replies cut off at the output limit before any tool call.
+_MAX_TRUNCATED_REPLIES = 2
+_TRUNCATED_REPLY_NOTICE = (
+    "Your previous reply was cut off at the model output limit before it was complete. "
+    "Nothing from that reply was kept. Continue the task with a smaller reply: never paste file "
+    "contents or diffs into the chat, create files with write_file, split a large file into an "
+    "initial write_file followed by smaller edit_file calls, keep explanations brief, and call at "
+    "most a few tools per reply."
+)
+_TRUNCATED_ARGS_ERROR = (
+    "Tool arguments are incomplete because the model output limit was reached. "
+    "Retry with smaller arguments: write a shorter file first, then extend it with edit_file."
+)
 
 
 def _normalize_content(content: Any) -> str:
@@ -151,7 +175,7 @@ class OpenAICompatibleChatClient:
                     budget.settle(reservation, parsed.get("usage"))
                 result = self._parse_message(parsed)
                 if result["finish_reason"] == "length" and not result["tool_calls"]:
-                    raise ModelOutputTruncated("worker model output was truncated at max_tokens")
+                    raise ModelOutputTruncated("worker model output was truncated at max_tokens", result)
                 return result
             except urllib.error.HTTPError as exc:
                 try:
@@ -229,8 +253,8 @@ def run_tool_loop(
 ) -> dict[str, Any]:
     """Drive model -> tool -> model turns until a final answer, step cap, deadline or cancel.
 
-    Returns a dict with keys: status (completed|cancelled|timed_out|max_steps|blocked),
-    final_text, steps, tool_calls, messages, prompt_tokens, completion_tokens.
+    Returns a dict with keys: status (completed|cancelled|timed_out|max_steps|blocked|error),
+    final_text, steps, tool_calls, messages, prompt_tokens, completion_tokens, error.
     """
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
@@ -251,7 +275,11 @@ def run_tool_loop(
         # thinking transcript in the compaction request or its persisted result.
         if steps + 1 >= max_steps or time.monotonic() > deadline or (cancelled and cancelled()):
             return None
-        answer = client.complete(request, [], budget=budget) if budget else client.complete(request, [])
+        try:
+            answer = client.complete(request, [], budget=budget) if budget else client.complete(request, [])
+        except ModelWorkerError:
+            # Compaction is optional; the uncompacted working set is still usable.
+            return None
         steps += 1
         prompt_tokens += answer.get("prompt_tokens", 0)
         completion_tokens += answer.get("completion_tokens", 0)
@@ -260,7 +288,7 @@ def run_tool_loop(
         return answer.get("content")
 
     previous = None
-    repeats = failures = 0
+    repeats = failures = truncated = 0
     while steps < max_steps:
         if cancelled is not None and cancelled():
             status = "cancelled"
@@ -304,9 +332,37 @@ def run_tool_loop(
         readonly_at_request = context_manager.state.readonly if context_manager else None
         try:
             reply = client.complete(messages, tools, budget=budget) if budget else client.complete(messages, tools)
+        except ModelOutputTruncated as exc:
+            # Keep the finished turns and the tool protocol intact: the cut-off reply never
+            # enters the conversation, so no partial content or reasoning is passed back.
+            partial = exc.result
+            steps += 1
+            prompt_tokens += int(partial.get("prompt_tokens") or 0)
+            completion_tokens += int(partial.get("completion_tokens") or 0)
+            truncated += 1
+            if log is not None:
+                log(f"[step {steps}] reply cut off at the model output limit before any tool call "
+                    f"({truncated}/{_MAX_TRUNCATED_REPLIES})")
+            if truncated >= _MAX_TRUNCATED_REPLIES:
+                status, error = "blocked", "output_truncated"
+                break
+            messages.append({"role": "user", "content": _TRUNCATED_REPLY_NOTICE})
+            if heartbeat is not None:
+                try:
+                    heartbeat(output_bytes=tool_calls_total, force_progress=True)
+                except TypeError:
+                    heartbeat()
+            if steps >= max_steps:
+                status = "max_steps"
+            continue
         except BudgetExceeded as exc:
             status, error = "blocked", str(exc)
             break
+        except ModelWorkerError as exc:
+            # Endpoint failures end the run, but the work already done stays accountable.
+            status, error = "error", str(exc)
+            break
+        truncated = 0
         if context_manager is not None:
             context_manager.builder.pressure.calibrate(
                 reply.get("prompt_tokens", 0), assembly.metrics["final_request_tokens"])
@@ -381,7 +437,11 @@ def run_tool_loop(
                 # Still emit exactly one result per call ID to keep the protocol chain legal.
                 result = json.dumps({"ok": False, "code": "SKIPPED", "error": skipped}, ensure_ascii=False)
             elif not isinstance(args, dict):
-                result = json.dumps({"error": "tool arguments must be a JSON object"}, ensure_ascii=False)
+                if reply.get("finish_reason") == "length":
+                    result = json.dumps({"ok": False, "code": "OUTPUT_TRUNCATED",
+                                         "error": _TRUNCATED_ARGS_ERROR}, ensure_ascii=False)
+                else:
+                    result = json.dumps({"error": "tool arguments must be a JSON object"}, ensure_ascii=False)
             else:
                 result = None
                 intent = None

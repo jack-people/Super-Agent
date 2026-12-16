@@ -49,6 +49,7 @@ _STOP_REASONS = {
     "daily_usd": "今日 Worker 共享费用额度不足以预留下一次请求",
     "repeated_tools": "连续多轮工具调用及结果完全相同",
     "stalled_tools": "连续多轮所有工具均失败",
+    "output_truncated": "模型连续两次在输出上限处被截断，未能发出有效的工具调用",
 }
 
 _PROMPT_HEADER = (
@@ -685,6 +686,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     )
                 except (ModelWorkerError, ModelOutputTruncated) as exc:
                     loop_error = str(exc)
+                if loop_result is not None and loop_result.get("status") == "error":
+                    # The loop returned the turns it completed before the endpoint failed.
+                    loop_error = str(loop_result.get("error") or "worker model request failed")
                 if loop_result is not None and loop_result.get("status") == "timed_out":
                     timed_out = True
             if loop_result is not None and loop_result.get("status") == "cancelled":
@@ -750,7 +754,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 pending=[{"status": "confirmed" if delivery_gate.get("ok") else "unverified",
                           "result": delivery_gate}],
             )
-            if delivery_gate.get("ok") and delivery_gate.get("committed") and loop_result:
+            if (delivery_gate.get("ok") and delivery_gate.get("committed") and loop_result
+                    and loop_result.get("status") != "error"):
                 conclusions = _reusable_conclusions(jit_manager)
                 if conclusions:
                     jit_manager.submit_candidate(
@@ -849,7 +854,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             report["parent_conversation_id"] = task["parent_conversation_id"]
 
         if loop_error:
-            summary = f"直连模型执行失败：{loop_error[:300]}"
+            summary = f"直连模型执行失败（已完成 {steps} 轮，调用工具 {tool_calls} 次）：{loop_error[:300]}"
         elif completion_error:
             summary = completion_error
         elif git_changes["changed_files"]:
