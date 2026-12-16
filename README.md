@@ -13,9 +13,9 @@ Super-Agent connects a browser conversation dashboard to a task queue, workers, 
 
 ## Just-in-time context management
 
-**Just-in-time context is a core design principle of Super-Agent.** Each task has one worker agent. It treats the context window as limited working memory, loading evidence as the current step requires it. The worker updates task state every turn. Once a step passes verification, it keeps decisions and references to evidence and releases temporary material.
+Super-Agent treats the context window as working memory. Structured task state keeps the goal, constraints, and next action in view. In the design under development, the runtime first removes duplicates. At 80% of the input budget, the worker decides what to keep, summarize, or archive for later retrieval.
 
-[Design decisions, workflow, and offline evaluation (中文)](docs/即时上下文.md) · This experimental feature is off by default.
+[Design and examples (中文)](docs/即时上下文.md) · The existing experimental context manager is off by default.
 
 ## Features
 
