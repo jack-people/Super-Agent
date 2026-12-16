@@ -776,6 +776,52 @@ class DirectModelExecutorTests(unittest.TestCase):
                 if expected == "blocked":
                     self.assertTrue(report["completion_error"])
 
+    def test_unbounded_worker_deadline_and_explicit_cleanup(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(root / "repo", task_timeout=None, opensandbox_timeout_seconds=None,
+                               executor_llm_timeout=None, evaluator_timeout=3600,
+                               mandate_permissions=("workspace.read",))
+            chat = FakeChatClient([_reply_tool(("read_file", {"path": "app.py"})), _reply_text("v1")])
+            with patch("super_agent.runtime.direct_model_executor.run_tool_loop", wraps=run_tool_loop) as loop:
+                _, sandbox, details, _ = self._run(root, cfg, chat)
+            self.assertEqual(loop.call_args.kwargs["deadline"], float("inf"))
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            self.assertIsNone(sandbox.created_sandboxes[0]["timeout_seconds"])
+            self.assertEqual(sandbox.deleted_sandboxes, ["sb-1"])
+            for key, value in (("task_timeout", 0), ("opensandbox_timeout_seconds", False),
+                               ("evaluator_timeout", 3601), ("evaluator_timeout", None)):
+                with self.assertRaises(UserError):
+                    self._config(root / "repo", **{key: value})
+
+    def test_cancelled_unbounded_task_destroys_sandbox(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            sandbox = LocalSandboxClient()
+            self.addCleanup(sandbox.close)
+            cfg = self._config(repo, task_timeout=None, opensandbox_timeout_seconds=None)
+            executor = create_executor(cfg, client=sandbox)
+            result = executor.execute(
+                {"id": "cancel-unbounded", "attempt": 1, "title": "Inspect", "text": "Inspect"},
+                root / "attempt", heartbeat=lambda **_: None, cancelled=lambda: True,
+                stopping=threading.Event(),
+            )
+            self.assertEqual(result["status"], "cancelled")
+            self.assertEqual(sandbox.deleted_sandboxes, ["sb-1"])
+
+    def test_hour_evaluator_timeout_reaches_router_and_review(self):
+        from super_agent.adapters.models import HttpJsonModelGateway
+        cfg = Config(evaluator_endpoint="http://127.0.0.1:9/v1", evaluator_timeout=3600)
+        gateway = HttpJsonModelGateway(cfg)
+        with patch.object(gateway, "_send_http_request", return_value={
+            "choices": [{"message": {"content": "ok"}}]
+        }) as send:
+            gateway.complete_text("system", "input")
+            gateway.evaluate_trigger({"system_prompt": "system", "user_prompt": "input"}, None)
+            self.assertEqual([call.args[3] for call in send.call_args_list], [3600, 3600])
+
     def test_config_validation_and_factory(self):
         with TemporaryDirectory(prefix="sa-dm-cfg-") as tmp:
             repo = Path(tmp) / "repo"

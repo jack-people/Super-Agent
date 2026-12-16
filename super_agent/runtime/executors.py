@@ -108,7 +108,7 @@ class SimulatedExecutor:
                 return {"status": "cancelled", "workspace": str(workspace)}
             if getattr(cancelled, "pausing", lambda: False)():
                 return {"status": "queued", "stage": index - 1, "workspace": str(workspace)}
-            if time.monotonic() - started > self.config.task_timeout:
+            if self.config.task_timeout is not None and time.monotonic() - started > self.config.task_timeout:
                 raise TimeoutError("simulation task budget exceeded")
             _emit_heartbeat(heartbeat, output_bytes=index * 64, force_progress=True)
             _absorb_live_inbox()
@@ -681,7 +681,7 @@ class ConfiguredProcessExecutor:
                     if cancelled() or stopping.is_set():
                         _terminate_process_tree(process)
                         return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
-                    if time.monotonic() - started > self.config.task_timeout:
+                    if self.config.task_timeout is not None and time.monotonic() - started > self.config.task_timeout:
                         _terminate_process_tree(process)
                         raise TimeoutError("configured executor exceeded task_timeout")
                     if stdout_path.stat().st_size > max_log_bytes or stderr_path.stat().st_size > max_log_bytes:
@@ -853,16 +853,14 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
         return super()._build_prompt(task, workspace=workspace)
 
     def _build_base_argv(self, task, repo_worktree: Path, *, stream_json: bool) -> list[str]:
-        timeout_seconds = max(1, int(self.config.task_timeout))
         argv = [self.executable]
         if stream_json:
             argv.extend(["--input-format", "stream-json", "--output-format", "stream-json"])
         else:
             argv.extend(["--output-format", "json"])
-        argv.extend([
-            "--mode", self._execution_mode_flag(task),
-            "--print-timeout", f"{timeout_seconds}s",
-        ])
+        argv.extend(["--mode", self._execution_mode_flag(task)])
+        if self.config.task_timeout is not None:
+            argv.extend(["--print-timeout", f"{max(1, int(self.config.task_timeout))}s"])
         if self.config.executor_sandbox:
             argv.append("--sandbox")
         if self._should_resume(task):
@@ -984,7 +982,7 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
                     if cancelled() or stopping.is_set():
                         _terminate_process_tree(process)
                         return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
-                    if time.monotonic() - started > self.config.task_timeout:
+                    if self.config.task_timeout is not None and time.monotonic() - started > self.config.task_timeout:
                         _terminate_process_tree(process)
                         raise TimeoutError("agy_cli stream-json exceeded task_timeout")
                     if stdout_path.stat().st_size > max_log_bytes or stderr_path.stat().st_size > max_log_bytes:

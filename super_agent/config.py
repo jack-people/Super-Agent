@@ -20,7 +20,7 @@ class Config:
     proactive_kinds: tuple[str, ...] = ("issue",)
     max_attempts: int = 3
     step_delay: float = 0.6
-    task_timeout: float = 30.0
+    task_timeout: float | None = 30.0
     executor_mode: str = "simulation"
     executor_command: tuple[str, ...] = ()
     workspace_root: str = ""
@@ -139,7 +139,7 @@ class Config:
     opensandbox_api_key_env: str = "OPEN_SANDBOX_API_KEY"
     opensandbox_image: str = "python:3.12-slim"
     opensandbox_network_policy: str = "deny_all"
-    opensandbox_timeout_seconds: int = 300
+    opensandbox_timeout_seconds: int | None = 300
     github_identities: dict[str, str] | None = None
 
     mcp_enabled: bool = False
@@ -196,8 +196,10 @@ class Config:
             raise UserError("max_attempts must be between 1 and 10")
         if isinstance(self.step_delay, bool) or not isinstance(self.step_delay, (int, float)) or not 0 <= self.step_delay <= 5:
             raise UserError("step_delay must be between 0 and 5 seconds")
-        if isinstance(self.task_timeout, bool) or not isinstance(self.task_timeout, (int, float)) or not 1 <= self.task_timeout <= 3600:
-            raise UserError("task_timeout must be between 1 and 3600 seconds")
+        if self.task_timeout is not None and (
+            type(self.task_timeout) not in (int, float) or not 1 <= self.task_timeout <= 3600
+        ):
+            raise UserError("task_timeout must be null or between 1 and 3600 seconds")
         if self.executor_mode not in ("simulation", "local_process", "agy_cli", "opensandbox", "direct_model"):
             raise UserError("executor_mode must be simulation, local_process, agy_cli, opensandbox, or direct_model")
         if not isinstance(self.executor_command, (list, tuple)) or any(not isinstance(x, str) or not x or len(x) > 2000 or "\x00" in x for x in self.executor_command) or len(self.executor_command) > 40:
@@ -303,8 +305,8 @@ class Config:
             raise UserError("evaluator_endpoint must be a URL string of at most 500 characters")
         if not isinstance(self.evaluator_api_key_env, str) or not _ENV_NAME_RE.match(self.evaluator_api_key_env) or len(self.evaluator_api_key_env) > 128:
             raise UserError("evaluator_api_key_env must be a valid environment variable name")
-        if isinstance(self.evaluator_timeout, bool) or not isinstance(self.evaluator_timeout, (int, float)) or not 1 <= self.evaluator_timeout <= 120:
-            raise UserError("evaluator_timeout must be between 1 and 120 seconds")
+        if type(self.evaluator_timeout) not in (int, float) or not 1 <= self.evaluator_timeout <= 3600:
+            raise UserError("evaluator_timeout must be between 1 and 3600 seconds")
         if type(self.evaluator_max_tokens) is not int or not 128 <= self.evaluator_max_tokens <= 8192:
             raise UserError("evaluator_max_tokens must be between 128 and 8192")
         if type(self.evaluator_json_mode) is not bool:
@@ -435,5 +437,7 @@ class Config:
             raise UserError("opensandbox_image must be a non-empty image string of at most 200 characters")
         if self.opensandbox_network_policy not in _KNOWN_SANDBOX_NETWORK_POLICIES:
             raise UserError("opensandbox_network_policy must be deny_all, allow_llm_only, or unrestricted")
-        if type(self.opensandbox_timeout_seconds) is not int or not 10 <= self.opensandbox_timeout_seconds <= 3600:
-            raise UserError("opensandbox_timeout_seconds must be between 10 and 3600")
+        if self.opensandbox_timeout_seconds is not None and (
+            type(self.opensandbox_timeout_seconds) is not int or not 10 <= self.opensandbox_timeout_seconds <= 3600
+        ):
+            raise UserError("opensandbox_timeout_seconds must be null or between 10 and 3600")

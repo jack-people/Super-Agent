@@ -40,7 +40,7 @@ class OpenSandboxClient(Protocol):
         self,
         *,
         image: str,
-        timeout_seconds: int,
+        timeout_seconds: int | None,
         env: dict[str, str],
         network_policy: str,
     ) -> str:
@@ -49,7 +49,7 @@ class OpenSandboxClient(Protocol):
     def upload_files(self, sandbox_id: str, files: dict[str, bytes]) -> None:
         ...
 
-    def run_command(self, sandbox_id: str, argv: list[str], cwd: str, timeout: float) -> dict[str, Any]:
+    def run_command(self, sandbox_id: str, argv: list[str], cwd: str, timeout: float | None) -> dict[str, Any]:
         ...
 
     def download_changes(self, sandbox_id: str) -> dict[str, Any]:
@@ -67,7 +67,8 @@ class OpenSandboxHttpClient:
         self.api_key = api_key
         self.timeout = float(timeout)
 
-    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
+    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None,
+                 timeout: float | None = None, *, wait_forever: bool = False) -> dict[str, Any]:
         url = f"{self.domain}{path}"
         headers = {
             "Accept": "application/json",
@@ -82,7 +83,7 @@ class OpenSandboxHttpClient:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=None if wait_forever else timeout or self.timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -98,13 +99,13 @@ class OpenSandboxHttpClient:
         self,
         *,
         image: str,
-        timeout_seconds: int,
+        timeout_seconds: int | None,
         env: dict[str, str],
         network_policy: str,
     ) -> str:
         resp = self._request("POST", "/v1/sandboxes", {
             "image": image,
-            "timeout_seconds": int(timeout_seconds),
+            "timeout_seconds": timeout_seconds,
             "env": dict(env),
             "network_policy": network_policy,
         })
@@ -120,12 +121,13 @@ class OpenSandboxHttpClient:
         }
         self._request("POST", f"/v1/sandboxes/{sandbox_id}/files", {"files": encoded})
 
-    def run_command(self, sandbox_id: str, argv: list[str], cwd: str, timeout: float) -> dict[str, Any]:
+    def run_command(self, sandbox_id: str, argv: list[str], cwd: str, timeout: float | None) -> dict[str, Any]:
         return self._request(
             "POST",
             f"/v1/sandboxes/{sandbox_id}/commands/run",
-            {"argv": argv, "cwd": cwd, "timeout": float(timeout)},
-            timeout=max(self.timeout, float(timeout) + 5.0),
+            {"argv": argv, "cwd": cwd, "timeout": timeout},
+            timeout=None if timeout is None else max(self.timeout, timeout + 5.0),
+            wait_forever=timeout is None,
         )
 
     def download_changes(self, sandbox_id: str) -> dict[str, Any]:
@@ -186,9 +188,11 @@ class OpenSandboxSdkClient:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
-    def _call(self, coro: Any, timeout: float | None = None) -> Any:
+    def _call(self, coro: Any, timeout: float | None = None, *, wait_forever: bool = False) -> Any:
         """Run a coroutine on the persistent background loop and block for its result."""
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        if wait_forever:
+            return future.result()
         return future.result(timeout=timeout if timeout is not None else max(self.timeout, 300.0))
 
     def _network_policy(self, value: str) -> Any:
@@ -196,18 +200,18 @@ class OpenSandboxSdkClient:
         default_action = "deny" if str(value or "deny_all").strip() in ("deny_all", "deny") else "allow"
         return self._NetworkPolicy(defaultAction=default_action, egress=[])
 
-    def create_sandbox(self, *, image: str, timeout_seconds: int, env: dict[str, str], network_policy: str) -> str:
+    def create_sandbox(self, *, image: str, timeout_seconds: int | None, env: dict[str, str], network_policy: str) -> str:
         from datetime import timedelta
 
         sb = self._call(
             self._Sandbox.create(
                 image=image,
-                timeout=timedelta(seconds=int(timeout_seconds)),
+                timeout=None if timeout_seconds is None else timedelta(seconds=timeout_seconds),
                 env=dict(env),
                 network_policy=self._network_policy(network_policy),
                 connection_config=self._conn,
             ),
-            timeout=max(self.timeout, float(timeout_seconds) + 30.0),
+            timeout=None if timeout_seconds is None else max(self.timeout, timeout_seconds + 30.0),
         )
         sid = str(getattr(sb, "id", None) or "")
         if not sid:
@@ -225,17 +229,18 @@ class OpenSandboxSdkClient:
         for start in range(0, len(entries), self._WRITE_BATCH):
             self._call(sb.files.write_files(entries[start : start + self._WRITE_BATCH]))
 
-    def run_command(self, sandbox_id: str, argv: list[str], cwd: str, timeout: float) -> dict[str, Any]:
+    def run_command(self, sandbox_id: str, argv: list[str], cwd: str, timeout: float | None) -> dict[str, Any]:
         from datetime import timedelta
 
         sb = self._instances[sandbox_id]
         opts = self._RunCommandOpts(
             working_directory=cwd or self._WORKSPACE,
-            timeout=timedelta(seconds=float(timeout)),
+            timeout=None if timeout is None else timedelta(seconds=timeout),
         )
         execution = self._call(
             sb.commands.run(list(argv), opts=opts),
-            timeout=max(self.timeout, float(timeout) + 30.0),
+            timeout=None if timeout is None else max(self.timeout, timeout + 30.0),
+            wait_forever=timeout is None,
         )
         stdout = "\n".join(str(getattr(x, "text", "") or "") for x in getattr(execution.logs, "stdout", ()))
         stderr = "\n".join(str(getattr(x, "text", "") or "") for x in getattr(execution.logs, "stderr", ()))
@@ -311,7 +316,7 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
         self.client: OpenSandboxClient = client or OpenSandboxSdkClient(
             domain=getattr(config, "opensandbox_domain", "http://127.0.0.1:8080"),
             api_key=api_key,
-            timeout=max(30.0, float(config.task_timeout)),
+            timeout=max(30.0, config.task_timeout or 0),
         )
 
     def _resolve_executable(self, config):
@@ -428,12 +433,25 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
                     dst_file.unlink()
         return rejected
 
+    def _task_deadline(self) -> float:
+        seconds = self.config.task_timeout
+        return float("inf") if seconds is None else time.monotonic() + seconds
+
+    def _release_sandbox(self, sandbox_id: str) -> None:
+        try:
+            self.client.delete_sandbox(sandbox_id)
+        except Exception as exc:
+            if self.config.opensandbox_timeout_seconds is None:
+                logging.getLogger(__name__).error(
+                    "Sandbox %s has no expiry and needs manual cleanup (%s)", sandbox_id, type(exc).__name__
+                )
+
     @contextmanager
     def _command_heartbeat(self, heartbeat):
         # Synchronous SDK calls can outlast the watchdog's heartbeat window.
         done = threading.Event()
         interval = min(10.0, self.config.heartbeat_timeout / 3)
-        deadline = time.monotonic() + self.config.task_timeout
+        deadline = self._task_deadline()
 
         def pulse():
             while not done.wait(interval) and time.monotonic() < deadline:
@@ -470,7 +488,7 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
         upload_bundle = self._collect_upload_files(repo_worktree)
         image = getattr(self.config, "opensandbox_image", "python:3.12-slim")
         net_policy = getattr(self.config, "opensandbox_network_policy", "deny_all")
-        sb_timeout = int(getattr(self.config, "opensandbox_timeout_seconds", 300))
+        sb_timeout = self.config.opensandbox_timeout_seconds
 
         sandbox_id = self.client.create_sandbox(
             image=image,
@@ -502,7 +520,7 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
                 return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
             with self._command_heartbeat(heartbeat):
-                cmd_res = self.client.run_command(sandbox_id, argv, "/workspace", float(self.config.task_timeout))
+                cmd_res = self.client.run_command(sandbox_id, argv, "/workspace", self.config.task_timeout)
             returncode = int(cmd_res.get("exit_code", 0) or 0)
             stdout = str(cmd_res.get("stdout") or "")[-self.OUTPUT_LIMIT:]
             stderr = str(cmd_res.get("stderr") or "")[-self.OUTPUT_LIMIT:]
@@ -524,10 +542,7 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
                 }
             rejected_paths = self._apply_sandbox_changes(repo_worktree, changes)
         finally:
-            try:
-                self.client.delete_sandbox(sandbox_id)
-            except Exception:
-                pass
+            self._release_sandbox(sandbox_id)
 
         git_changes = self._collect_git_changes(repo_worktree)
         if (is_aider and writable and task.get("resume_required") and git_changes["changed_files"]

@@ -844,6 +844,13 @@ class OpenSandboxSdkClientTests(unittest.TestCase):
 
             client.delete_sandbox(sid)
             self.assertTrue(calls.get("destroy"))
+            calls.clear()
+            sid = client.create_sandbox(image="python:3.12-slim", timeout_seconds=None,
+                                        env={}, network_policy="deny_all")
+            self.assertIsNone(calls["create"]["timeout"])
+            client.run_command(sid, ["python", "-V"], "/workspace", None)
+            client.delete_sandbox(sid)
+            self.assertTrue(calls["destroy"])
         finally:
             client.close()
 

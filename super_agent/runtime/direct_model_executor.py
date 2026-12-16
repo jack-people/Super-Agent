@@ -406,7 +406,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         upload_bundle = self._collect_upload_files(repo_worktree)
         image = getattr(self.config, "opensandbox_image", "python:3.12-slim")
         net_policy = getattr(self.config, "opensandbox_network_policy", "deny_all")
-        sb_timeout = int(getattr(self.config, "opensandbox_timeout_seconds", 300))
+        sb_timeout = self.config.opensandbox_timeout_seconds
         max_steps = int(getattr(self.config, "executor_max_steps", 24))
         model_name = getattr(self.chat_client, "model", "") or getattr(self.config, "executor_model", "") or getattr(self.config, "evaluator_model", "")
 
@@ -426,7 +426,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         context = None
         verification = None
         timed_out = False
-        deadline = time.monotonic() + float(self.config.task_timeout)
+        deadline = self._task_deadline()
 
         def log(line: str) -> None:
             log_lines.append(line)
@@ -715,12 +715,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if verification and (rejected_paths or snapshot(self._collect_upload_files(repo_worktree)) != verification["snapshot_sha256"]):
                 verification = None
         finally:
-            if context is not None:
-                close_artifacts(context)
             try:
-                self.client.delete_sandbox(sandbox_id)
-            except Exception:
-                pass
+                if context is not None:
+                    close_artifacts(context)
+            finally:
+                self._release_sandbox(sandbox_id)
 
         delivery_gate: dict[str, Any] | None = None
         report_verification: dict[str, Any] = {"status": "not_verified"}
@@ -814,7 +813,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
         review = None
         if self.config.executor_review_enabled and not completion_error and not loop_error:
             from .delivery_review import review_delivery
-            review = review_delivery(self.config, task, git_changes, report_verification, final_text)
+            with self._command_heartbeat(heartbeat):
+                review = review_delivery(self.config, task, git_changes, report_verification, final_text)
+            if cancelled() or stopping.is_set():
+                return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             if not review["approved"]:
                 stop_reason = "evaluator_review_failed"
                 completion_error = "交付复核未通过：" + review["reason"]

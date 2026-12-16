@@ -1,5 +1,7 @@
 # Configuration templates
 
+Set `task_timeout` to `null` to remove the task deadline and `opensandbox_timeout_seconds` to `null` to disable automatic expiration of task sandboxes. The executor destroys them on completion or cancellation. Check for leftover sandboxes after a process crash. Tool limits still apply. The evaluator gateway accepts `evaluator_timeout` from 1 to 3600 seconds per request, including routing and delivery review.
+
 For a separate OpenAI-compatible Worker, set `executor_endpoint` and `executor_model` in the direct-model configuration. A separate endpoint uses only `executor_api_key_env` and sends no key when that field is empty. With no separate endpoint the Worker uses the evaluator address and credentials. Set `executor_llm_timeout` to `null` to wait indefinitely for an individual Worker response. Task and sandbox limits still apply.
 
 Set `executor_review_enabled` to `true` to request a second review from the configured `model_gateway` evaluator after local checks. This sends bounded, redacted excerpts of the task, changed paths, Git diff, verification evidence and Worker summary to that service. The diff preview may omit new files. A rejection, unavailable evaluator or invalid verdict blocks delivery.
