@@ -190,9 +190,12 @@ _SIDE_EFFECT_NAMES = frozenset({
 _SIDE_EFFECT_HINTS = ("write", "patch", "delete", "command")
 
 
-def _is_side_effect_tool(name: str) -> bool:
+def is_side_effect_tool(name: str) -> bool:
     lowered = name.lower()
     return lowered in _SIDE_EFFECT_NAMES or any(hint in lowered for hint in _SIDE_EFFECT_HINTS)
+
+
+_is_side_effect_tool = is_side_effect_tool
 
 
 def run_tool_loop(
@@ -211,6 +214,9 @@ def run_tool_loop(
     repeat_limit: int = 0,
     stall_limit: int = 0,
     context_manager: Any | None = None,
+    verify_step: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    final_gate: Callable[[], dict[str, Any]] | None = None,
+    poll_inbox: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Drive model -> tool -> model turns until a final answer, step cap, deadline or cancel.
 
@@ -228,6 +234,7 @@ def run_tool_loop(
     final_text = ""
     status = "max_steps"
     error: str | None = None
+    step_transitions: list[dict[str, Any]] = []
 
     previous = None
     repeats = failures = 0
@@ -238,6 +245,22 @@ def run_tool_loop(
         if time.monotonic() > deadline:
             status = "timed_out"
             break
+        if poll_inbox is not None:
+            try:
+                for item in poll_inbox() or []:
+                    text = str(item.get("text") or item.get("message") or item.get("content") or "")
+                    if not text:
+                        continue
+                    event_id = f"inbox:{item.get('seq') or item.get('id') or len(messages)}"
+                    if context_manager is not None:
+                        context_manager.append_instruction(
+                            event_id=event_id, text=text,
+                            author=str(item.get("actor") or "user"),
+                            supersedes=str(item.get("supersedes") or ""),
+                        )
+            except Exception as exc:  # message channel failures must not be silently ignored
+                status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
+                break
         if context_manager is not None:
             try:
                 assembly = context_manager.before_request(messages, tools, steps + 1)
@@ -277,10 +300,16 @@ def run_tool_loop(
         messages.append(assistant_message)
         if not calls:
             final_text = (content or "").strip()
+            if context_manager is not None and final_gate is not None:
+                gate = final_gate()
+                if not gate.get("ok"):
+                    status, error = "blocked", f"final_gate: {gate.get('reason') or gate.get('status')}"
+                    break
             status = "completed"
             break
         signature = []
         all_failed = True
+        completion_requested = False
         for call in calls:
             name = call["name"]
             raw_args = call.get("arguments") or "{}"
@@ -296,6 +325,8 @@ def run_tool_loop(
                     skipped = "instruction changed while the tool batch was running"
                 elif (readonly_at_request or current.readonly) and _is_side_effect_tool(name):
                     skipped = "read-only instruction: side effect not executed"
+                elif (completion_requested or current.pending_completion) and _is_side_effect_tool(name):
+                    skipped = "completion requested: artifact version frozen"
             if skipped:
                 # Still emit exactly one result per call ID to keep the protocol chain legal.
                 result = json.dumps({"ok": False, "code": "SKIPPED", "error": skipped}, ensure_ascii=False)
@@ -340,6 +371,8 @@ def run_tool_loop(
                 outcome = json.loads(result)
             except ValueError:
                 outcome = None
+            if name == "step_complete" and isinstance(outcome, dict) and outcome.get("ok"):
+                completion_requested = True
             # Tool-name agnostic failure detection: unified ToolResult failures carry
             # ok=false and/or an "error" key.
             if not (isinstance(outcome, dict) and (outcome.get("ok") is False or "error" in outcome)):
@@ -356,6 +389,42 @@ def run_tool_loop(
                 break
         if status in ("cancelled", "timed_out"):
             break
+        if context_manager is not None and verify_step is not None and context_manager.pending_completion:
+            request = context_manager.pending_completion
+            evidence = verify_step(request)
+            finalized = context_manager.finalize_step(
+                verification=evidence, snapshot_sha256=str(evidence.get("snapshot_sha256") or ""),
+            )
+            messages.append({
+                "role": "system",
+                "content": "VERIFICATION_RESULT " + json.dumps(
+                    {"step": request.get("step_id"), "status": finalized.get("status"),
+                     "reason": finalized.get("reason"), "ok": bool(finalized.get("ok"))},
+                    ensure_ascii=False,
+                ),
+            })
+            step_transitions.append({
+                "turn": steps, "request": request, "evidence": evidence, "finalized": finalized,
+            })
+            if finalized.get("ok") and context_manager.state.finished:
+                if final_gate is not None:
+                    gate = final_gate()
+                    if not gate.get("ok"):
+                        status, error = "blocked", f"final_gate: {gate.get('reason') or gate.get('status')}"
+                        break
+                status, final_text = "completed", "所有业务步骤已完成并通过程序验收。"
+                break
+            if finalized.get("ok"):
+                # A real business step boundary: keep the task, turn counter and budget;
+                # discard the completed step's temporary conversation work set.
+                messages = messages[:2]
+                if log is not None:
+                    log(f"[step {steps}] advanced to {context_manager.state.current_step.get('id')}")
+        if context_manager is not None and context_manager.state.finished and final_gate is not None:
+            gate = final_gate()
+            if not gate.get("ok"):
+                status, error = "blocked", f"final_gate: {gate.get('reason') or gate.get('status')}"
+                break
         repeats = repeats + 1 if signature == previous else 1
         previous = signature
         failures = failures + 1 if all_failed else 0
@@ -383,4 +452,8 @@ def run_tool_loop(
         "error": error,
         "context_metrics": list(context_manager.metrics) if context_manager else [],
         "tool_pairing": context_manager.verify_pairing(messages) if context_manager else None,
+        "step_transitions": step_transitions,
+        "business_steps": (list(context_manager.state.completed_steps) if context_manager else []),
+        "current_step": (dict(context_manager.state.current_step) if context_manager else {}),
+        "task_finished": bool(context_manager.state.finished) if context_manager else False,
     }

@@ -27,6 +27,7 @@ _STEP_KEYS = frozenset({"objective", "requires", "checks", "id"})
 _FORBIDDEN_KEYS = frozenset({
     "task_id", "revision", "instruction_version", "authorization", "permissions",
     "budget", "verification", "lease_owner", "lease_until", "acceptance_result",
+    "completed_steps", "pending_completion", "finished", "final_gate",
 })
 
 
@@ -38,12 +39,14 @@ class JITContextManager:
     """One manager per task attempt; all public mutations are revision-guarded."""
 
     def __init__(self, store: ContextStore, settings: ContextSettings | None = None, *,
-                 task_id: str = "", project: str = "", owner: str = ""):
+                 task_id: str = "", project: str = "", owner: str = "",
+                 lease_seconds: float = 7200.0):
         self.store = store
         self.settings = settings or ContextSettings()
         self.task_id = task_id
         self.project = project
         self.owner = owner
+        self.lease_seconds = float(lease_seconds)
         self.memory = ContextMemory(store, self.settings, project=project)
         self.graph = DependencyGraph(store)
         self.checkpoints = CheckpointManager(store, self.settings, owner=owner)
@@ -59,11 +62,15 @@ class JITContextManager:
                    first_step: dict[str, Any] | None = None,
                    budget_ref: str = "") -> TaskState:
         self.task_id = task_id
+        planned = [dict(item) for item in (milestones or [])]
+        first = dict(first_step or {})
+        if first and not any(item.get("id") == first.get("id") for item in planned):
+            planned.insert(0, {**first, "status": "pending"})
         state = TaskState(
             task_id=task_id, goal=goal, constraints=list(constraints),
-            acceptance=list(acceptance), milestones=list(milestones or []),
-            current_step=dict(first_step or {}),
-            next_action=str((first_step or {}).get("objective") or ""),
+            acceptance=list(acceptance), milestones=planned,
+            current_step=first,
+            next_action=str(first.get("objective") or ""),
             budget_ref=budget_ref, updated_at=now(),
         )
         self.store.create_state(self._with_lease_fields(state))
@@ -76,7 +83,7 @@ class JITContextManager:
     def _lease_until(self) -> str:
         from datetime import datetime, timedelta, timezone
 
-        return (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="milliseconds")
+        return (datetime.now(timezone.utc) + timedelta(seconds=self.lease_seconds)).isoformat(timespec="milliseconds")
 
     def _with_lease_fields(self, state: TaskState) -> TaskState:
         # Lease columns live in storage; keep the JSON state free of host fields.
@@ -91,18 +98,33 @@ class JITContextManager:
             raise KeyError(f"no context state for task {self.task_id}")
         return state
 
+    @property
+    def pending_completion(self) -> dict[str, Any]:
+        return dict(self.state.pending_completion)
+
+    def append_instruction(self, *, event_id: str, text: str, author: str = "user",
+                           supersedes: str = "") -> dict[str, Any] | None:
+        """Durable instruction ingress used by the Router/Worker message channel."""
+        return self.store.append_instruction(self.task_id, event_id, text, author, supersedes)
+
     def sync_instructions(self) -> list[dict[str, Any]]:
         """Apply durable instructions once; shrink directives constrain the Worker, not the goal."""
         applied: list[dict[str, Any]] = []
-        cursor = self.store.get_checkpoint(self.task_id)
-        after = cursor.cursor if cursor else 0
-        for item in self.store.pending_instructions(self.task_id, after):
-            readonly = bool(_READONLY_RE.search(str(item.get("text") or "")))
+        for item in self.store.pending_instructions(self.task_id, 0):
+            text = str(item.get("text") or "")
+            readonly = bool(_READONLY_RE.search(text))
+            adds_captcha = ("验证码" in text and not any(word in text for word in ("撤销", "取消", "移除")))
+            removes_captcha = ("验证码" in text and any(word in text for word in ("撤销", "取消", "移除")))
 
             def mutate(state: TaskState) -> None:
                 if readonly:
                     state.readonly = True
                     state.next_action = "只分析，不再修改；记录来源与证据"
+                if adds_captcha and not any("验证码" in value for value in state.constraints):
+                    state.constraints.append("验证码校验")
+                if removes_captcha:
+                    state.constraints = [value for value in state.constraints if "验证码" not in value]
+                state.instruction_version += 1
                 state.open_issues.append(f"instruction@{item['seq']} applied")
 
             result = self.mutate(mutate)
@@ -110,9 +132,12 @@ class JITContextManager:
                 self.store.mark_instruction(self.task_id, int(item["seq"]))
                 self.store.record_event(
                     f"instruction-applied:{self.task_id}:{item['seq']}", self.task_id,
-                    "instruction_applied", {"seq": item["seq"], "readonly": readonly},
+                    "instruction_applied", {"seq": item["seq"], "readonly": readonly,
+                                            "adds_captcha": adds_captcha,
+                                            "removes_captcha": removes_captcha},
                 )
-                applied.append({"seq": item["seq"], "readonly": readonly, "event_id": item["event_id"]})
+                applied.append({"seq": item["seq"], "readonly": readonly, "event_id": item["event_id"],
+                                "revision": result.get("revision")})
         return applied
 
     def _externalize_user_prompt(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -255,56 +280,79 @@ class JITContextManager:
 
     def step_complete(self, *, step_id: str, revision: int, artifact_refs: list[str],
                       pending_checks: list[str]) -> dict[str, Any]:
-        """Only a request; the program decides whether the step is actually complete."""
+        """Only a request; the program validates and commits it before the next step."""
         state = self.state
         if state.current_step.get("id") != step_id:
             return {"ok": False, "error": "STEP_MISMATCH", "current": state.current_step.get("id")}
+        if state.finished:
+            return {"ok": False, "error": "TASK_FINISHED"}
+        if state.pending_completion:
+            return {"ok": False, "error": "DUPLICATE_REQUEST"}
         if state.revision != revision:
             return {"ok": False, "error": "VERSION_CONFLICT", "current_revision": state.revision}
-        self._pending_completion = {
+        request = {
             "step_id": step_id, "artifact_refs": list(artifact_refs),
-            "pending_checks": list(pending_checks), "requested_at": now(),
+            "pending_checks": list(pending_checks), "revision": revision,
+            "instruction_version": state.instruction_version, "requested_at": now(),
         }
+
+        def mutate(current: TaskState) -> None:
+            current.pending_completion = dict(request)
+
+        updated = self.mutate(mutate, expected_revision=revision)
+        if not updated.get("ok"):
+            return {"ok": False, **updated}
         self.store.record_event(f"complete-req:{self.task_id}:{step_id}:{revision}", self.task_id,
-                                "step_completion_requested", self._pending_completion)
-        return {"ok": True, "status": "pending_verification", "request": self._pending_completion}
+                                "step_completion_requested", request)
+        return {"ok": True, "status": "pending_verification", "request": request,
+                "revision": updated["revision"]}
 
     def finalize_step(self, *, verification: dict[str, Any] | None,
                       snapshot_sha256: str) -> dict[str, Any]:
         """Run program-side acceptance on the latest snapshot and commit only when valid."""
-        request = self._pending_completion
-        if request is None:
-            return {"ok": True, "status": "no_pending_request"}
         state = self.state
+        request = dict(state.pending_completion)
+        if not request:
+            return {"ok": True, "status": "no_pending_request"}
         evidence = dict(verification or {})
+        evidence.setdefault("step_id", request["step_id"])
         status = str(evidence.get("status") or "not_verified")
         if evidence.get("snapshot_sha256") and evidence["snapshot_sha256"] != snapshot_sha256:
             status, evidence = "stale", {**evidence, "reason": "evidence predates the current snapshot"}
+        if state.instruction_version != int(request.get("instruction_version") or 0):
+            status, evidence = "stale", {**evidence, "reason": "instruction changed after completion request"}
         if status not in ("passed", "not_applicable"):
             result = {
                 "ok": False, "status": status,
                 "reason": evidence.get("reason") or "checks missing, failed or budget insufficient",
                 "step_id": request["step_id"], "evidence": evidence,
             }
-            self._pending_completion = None
+            self.mutate(lambda current: setattr(current, "pending_completion", {}),
+                        expected_revision=state.revision)
             return result
         completed = request["step_id"]
 
         def mutate(current: TaskState) -> None:
+            current.pending_completion = {}
             current.completed_refs.append(completed)
             current.artifact_refs.extend(request["artifact_refs"])
             current.verification = evidence
+            current.completed_steps.append({
+                "step_id": completed, "revision": current.revision,
+                "instruction_version": current.instruction_version,
+                "snapshot_sha256": snapshot_sha256, "evidence": evidence,
+                "artifact_refs": list(request["artifact_refs"]),
+            })
             for milestone in current.milestones:
                 if milestone.get("id") == completed:
                     milestone["status"] = "done"
             remaining = [m for m in current.milestones if str(m.get("id")) not in current.completed_refs
                          and m.get("status") != "done"]
             current.current_step = dict(remaining[0]) if remaining else {}
-            current.current_step["id"] = current.current_step.get("id") or f"final-{completed}"
+            current.finished = not remaining
             current.next_action = str(current.current_step.get("objective") or "准备交付")
 
-        updated = self.mutate(mutate)
-        self._pending_completion = None
+        updated = self.mutate(mutate, expected_revision=state.revision)
         if not updated.get("ok"):
             return {"ok": False, "status": "version_conflict", **updated}
         state = self.state
@@ -314,7 +362,36 @@ class JITContextManager:
                               evidence=[{"step_id": completed, **evidence}],
                               budget_ref=state.budget_ref, lease_until=self._lease_until())
         return {"ok": True, "status": "completed", "step_id": completed,
-                "revision": updated["revision"], "next_step": state.current_step.get("id")}
+                "revision": updated["revision"], "next_step": state.current_step.get("id"),
+                "finished": state.finished}
+
+    def final_gate(self, *, snapshot_sha256: str) -> dict[str, Any]:
+        """Program-owned delivery gate; model text and file changes cannot bypass it."""
+        state = self.state
+        if state.pending_completion:
+            return {"ok": False, "status": "blocked", "reason": "step completion is still pending verification"}
+        if not state.finished:
+            return {"ok": False, "status": "blocked", "reason": "not all business steps completed"}
+        completed = list(state.completed_steps)
+        if not completed:
+            return {"ok": False, "status": "blocked", "reason": "no verified step evidence"}
+        for item in completed:
+            evidence = dict(item.get("evidence") or {})
+            if evidence.get("status") not in ("passed", "not_applicable"):
+                return {"ok": False, "status": "blocked", "reason": f"step {item.get('step_id')} not verified"}
+            if int(item.get("instruction_version") or 0) != state.instruction_version:
+                return {"ok": False, "status": "blocked", "reason": "evidence predates a newer instruction"}
+        if completed[-1].get("snapshot_sha256") != snapshot_sha256:
+            return {"ok": False, "status": "blocked", "reason": "deliverable changed after the last verified snapshot"}
+        gate = {"ok": True, "status": "ready_for_review", "snapshot_sha256": snapshot_sha256,
+                "completed_steps": [item.get("step_id") for item in completed],
+                "revision": state.revision, "instruction_version": state.instruction_version}
+
+        def mutate(current: TaskState) -> None:
+            current.final_gate = dict(gate)
+
+        self.mutate(mutate, expected_revision=state.revision)
+        return gate
 
     def _cursor(self) -> int:
         rows = self.store.pending_instructions(self.task_id, 0)

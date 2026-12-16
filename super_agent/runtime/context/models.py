@@ -41,6 +41,10 @@ class TaskState:
     readonly: bool = False
     budget_ref: str = ""
     verification: dict[str, Any] = field(default_factory=dict)
+    completed_steps: list[dict[str, Any]] = field(default_factory=list)
+    pending_completion: dict[str, Any] = field(default_factory=dict)
+    finished: bool = False
+    final_gate: dict[str, Any] = field(default_factory=dict)
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,6 +65,10 @@ class TaskState:
             "readonly": self.readonly,
             "budget_ref": self.budget_ref,
             "verification": dict(self.verification),
+            "completed_steps": [dict(item) for item in self.completed_steps],
+            "pending_completion": dict(self.pending_completion),
+            "finished": bool(self.finished),
+            "final_gate": dict(self.final_gate),
             "updated_at": self.updated_at,
         }
 
@@ -83,6 +91,10 @@ class TaskState:
             readonly=bool(payload.get("readonly")),
             budget_ref=str(payload.get("budget_ref") or ""),
             verification=dict(payload.get("verification") or {}),
+            completed_steps=[dict(x) for x in payload.get("completed_steps") or [] if isinstance(x, dict)],
+            pending_completion=dict(payload.get("pending_completion") or {}),
+            finished=bool(payload.get("finished")),
+            final_gate=dict(payload.get("final_gate") or {}),
             updated_at=str(payload.get("updated_at") or ""),
         )
 
@@ -101,6 +113,7 @@ class TaskState:
             "open_issues": list(self.open_issues),
             "next_action": self.next_action,
             "readonly": self.readonly,
+            "finished": self.finished,
         }
 
 

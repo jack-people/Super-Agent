@@ -160,6 +160,68 @@ class ContextStore:
         if callable(close):
             close()
 
+    def import_legacy_sqlite(self, path: Path) -> dict[str, int]:
+        """One-way import from the old dedicated `jit-context.sqlite`; never overwrites newer rows."""
+        import sqlite3
+
+        imported = {name: 0 for name in ("states", "instructions", "info", "dependencies",
+                                         "workset", "checkpoints", "events", "candidates", "intents")}
+        if not Path(path).is_file():
+            return imported
+        legacy = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
+        legacy.row_factory = sqlite3.Row
+        try:
+            tables = {row[0] for row in legacy.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'ctx_%'"
+            )}
+            if "ctx_task_states" not in tables:
+                return imported
+            for row in legacy.execute("SELECT * FROM ctx_task_states"):
+                state = TaskState.from_dict(json.loads(row["state_json"]))
+                if self.create_state(state):
+                    imported["states"] += 1
+            for row in legacy.execute("SELECT * FROM ctx_instructions ORDER BY seq"):
+                if self.append_instruction(row["task_id"], row["event_id"], row["text"],
+                                           row["author"], row["supersedes"]):
+                    imported["instructions"] += 1
+            for row in legacy.execute("SELECT * FROM ctx_info"):
+                self.upsert_info(InfoObject.from_row(_row_dict(row)))
+                imported["info"] += 1
+            for row in legacy.execute("SELECT * FROM ctx_dependencies"):
+                self.upsert_dependency(Dependency(**_row_dict(row)))
+                imported["dependencies"] += 1
+            grouped: dict[tuple[str, str], list[WorkItem]] = {}
+            for row in legacy.execute("SELECT * FROM ctx_workset"):
+                grouped.setdefault((row["task_id"], row["step_id"]), []).append(WorkItem(**_row_dict(row)))
+            for (task_id, step_id), items in grouped.items():
+                if not self.workset(task_id, step_id):
+                    self.replace_workset(task_id, step_id, items)
+                    imported["workset"] += len(items)
+            for row in legacy.execute("SELECT * FROM ctx_checkpoints"):
+                if self.get_checkpoint(row["task_id"]) is None:
+                    self.save_checkpoint(Checkpoint.from_row(_row_dict(row)))
+                    imported["checkpoints"] += 1
+            for row in legacy.execute("SELECT * FROM ctx_events"):
+                if self.record_event(row["event_id"], row["task_id"], row["kind"],
+                                     json.loads(row["payload_json"])):
+                    imported["events"] += 1
+            for row in legacy.execute("SELECT * FROM ctx_candidates"):
+                raw = _row_dict(row)
+                raw.pop("evidence_json", None)
+                candidate = MemoryCandidate(**{**raw, "evidence_refs": json.loads(row["evidence_json"])})
+                if not any(item["candidate_id"] == candidate.candidate_id for item in
+                           self.candidates(project=candidate.project)):
+                    self.save_candidate(candidate)
+                    imported["candidates"] += 1
+            for row in legacy.execute("SELECT * FROM ctx_intents"):
+                if self.record_intent(row["task_id"], row["intent_key"], json.loads(row["payload_json"])):
+                    imported["intents"] += 1
+                    if row["status"] == "confirmed":
+                        self.confirm_intent(row["task_id"], row["intent_key"], json.loads(row["result_json"]))
+        finally:
+            legacy.close()
+        return imported
+
     @contextmanager
     def tx(self, *, write: bool = True) -> Iterator[Any]:
         with self.store.tx(write=write) as db:

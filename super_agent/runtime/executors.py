@@ -1192,7 +1192,7 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
         return result
 
 
-def create_executor(config, client=None):
+def create_executor(config, client=None, context_store=None):
     if config.executor_mode == "simulation":
         return SimulatedExecutor(config)
     if config.executor_mode == "local_process":
@@ -1204,5 +1204,5 @@ def create_executor(config, client=None):
         return OpenSandboxExecutor(config, client=client)
     if config.executor_mode == "direct_model":
         from .direct_model_executor import DirectModelExecutor
-        return DirectModelExecutor(config, client=client)
+        return DirectModelExecutor(config, client=client, context_store=context_store)
     raise UserError(f"unsupported executor mode: {config.executor_mode}")

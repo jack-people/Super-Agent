@@ -24,10 +24,11 @@ KNOWN_MEMORY_KINDS: frozenset[str] = frozenset({
 
 
 class MemoryService:
-    def __init__(self, store: Repository, config, state_dir: Path):
+    def __init__(self, store: Repository, config, state_dir: Path, context_store: Any | None = None):
         self.store = store
         self.config = config
         self.state_dir = Path(state_dir)
+        self.context_store = context_store
 
     @property
     def state_memory_file(self) -> Path:
@@ -126,9 +127,29 @@ class MemoryService:
         return {"id": entry_id, "status": status, "repository": repo}
 
     def approve(self, entry_id: str) -> dict[str, Any]:
+        promoted = None
+        if self.context_store is not None:
+            candidates = [item for item in self.context_store.candidates()
+                          if item.get("candidate_id") == entry_id]
+            if candidates:
+                candidate = candidates[0]
+                if candidate.get("status") not in ("pending_review", "approved"):
+                    raise UserError(f"candidate cannot be approved from status {candidate['status']}")
+                self.context_store.update_candidate_status(entry_id, "approved")
+                promoted = self.store.create_memory_entry(
+                    repository=str(candidate.get("project") or self.config.repository),
+                    kind="lesson",
+                    title=redact_sensitive_text(str(candidate.get("title") or "Worker result"), max_chars=200),
+                    content=redact_sensitive_text(str(candidate.get("content") or ""), max_chars=4000),
+                    tags="jit-context",
+                    source_ticket_id=None,
+                    source_thread_id=None,
+                    status="approved",
+                )
+                entry_id = promoted
         item = self.store.update_memory_status(entry_id, "approved")
         self.sync_markdown_file()
-        return item
+        return {**item, "promoted_from_context_candidate": bool(promoted)}
 
     def archive(self, entry_id: str) -> dict[str, Any]:
         item = self.store.update_memory_status(entry_id, "archived")

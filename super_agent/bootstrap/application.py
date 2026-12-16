@@ -15,6 +15,7 @@ from ..infrastructure.dependency_probe import DependencyProbe
 from ..infrastructure.process_lock import StateLock
 from ..infrastructure.store_factory import create_store
 from ..rsi.engine import RSIEngine
+from ..runtime.context.storage import ContextStore
 from ..runtime.jobs import BackgroundJobManager
 from ..runtime.workers import Workers
 from ..watchdog.service import Watchdog
@@ -59,6 +60,8 @@ class Application:
                 default_mode = "simulation" if start_in_simulation else config.executor_mode
                 config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
             self.store = create_store(self.state_dir, database_url)
+            self.context_store = (ContextStore(self.store)
+                                  if getattr(config, "context_management_enabled", False) else None)
             resolved_evaluator = evaluator
             if resolved_evaluator is None and model_gateway is not None:
                 resolved_evaluator = EvaluationPipeline(model_gateway=model_gateway)
@@ -66,12 +69,14 @@ class Application:
                 store=self.store,
                 poll_interval=getattr(config, "cross_process_event_poll_interval", 0.5),
             )
-            self.memory = MemoryService(self.store, config, self.state_dir)
+            self.memory = MemoryService(self.store, config, self.state_dir,
+                                        context_store=self.context_store)
             self.engine = Engine(self.store, config, evaluator=resolved_evaluator, memory=self.memory, event_bus=self.event_bus)
             self.jobs = BackgroundJobManager(self.engine, config, self.state_dir, self.event_bus)
             art_dir = (getattr(config, "artifact_store_dir", "") or "").strip()
             snapshot_dir = Path(art_dir).expanduser().resolve() if art_dir else (self.state_dir / "snapshots")
-            self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir)
+            self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir,
+                                   context_store=self.context_store)
             from ..runtime.tool_artifacts import ToolArtifacts
             self.engine.router.artifacts = ToolArtifacts(snapshot_dir, lambda: self.workers.executor)
             from ..application.delivery import DeliveryReview

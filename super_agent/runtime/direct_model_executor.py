@@ -30,6 +30,7 @@ from .model_worker import (
     ModelOutputTruncated,
     ModelWorkerError,
     OpenAICompatibleChatClient,
+    is_side_effect_tool,
     run_tool_loop,
 )
 from .opensandbox_executor import OpenSandboxExecutor
@@ -92,8 +93,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
     name = "direct_model"
 
-    def __init__(self, config, client=None, chat_client=None):
+    def __init__(self, config, client=None, chat_client=None, context_store: ContextStore | None = None):
         super().__init__(config, client=client)
+        self.context_store = context_store
         model = (getattr(config, "executor_model", "") or "").strip() or (getattr(config, "evaluator_model", "") or "").strip()
         if chat_client is None:
             endpoint = (getattr(config, "evaluator_endpoint", "") or "").strip()
@@ -150,7 +152,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
         jit_manager = None
         if jit_enabled:
             state_dir = workspace.parent.parent
-            store = ContextStore.sqlite(state_dir / "jit-context.sqlite")
+            store = self.context_store
+            if store is None:
+                raise RuntimeError("context_management_enabled requires an injected context store")
+            legacy_file = state_dir / "jit-context.sqlite"
+            if legacy_file.exists():
+                store.import_legacy_sqlite(legacy_file)
             owner = str(task.get("assignment_id") or f"{task['id']}:{task.get('attempt', 0)}")
             jit_manager = JITContextManager(
                 store, settings_from_config(self.config),
@@ -243,7 +250,52 @@ class DirectModelExecutor(OpenSandboxExecutor):
             def execute_tool(name: str, args: dict[str, Any]) -> str:
                 if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
                     raise RuntimeError("Unsafe patch state; no further tools allowed")
+                if jit_manager is not None and is_side_effect_tool(name):
+                    context.extras.pop("verification", None)
                 return serialize_for_model(registry.execute(name, args, context))
+
+            def snapshot_in_sandbox() -> str:
+                return snapshot(decode_files(self.client.download_changes(sandbox_id)))
+
+            def verify_step(request: dict[str, Any]) -> dict[str, Any]:
+                files = decode_files(self.client.download_changes(sandbox_id))
+                current_snapshot = snapshot(files)
+                evidence = dict(context.extras.get("verification") or {})
+                missing = [str(ref) for ref in (request.get("artifact_refs") or [])
+                           if str(ref) not in files and not any(path.endswith("/" + str(ref)) for path in files)]
+                if missing:
+                    evidence = {"status": "not_verified", "reason": "missing artifact refs: " + ",".join(missing)}
+                elif not evidence:
+                    if jit_manager.state.readonly and not (request.get("pending_checks") or []):
+                        evidence = {"status": "not_applicable",
+                                    "reason": "read-only analysis with bounded source evidence",
+                                    "profile": "program_decision"}
+                    else:
+                        evidence = {"status": "not_verified", "reason": "no program check evidence"}
+                evidence["snapshot_sha256"] = current_snapshot
+                context.extras.pop("verification", None)
+                return evidence
+
+            def gate_in_sandbox() -> dict[str, Any]:
+                current_snapshot = snapshot_in_sandbox()
+                gate = jit_manager.final_gate(snapshot_sha256=current_snapshot)
+                context.extras["final_gate"] = gate
+                return gate
+
+            def deliver_inbox() -> list[dict[str, Any]]:
+                if poll_inbox is None or jit_manager is None:
+                    return []
+                fresh = list(poll_inbox() or [])
+                for item in fresh:
+                    text = str(item.get("text") or item.get("message") or item.get("content") or "")
+                    if not text:
+                        continue
+                    jit_manager.append_instruction(
+                        event_id=f"inbox:{task['id']}:{item.get('seq') or item.get('id')}",
+                        text=text, author=str(item.get("actor") or "user"),
+                        supersedes=str(item.get("supersedes") or ""),
+                    )
+                return fresh
 
             with self._command_heartbeat(heartbeat):
                 try:
@@ -262,6 +314,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         cancelled=cancelled,
                         log=log,
                         context_manager=jit_manager,
+                        verify_step=verify_step if jit_manager is not None else None,
+                        final_gate=gate_in_sandbox if jit_manager is not None else None,
+                        poll_inbox=deliver_inbox,
                     )
                 except (ModelWorkerError, ModelOutputTruncated) as exc:
                     loop_error = str(exc)
@@ -296,19 +351,26 @@ class DirectModelExecutor(OpenSandboxExecutor):
             except Exception:
                 pass
 
+        delivery_gate: dict[str, Any] | None = None
         if jit_manager is not None:
             final_snapshot = snapshot(self._collect_upload_files(repo_worktree))
-            jit_completion = jit_manager.finalize_step(verification=verification,
-                                                       snapshot_sha256=final_snapshot)
-            if jit_completion.get("status") == "stale":
-                verification = None
+            if jit_manager.pending_completion:
+                # Defensive fallback: the loop normally finalizes while the sandbox is live.
+                jit_completion = jit_manager.finalize_step(
+                    verification=verification or {"status": "not_verified",
+                                                  "reason": "completion request was not settled in-loop"},
+                    snapshot_sha256=final_snapshot,
+                )
+            delivery_gate = (context.extras.get("final_gate") if context is not None else None)
+            if not delivery_gate or delivery_gate.get("snapshot_sha256") != final_snapshot:
+                delivery_gate = jit_manager.final_gate(snapshot_sha256=final_snapshot)
             jit_manager.save_checkpoint(
                 snapshot_sha256=final_snapshot, snapshot_ref=f"worktree:{branch}",
                 evidence=[verification or {"status": "not_verified"}],
-                pending=[{"status": "confirmed" if jit_completion.get("ok") else "unverified",
-                          "result": jit_completion}],
+                pending=[{"status": "confirmed" if delivery_gate.get("ok") else "unverified",
+                          "result": delivery_gate}],
             )
-            if jit_completion.get("status") == "completed" and loop_result and loop_result.get("final_text"):
+            if delivery_gate.get("ok") and loop_result and loop_result.get("final_text"):
                 jit_manager.submit_candidate(
                     title=str(task.get("title") or "worker result")[:200],
                     content=str(loop_result["final_text"])[:4000],
@@ -328,6 +390,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
         final_text = str(loop_result.get("final_text", "")) if loop_result else ""
         stop_reason = loop_result.get("error") if loop_result and loop_result["status"] == "blocked" else None
         usage = budget.snapshot() if budget else {}
+        if delivery_gate is not None and not delivery_gate.get("ok") and not stop_reason:
+            stop_reason = f"final_gate: {delivery_gate.get('reason') or delivery_gate.get('status')}"
         if loop_error:
             returncode = 1
             completion_error = None
@@ -335,13 +399,16 @@ class DirectModelExecutor(OpenSandboxExecutor):
             returncode = 0
             completion_error = None
             if stop_reason:
+                reason = _STOP_REASONS.get(stop_reason, stop_reason)
                 completion_error = (
-                    f"{_STOP_REASONS[stop_reason]}。已停止并回收本轮成果，"
+                    f"{reason}。已停止并回收本轮成果，"
                     f"完成 {steps} 轮，调用工具 {tool_calls} 次，变更 {len(git_changes['changed_files'])} 个文件，尚未验收。"
                 )
             elif loop_result is not None and loop_result.get("status") == "max_steps":
                 completion_error = f"达到最大步数上限（{max_steps} 步）仍未给出最终总结。"
-            elif writable and not git_changes["changed_files"]:
+            elif writable and not git_changes["changed_files"] and not (
+                jit_manager is not None and jit_manager.state.readonly
+            ):
                 completion_error = "模型已运行，但本轮没有产生可验收的文件变更。"
 
         violation = self._enforce_mandate_after_run(
@@ -368,6 +435,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "context_metrics": list((loop_result or {}).get("context_metrics") or []),
             "context_tool_pairing": (loop_result or {}).get("tool_pairing"),
             "context_completion": jit_completion,
+            "context_step_transitions": list((loop_result or {}).get("step_transitions") or []),
+            "business_steps": list((loop_result or {}).get("business_steps") or []),
+            "current_step": dict((loop_result or {}).get("current_step") or {}),
+            "task_finished": bool((loop_result or {}).get("task_finished")),
+            "final_gate": delivery_gate,
             "stop_reason": stop_reason,
             "final_summary": completion_error if stop_reason else final_text[:4000],
             "sandbox_id": sandbox_id,

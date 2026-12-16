@@ -9,18 +9,22 @@ from .executors import create_executor
 
 class Workers:
     """Own Worker threads, stream Thread Subscription events, and delegate execution."""
-    def __init__(self, engine: Engine, directory: Path, executor=None, snapshot_dir: Path | None = None):
+    def __init__(self, engine: Engine, directory: Path, executor=None, snapshot_dir: Path | None = None,
+                 context_store=None):
         self.engine = engine
         self.directory = directory
         self.stop = threading.Event()
         self.threads = []
         self.snapshot_dir = snapshot_dir
+        self.context_store = context_store
         self.executor = executor or self.build_executor(engine.config)
         if executor is not None:
             self._configure_snapshot_dir(executor, engine.config)
 
     def build_executor(self, config):
         executor = create_executor(config)
+        if self.context_store is not None and hasattr(executor, "context_store"):
+            executor.context_store = self.context_store
         self._configure_snapshot_dir(executor, config)
         return executor
 
