@@ -2,7 +2,7 @@
 
 日期：2026-12-17
 
-> 状态：已实施，本机全量回归通过（603 项通过、8 跳过），前端 DOM 测试通过。待双仓同步与 CI 验证后补提交号。依据 `.plan/2026-12-17-workspace-isolation-context-recovery.md` 阶段 E（T26–T30）。
+> 状态：已实施，本机全量回归通过（603 项通过、8 跳过），前端 DOM 测试通过；已双仓同步并推送（私有 `520004d`、公共 `727fdfe`），密钥预检 PASS。依据 `.plan/2026-12-17-workspace-isolation-context-recovery.md` 阶段 E（T26–T30）。
 
 ## 一、为什么要改
 
