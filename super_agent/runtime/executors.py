@@ -23,7 +23,29 @@ from ..application.context_builder import (
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.mandates import effective_permission_ceiling, verify_mandate
+from .workspace_binding import (
+    WorkspaceBindingError,
+    binding_from_task,
+    resolve_task_binding,
+    verify_base_commit,
+)
 from .workspace_snapshot import WorkspaceSnapshotStore
+
+
+# Session-level failures that are safe to retry once without --resume. Anything
+# else (tool side effects, timeouts, budget exhaustion, cancellation) must not be
+# blindly replayed; see Phase D T19.
+_AGY_SESSION_ERROR_MARKERS = (
+    "session not found", "conversation not found", "invalid session",
+    "session expired", "conversation expired", "unknown session", "resume failed",
+    "no such conversation", "session id", "conversation id", "conversation id not found",
+)
+
+
+def is_safe_agy_session_failure(error: str) -> bool:
+    """Return True only for explicit session/conversation-unavailable errors."""
+    text = str(error or "").lower()
+    return any(marker in text for marker in _AGY_SESSION_ERROR_MARKERS)
 
 
 def _emit_heartbeat(heartbeat, *, output_bytes: int = 0, force_progress: bool = False) -> None:
@@ -178,6 +200,9 @@ class ConfiguredProcessExecutor:
 
     def __init__(self, config):
         self.config = config
+        # Optional trusted store for resolving bindings on tasks that were not
+        # enriched by the Dispatcher. Never infer scope from a path.
+        self.store = None
         self.repo = Path(config.workspace_root).expanduser().resolve()
         if not self.repo.exists() or not self.repo.is_dir():
             raise UserError("workspace_root must point to an existing local Git repository")
@@ -200,6 +225,39 @@ class ConfiguredProcessExecutor:
     def set_snapshot_dir(self, path: Path) -> None:
         self.snapshot_store = WorkspaceSnapshotStore(Path(path))
 
+    def _binding(self, task):
+        binding = binding_from_task(task, verify=False, git_bin=self.git)
+        if binding is not None:
+            return binding
+        # A project task without an enriched binding must never silently fall back
+        # to the global repo. Resolve it from trusted store state when available,
+        # otherwise fail closed (T18/T28).
+        if not str(task.get("project_id") or "").strip():
+            return None
+        store = getattr(self, "store", None)
+        if store is None:
+            raise RuntimeError("workspace binding unavailable for project task")
+        try:
+            return resolve_task_binding(
+                task, store, self.config, git_bin=self.git, persist=False
+            )
+        except WorkspaceBindingError as exc:
+            raise RuntimeError(f"workspace binding unavailable: {exc}") from exc
+
+    def _repo_for(self, task) -> Path:
+        """Authoritative source repository for this task, never the process global."""
+        binding = self._binding(task)
+        if binding is not None:
+            return Path(binding.repo_root).expanduser().resolve()
+        return self.repo
+
+    def _base_commit_for(self, task) -> str:
+        """Fixed baseline commit for this ticket; legacy tasks keep HEAD."""
+        binding = self._binding(task)
+        if binding is not None:
+            return verify_base_commit(binding.repo_root, binding.base_commit, git_bin=self.git)
+        return "HEAD"
+
     def _maybe_capture_snapshot(
         self,
         task,
@@ -211,11 +269,15 @@ class ConfiguredProcessExecutor:
         if self.snapshot_store is None or not git_changes.get("changed_files"):
             return
         try:
+            binding = self._binding(task)
             snap = self.snapshot_store.capture(
                 repo_worktree,
                 self.git,
                 ticket_id=task["id"],
                 attempt=int(task.get("attempt", 1)),
+                project_id=binding.project_id if binding else "",
+                binding_version=binding.binding_version if binding else 0,
+                base_commit=binding.base_commit if binding else "",
             )
             if snap:
                 report["snapshot_id"] = snap["snapshot_id"]
@@ -588,28 +650,57 @@ class ConfiguredProcessExecutor:
     def _prepare_worktree(self, task, workspace: Path) -> tuple[Path, str]:
         reuse_existing = bool(task.get("reuse_existing_workspace"))
         repo_worktree = workspace / "repo"
+        binding = self._binding(task)
+        bound = binding is not None
+        source_repo = self._repo_for(task)
+        # Reuse is allowed for legacy tasks, and for bound tasks only after proving the
+        # existing worktree still belongs to the same project repository (no cross-project
+        # worktree reuse and no silent global-dir switch).
         if reuse_existing and repo_worktree.exists():
+            if bound:
+                top = subprocess.run(
+                    [self.git, "-C", str(repo_worktree), "rev-parse", "--show-toplevel"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
+                )
+                if top.returncode != 0 or Path(top.stdout.strip()).resolve() != source_repo:
+                    raise RuntimeError("existing worktree belongs to a different project; refusing to reuse")
             branch_proc = subprocess.run(
                 [self.git, "-C", str(repo_worktree), "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
             )
             branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else "HEAD"
             return repo_worktree, branch
+        base_commit = self._base_commit_for(task)
         workspace.mkdir(parents=True, exist_ok=reuse_existing)
         suffix = f"{int(time.time() * 1000) % 1_000_000:06d}"
         branch = f"sa/{task['id'][:12]}-{task['attempt']}-{suffix}"
-        add = subprocess.run([self.git, "-C", str(self.repo), "worktree", "add", "-b", branch, str(repo_worktree), "HEAD"],
+        add = subprocess.run([self.git, "-C", str(source_repo), "worktree", "add", "-b", branch, str(repo_worktree), base_commit],
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False)
         if add.returncode != 0:
             raise RuntimeError(f"git worktree creation failed: {add.stderr[-2000:]}")
         prev_wt = task.get("previous_worktree")
         prev_wt_path = Path(prev_wt) if prev_wt else None
-        local_source = prev_wt_path and prev_wt_path.is_dir()
+        local_source = bool(prev_wt_path and prev_wt_path.is_dir())
+        if bound and local_source:
+            # The previous worktree must still be a worktree of the SAME project repo.
+            top = subprocess.run(
+                [self.git, "-C", str(prev_wt_path), "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
+            )
+            if top.returncode != 0 or Path(top.stdout.strip()).resolve() != source_repo:
+                local_source = False
         restored = self._overlay_previous_worktree(prev_wt_path, repo_worktree) if local_source else 0
         if local_source and (restored or not task.get("resume_required")):
             return repo_worktree, branch
         if task.get("previous_snapshot_id") and self.snapshot_store is not None:
-            self.snapshot_store.restore(task["previous_snapshot_id"], repo_worktree)
+            restore_kwargs = {}
+            if bound:
+                restore_kwargs = {
+                    "expected_project_id": binding.project_id,
+                    "expected_base_commit": binding.base_commit,
+                    "expected_ticket_id": task["id"],
+                }
+            self.snapshot_store.restore(task["previous_snapshot_id"], repo_worktree, **restore_kwargs)
         elif task.get("resume_required"):
             raise RuntimeError("The selected task's worktree or snapshot is unavailable; no fresh implementation was started.")
         return repo_worktree, branch
@@ -819,11 +910,30 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
         return shutil.which(cmd0) or (cmd0 if Path(cmd0).is_file() else None)
 
     def _should_resume(self, task) -> bool:
+        # A model switch invalidates the vendor session; start cold instead of resuming.
+        model_switched = bool(
+            task.get("resume_model")
+            and self.config.executor_model
+            and str(task.get("resume_model")) != str(self.config.executor_model)
+        )
         return bool(
             getattr(self.config, "executor_resume_session", True)
             and task.get("parent_conversation_id")
             and not task.get("_disable_resume")
+            and not model_switched
         )
+
+    def _resume_failure_is_safe(self, task, res, *, changed_files, stdout="", stderr="") -> bool:
+        """Gate the single no-resume retry: explicit session error and no side effects."""
+        if task.get("_resume_fallback_used") or task.get("_resume_side_effects"):
+            return False
+        if changed_files:
+            return False
+        if task.get("resume_model") and self.config.executor_model \
+                and str(task.get("resume_model")) != str(self.config.executor_model):
+            return False
+        error = f"{res.get('error', '')} {stderr[-2000:]}"
+        return is_safe_agy_session_failure(error)
 
     def _execution_mode_flag(self, task) -> str:
         perms = self._effective_permissions(task)
@@ -1112,22 +1222,35 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
                 task, workspace, heartbeat=heartbeat, cancelled=cancelled, stopping=stopping, poll_inbox=poll_inbox
             )
 
-        # Automatic fallback: if --resume failed (e.g. expired conversation or worktree mismatch),
-        # retry once on the same worktree without --resume using full Thread history.
+        # Narrow automatic fallback (Phase D T19): only an explicit session/conversation
+        # failure with no tool side effects may be retried once without --resume. Timeouts,
+        # cancellation, model switches and unknown/observed writes must never be replayed.
         if attempted_resume and res.get("status") == "failed" and not cancelled() and not stopping.is_set():
-            fallback_task = dict(task)
-            fallback_task["_disable_resume"] = True
-            fallback_task["reuse_existing_workspace"] = True
-            fallback_task["_resume_fallback_used"] = True
-            if use_stream:
-                res = self._execute_stream_json(
-                    fallback_task, workspace, heartbeat=heartbeat, cancelled=cancelled, stopping=stopping, poll_inbox=poll_inbox
-                )
-            else:
-                res = super().execute(
-                    fallback_task, workspace, heartbeat=heartbeat, cancelled=cancelled, stopping=stopping, poll_inbox=poll_inbox
-                )
+            safe = self._resume_failure_is_safe(
+                task, res, changed_files=self._result_changed_files(res)
+            )
+            if safe:
+                fallback_task = dict(task)
+                fallback_task["_disable_resume"] = True
+                fallback_task["reuse_existing_workspace"] = True
+                fallback_task["_resume_fallback_used"] = True
+                if use_stream:
+                    res = self._execute_stream_json(
+                        fallback_task, workspace, heartbeat=heartbeat, cancelled=cancelled, stopping=stopping, poll_inbox=poll_inbox
+                    )
+                else:
+                    res = super().execute(
+                        fallback_task, workspace, heartbeat=heartbeat, cancelled=cancelled, stopping=stopping, poll_inbox=poll_inbox
+                    )
         return res
+
+    @staticmethod
+    def _result_changed_files(res: dict) -> list:
+        try:
+            meta = json.loads(res.get("result") or "{}")
+        except (ValueError, TypeError):
+            return []
+        return list(meta.get("changed_files") or []) if isinstance(meta, dict) else []
 
     def _finalize_report(self, task, workspace: Path, repo_worktree: Path, branch: str,
                          returncode: int, stdout: str, stderr: str, git_changes: dict) -> dict:
@@ -1189,21 +1312,34 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
             extra_meta=extra_meta,
         )
         result["status"] = "ready_for_review" if succeeded else "failed"
-        result["error"] = None if succeeded else f"agy_cli failed (exit={returncode}, status={cli_status})"
+        if succeeded:
+            result["error"] = None
+        else:
+            # Preserve the CLI's own diagnostic (e.g. "conversation expired") so the
+            # narrow session-failure detector can distinguish safe resume retries.
+            detail = agent_response.strip()[:300] if isinstance(agent_response, str) else ""
+            result["error"] = (
+                f"agy_cli failed (exit={returncode}, status={cli_status})"
+                + (f": {detail}" if detail else "")
+            )
         return result
 
 
-def create_executor(config, client=None, context_store=None):
+def create_executor(config, client=None, context_store=None, store=None):
     if config.executor_mode == "simulation":
-        return SimulatedExecutor(config)
-    if config.executor_mode == "local_process":
-        return ConfiguredProcessExecutor(config)
-    if config.executor_mode == "agy_cli":
-        return AgyCliExecutor(config)
-    if config.executor_mode == "opensandbox":
+        executor = SimulatedExecutor(config)
+    elif config.executor_mode == "local_process":
+        executor = ConfiguredProcessExecutor(config)
+    elif config.executor_mode == "agy_cli":
+        executor = AgyCliExecutor(config)
+    elif config.executor_mode == "opensandbox":
         from .opensandbox_executor import OpenSandboxExecutor
-        return OpenSandboxExecutor(config, client=client)
-    if config.executor_mode == "direct_model":
+        executor = OpenSandboxExecutor(config, client=client)
+    elif config.executor_mode == "direct_model":
         from .direct_model_executor import DirectModelExecutor
-        return DirectModelExecutor(config, client=client, context_store=context_store)
-    raise UserError(f"unsupported executor mode: {config.executor_mode}")
+        executor = DirectModelExecutor(config, client=client, context_store=context_store)
+    else:
+        raise UserError(f"unsupported executor mode: {config.executor_mode}")
+    if store is not None and hasattr(executor, "store"):
+        executor.store = store
+    return executor

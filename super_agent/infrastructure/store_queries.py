@@ -587,16 +587,18 @@ class StoreQueries:
         source_ticket_id=None,
         source_thread_id=None,
         status="pending_review",
+        project_id=None,
     ):
         entry_id = uuid.uuid4().hex
         stamp = now()
         with self.tx() as db:
             db.execute(
                 "INSERT INTO memory_entries("
-                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,created_at,updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,created_at,updated_at,project_id"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (entry_id, repository, kind, title[:200], content[:4000], tags[:500],
-                 source_ticket_id, source_thread_id, status, stamp, stamp),
+                 source_ticket_id, source_thread_id, status, stamp, stamp,
+                 str(project_id) if project_id else None),
             )
         return entry_id
 
@@ -644,17 +646,29 @@ class StoreQueries:
         scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
         return [t[2] for t in scored[:limit]]
 
-    def search_related_tickets(self, repository, query_text, exclude_thread_id=None, limit=3):
+    def search_related_tickets(self, repository, query_text, exclude_thread_id=None, limit=3, project_id=None):
         if limit <= 0:
             return []
+        # project_id is an additive (Stage B) column; some legacy fixtures and
+        # backfill paths open a DB before it exists. Detect it defensively.
+        try:
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)").fetchall()}
+        except Exception:
+            columns = set()
+        has_project = "project_id" in columns if columns else True
+        project_col = "t.project_id" if has_project else "NULL AS project_id"
+        sql = f"SELECT t.id, t.title, t.result, t.updated_at, tk.thread_id, {project_col} " \
+              "FROM tasks t JOIN tickets tk ON tk.id=t.id " \
+              "WHERE t.repository=? AND t.status='ready_for_review' "
+        params: list = [repository]
+        if project_id is not None:
+            if not has_project:
+                return []
+            sql += "AND t.project_id=? "
+            params.append(project_id)
+        sql += "ORDER BY t.updated_at DESC LIMIT 100"
         with self.lock:
-            rows = [dict(r) for r in self.db.execute(
-                "SELECT t.id, t.title, t.result, t.updated_at, tk.thread_id "
-                "FROM tasks t JOIN tickets tk ON tk.id=t.id "
-                "WHERE t.repository=? AND t.status='ready_for_review' "
-                "ORDER BY t.updated_at DESC LIMIT 100",
-                (repository,),
-            )]
+            rows = [dict(r) for r in self.db.execute(sql, tuple(params))]
         tokens = self._query_tokens(query_text)
         candidates = []
         for idx, row in enumerate(rows):
@@ -682,6 +696,7 @@ class StoreQueries:
                     "changed_files": changed_files,
                     "branch": branch,
                     "updated_at": row.get("updated_at"),
+                    "project_id": row.get("project_id"),
                 }))
         candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
         return [t[2] for t in candidates[:limit]]

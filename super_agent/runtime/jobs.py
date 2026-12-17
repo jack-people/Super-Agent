@@ -70,15 +70,35 @@ class BackgroundJobManager:
         copy["command"] = list(job["command"])
         return copy
 
-    def _allowed_roots(self) -> list[Path]:
+    def _allowed_roots(self, binding: dict[str, Any] | None = None) -> list[Path]:
         roots = [(self.state_dir / "workspaces").resolve()]
+        if binding and binding.get("repo_root"):
+            repo_root = Path(binding["repo_root"]).expanduser().resolve()
+            if repo_root.is_dir():
+                roots.append(repo_root)
+            workspace_ref = str(binding.get("workspace_ref") or "")
+            if workspace_ref:
+                run_root = Path(workspace_ref).expanduser().resolve().parent.parent
+                if run_root.is_dir():
+                    roots.append(run_root)
+            # A bound job never inherits the global workspace root.
+            return roots
+        if getattr(self.config, "workspace_mode", "isolated") == "isolated":
+            # Unbound background jobs run only in the state-scoped workspaces dir;
+            # they must not silently adopt the host/global repository as cwd (T28).
+            return roots
         ws_root = (getattr(self.config, "workspace_root", "") or "").strip()
         if ws_root:
             roots.append(Path(ws_root).expanduser().resolve())
         return roots
 
-    def _resolve_cwd(self, thread: dict[str, Any], cwd: str | None) -> Path:
-        allowed = self._allowed_roots()
+    def _resolve_cwd(
+        self,
+        thread: dict[str, Any],
+        cwd: str | None,
+        binding: dict[str, Any] | None = None,
+    ) -> Path:
+        allowed = self._allowed_roots(binding)
         if cwd is not None:
             if not isinstance(cwd, str) or not cwd.strip() or "\x00" in cwd:
                 raise UserError("job cwd must be a valid path string")
@@ -89,21 +109,43 @@ class BackgroundJobManager:
                 raise UserError("job cwd directory does not exist")
             return target
 
+        # Bound jobs default to their own scoped run directory, never to a stale
+        # Thread last_worktree that could belong to a different project.
+        if binding and binding.get("workspace_ref"):
+            run = Path(binding["workspace_ref"]).expanduser().resolve()
+            run_root = run.parent.parent
+            if run_root.exists() and run_root.is_dir():
+                return run_root
+
         last_wt = (thread.get("last_worktree") or "").strip()
-        if last_wt:
+        if last_wt and not binding:
             cand = Path(last_wt).resolve()
             if cand.exists() and cand.is_dir() and any(cand == r or cand.is_relative_to(r) for r in allowed):
-                return cand
-
-        ws_root = (getattr(self.config, "workspace_root", "") or "").strip()
-        if ws_root:
-            cand = Path(ws_root).expanduser().resolve()
-            if cand.exists() and cand.is_dir():
                 return cand
 
         default_ws = (self.state_dir / "workspaces").resolve()
         default_ws.mkdir(parents=True, exist_ok=True)
         return default_ws
+
+    def _binding_for_task(self, task_id: str | None) -> dict[str, Any] | None:
+        """Read a task's trusted execution binding; never derive scope from a path."""
+        if not task_id:
+            return None
+        try:
+            with self.engine.store.tx(write=False) as db:
+                row = db.execute(
+                    "SELECT b.* FROM execution_bindings b WHERE b.task_id=?", (task_id,)
+                ).fetchone()
+                if row is None:
+                    return None
+                project = db.execute(
+                    "SELECT status FROM projects WHERE id=?", (row["project_id"],)
+                ).fetchone()
+                if project is None or project["status"] != "active":
+                    return None
+                return dict(row)
+        except Exception:
+            return None
 
     def _build_env(self) -> dict[str, str]:
         allow = set(ConfiguredProcessExecutor.DEFAULT_ENV_ALLOW)
@@ -150,7 +192,8 @@ class BackgroundJobManager:
             cmd_list = [exe, *command[1:]]
             mode = "process"
 
-        work_dir = self._resolve_cwd(thread, cwd)
+        binding = self._binding_for_task(task_id)
+        work_dir = self._resolve_cwd(thread, cwd, binding)
         steps = 3 if simulated_steps is None else int(simulated_steps)
         if not 1 <= steps <= 20:
             raise UserError("simulated_steps must be between 1 and 20")
@@ -162,6 +205,7 @@ class BackgroundJobManager:
             "id": job_id,
             "thread_id": thread_id,
             "task_id": task_id or (tickets[-1]["id"] if tickets else None),
+            "project_id": (binding or {}).get("project_id") if binding else None,
             "label": job_label,
             "mode": mode,
             "command": list(command) if command else [],

@@ -21,6 +21,17 @@ def followup_action(text):
     return match[2] if match else ""
 
 
+def extract_resume_extra(text, task_id):
+    """Return any trailing instruction after an explicit task ID in a resume message."""
+    if not text or not task_id:
+        return ""
+    match = re.search(re.escape(task_id) + r"\b", text, re.I)
+    if not match:
+        return ""
+    tail = text[match.end():].strip()
+    return re.sub(r"^[，,。；;：:\s]+", "", tail).strip()
+
+
 def local_intent(event):
     # Chat clients may preserve a single outer Markdown emphasis pair on a request.
     bold = re.fullmatch(r"\*\*([^*\n]+)\*\*", event["text"].strip())

@@ -4,6 +4,7 @@ import difflib
 import logging
 import os
 import json
+from pathlib import Path
 import re
 import subprocess
 
@@ -12,6 +13,7 @@ from ..domain.errors import UserError
 from ..domain.mandates import effective_permission_ceiling, verify_mandate
 from ..runtime.review_sandbox import ReviewSandbox, entries, test_dirs
 from ..runtime.output_store import archive_bytes
+from ..runtime.workspace_binding import WorkspaceBindingError, resolve_task_binding
 from ..runtime.workspace_snapshot import safe_relative_posix_path
 from .context_builder import redact_sensitive_text
 
@@ -97,13 +99,29 @@ class DeliveryReview:
             raise UserError("无法验证上一轮来源。")
         return self._read(source, json.loads(row["result"] or "{}"))[1]
 
-    def _base_file(self, manifest, path):
+    def _base_file(self, manifest, path, task=None):
         executor = self.engine.router.artifacts.executor()
+        git = getattr(executor, "git", "git")
         head = manifest.get("head_sha", "")
-        if not getattr(executor, "repo", None) or not re.fullmatch("[a-f0-9]{40,64}", head):
+        if not re.fullmatch("[a-f0-9]{40,64}", head):
+            raise UserError("当前节点没有可核对的 Git 基线。")
+        repo_root = getattr(executor, "repo", None)
+        if task and task.get("project_id"):
+            # A bound ticket must be diffed against its own project repository and
+            # fixed baseline, never the process-global executor repo (T18/T22).
+            try:
+                binding = resolve_task_binding(
+                    dict(task), self.store, self.engine.config, git_bin=git, persist=False
+                )
+            except WorkspaceBindingError as exc:
+                raise UserError("无法核对当前项目的 Git 基线。") from exc
+            if head != binding.base_commit:
+                raise UserError("交付快照基线不属于当前项目轮次。")
+            repo_root = binding.repo_root
+        if not repo_root:
             raise UserError("当前节点没有可核对的 Git 基线。")
         # Never read arbitrary files from a worker's live filesystem.
-        command = [executor.git, "-C", str(executor.repo), "cat-file"]
+        command = [git, "-C", str(Path(repo_root).expanduser().resolve()), "cat-file"]
         obj = head + ":" + path
         size = subprocess.run(command + ["-s", obj], capture_output=True, timeout=5)
         if size.returncode:
@@ -228,10 +246,10 @@ class DeliveryReview:
                     "check": dict(row) if row else None}
         if path not in names:
             raise UserError("文件不在交付清单中。")
-        old = previous.get(path) if previous is not None and path in previous else self._base_file(manifest, path)
+        old = previous.get(path) if previous is not None and path in previous else self._base_file(manifest, path, task)
         new = files.get(path)
         if new is None and path not in deleted:
-            new = self._base_file(manifest, path)
+            new = self._base_file(manifest, path, task)
         before = (old or b"").decode().splitlines(keepends=True)
         after = (new or b"").decode().splitlines(keepends=True)
         if len(before) + len(after) > 12000:

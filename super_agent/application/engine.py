@@ -57,6 +57,9 @@ class Engine:
         with self.execution_operation():
             return self.router.receive(data, on_admitted=lambda result: self._on_admitted(data, result))
 
+    def receipt(self, source: str, external_id: str):
+        return self.router.receipt(source, external_id)
+
     def batching_status(self) -> dict:
         """Redacted Slow-Path batching counters; empty when a custom evaluator is in use."""
         snapshot = getattr(self.router.evaluator, "batching_snapshot", None)

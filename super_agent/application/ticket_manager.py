@@ -3,6 +3,7 @@ import json
 import uuid
 from contextlib import nullcontext
 from ..domain.mandates import verify_mandate
+from .projects import verify_project_binding
 from ..config import Config
 from ..domain.clock import now
 from ..domain.errors import UserError
@@ -75,6 +76,9 @@ class TicketManager:
                                        executor_mode=self.config.executor_mode)
                 if not check.valid:
                     raise UserError("执行授权失效，无法恢复。")
+                proj_ok, _ = verify_project_binding(db, dict(task))
+                if not proj_ok:
+                    raise UserError("项目绑定或访问权限已变更，无法恢复。")
                 hold = db.execute("SELECT * FROM task_pauses WHERE ticket_id=?", (task_id,)).fetchone()
                 if not hold and task["attempt"] >= self.config.max_attempts:
                     raise UserError("执行次数已达上限，请确认后重新发起任务。")
@@ -175,6 +179,10 @@ class TicketManager:
                 return
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
+            elif status in ("ready_for_review", "accepted"):
+                proj_ok, proj_reason = verify_project_binding(db, dict(row))
+                if not proj_ok:
+                    status, result, error = "failed", None, f"Project binding check failed: {proj_reason}"
             elif row["status"] == "pausing":
                 # A pending amendment needs a continuation wave from the saved worktree.
                 if status == "ready_for_review" and db.execute(

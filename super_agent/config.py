@@ -153,6 +153,11 @@ class Config:
 
     mcp_enabled: bool = False
     mcp_servers: dict = field(default_factory=dict, repr=False, hash=False)
+    # Workspace isolation & project scope
+    workspace_mode: str = "isolated"
+    managed_workspace_root: str = ""
+    registered_projects: tuple[dict, ...] = ()
+    channel_project_mappings: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         if type(self.local_dashboard_access) is not bool:
@@ -257,9 +262,20 @@ class Config:
         if self.executor_mode == "direct_model" and self.executor_review_enabled and (self.evaluator_mode != "model_gateway"
                 or not self.evaluator_endpoint.strip() or not self.evaluator_model.strip()):
             raise UserError("executor_review_enabled requires a configured model_gateway evaluator")
+        if self.workspace_mode not in ("isolated", "legacy"):
+            raise UserError("workspace_mode must be isolated or legacy")
+        if not isinstance(self.managed_workspace_root, str) or "\x00" in self.managed_workspace_root:
+            raise UserError("managed_workspace_root must be a valid path string")
+        if not isinstance(self.registered_projects, (list, tuple)) or any(not isinstance(item, dict) for item in self.registered_projects):
+            raise UserError("registered_projects must be a list of project mappings")
+        object.__setattr__(self, "registered_projects", tuple(dict(item) for item in self.registered_projects))
+        if not isinstance(self.channel_project_mappings, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in self.channel_project_mappings.items()
+        ):
+            raise UserError("channel_project_mappings must map channel/repository keys to project IDs")
         if self.executor_mode == "direct_model":
-            if not self.workspace_root.strip():
-                raise UserError("direct_model requires workspace_root; it remains opt-in")
+            if self.workspace_mode == "legacy" and not self.workspace_root.strip():
+                raise UserError("direct_model in legacy mode requires workspace_root")
             if not self.executor_endpoint and self.evaluator_provider != "openai_compatible":
                 raise UserError("direct_model supports evaluator_provider=openai_compatible only")
             if not self.executor_endpoint and not self.evaluator_endpoint.strip():

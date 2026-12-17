@@ -38,15 +38,38 @@ class WorkspaceSnapshotStore:
     def __init__(self, root_dir: Path):
         self.root_dir = Path(root_dir).expanduser().resolve()
 
-    def _compute_manifest_digest(self, files: dict[str, str], deleted: list[str]) -> str:
-        canonical = json.dumps(
-            {"files": dict(sorted(files.items())), "deleted": sorted(deleted)},
-            ensure_ascii=False,
-            sort_keys=True,
-        ).encode("utf-8")
+    @staticmethod
+    def _owner_block(project_id: str, binding_version: int, base_commit: str, ticket_id: str) -> dict[str, Any]:
+        return {
+            "project_id": str(project_id or ""),
+            "binding_version": int(binding_version or 0),
+            "base_commit": str(base_commit or ""),
+            "ticket_id": str(ticket_id or ""),
+        }
+
+    def _compute_manifest_digest(
+        self,
+        files: dict[str, str],
+        deleted: list[str],
+        owner: dict[str, Any] | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {"files": dict(sorted(files.items())), "deleted": sorted(deleted)}
+        if owner and any(owner.values()):
+            payload["owner"] = {k: owner[k] for k in sorted(owner)}
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
-    def capture(self, repo_worktree: Path, git_bin: str, *, ticket_id: str, attempt: int) -> dict[str, Any] | None:
+    def capture(
+        self,
+        repo_worktree: Path,
+        git_bin: str,
+        *,
+        ticket_id: str,
+        attempt: int,
+        project_id: str = "",
+        binding_version: int = 0,
+        base_commit: str = "",
+    ) -> dict[str, Any] | None:
         wt_root = Path(repo_worktree).resolve()
         if not wt_root.exists() or not wt_root.is_dir():
             return None
@@ -129,7 +152,8 @@ class WorkspaceSnapshotStore:
         if not files and not deleted:
             return None
 
-        manifest_sha = self._compute_manifest_digest(files, deleted)
+        owner = self._owner_block(project_id, binding_version, base_commit, ticket_id)
+        manifest_sha = self._compute_manifest_digest(files, deleted, owner)
         snapshot_id = f"snap-{ticket_id[:12]}-a{attempt}-{uuid.uuid4().hex[:8]}"
         payload = {
             "snapshot_id": snapshot_id,
@@ -138,6 +162,7 @@ class WorkspaceSnapshotStore:
             "head_sha": head_sha,
             "sha256": manifest_sha,
             "created_at": now(),
+            "owner": owner,
             "files": files,
             "deleted": sorted(deleted),
         }
@@ -153,7 +178,15 @@ class WorkspaceSnapshotStore:
             "file_count": len(files) + len(deleted),
         }
 
-    def restore(self, snapshot_id: str, target_worktree: Path) -> int:
+    def restore(
+        self,
+        snapshot_id: str,
+        target_worktree: Path,
+        *,
+        expected_project_id: str | None = None,
+        expected_base_commit: str | None = None,
+        expected_ticket_id: str | None = None,
+    ) -> int:
         if not isinstance(snapshot_id, str) or not snapshot_id or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" for c in snapshot_id):
             raise UserError("invalid snapshot_id")
         target_file = (self.root_dir / f"{snapshot_id}.json").resolve()
@@ -166,8 +199,28 @@ class WorkspaceSnapshotStore:
         if not isinstance(files, dict) or not isinstance(deleted, list):
             raise UserError("corrupt workspace snapshot manifest")
 
+        # Ownership verification: once any expectation is supplied, the snapshot must
+        # carry a matching owner block. Legacy snapshots without owner are rejected in
+        # that case (fail closed) rather than silently reused across projects.
+        owner = data.get("owner") if isinstance(data, dict) else None
+        expectations = {
+            "project_id": expected_project_id,
+            "base_commit": expected_base_commit,
+            "ticket_id": expected_ticket_id,
+        }
+        if any(v is not None for v in expectations.values()):
+            if not isinstance(owner, dict):
+                raise UserError(f"workspace snapshot has no ownership record: {snapshot_id}")
+            for key, wanted in expectations.items():
+                if wanted is None:
+                    continue
+                if str(owner.get(key, "")) != str(wanted):
+                    raise UserError(
+                        f"workspace snapshot ownership mismatch ({key}) for {snapshot_id}"
+                    )
+
         expected_sha = data.get("sha256", "")
-        actual_sha = self._compute_manifest_digest(files, deleted)
+        actual_sha = self._compute_manifest_digest(files, deleted, owner if isinstance(owner, dict) else None)
         if not expected_sha or actual_sha != expected_sha:
             raise UserError(f"workspace snapshot integrity mismatch for {snapshot_id}")
 

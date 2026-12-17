@@ -1,13 +1,9 @@
 {
-  "repository": "example/demo",
-  "allowed_actors": [
-    "local-user"
-  ],
+  "repository": "jack-people/Agent",
+  "allowed_actors": ["jack-people"],
   "workers": 1,
   "auto_accept": false,
-  "proactive_kinds": [
-    "issue"
-  ],
+  "proactive_kinds": ["issue"],
   "max_attempts": 2,
   "step_delay": 0.6,
   "task_timeout": 600.0,
@@ -23,23 +19,17 @@
   "executor_mode": "opensandbox",
   "executor_command": [
     "aider",
-    "--model",
-    "openai/deepseek-v4-flash",
-    "--edit-format",
-    "patch",
+    "--model", "openai/deepseek-v4-flash",
+    "--edit-format", "patch",
     "--no-auto-commits",
     "--yes-always",
     "--no-check-update",
     "--no-show-release-notes",
     "--no-show-model-warnings",
-    "--message",
-    "{prompt}"
+    "--message", "{prompt}"
   ],
-  "executor_env_passthrough": [
-    "OPENAI_API_KEY",
-    "OPENAI_API_BASE"
-  ],
-  "workspace_root": "",
+  "executor_env_passthrough": ["OPENAI_API_KEY", "OPENAI_API_BASE"],
+  "workspace_root": "D:/replace-with-your-target-repo-worktree-root",
   "opensandbox_domain": "http://127.0.0.1:8080",
   "opensandbox_api_key_env": "OPEN_SANDBOX_API_KEY",
   "opensandbox_image": "super-agent-aider:0.86.2",

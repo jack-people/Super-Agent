@@ -8,6 +8,7 @@ import uuid
 from ..domain.clock import now
 from ..domain.errors import UserError
 from .store_queries import StoreQueries
+from .projects import migrate_projects
 from .work_items import migrate_work_items
 
 
@@ -190,6 +191,7 @@ class PostgresStore(StoreQueries):
                        (uuid.uuid4().hex, row['id'], row['repository'], json.dumps(["simulation.execute"]), row['created_at']))
 
         migrate_work_items(db)
+        migrate_projects(db, "postgres")
 
     @contextmanager
     def tx(self, *, write=True):

@@ -2,6 +2,15 @@
 
 Updated 2026-12-17.
 
+## Workspace isolation and execution isolation (Stage D)
+
+- Status — Implemented and verified locally; not yet validated in an integration environment.
+- Observation — Project-scoped tasks now pin a trusted repository and fixed base commit, snapshots carry ownership metadata, agy resume fallback is limited to explicit session errors with no side effects, and background jobs and memory recall are project-scoped. Unprovable bindings block the task instead of falling back to a global repository.
+- Verification — 11 new offline tests pass; full regression: 593 tests, 12 failures, 3 errors, 8 skips. The remaining failures come from earlier routing/schema changes and are tracked separately. No real model or external service calls were made.
+- Impact — Local regression is not fully green; real-service and cross-node recovery remain unverified.
+- Next step — Re-run the remaining earlier-stage contract failures, then validate on an authorized integration environment.
+- Plan record — `.plan/2026-12-17-stage-d-file-execution-isolation.md`.
+
 ## Execution book (v2) and per-case verification
 
 - Status — Open; disabled by default (`planner_model` is empty).

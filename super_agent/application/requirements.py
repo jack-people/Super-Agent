@@ -92,9 +92,10 @@ def planner_gateway(config):
     ))
 
 
-def analyze(config, inputs, *, planner=None):
+def analyze(config, inputs, *, planner=None, allow_project_context=True):
     from ..runtime.model_worker import worker_chat
-    inputs = dict(inputs, project=project_context(config))
+    project_info = project_context(config) if allow_project_context else ""
+    inputs = dict(inputs, project=project_info)
     if planner is None and v2_enabled(config):
         planner = planner_gateway(config)
     if planner is not None:
@@ -210,7 +211,7 @@ def workflow(plan, phase, approval_event=None):
     }
 
 
-def route(config, event, previous, event_id, intent, *, planner=None):
+def route(config, event, previous, event_id, intent, *, planner=None, allow_project_context=True):
     planner_mode = v2_enabled(config)
     model_name = PLANNER_NAME if planner_mode else MODEL_NAME
 
@@ -227,6 +228,13 @@ def route(config, event, previous, event_id, intent, *, planner=None):
         return decision("ignored")
     if draft and text in ("取消", "取消需求", "取消任务"):
         return decision("answered", "已取消待确认的需求。", {"status": "cancelled"})
+    if intent == "resume" and draft:
+        if prior and consistent(prior):
+            if prior.get("questions"):
+                return decision("clarify", render(prior), previous)
+            return decision("clarify", "当前有待确认的需求报告，请核对后按下方指令确认：\n" + render(prior), previous)
+        return decision("clarify", "当前草稿状态异常，请重新发送需求。",
+                        {"status": "invalid", "plan": prior, "revision": previous.get("revision", False)})
     if text.startswith("确认需求") or text in ("通过", "确认", "同意"):
         if not draft:
             return decision("answered", "没有可确认的需求报告。")
@@ -238,7 +246,7 @@ def route(config, event, previous, event_id, intent, *, planner=None):
                                    workflow=workflow(prior, "approved", event_id)))
     if event.get("read_only") or not draft and intent in ("inspect", "question"):
         return EventDecision("inspect", "转交 Worker 只读处理", requested_permissions=("workspace.read",))
-    base = None if intent == "fresh" else prior
+    base = None if intent in ("fresh", "restart") else prior
     revision = bool(base and (previous["status"] == "approved" or previous.get("revision")))
     previous_workflow = previous.get("workflow") if base else None
     if isinstance(previous_workflow, dict):
@@ -246,7 +254,8 @@ def route(config, event, previous, event_id, intent, *, planner=None):
     try:
         data = analyze(config, {"phase": "analysis", "previous": base,
                                 "previous_workflow": previous_workflow,
-                                "request": redact_sensitive_text(text, max_chars=12000)}, planner=planner)
+                                "request": redact_sensitive_text(text, max_chars=12000)},
+                       planner=planner, allow_project_context=allow_project_context)
         plan = build_report(config, data, prior["number"] + 1 if prior else 1, event_id)
     except book.ExecutionBookError as exc:
         reason = redact_sensitive_text(str(exc), max_chars=300)

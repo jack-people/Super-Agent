@@ -35,39 +35,55 @@ class MemoryService:
     def state_memory_file(self) -> Path:
         return self.state_dir / "PROJECT_MEMORY.md"
 
-    def read_markdown_memory(self) -> str:
+    def _project_memory_file(self, project_id: str | None) -> Path | None:
+        """Per-project Markdown memory; never the global workspace repo file in isolated mode."""
+        if not project_id:
+            return None
+        safe = "".join(c for c in str(project_id) if c.isalnum() or c in "-_")[:80]
+        if not safe:
+            return None
+        return self.state_dir / "projects" / safe / "PROJECT_MEMORY.md"
+
+    def read_markdown_memory(self, project_id: str | None = None) -> str:
         if not getattr(self.config, "memory_enabled", True):
             return ""
         chunks: list[str] = []
-        ws_root = (getattr(self.config, "workspace_root", "") or "").strip()
-        if ws_root:
-            repo_md = Path(ws_root).expanduser() / "PROJECT_MEMORY.md"
-            if repo_md.is_file():
+        if project_id:
+            # A bound project reads only its own scoped memory file; it must never
+            # inherit the global workspace-root or cross-project memory (T24/T28).
+            project_file = self._project_memory_file(project_id)
+            candidate_files = [project_file] if project_file is not None else []
+        else:
+            # Unbound/legacy requests keep their prior repository-scoped behaviour.
+            # Stage A already disables this path for unbound manual requirements.
+            ws_root = (getattr(self.config, "workspace_root", "") or "").strip()
+            candidate_files = []
+            if ws_root:
+                candidate_files.append(Path(ws_root).expanduser() / "PROJECT_MEMORY.md")
+            candidate_files.append(self.state_memory_file)
+        for md_file in candidate_files:
+            if md_file is not None and md_file.is_file():
                 try:
-                    content = repo_md.read_text(encoding="utf-8", errors="replace").strip()
+                    content = md_file.read_text(encoding="utf-8", errors="replace").strip()
                     if content:
                         chunks.append(content)
                 except OSError:
                     pass
-        if self.state_memory_file.is_file():
-            try:
-                content = self.state_memory_file.read_text(encoding="utf-8", errors="replace").strip()
-                if content:
-                    chunks.append(content)
-            except OSError:
-                pass
         if not chunks:
             return ""
         max_chars = int(getattr(self.config, "memory_markdown_max_chars", 3000))
         combined = "\n\n---\n\n".join(chunks)
         return redact_sensitive_text(combined, max_chars=max_chars)
 
-    def sync_markdown_file(self) -> Path:
+    def sync_markdown_file(self, project_id: str | None = None) -> Path:
         entries = self.store.list_memory_entries(
             repository=self.config.repository,
             status="approved",
             limit=100,
         )
+        if project_id:
+            # Unowned legacy rows are never folded into a project-scoped memory file.
+            entries = [e for e in entries if e.get("project_id") == project_id]
         lines = [
             f"# Project Memory ({self.config.repository})",
             "",
@@ -82,11 +98,14 @@ class MemoryService:
                 lines.append(f"## [{item['kind']}] {item['title']}{tag_suffix}")
                 lines.append(item["content"].strip())
                 lines.append("")
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_memory_file.with_suffix(".md.tmp")
+        target = self._project_memory_file(project_id) if project_id else self.state_memory_file
+        if target is None:
+            return self.state_memory_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".md.tmp")
         tmp.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
-        tmp.replace(self.state_memory_file)
-        return self.state_memory_file
+        tmp.replace(target)
+        return target
 
     def propose(
         self,
@@ -99,6 +118,7 @@ class MemoryService:
         source_ticket_id: str | None = None,
         source_thread_id: str | None = None,
         approve: bool = False,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         if kind not in KNOWN_MEMORY_KINDS:
             raise UserError(f"memory kind must be one of {sorted(KNOWN_MEMORY_KINDS)}")
@@ -122,10 +142,11 @@ class MemoryService:
             source_ticket_id=source_ticket_id,
             source_thread_id=source_thread_id,
             status=status,
+            project_id=project_id or None,
         )
         if approve:
-            self.sync_markdown_file()
-        return {"id": entry_id, "status": status, "repository": repo}
+            self.sync_markdown_file(project_id)
+        return {"id": entry_id, "status": status, "repository": repo, "project_id": project_id}
 
     def _candidate_source_problem(self, candidate: dict[str, Any]) -> str:
         """Verify a context candidate still points at its recorded source snapshot."""
@@ -162,6 +183,7 @@ class MemoryService:
                 if source_problem:
                     raise UserError(source_problem)
                 repository = str(candidate.get("project") or self.config.repository)
+                candidate_project = str(candidate.get("project_id") or "") or None
                 title = redact_sensitive_text(str(candidate.get("title") or "Worker result"), max_chars=200)
                 content = redact_sensitive_text(str(candidate.get("content") or ""), max_chars=4000)
                 if candidate.get("status") == "approved":
@@ -186,10 +208,11 @@ class MemoryService:
                     source_ticket_id=None,
                     source_thread_id=None,
                     status="approved",
+                    project_id=candidate_project,
                 )
                 entry_id = promoted
         item = self.store.update_memory_status(entry_id, "approved")
-        self.sync_markdown_file()
+        self.sync_markdown_file(candidate_project if candidates else None)
         return {**item, "promoted_from_context_candidate": bool(promoted), "deduped": deduped}
 
     def reject(self, entry_id: str) -> dict[str, Any]:
@@ -251,22 +274,43 @@ class MemoryService:
         exclude_thread_id: str | None = None,
         limit: int | None = None,
         actor: str | None = None,
+        project_id: str | None = None,
     ) -> dict[str, Any] | None:
         if not getattr(self.config, "memory_enabled", True):
             return None
         max_items = int(limit if limit is not None else getattr(self.config, "memory_max_items", 3))
         if max_items <= 0:
             return None
+        isolated = getattr(self.config, "workspace_mode", "isolated") == "isolated"
+        # A bound recall is filtered to that project (unowned legacy rows excluded).
+        # Unbound recall keeps repository-scoped DB memory but never reads the global
+        # workspace Markdown file (handled in read_markdown_memory).
+        try:
+            memories = self.store.search_memory_entries(repository, query_text, status="approved", limit=max_items)
+        except Exception:
+            memories = []
+        try:
+            related_tickets = self.store.search_related_tickets(
+                repository,
+                query_text,
+                exclude_thread_id=exclude_thread_id,
+                limit=max_items,
+                project_id=project_id,
+            )
+        except TypeError:
+            related_tickets = self.store.search_related_tickets(
+                repository,
+                query_text,
+                exclude_thread_id=exclude_thread_id,
+                limit=max_items,
+            )
+        if project_id:
+            memories = [m for m in memories if m.get("project_id") == project_id]
+            related_tickets = [t for t in related_tickets if t.get("project_id") == project_id]
 
-        memories = self.store.search_memory_entries(repository, query_text, status="approved", limit=max_items)
-        related_tickets = self.store.search_related_tickets(
-            repository,
-            query_text,
-            exclude_thread_id=exclude_thread_id,
-            limit=max_items,
-        )
-        # Project-scoped Markdown memory belongs to the configured repository only.
-        markdown_excerpt = self.read_markdown_memory() if repository == self.config.repository else ""
+        markdown_excerpt = ""
+        if repository == self.config.repository:
+            markdown_excerpt = self.read_markdown_memory(project_id)
 
         if not memories and not related_tickets and not markdown_excerpt:
             return None

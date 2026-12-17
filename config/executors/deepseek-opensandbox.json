@@ -1,13 +1,9 @@
 {
-  "repository": "example/demo",
-  "allowed_actors": [
-    "local-user"
-  ],
+  "repository": "jack-people/Agent",
+  "allowed_actors": ["jack-people"],
   "workers": 1,
   "auto_accept": false,
-  "proactive_kinds": [
-    "issue"
-  ],
+  "proactive_kinds": ["issue"],
   "max_attempts": 2,
   "step_delay": 0.6,
   "task_timeout": 300.0,
@@ -21,12 +17,8 @@
   "evaluator_json_mode": true,
   "evaluator_fallback_to_rules": true,
   "executor_mode": "opensandbox",
-  "executor_command": [
-    "python",
-    "-c",
-    "print('replace with the coding agent command installed in opensandbox_image')"
-  ],
-  "workspace_root": "",
+  "executor_command": ["python", "-c", "print('replace with the coding agent command installed in opensandbox_image')"],
+  "workspace_root": "D:/replace-with-your-target-repo-worktree-root",
   "opensandbox_domain": "http://127.0.0.1:8080",
   "opensandbox_api_key_env": "OPEN_SANDBOX_API_KEY",
   "opensandbox_image": "python:3.12-slim",

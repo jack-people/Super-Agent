@@ -39,4 +39,15 @@ def validate_event(data):
             if type(data[optional_bool]) is not bool:
                 raise UserError(f"{optional_bool} must be boolean")
             result[optional_bool] = data[optional_bool]
+    for optional_str in ("project_id", "target_task_id", "choice_id"):
+        if optional_str in data and data[optional_str] is not None:
+            val = data[optional_str]
+            if not isinstance(val, str) or not val.strip() or len(val) > 128 or "\x00" in val:
+                raise UserError(f"{optional_str} must be a non-empty string of at most 128 characters")
+            result[optional_str] = val.strip()
+    if "expected_revision" in data and data["expected_revision"] is not None:
+        rev = data["expected_revision"]
+        if type(rev) is not int or rev < 0:
+            raise UserError("expected_revision must be a non-negative integer")
+        result["expected_revision"] = rev
     return result

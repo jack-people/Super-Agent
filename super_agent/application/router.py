@@ -1,5 +1,6 @@
 """Router: deterministic event admission, Slow Path orchestration, and Thread continuity."""
 import json
+import re
 import uuid
 from time import perf_counter
 from .route_trace import RouteTraceCollector
@@ -13,8 +14,10 @@ from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
 from ..infrastructure.work_items import attach
 from . import work_items, requirements
+from .projects import bind_thread
 from .decision import decide, resolve_dispatch
-from .intent import local_intent
+from .intent import extract_resume_extra, local_intent
+from .recovery import consume_recovery_choice, create_recovery_choices, resolve_recovery
 from .subscription_policy import SubscriptionView, eligible_subscribers
 from .ticket_manager import TicketManager
 from .tool_session import ToolSession
@@ -35,13 +38,60 @@ class Router:
         self.artifacts = None
 
     @staticmethod
-    def _find_thread(db, thread_key):
+    def _thread_accessible(db, thread, event) -> bool:
+        if not thread or not event:
+            return bool(thread)
+        binding = db.execute("SELECT * FROM thread_bindings WHERE thread_id=?", (thread["id"],)).fetchone()
+        if binding:
+            if binding["owner"] and binding["owner"] != event["actor"] and event.get("source") == "manual":
+                return False
+            if event.get("project_id") and binding["project_id"] and binding["project_id"] != event["project_id"]:
+                return False
+            if event.get("project_id") and binding["scope_status"] == "legacy_unresolved":
+                return False
+            return True
+        if event.get("source") == "manual":
+            other = db.execute(
+                "SELECT 1 FROM events e JOIN thread_events te ON te.event_id=e.id "
+                "WHERE te.thread_id=? AND e.source='manual' LIMIT 1",
+                (thread["id"],),
+            ).fetchone()
+            if other:
+                rows = db.execute(
+                    "SELECT e.payload FROM events e JOIN thread_events te ON te.event_id=e.id "
+                    "WHERE te.thread_id=? AND e.source='manual' ORDER BY te.seq DESC LIMIT 5",
+                    (thread["id"],),
+                ).fetchall()
+                actors = {json.loads(r["payload"]).get("actor") for r in rows}
+                if actors and event["actor"] not in actors:
+                    return False
+        return True
+
+    @staticmethod
+    def _find_thread(db, thread_key, *, event=None):
         if not thread_key:
             return None
         thread = db.execute("SELECT * FROM threads WHERE external_key=?", (thread_key,)).fetchone()
         if not thread and thread_key.startswith("thread:"):
             thread = db.execute("SELECT * FROM threads WHERE id=?", (thread_key[len("thread:"):],)).fetchone()
-        return dict(thread) if thread else None
+        if not thread:
+            return None
+        row = dict(thread)
+        if event is not None and not Router._thread_accessible(db, row, event):
+            return None
+        return row
+
+    @staticmethod
+    def _authorized_project(db, event):
+        pid = event.get("project_id")
+        if not pid:
+            return None
+        row = db.execute(
+            "SELECT p.* FROM projects p JOIN project_access a ON a.project_id=p.id "
+            "WHERE p.id=? AND a.principal=? AND a.source=? AND p.repository=? AND p.status='active'",
+            (pid, event["actor"], event["source"], event["repository"]),
+        ).fetchone()
+        return dict(row) if row else False
 
     @staticmethod
     def _thread_revision(db, thread):
@@ -165,7 +215,27 @@ class Router:
             answer = plan.get("final_answer")
             if answer:
                 result["final_answer"] = answer
+            if isinstance(plan.get("recovery"), dict):
+                result["recovery"] = plan["recovery"]
         return result
+
+    def receipt(self, source: str, external_id: str, *, actor: str | None = None):
+        """Return the persisted decision for a previously admitted event, if any."""
+        with self.store.tx(write=False) as db:
+            row = db.execute(
+                "SELECT payload FROM events WHERE source=? AND external_id=?",
+                (source, external_id),
+            ).fetchone()
+            if row is None:
+                return None
+            if actor is not None:
+                try:
+                    if json.loads(row["payload"]).get("actor") != actor:
+                        return None
+                except (TypeError, ValueError):
+                    return None
+            event = {"source": source, "external_id": external_id}
+            return self._duplicate(db, event, row["payload"])
 
     def _evaluate(self, event, thread, bundle, *, session=None):
         router_budget = int(getattr(self.config, "router_context_token_budget", 3200))
@@ -180,11 +250,11 @@ class Router:
                     for row in items[:4]
                 ]
         project_memory = None
-        if self.memory is not None:
+        if self.memory is not None and event.get("source") != "manual":
             try:
                 project_memory = self.memory.recall(
                     event["repository"], event["text"], exclude_thread_id=thread["id"] if thread else None,
-                    actor=event.get("actor"),
+                    actor=event.get("actor"), project_id=event.get("project_id"),
                 )
             except Exception:
                 project_memory = None
@@ -222,9 +292,13 @@ class Router:
         event_id = uuid.uuid4().hex
         thread_key = event.get("thread_key")
         intent, argument = local_intent(event)
+        extra_text = extract_resume_extra(event["text"], argument) if intent == "resume" and argument else ""
         session = None
         gated = requirements.enabled(self.config)
         while True:
+            recovery_decision = None
+            revise_previous = None
+            revise_event = event
             with self.store.tx(write=False) as db:
                 duplicate = self._duplicate(db, event, payload)
                 if duplicate is not None:
@@ -234,11 +308,19 @@ class Router:
                 fast_path = getattr(self.evaluator, "fast_path", None) or FastPathEvaluator()
                 fast_decision = fast_path.evaluate(event, self.config)
                 needs_context = fast_decision is None or fast_decision.decision == "defer"
-                thread = self._find_thread(db, thread_key) if needs_context else None
+                proj = self._authorized_project(db, event) if needs_context else None
+                project_denied = proj is False
+                thread = None if project_denied else (self._find_thread(db, thread_key, event=event) if needs_context else None)
+                key_conflict = bool(
+                    not project_denied and needs_context and thread is None and thread_key
+                    and (
+                        db.execute("SELECT 1 FROM threads WHERE external_key=?", (thread_key,)).fetchone()
+                        or (thread_key.startswith("thread:") and db.execute("SELECT 1 FROM threads WHERE id=?", (thread_key[len("thread:"):],)).fetchone())
+                    )
+                )
                 revision = self._thread_revision(db, thread)
                 direct = intent in ("progress", "cancel", "pause", "release", "mixed", "resume", "restart", "manage") and needs_context
-                subscription_intent = (intent == "resume" and not argument
-                                       or intent == "update"
+                subscription_intent = (intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
                 # Priority 3 before 4: an in-scope follow-up on an active subscription goes
                 # straight to its Worker. Pending drafts have no active subscription, so their
@@ -250,51 +332,100 @@ class Router:
                 )
                 previous = (requirements.latest(db, thread, event)
                             if gated and needs_context and target is None else None)
+                has_draft = bool(previous and previous.get("status") == "draft")
+                explicit_id_resume = intent == "resume" and bool(argument and re.fullmatch(r"[0-9a-f]{32}", argument, re.I))
                 transfer = (gated and needs_context and target is None
-                            and intent not in ("progress", "pause", "release", "manage"))
-                if transfer and intent == "cancel" and (not previous or previous["status"] != "draft"):
+                            and intent not in ("progress", "pause", "release", "manage", "mixed"))
+                if transfer and intent == "cancel" and not has_draft:
                     transfer = False
+                if transfer and intent == "resume":
+                    if not argument and has_draft:
+                        transfer = True
+                    elif argument and not explicit_id_resume and has_draft:
+                        transfer = True
+                    else:
+                        transfer = False
+                if transfer and intent == "restart" and not has_draft:
+                    transfer = False
+                if (needs_context and target is None and not (project_denied or key_conflict)
+                        and (intent == "resume" or event.get("choice_id") or event.get("target_task_id"))):
+                    recovery_decision = resolve_recovery(
+                        db, event, thread, intent, argument,
+                        gated=gated, previous_draft=previous, extra_text=extra_text,
+                    )
+                    if recovery_decision.allowed_action == "revise" and gated and recovery_decision.task_id:
+                        trow = db.execute(
+                            "SELECT v.plan_json FROM tasks t JOIN evaluations v ON v.trigger_id=t.event_id WHERE t.id=?",
+                            (recovery_decision.task_id,),
+                        ).fetchone()
+                        if trow and trow["plan_json"]:
+                            try:
+                                revise_previous = json.loads(trow["plan_json"]).get("requirements")
+                            except (TypeError, ValueError):
+                                revise_previous = None
+                        revise_event = dict(event, text=recovery_decision.extra_text or event["text"])
+                        transfer = True
+                        intent = "work"
                 if transfer:
-                    intent = intent if intent in ("inspect", "question", "fresh") else "work"
+                    intent = intent if intent in ("inspect", "question", "fresh", "resume") else "work"
                 bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and not transfer and target is None else None
 
             paths = ["gate"]
-            if needs_context and subscription_intent:
-                paths.append("subscription")
-            if target is not None:
-                ambiguity = f"; {subscription_candidates} active subscriptions, latest selected" if subscription_candidates > 1 else ""
-                evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
-            elif transfer:
-                evaluated = requirements.route(self.config, event, previous, event_id, intent,
-                                               planner=self.planner)
-                paths.append("worker")
-            elif direct:
-                paths.append("interaction")
-                decision = {"progress": "progress", "cancel": "cancel", "pause": "answered", "release": "answered",
-                            "resume": "reopened", "restart": "accepted", "mixed": "progress", "manage": "answered"}[intent]
-                evaluated = EventDecision(decision, "explicit interaction intent", model="interaction-fast-path",
-                                          subject=argument or "")
-            elif needs_context:
-                if (isinstance(self.evaluator, EvaluationPipeline) and event["addressed"]
-                        and self.config.evaluator_mode == "model_gateway"):
-                    if session is None:
-                        session = ToolSession(self.store, self.config, event, thread, self.artifacts)
-                    else:
-                        # Re-plan from the new revision, retaining the original call and time limits.
-                        session.thread, session.subject = thread, ""
-                        session.inspected.clear()
-                    evaluated = self._evaluate(event, thread, bundle, session=session)
-                else:
-                    evaluated = self._evaluate(event, thread, bundle)
-                if getattr(evaluated, "model_evaluated", False):
-                    model_calls = session.calls if session else model_calls + 1
-                    paths.append("model")
-                else:
-                    paths.append("rules" if isinstance(self.evaluator, EvaluationPipeline) else "custom")
+            if project_denied or key_conflict:
+                evaluated = EventDecision("clarify", "project or thread scope unavailable", model="scope-gate",
+                                          clarification_prompt="无法访问指定项目或会话，请确认项目权限后重试。")
+                intent = "clarify"
             else:
-                evaluated = fast_decision
+                if needs_context and subscription_intent:
+                    paths.append("subscription")
+                if target is not None:
+                    ambiguity = f"; {subscription_candidates} active subscriptions, latest selected" if subscription_candidates > 1 else ""
+                    evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
+                elif transfer:
+                    allow_project_context = event.get("source") != "manual"
+                    eff_prev = revise_previous if revise_previous is not None else previous
+                    evaluated = requirements.route(self.config, revise_event, eff_prev, event_id, intent,
+                                                   planner=self.planner, allow_project_context=allow_project_context)
+                    paths.append("worker")
+                elif recovery_decision is not None and recovery_decision.allowed_action in ("clarify", "confirm_link", "progress"):
+                    paths.append("recovery")
+                    if recovery_decision.allowed_action == "progress":
+                        evaluated = EventDecision(
+                            "answered", recovery_decision.reason_code, model="recovery-gate",
+                            final_answer=recovery_decision.final_answer,
+                        )
+                    else:
+                        evaluated = EventDecision(
+                            "clarify", recovery_decision.reason_code, model="recovery-gate",
+                            clarification_prompt=recovery_decision.clarification_prompt,
+                        )
+                elif direct:
+                    paths.append("interaction")
+                    decision = {"progress": "progress", "cancel": "cancel", "pause": "answered", "release": "answered",
+                                "resume": "reopened", "restart": "accepted", "mixed": "progress", "manage": "answered"}[intent]
+                    evaluated = EventDecision(decision, "explicit interaction intent", model="interaction-fast-path",
+                                              subject=argument or "")
+                elif needs_context:
+                    if (isinstance(self.evaluator, EvaluationPipeline) and event["addressed"]
+                            and self.config.evaluator_mode == "model_gateway"):
+                        if session is None:
+                            session = ToolSession(self.store, self.config, event, thread, self.artifacts)
+                        else:
+                            # Re-plan from the new revision, retaining the original call and time limits.
+                            session.thread, session.subject = thread, ""
+                            session.inspected.clear()
+                        evaluated = self._evaluate(event, thread, bundle, session=session)
+                    else:
+                        evaluated = self._evaluate(event, thread, bundle)
+                    if getattr(evaluated, "model_evaluated", False):
+                        model_calls = session.calls if session else model_calls + 1
+                        paths.append("model")
+                    else:
+                        paths.append("rules" if isinstance(self.evaluator, EvaluationPipeline) else "custom")
+                else:
+                    evaluated = fast_decision
             result = self._admit(event, payload, event_id, evaluated, needs_context, revision,
-                                 target=target, intent=intent)
+                                 target=target, intent=intent, recovery_decision=recovery_decision)
             if result is not None:
                 break
 
@@ -324,7 +455,7 @@ class Router:
                 self._refresh_summary(result["thread_id"], event_id, allow_model=target is None and not gated)
         return result
 
-    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None, intent=None):
+    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None, intent=None, recovery_decision=None):
         thread_key = event.get("thread_key")
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
@@ -341,12 +472,12 @@ class Router:
                 self.store.lock_subscription(db, target[0])
 
             thread = None
-            if needs_context and thread_key:
+            if needs_context and thread_key and getattr(evaluated, "model", "") != "scope-gate":
                 self.store.lock_thread_key(db, thread_key)
-                thread = self._find_thread(db, thread_key)
+                thread = self._find_thread(db, thread_key, event=event)
                 if thread is not None and evaluated.decision != "cancel" and intent not in ("pause", "release", "resume"):
                     self.store.lock_thread(db, thread["id"])
-                    thread = self._find_thread(db, thread_key)
+                    thread = self._find_thread(db, thread_key, event=event)
                 # Re-evaluate outside the transaction if the Thread changed while we waited.
                 if self._thread_revision(db, thread) != revision:
                     return None
@@ -366,10 +497,24 @@ class Router:
             matches = []
             if decision == "rejected":
                 thread = None
-            elif intent in ("pause", "release", "resume") and target is None:
+            elif event.get("choice_id"):
+                err_codes = ("choice_not_found", "choice_forbidden", "choice_project_mismatch",
+                             "choice_access_revoked", "choice_already_consumed", "choice_expired")
+                if recovery_decision is not None and recovery_decision.reason_code in err_codes:
+                    pass
+                elif not consume_recovery_choice(db, event["choice_id"], event["source"] + ":" + event["external_id"]):
+                    decision, clarification = "clarify", "该选择已失效、过期或已被使用，请重新选择目标任务。"
+            elif event.get("expected_revision") is not None and thread is not None:
+                tb = db.execute("SELECT revision FROM thread_bindings WHERE thread_id=?", (thread["id"],)).fetchone()
+                if tb and int(tb["revision"]) != int(event["expected_revision"]):
+                    decision, clarification = "clarify", "会话状态已更新，请刷新后重试。"
+            elif intent in ("pause", "release", "resume") and target is None and getattr(evaluated, "model", "") not in (requirements.MODEL_NAME, requirements.PLANNER_NAME, "recovery-gate", "scope-gate"):
                 matches = work_items.candidates(db, event, thread, evaluated.subject, include_inspections=True)
                 if len(matches) != 1:
-                    decision, clarification = "clarify", work_items.choices(matches)
+                    if not matches and intent == "resume" and not evaluated.subject:
+                        decision, clarification = "clarify", "要继续哪项任务？请提供任务名称或编号，也可以回到原对话继续。"
+                    else:
+                        decision, clarification = "clarify", work_items.choices(matches)
                 elif intent == "release" and matches[0]["status"] not in ("paused", "pausing"):
                     decision, final_answer = "answered", "该任务未暂停，无需恢复。要继续开发，请发送「继续」并指定目标。"
                 elif intent == "pause" or matches[0]["status"] in ("paused", "pausing"):
@@ -419,7 +564,7 @@ class Router:
 
             creates_ticket = decision in ("accepted", "reopened", "inspect")
 
-            if (creates_ticket or decision in ("clarify", "answered")) and thread is None:
+            if (creates_ticket or decision in ("clarify", "answered")) and thread is None and getattr(evaluated, "model", "") != "scope-gate":
                 thread_id = uuid.uuid4().hex
                 title = event["text"].splitlines()[0][:120]
                 initial_thread_status = "awaiting_clarification" if decision == "clarify" else ("answered" if decision == "answered" else "active")
@@ -427,8 +572,11 @@ class Router:
                     "INSERT INTO threads(id,external_key,title,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
                     (thread_id, thread_key, title, initial_thread_status, stamp, stamp),
                 )
+                bind_thread(db, thread_id, event.get("project_id"), event["actor"], event["source"])
             elif thread is not None:
                 thread_id = thread["id"]
+                if event.get("project_id"):
+                    bind_thread(db, thread_id, event.get("project_id"), event["actor"], event["source"])
                 if creates_ticket:
                     db.execute("UPDATE threads SET status='active', updated_at=? WHERE id=?", (stamp, thread_id))
                 elif decision == "clarify" and not db.execute(
@@ -444,9 +592,15 @@ class Router:
             if creates_ticket:
                 task_id = uuid.uuid4().hex
 
+            effective_project_id = event.get("project_id")
+            if not effective_project_id and thread_id:
+                tb = db.execute("SELECT project_id FROM thread_bindings WHERE thread_id=?", (thread_id,)).fetchone()
+                effective_project_id = tb["project_id"] if tb else None
+
             db.execute(
-                "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)",
-                (event_id, event["source"], event["external_id"], event["repository"], payload, decision, reason, task_id, stamp),
+                "INSERT INTO events(id,source,external_id,repository,payload,decision,reason,task_id,created_at,project_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (event_id, event["source"], event["external_id"], event["repository"], payload, decision, reason, task_id, stamp, effective_project_id),
             )
 
             if thread_id:
@@ -459,9 +613,15 @@ class Router:
                 plan = requirements.approved(getattr(evaluated, "requirements", None))
                 task_text = plan["goal"] if plan else action_text or event["text"]
                 title = task_text.splitlines()[0][:120]
+                proj_row = (
+                    db.execute("SELECT binding_version FROM projects WHERE id=?", (effective_project_id,)).fetchone()
+                    if effective_project_id else None
+                )
+                b_ver = proj_row["binding_version"] if proj_row else 0
                 db.execute(
-                    "INSERT INTO tasks(id,event_id,repository,actor,title,text,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (task_id, event_id, event["repository"], event["actor"], title, task_text, "queued", stamp, stamp),
+                    "INSERT INTO tasks(id,event_id,repository,actor,title,text,status,created_at,updated_at,project_id,binding_version) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (task_id, event_id, event["repository"], event["actor"], title, task_text, "queued", stamp, stamp, effective_project_id, b_ver),
                 )
                 db.execute(
                     "INSERT INTO tickets(id,thread_id,status,created_at,updated_at) VALUES(?,?,?,?,?)",
@@ -469,7 +629,7 @@ class Router:
                 )
                 if decision == "inspect" or action.intent == "fresh":
                     work_id = None
-                attach(db, task_id, work_id)
+                attach(db, task_id, work_id, project_id=effective_project_id)
                 work_id = work_id or task_id
                 req_perms = getattr(evaluated, "requested_permissions", ())
                 if decision == "inspect" or event.get("read_only"):
@@ -534,6 +694,19 @@ class Router:
             if getattr(evaluated, "requirements", None) and (
                     evaluated.requirements["status"] != "approved" or creates_ticket):
                 plan_obj["requirements"] = evaluated.requirements
+                if thread_id:
+                    req_state = evaluated.requirements
+                    req_plan = req_state.get("plan") if isinstance(req_state.get("plan"), dict) else {}
+                    draft_rev = int(req_plan.get("number") or 1)
+                    draft_id = f"{thread_id}:{event['source']}:{event['actor']}"
+                    db.execute(
+                        "INSERT INTO draft_index(draft_id,thread_id,project_id,actor,source,work_id,latest_event_id,revision,status,updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(draft_id) DO UPDATE SET "
+                        "project_id=excluded.project_id, work_id=excluded.work_id, latest_event_id=excluded.latest_event_id, "
+                        "revision=excluded.revision, status=excluded.status, updated_at=excluded.updated_at",
+                        (draft_id, thread_id, effective_project_id, event["actor"], event["source"],
+                         work_id, event_id, draft_rev, req_state.get("status", "draft"), stamp),
+                    )
             if getattr(evaluated, "planning_errors", ()):
                 plan_obj["planning_errors"] = evaluated.planning_errors
                 plan_obj["model_calls"] = evaluated.model_calls
@@ -552,6 +725,25 @@ class Router:
                 plan_obj["final_answer"] = final_answer
             if resume_source:
                 plan_obj["resume_source"] = resume_source
+            recovery_payload = None
+            if recovery_decision is not None:
+                recovery_payload = recovery_decision.to_public_dict()
+                if recovery_decision.requires_selection:
+                    cand_list = list(recovery_decision.candidates)
+                    if not cand_list and recovery_decision.task_id:
+                        cand_list = [{"id": recovery_decision.task_id, "title": recovery_decision.task_id,
+                                      "status": recovery_decision.stage, "project_id": recovery_decision.project_id}]
+                    if cand_list:
+                        persisted_choices = create_recovery_choices(
+                            db,
+                            principal=event["actor"],
+                            source=event["source"],
+                            thread_id=thread_id,
+                            project_id=effective_project_id,
+                            candidates=cand_list,
+                        )
+                        recovery_payload["candidates"] = persisted_choices
+                plan_obj["recovery"] = recovery_payload
             plan_json = json.dumps(plan_obj, ensure_ascii=False) if plan_obj else None
             db.execute(
                 "INSERT INTO evaluations(id,trigger_id,thread_id,decision,reason,model,confidence,plan_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -567,6 +759,10 @@ class Router:
         }
         if work_id:
             out["work_id"] = work_id
+        if effective_project_id:
+            out["project_id"] = effective_project_id
+        if recovery_payload is not None:
+            out["recovery"] = recovery_payload
         if decision == "clarify":
             out["clarification_prompt"] = clarification or question
         if final_answer:

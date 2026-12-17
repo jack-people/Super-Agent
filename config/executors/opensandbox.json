@@ -1,21 +1,13 @@
 {
   "repository": "example/demo",
-  "allowed_actors": [
-    "local-user"
-  ],
+  "allowed_actors": ["local-user"],
   "workers": 1,
   "auto_accept": false,
-  "proactive_kinds": [
-    "issue"
-  ],
+  "proactive_kinds": ["issue"],
   "max_attempts": 2,
   "task_timeout": 300.0,
   "executor_mode": "opensandbox",
-  "executor_command": [
-    "python",
-    "-c",
-    "print('replace with container coding agent command')"
-  ],
+  "executor_command": ["python", "-c", "print('replace with container coding agent command')"],
   "workspace_root": "",
   "executor_env_passthrough": [],
   "opensandbox_domain": "http://127.0.0.1:8080",

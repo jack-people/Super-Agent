@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import uuid
 from .store_queries import StoreQueries
+from .projects import migrate_projects
 from .work_items import migrate_work_items
 from ..domain.clock import now
 from ..domain.errors import UserError
@@ -24,7 +25,7 @@ class Store(StoreQueries):
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, 5, 6, 7):
+        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
             self.db.close()
             raise UserError("unsupported database schema version")
         self._has_fts5 = False
@@ -247,12 +248,13 @@ class Store(StoreQueries):
                 db.execute("INSERT INTO mandates(id,ticket_id,scope,permissions_json,created_at) VALUES(?,?,?,?,?)",
                            (uuid.uuid4().hex, row["id"], row["repository"], '["simulation.execute"]', row["created_at"]))
             migrate_work_items(db)
+            migrate_projects(db, "sqlite")
             # Just-in-time context tables are additive; existing databases keep
             # every row and the old execution path never reads them.
             from ..runtime.context.storage import migrate_context_schema
 
             migrate_context_schema(db, "sqlite")
-            self.db.execute("PRAGMA user_version=7")
+            self.db.execute("PRAGMA user_version=8")
 
     def _sync_fts_entry(self, db, entry_id: str, title: str, content: str, tags: str, status: str) -> None:
         if not self._has_fts5:

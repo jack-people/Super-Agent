@@ -26,3 +26,4 @@ class StateLock:
     def close(self):
         if not self.file.closed:
             self.file.close()
+

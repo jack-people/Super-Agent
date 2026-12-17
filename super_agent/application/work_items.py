@@ -15,11 +15,12 @@ def focus(db, thread_id, actor, work_id):
                (thread_id, actor, work_id))
 
 
-def candidates(db, event, thread, subject="", *, github_login=None, linking=False, include_inspections=False):
+def candidates(db, event, thread, subject="", *, github_login=None, linking=False, include_inspections=False, project_id=None):
     """IDs address one ticket. Names and context address the latest iteration."""
     actor = event["actor"]
     tid = thread["id"] if thread else ""
     key = event.get("thread_key", "")
+    effective_project = project_id if project_id is not None else event.get("project_id")
     exact = bool(re.fullmatch(ID, subject, re.I))
     params = [actor, tid, event["repository"], actor, tid]
     scope = ["k.thread_id=?", "f.work_id IS NOT NULL"]
@@ -35,12 +36,15 @@ def candidates(db, event, thread, subject="", *, github_login=None, linking=Fals
         params.append(github_login)
     sql = (
         "SELECT t.id,t.title,t.status,t.cancel_requested,k.thread_id,l.work_id,w.goal,"
-        "f.work_id AS focused,t.actor,e.decision FROM tasks t JOIN tickets k ON k.id=t.id "
+        "f.work_id AS focused,t.actor,e.decision,t.project_id FROM tasks t JOIN tickets k ON k.id=t.id "
         "JOIN events e ON e.id=t.event_id JOIN threads h ON h.id=k.thread_id "
         "JOIN work_tickets l ON l.ticket_id=t.id JOIN work_items w ON w.id=l.work_id "
         "LEFT JOIN work_focus f ON f.work_id=l.work_id AND f.actor=? AND f.thread_id=? "
         "WHERE t.repository=? AND (" + access + ")"
     )
+    if effective_project:
+        sql += " AND t.project_id=?"
+        params.append(effective_project)
     if exact:
         sql += " AND t.id=?"
         params.append(subject.lower())
@@ -123,6 +127,8 @@ def manage(db, event, thread, github_login):
     pair = [candidates(db, event, thread, key) for key in merge.groups()]
     if not all(pair):
         return "未找到可合并的任务。", None
+    if pair[0][0].get("project_id") != pair[1][0].get("project_id"):
+        return "不同项目下的任务不能合并。", None
     src, dst = (rows[0]["work_id"] for rows in pair)
     if src == dst:
         return "两个工单已经属于同一任务。", dst

@@ -4,6 +4,8 @@ import uuid
 from ..config import Config
 from ..domain.clock import now
 from ..domain.mandates import verify_mandate
+from .projects import verify_project_binding
+from ..runtime.workspace_binding import WorkspaceBindingError, resolve_task_binding
 
 from ..ports.repositories import Repository
 
@@ -50,6 +52,17 @@ class Dispatcher:
                 self.store.log(db, task["id"], f"Claim rejected: {err_msg}", "error")
                 db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                            (uuid.uuid4().hex, "ticket.status_changed", task["id"], json.dumps({"ticket_id": task["id"], "status": "failed", "reason": mandate_check.reason}), "pending", stamp))
+                return None
+
+            proj_ok, proj_reason = verify_project_binding(db, task)
+            if not proj_ok:
+                err_msg = f"Project binding check failed: {proj_reason}"
+                db.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", (err_msg, stamp, task["id"]))
+                db.execute("UPDATE tickets SET status='failed',updated_at=? WHERE id=?", (stamp, task["id"]))
+                db.execute("UPDATE threads SET status='failed',updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)", (stamp, task["id"]))
+                self.store.log(db, task["id"], f"Claim rejected: {err_msg}", "error")
+                db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
+                           (uuid.uuid4().hex, "ticket.status_changed", task["id"], json.dumps({"ticket_id": task["id"], "status": "failed", "reason": proj_reason}), "pending", stamp))
                 return None
 
             if checkpoint:
@@ -119,10 +132,13 @@ class Dispatcher:
             task["work_id"] = work["id"] if work else None
             resume_source = evaluation_plan.get("resume_source")
             if resume_source:
-                source = db.execute(
-                    "SELECT title,text,result FROM tasks WHERE id=? AND repository=? AND actor=?",
-                    (resume_source, task["repository"], task["actor"]),
-                ).fetchone()
+                source_sql = "SELECT title,text,result FROM tasks WHERE id=? AND repository=? AND actor=?"
+                source_params: list = [resume_source, task["repository"], task["actor"]]
+                if task.get("project_id"):
+                    # Never inherit worktree/session from a different project (T28).
+                    source_sql += " AND project_id=?"
+                    source_params.append(task["project_id"])
+                source = db.execute(source_sql, tuple(source_params)).fetchone()
                 anchor = json.loads(source["result"] or "{}") if source else {}
                 prev_worktree = anchor.get("worktree") if anchor.get("changed_files") else None
                 prev_snapshot_id = anchor.get("snapshot_id")
@@ -186,15 +202,60 @@ class Dispatcher:
             db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                        (uuid.uuid4().hex, "assignment.started", assignment_id, json.dumps({"ticket_id": task["id"], "assignment_id": assignment_id}), "pending", stamp))
 
+        # Resolve the immutable workspace binding OUTSIDE the claim transaction: Git
+        # reads (baseline verification) must never run while the store lock is held.
+        if task.get("project_id"):
+            try:
+                binding = resolve_task_binding(task, self.store, self.config)
+                task["workspace_binding"] = binding.to_dict()
+                task["base_commit"] = binding.base_commit
+                task["resume_model"] = self.config.executor_model
+            except WorkspaceBindingError as exc:
+                self._block_after_claim(task, str(exc))
+                return None
+
         # Chain recall opens its own read transactions on the store connection.
         if self.memory is not None:
             try:
                 task["project_memory"] = self.memory.recall(
                     task["repository"], task["text"], exclude_thread_id=task["thread_id"],
+                    project_id=task.get("project_id"),
                 )
+            except TypeError:
+                # Stores/services predating project-scoped recall.
+                try:
+                    task["project_memory"] = self.memory.recall(
+                        task["repository"], task["text"], exclude_thread_id=task["thread_id"],
+                    )
+                except Exception:
+                    task["project_memory"] = None
             except Exception:
                 task["project_memory"] = None
         return task
+
+    def _block_after_claim(self, task, reason: str) -> None:
+        """A binding that cannot be proven blocks the ticket; never fall back to a global repo."""
+        stamp = now()
+        ticket_id = task["id"]
+        with self.store.tx() as db:
+            db.execute(
+                "UPDATE tasks SET status='blocked',error=?,updated_at=? WHERE id=? AND status='running'",
+                (f"workspace binding unavailable: {reason}", stamp, ticket_id),
+            )
+            db.execute("UPDATE tickets SET status='blocked',updated_at=? WHERE id=?", (stamp, ticket_id))
+            db.execute(
+                "UPDATE assignments SET status='failed',ended_at=?,error=? "
+                "WHERE ticket_id=? AND status='running'",
+                (stamp, f"workspace binding unavailable: {reason}", ticket_id),
+            )
+            db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (task.get("assignment_id"),))
+            self.store.log(db, ticket_id, f"Claim blocked: workspace binding unavailable ({reason}).", "error")
+            db.execute(
+                "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
+                (uuid.uuid4().hex, "ticket.status_changed", ticket_id,
+                 json.dumps({"ticket_id": ticket_id, "status": "blocked", "reason": "workspace_binding_unavailable"}),
+                 "pending", stamp),
+            )
 
     def heartbeat(self, task_id, assignment_id, output_bytes=0, force_progress=False):
         self.store.record_progress(assignment_id, output_bytes=output_bytes, force_progress=force_progress)

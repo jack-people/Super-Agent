@@ -119,7 +119,10 @@ def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed
     if resume or action.intent == "restart" or (decision == "continued" and event["kind"] != "ci"):
         matches = matches or work_items.candidates(db, event, thread, subject)
         if len(matches) != 1:
-            decision, clarification = "clarify", work_items.choices(matches)
+            if not matches and action.intent == "resume" and not subject:
+                decision, clarification = "clarify", "要继续哪项任务？请提供任务名称或编号，也可以回到原对话继续。"
+            else:
+                decision, clarification = "clarify", work_items.choices(matches)
         else:
             source = matches[0]["id"]
             work_id = matches[0]["work_id"]

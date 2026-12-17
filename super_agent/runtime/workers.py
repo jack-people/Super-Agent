@@ -23,6 +23,11 @@ class Workers:
 
     def build_executor(self, config):
         executor = create_executor(config)
+        # Inject trusted store state after construction so patch factories that
+        # accept only `config` keep working. Project tasks then fail closed if a
+        # binding was not attached by the Dispatcher.
+        if hasattr(executor, "store") and getattr(executor, "store", None) is None:
+            executor.store = self.engine.store
         if self.context_store is not None and hasattr(executor, "context_store"):
             executor.context_store = self.context_store
         self._configure_snapshot_dir(executor, config)

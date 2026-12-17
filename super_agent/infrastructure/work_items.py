@@ -41,9 +41,9 @@ def migrate_work_items(db):
         attach(db, row["id"], link["work_id"] if link else None)
 
 
-def attach(db, ticket_id, work_id):
+def attach(db, ticket_id, work_id, project_id=None):
     if not work_id:
-        db.execute("INSERT INTO work_items(id,repository,owner,goal) "
-                   "SELECT id,repository,actor,text FROM tasks WHERE id=? ON CONFLICT DO NOTHING", (ticket_id,))
+        db.execute("INSERT INTO work_items(id,repository,owner,goal,project_id) "
+                   "SELECT id,repository,actor,text,? FROM tasks WHERE id=? ON CONFLICT DO NOTHING", (project_id, ticket_id))
     db.execute("INSERT INTO work_tickets(ticket_id,work_id) VALUES(?,?) ON CONFLICT DO NOTHING",
                (ticket_id, work_id or ticket_id))

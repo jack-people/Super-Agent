@@ -206,7 +206,7 @@ class WatchdogSemanticNudgeTests(unittest.TestCase):
         with TemporaryDirectory(prefix="sa-v7-") as tmp:
             app = Application(Path(tmp) / "state", Config())
             try:
-                self.assertEqual(app.store.db.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertGreaterEqual(app.store.db.execute("PRAGMA user_version").fetchone()[0], 7)
             finally:
                 app.close()
 

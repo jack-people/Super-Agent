@@ -151,6 +151,7 @@ class Repository(Protocol):
         source_ticket_id: str | None = None,
         source_thread_id: str | None = None,
         status: str = "pending_review",
+        project_id: str | None = None,
     ) -> str:
         ...
 
