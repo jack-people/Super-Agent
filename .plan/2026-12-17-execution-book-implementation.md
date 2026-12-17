@@ -24,7 +24,7 @@
 - `super_agent/runtime/direct_model_executor.py`：v2 任务初始化步骤里程碑，`verify_step` 在 `finalize_step` 前调用逐用例验证并传入证据，支持注入 `case_verifier` 供离线测试。
 - `super_agent/bootstrap/application.py`：simulation 兼容配置清除 `planner_model`，避免 `replace()` 校验失败。
 - 配置示例与说明：`config/executors/direct-model.json` 增加空 `planner_model`；`config/README.md` 增加启用组合、权限要求、支持 profile、回退方法。
-- 测试：新增 `tests/test_execution_book.py`（13）、`tests/test_execution_book_context.py`（6）、`tests/test_step_evidence.py`（11）、`tests/test_execution_book_scenario.py`（2，经真实 Application 事件入口到 Worker/独立复核/整改）。
+- 测试：新增 `tests/test_execution_book.py`（14，含停用后获批文书仍可校验）、`tests/test_execution_book_context.py`（6）、`tests/test_step_evidence.py`（11）、`tests/test_execution_book_scenario.py`（2，经真实 Application 事件入口到 Worker/独立复核/整改）。
 
 关键取舍：用例证据按步骤用例集校验而不是复用通用 `required_checks`，避免同 profile 多用例被合并；`required_checks` 只保留非用例配置检查；规划/执行/验证分别注入客户端，不全局替换 Config；未实现部分记录在 `Pending.md`。
 
@@ -32,7 +32,7 @@
 
 - 计划：`.plan/2026-12-17-pro-planning-flash-execution.md` 第 0–12 节与验收矩阵 V01–V20。
 - 离线验证（模型与沙箱替身，不调用真实模型）：
-  - `python -B -m unittest discover -s tests -p test_execution_book.py`：13 项通过；
+  - `python -B -m unittest discover -s tests -p test_execution_book.py`：14 项通过；
   - `python -B -m unittest discover -s tests -p test_execution_book_context.py`：6 项通过（V07/V08/V09 状态所有权）；
   - `python -B -m unittest discover -s tests -p test_step_evidence.py`：11 项通过（V09–V13、最终覆盖、适配器失败模式）；
   - `python -B -m unittest discover -s tests -p test_execution_book_scenario.py`：2 项通过（获批后规划器零调用、三步内单步执行+独立复核、整改轮次继承用例并复验）；

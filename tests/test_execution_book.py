@@ -189,6 +189,14 @@ class ExecutionBookNormalizationTests(unittest.TestCase):
         self.assertNotIn("schema_version", plan)
         self.assertEqual(plan["requirements"][0]["id"], "REQ01")
 
+    def test_rollback_keeps_approved_v2_book_valid(self):
+        plan = book.normalize(proposal(), 1, "event-1")
+        # Disabling the feature only stops new v2 tasks; stored books keep their digest.
+        self.assertFalse(requirements.v2_enabled(v2_config(planner_model="")))
+        book.validate_plan(plan)
+        self.assertEqual(book.plan_digest(plan), plan["version"])
+        self.assertEqual(book.label(plan), "V1-" + plan["version"][:10])
+
     def test_planner_config_requires_complete_composition(self):
         for overrides, missing in [
             (dict(executor_mode="simulation", workspace_root=""), "executor_mode=direct_model"),
