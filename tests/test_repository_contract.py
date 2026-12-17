@@ -157,10 +157,26 @@ class RepositoryContractMixin:
             migrate_legacy_data,
         )
 
+        # Insert a synthetic draft marker so drafts_total proves the LIKE
+        # binding actually matches (not merely that the query does not raise).
+        with self.store1.tx() as db:
+            event_id = "stagef-draft-event"
+            db.execute(
+                "INSERT INTO events (id, source, external_id, repository, payload, decision, reason, created_at) "
+                "VALUES (?, 'manual', ?, 'example/demo', '{}', 'accepted', 'stagef', '2026-12-17T00:00:00')",
+                (event_id, "stagef-draft-event"),
+            )
+            db.execute(
+                "INSERT INTO evaluations (id, trigger_id, decision, reason, model, created_at, plan_json) "
+                "VALUES (?, ?, 'accepted', 'stagef', 'test', '2026-12-17T00:00:00', ?)",
+                ("stagef-draft-eval", event_id, '{"requirements": {"items": []}}'),
+            )
+
         with self.store1.tx(write=False) as db:
             inv = inventory_legacy_data(db)
         for key in ("threads_total", "tasks_total", "drafts_total", "mixed_threads"):
             self.assertIn(key, inv)
+        self.assertGreaterEqual(inv["drafts_total"], 1)
 
         with self.store1.tx() as db:
             migrate_legacy_data(db, dry_run=True)
