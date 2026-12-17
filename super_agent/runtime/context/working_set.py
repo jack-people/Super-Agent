@@ -145,7 +145,7 @@ class WorkingSetBuilder:
                 "suspended": projection["suspended"],
             }
             for key in ("constraints", "acceptance", "completed_refs", "open_issues",
-                        "required_checks"):
+                        "required_checks", "workflow"):
                 if projection.get(key):
                     compact_view[key] = projection[key]
             compact_view["milestones"] = [

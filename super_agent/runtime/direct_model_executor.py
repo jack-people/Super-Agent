@@ -39,6 +39,8 @@ from .opensandbox_executor import OpenSandboxExecutor
 from .worker_budget import WorkerBudget
 from .context.config import settings_from_config
 from .context.manager import JITContextManager
+from .context import workflow
+from .worker_checks import basic_checks
 from .context.storage import ContextStore
 from .context.tools import register_context_tools
 
@@ -412,6 +414,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
             else:
                 raise RuntimeError(
                     f"context_resume_blocked[{resume_status}]: {resumed.get('reason') or resume_status}")
+        managed = jit_manager is not None and self.config.executor_review_enabled
+        tracked = managed and bool(task.get("requirements"))
+        if tracked:
+            workflow.bind(jit_manager, task["requirements"])
         repo_worktree, branch = self._prepare_worktree(task, workspace)
         if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
             self._restore_resume_state(jit_manager, repo_worktree)
@@ -427,7 +433,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 }, ensure_ascii=False), encoding="utf-8")
                 user_prompt = ("Implement only this user-approved report. The host runs syntax and startup checks. "
                                "Functional tests belong exclusively to the independent Verifier.\n"
-                               + json.dumps(plan, ensure_ascii=False))
+                               + (json.dumps({"current": plan["current"]}, ensure_ascii=False)
+                                  if tracked else json.dumps(plan, ensure_ascii=False)))
             else:
                 user_prompt += ("\n[Acceptance criteria - do not expand user scope or permissions]\n"
                             + json.dumps(plan["criteria"], ensure_ascii=False))
@@ -465,6 +472,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
         verification = None
         timed_out = False
         deadline = state_for_review["deadline"]
+
+        checked = {}
 
         def log(line: str) -> None:
             log_lines.append(line)
@@ -663,6 +672,22 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         matched = next((path for path in files if path.endswith("/" + text)), "")
                         if matched:
                             scope_hashes[matched] = hashlib.sha256(files[matched]).hexdigest()
+                if tracked:
+                    with self._command_heartbeat(heartbeat):
+                        basic = basic_checks(self.config, self.client, files, state_for_review["baseline"],
+                                             self._effective_permissions(task), cancelled)
+                    checked.update(snapshot=current_snapshot, records=basic)
+                    if basic:
+                        records = basic
+                    elif files != state_for_review["baseline"]:
+                        records = [{"profile": "changed_snapshot", "status": "passed",
+                                    "snapshot_sha256": current_snapshot}]
+                    else:
+                        records = [{"profile": "changed_snapshot", "status": "failed",
+                                    "output": "未产生交付变更", "snapshot_sha256": current_snapshot}]
+                        checked["records"] = records
+                    if missing or any(r["status"] != "passed" for r in records):
+                        records = [r for r in records if r["status"] != "passed"]
                 statuses = {str(r.get("status") or "not_verified") for r in records}
                 if missing:
                     status, reason = "not_verified", "missing artifact refs: " + ",".join(missing)
@@ -674,6 +699,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     status, reason = "not_verified", "program check did not pass"
                 else:
                     status, reason = "not_verified", "no program check evidence"
+                if managed and not writable and not missing and not required:
+                    status = "not_applicable"
                 context.extras.pop("verification", None)
                 return {
                     "status": status, "task_id": task["id"],
@@ -689,6 +716,20 @@ class DirectModelExecutor(OpenSandboxExecutor):
             def gate_in_sandbox() -> dict[str, Any]:
                 files = decode_files(self.client.download_changes(sandbox_id))
                 current_snapshot = snapshot(files)
+                state = jit_manager.state
+                if managed and not state.finished and not state.suspended and not state.pending_completion:
+                    # A plain answer submits the active step to the same trusted checks as step_complete.
+                    request = jit_manager.step_complete(step_id=state.current_step.get("id"),
+                                                        revision=state.revision, artifact_refs=[], pending_checks=[])
+                    if request.get("ok"):
+                        evidence = verify_step(jit_manager.pending_completion)
+                        ref = prepare_step_commit(evidence) if evidence["status"] == "passed" else ""
+                        result = jit_manager.finalize_step(verification=evidence, snapshot_sha256=current_snapshot,
+                                                           snapshot_ref=ref)
+                        if result.get("ok"):
+                            commit_step_snapshot(result)
+                        elif tracked and any(r["status"] != "passed" for r in checked.get("records", [])):
+                            checked["failed_submission"] = True
                 gate = jit_manager.final_gate(snapshot_sha256=current_snapshot,
                                               file_hashes=_file_hashes(files))
                 context.extras["final_gate"] = gate
@@ -815,17 +856,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 pending=[{"status": "confirmed" if delivery_gate.get("ok") else "unverified",
                           "result": delivery_gate}],
             )
-            if (delivery_gate.get("ok") and delivery_gate.get("committed") and loop_result
-                    and loop_result.get("status") != "error"):
-                conclusions = _reusable_conclusions(jit_manager)
-                if conclusions:
-                    jit_manager.submit_candidate(
-                        title=str(task.get("title") or "worker result")[:200],
-                        content="\n".join(item["text"] for item in conclusions)[:4000],
-                        source_version=final_snapshot[:12],
-                        evidence_refs=[f"worktree:{branch}", f"snapshot:{final_snapshot[:12]}"]
-                                      + [f"info:{item['id']}" for item in conclusions],
-                    )
         else:
             report_verification = verification or {"status": "not_verified"}
 
@@ -877,15 +907,20 @@ class DirectModelExecutor(OpenSandboxExecutor):
         missing_changes = completion_error == "模型已运行，但本轮没有产生可验收的文件变更。"
         if self.config.executor_review_enabled and not loop_error and (
             not completion_error or (missing_changes and self.config.verifier_max_revisions)
+            or checked.get("failed_submission")
         ):
             from .delivery_review import review_delivery
             current_files = self._collect_upload_files(repo_worktree)
             with self._command_heartbeat(heartbeat):
-                from .worker_checks import basic_checks
                 if state_for_review["events"]:
                     return {"status": "blocked", "error": "补充需求须重新确认。"}
-                basic = basic_checks(self.config, self.client, current_files, state_for_review["baseline"],
-                                     self._effective_permissions(task), cancelled) if writable else []
+                if checked.get("snapshot") == snapshot(current_files):
+                    basic = checked["records"]
+                elif checked.get("failed_submission"):
+                    return {"status": "blocked", "error": "基础检查后文件已变化，旧证据失效。"}
+                else:
+                    basic = basic_checks(self.config, self.client, current_files, state_for_review["baseline"],
+                                         self._effective_permissions(task), cancelled) if writable else []
                 failed = [item for item in basic if item["status"] != "passed"]
                 if failed:
                     retry = all(r["status"] == "failed" for r in failed)
@@ -894,8 +929,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
                               "reason": "基础检查未通过\n" + "\n".join(
                                   r["profile"] + " " + r["output"] for r in failed)}
                 else:
+                    review_task = dict(task, follow_up_events=state_for_review["events"])
+                    if tracked:
+                        workflow.verifying(jit_manager, snapshot(current_files))
+                        review_task["workflow"] = jit_manager.state.workflow
                     review = review_delivery(
-                        self.config, dict(task, follow_up_events=state_for_review["events"]),
+                        self.config, review_task,
                         git_changes, basic, final_text, files=current_files,
                         baseline=state_for_review["baseline"], permissions=self._effective_permissions(task),
                         client=self.client, cancelled=lambda: cancelled() or stopping.is_set(),
@@ -910,13 +949,29 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if review.get("plan"):
                 (workspace / "acceptance.json").write_text(json.dumps(review["plan"], ensure_ascii=False, indent=2),
                                                            encoding="utf-8")
-            review_path = workspace / f"review-{int(task.get('continuation_wave') or 0)}-{len(reviews)}.json"
+            round_number = jit_manager.state.workflow["round"] + 1 if tracked else len(reviews)
+            review_path = workspace / f"review-{int(task.get('continuation_wave') or 0)}-{round_number}.json"
             review_path.write_text(json.dumps(review, ensure_ascii=False, indent=2), encoding="utf-8")
-            if review["status"] == "rejected" and len(reviews) <= self.config.verifier_max_revisions:
+            retry = review["status"] == "rejected" and round_number <= self.config.verifier_max_revisions
+            if tracked:
+                workflow.record_review(jit_manager, review, review_path.name, retry)
+            if retry:
                 return {"status": "revise"}
             if not review["approved"]:
                 stop_reason = "evaluator_review_failed"
                 completion_error = "交付复核未通过：" + review["reason"][:1200]
+
+        if (delivery_gate and delivery_gate.get("ok") and delivery_gate.get("committed") and loop_result
+                and loop_result.get("status") != "error" and (not tracked or (review and review["approved"]))):
+            conclusions = _reusable_conclusions(jit_manager)
+            if conclusions:
+                jit_manager.submit_candidate(
+                    title=str(task.get("title") or "worker result")[:200],
+                    content="\n".join(item["text"] for item in conclusions)[:4000],
+                    source_version=final_snapshot[:12],
+                    evidence_refs=[f"worktree:{branch}", f"snapshot:{final_snapshot[:12]}"]
+                                  + [f"info:{item['id']}" for item in conclusions],
+                )
 
         report = {
             "mode": self.name,

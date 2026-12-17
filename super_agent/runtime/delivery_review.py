@@ -197,6 +197,8 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
     }
     if "requirements" in plan:
         evidence["approved_report"] = plan
+        if task.get("workflow"):
+            evidence["workflow"] = task["workflow"]
     criteria = plan["criteria"]
     for start in range(0, len(criteria), 3):
         if cancelled():

@@ -31,7 +31,7 @@ _FORBIDDEN_KEYS = frozenset({
     "task_id", "revision", "instruction_version", "authorization", "permissions",
     "budget", "verification", "lease_owner", "lease_until", "acceptance_result",
     "completed_steps", "pending_completion", "finished", "final_gate",
-    "required_checks", "mutation_count", "suspended",
+    "required_checks", "mutation_count", "suspended", "workflow",
 })
 _INSTRUCTION_FORBIDDEN = _FORBIDDEN_KEYS | {"acceptance", "constraints_all"}
 _INSTRUCTION_ALLOWED = frozenset({

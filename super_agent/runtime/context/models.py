@@ -48,6 +48,7 @@ class TaskState:
     pending_completion: dict[str, Any] = field(default_factory=dict)
     finished: bool = False
     final_gate: dict[str, Any] = field(default_factory=dict)
+    workflow: dict[str, Any] = field(default_factory=dict)
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -75,6 +76,7 @@ class TaskState:
             "pending_completion": dict(self.pending_completion),
             "finished": bool(self.finished),
             "final_gate": dict(self.final_gate),
+            "workflow": dict(self.workflow),
             "updated_at": self.updated_at,
         }
 
@@ -104,6 +106,7 @@ class TaskState:
             pending_completion=dict(payload.get("pending_completion") or {}),
             finished=bool(payload.get("finished")),
             final_gate=dict(payload.get("final_gate") or {}),
+            workflow=dict(payload.get("workflow") or {}),
             updated_at=str(payload.get("updated_at") or ""),
         )
 
@@ -125,6 +128,7 @@ class TaskState:
             "finished": self.finished,
             "suspended": self.suspended,
             "required_checks": list(self.required_checks),
+            **({"workflow": self.workflow} if self.workflow else {}),
         }
 
 

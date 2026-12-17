@@ -326,6 +326,39 @@ class DirectModelExecutorTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_approved_workflow_in_every_context_and_revision(self):
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[_verdict(_judgment("failed", "fix wording", "file:notes.md")), _verdict(_judgment(ref="file:notes.md"))]
+        ) as gateway:
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, verifier_max_revisions=2)
+            chat = FakeChatClient([
+                _reply_tool(("write_file", {"path": "notes.md", "content": "v1"})), _reply_text("submit"),
+                _reply_tool(("write_file", {"path": "notes.md", "content": "v2"})), _reply_text("fixed"),
+            ])
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review",
+                             (details["task"].get("error"), (report or {}).get("completion_error")))
+            states = [json.loads(r["messages"][1]["content"].split("\n", 1)[1]) for r in chat.requests]
+            plan = report["acceptance_plan"]
+            for state in states:
+                self.assertEqual(state["workflow"]["version"], plan["version"])
+                self.assertTrue(state["workflow"]["approved"])
+                self.assertIn("AC01", state["acceptance"][0])
+            self.assertEqual(states[0]["workflow"]["phase"], "executing")
+            self.assertEqual(states[2]["workflow"]["phase"], "revising")
+            self.assertIn("fix wording", states[2]["workflow"]["issues"][0])
+            self.assertFalse(states[2]["finished"])
+            self.assertEqual(states[2]["current_step"]["id"], "repair-1")
+            self.assertEqual(json.loads(gateway.call_args.args[1])["workflow"]["phase"], "verifying")
+            final = report["context"]["state"]["workflow"]
+            self.assertEqual(final["criteria"], {"AC01": "passed"})
+            self.assertEqual(final["phase"], "ready_for_review")
+            self.assertEqual(final["round"], 2)
+            self.assertFalse(final["issues"])
+
     def test_worker_startup_precedes_independent_executable_functional_check(self):
         test = "import unittest, app\nclass Verify(unittest.TestCase):\n    def test_run(self): self.assertEqual(app.run(), 'v2')"
         with TemporaryDirectory() as tmp, patch(
@@ -334,7 +367,8 @@ class DirectModelExecutorTests(unittest.TestCase):
         ) as gateway:
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
-                               verifier_permissions=["workspace.read", "checks.run"], verifier_max_revisions=2,
+                               context_management_enabled=True, verifier_permissions=["workspace.read", "checks.run"],
+                               verifier_max_revisions=2,
                                mandate_permissions=["workspace.read", "workspace.write", "checks.run", "commands.run"])
             chat = FakeChatClient([
                 _reply_tool(("write_file", {"path": "app.py", "content": "raise RuntimeError('broken')"})),

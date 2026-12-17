@@ -126,6 +126,15 @@ def approved(state):
     return plan
 
 
+def workflow(plan, phase, approval_event=None):
+    return {
+        "phase": phase, "version": plan["version"], "number": plan["number"],
+        "approval_event": approval_event, "approved": bool(approval_event),
+        "criteria": {ac["id"]: "pending" for ac in plan["criteria"]},
+        "round": 0, "issues": [],
+    }
+
+
 def route(config, event, previous, event_id, intent):
     def decision(kind, message="", state=None):
         return EventDecision(kind, "Worker 需求确认", model="worker-requirements",
@@ -145,15 +154,20 @@ def route(config, event, previous, event_id, intent):
         if text != "确认需求 " + label(prior) or prior["questions"] or event.get("read_only"):
             return decision("clarify", "未确认，请核对当前报告。\n" + render(prior))
         return decision("reopened" if previous.get("revision") else "accepted",
-                        state=dict(previous, status="approved", reply=text, event_id=event_id))
+                        state=dict(previous, status="approved", reply=text, event_id=event_id,
+                                   workflow=workflow(prior, "approved", event_id)))
     if event.get("read_only") or not draft and intent in ("inspect", "question"):
         return EventDecision("inspect", "转交 Worker 只读处理", requested_permissions=("workspace.read",))
     base = None if intent == "fresh" else prior
     revision = bool(base and (previous["status"] == "approved" or previous.get("revision")))
     try:
-        data = analyze(config, {"previous": base, "request": redact_sensitive_text(text, max_chars=12000)})
+        data = analyze(config, {"phase": "analysis", "previous": base,
+                                "previous_workflow": previous.get("workflow") if base else None,
+                                "request": redact_sensitive_text(text, max_chars=12000)})
         plan = report(data, prior["number"] + 1 if prior else 1, event_id)
     except Exception:
         return decision("clarify", "Worker 未能生成有效需求报告，请重新发送需求或修改意见。未授权执行。",
                         {"status": "invalid", "plan": prior, "revision": revision})
-    return decision("clarify", render(plan), {"status": "draft", "plan": plan, "revision": revision})
+    phase = "needs_clarification" if plan["questions"] else "awaiting_approval"
+    return decision("clarify", render(plan), {"status": "draft", "plan": plan,
+                                             "workflow": workflow(plan, phase), "revision": revision})

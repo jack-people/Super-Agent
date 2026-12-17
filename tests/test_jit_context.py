@@ -67,6 +67,36 @@ class ReplayClient:
 
 class JITContextTests(unittest.TestCase):
     # A01 ---------------------------------------------------------------
+    def test_workflow_recovery_keeps_approved_criteria_and_protects_review(self):
+        from super_agent.runtime.context import workflow
+        from super_agent.runtime.context.manager import ContextPolicyError
+        manager, store = make_manager(self)
+        plan = dict(version="v1", number=1, goal="deliver", scope="scope", delivery="file",
+                    requirements=[dict(id="REQ01", text="goal")],
+                    criteria=[dict(id="AC01", requirement="REQ01", method="test", verify="run", expected="ok")])
+        approval = dict(plan=plan, event_id="approved-event")
+        workflow.bind(manager, approval)
+        workflow.record_review(manager, dict(plan=plan, snapshot_sha256="sha", stage="worker",
+                                             reason="startup failed", approved=False), "review.json", True)
+        manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")
+        restored = JITContextManager(store, task_id="T1", owner="w1")
+        self.assertEqual(restored.resume()["status"], "resumed")
+        workflow.bind(restored, approval)
+        with self.assertRaises(ContextPolicyError):
+            restored.update_state({"workflow": {"phase": "ready_for_review"}})
+        with self.assertRaises(ValueError):
+            workflow.bind(restored, dict(approval, plan=dict(plan, version="v2")))
+        for compact in (False, True):
+            active = JITContextManager(store, ContextSettings(compact_state=compact),
+                                       task_id="T1", owner="w1")
+            messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "x" * 15000}]
+            assembly = active.before_request(messages, [], 1)
+            projection = json.loads(assembly.messages[1]["content"].splitlines()[1])
+            self.assertEqual(projection["workflow"]["phase"], "revising")
+            self.assertEqual(projection["workflow"]["issues"], ["startup failed"])
+            self.assertIn("AC01", projection["acceptance"][0])
+            self.assertIn("externalized", assembly.messages[2]["content"])
+
     def test_a01_dynamic_substep_keeps_task_and_budget(self):
         manager, _ = make_manager(self)
         state = manager.state
