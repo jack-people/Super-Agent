@@ -12,7 +12,7 @@ from ..ports.repositories import Repository
 from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
 from ..infrastructure.work_items import attach
-from . import work_items
+from . import work_items, requirements
 from .decision import decide, resolve_dispatch
 from .intent import local_intent
 from .subscription_policy import SubscriptionView, eligible_subscribers
@@ -221,6 +221,7 @@ class Router:
         thread_key = event.get("thread_key")
         intent, argument = local_intent(event)
         session = None
+        gated = requirements.enabled(self.config)
         while True:
             with self.store.tx(write=False) as db:
                 duplicate = self._duplicate(db, event, payload)
@@ -233,17 +234,26 @@ class Router:
                 needs_context = fast_decision is None or fast_decision.decision == "defer"
                 thread = self._find_thread(db, thread_key) if needs_context else None
                 revision = self._thread_revision(db, thread)
+                previous = requirements.latest(db, thread, event) if gated and needs_context else None
+                transfer = gated and needs_context and intent not in ("progress", "pause", "release", "manage")
+                if transfer and intent == "cancel" and (not previous or previous["status"] != "draft"):
+                    transfer = False
+                if transfer:
+                    intent = intent if intent in ("inspect", "question", "fresh") else "work"
                 direct = intent in ("progress", "cancel", "pause", "release", "mixed", "resume", "restart", "manage") and needs_context
                 subscription_intent = (intent == "resume" and not argument
                                        or intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
-                target, subscription_candidates = self._subscription_route(db, thread, event) if needs_context and subscription_intent else (None, 0)
-                bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and target is None else None
+                target, subscription_candidates = self._subscription_route(db, thread, event) if needs_context and subscription_intent and not gated else (None, 0)
+                bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and not transfer and target is None else None
 
             paths = ["gate"]
             if needs_context and subscription_intent:
                 paths.append("subscription")
-            if target is not None:
+            if transfer:
+                evaluated = requirements.route(self.config, event, previous, event_id, intent)
+                paths.append("worker")
+            elif target is not None:
                 ambiguity = f"; {subscription_candidates} active subscriptions, latest selected" if subscription_candidates > 1 else ""
                 evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
             elif direct:
@@ -299,7 +309,7 @@ class Router:
             on_admitted(result)
         if result.get("thread_id") and not result["duplicate"]:
             if intent not in ("progress", "cancel", "pause", "release", "mixed", "manage") and evaluated.decision != "progress":
-                self._refresh_summary(result["thread_id"], event_id, allow_model=target is None)
+                self._refresh_summary(result["thread_id"], event_id, allow_model=target is None and not gated)
         return result
 
     def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None, intent=None):
@@ -331,6 +341,8 @@ class Router:
                 if target is not None and self._subscription_target(db, thread, event) != target:
                     return None
 
+            if requirements.enabled(self.config) and evaluated.decision == "inspect":
+                intent = "inspect"
             action = decide(event, intent, evaluated)
             decision, reason = action.decision, evaluated.reason
             action_text = action.text
@@ -387,6 +399,7 @@ class Router:
                 decision, task_id, clarification, resume_source, work_id = resolve_dispatch(
                     db, event, thread, action, evaluated.subject, matches, work_id, intent == "mixed",
                     inspected=getattr(evaluated, "inspected", ()),
+                    approved_revision=bool(getattr(evaluated, "requirements", None)),
                 )
             if task_id:
                 link = db.execute("SELECT work_id FROM work_tickets WHERE ticket_id=?", (task_id,)).fetchone()
@@ -431,7 +444,8 @@ class Router:
                 )
 
             if creates_ticket and task_id:
-                task_text = action_text or event["text"]
+                plan = requirements.approved(getattr(evaluated, "requirements", None))
+                task_text = plan["goal"] if plan else action_text or event["text"]
                 title = task_text.splitlines()[0][:120]
                 db.execute(
                     "INSERT INTO tasks(id,event_id,repository,actor,title,text,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -505,6 +519,9 @@ class Router:
             eval_model = getattr(evaluated, "model", "rule-based-fast-slow-pipeline")
             eval_conf = getattr(evaluated, "confidence", 1.0)
             plan_obj = {"intent": intent or evaluated.decision, "proposal": evaluated.decision}
+            if getattr(evaluated, "requirements", None) and (
+                    evaluated.requirements["status"] != "approved" or creates_ticket):
+                plan_obj["requirements"] = evaluated.requirements
             if getattr(evaluated, "planning_errors", ()):
                 plan_obj["planning_errors"] = evaluated.planning_errors
                 plan_obj["model_calls"] = evaluated.model_calls

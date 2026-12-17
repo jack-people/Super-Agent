@@ -1477,6 +1477,18 @@ button,input,textarea,select{font:inherit}
           const meta = node('div', undefined, 'msg-meta');
           meta.append(node('span', 'Super-Agent'), badge('awaiting_clarification'));
           question.append(meta, node('div', ev.clarification_prompt || ev.reason, 'msg-bubble'));
+          const approval = ev.clarification_prompt?.match(/通过请回复「(确认需求 V\d+-[a-f0-9]{10})」。$/);
+          if (approval && ev === threadEvents[threadEvents.length - 1]) {
+            const confirm = node('button', '确认需求并开始执行', 'btn');
+            confirm.type = 'button';
+            confirm.addEventListener('click', () => {
+              if (state.submitting || $('task-text').value.trim()) return;
+              $('task-text').value = approval[1];
+              controls();
+              $('new-task-form').requestSubmit();
+            });
+            question.append(confirm);
+          }
           fragment.append(question);
         }
         if (ev.final_answer) {

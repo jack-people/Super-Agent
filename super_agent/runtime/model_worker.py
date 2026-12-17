@@ -10,6 +10,8 @@ Zero third-party dependencies; uses urllib like the other model gateways.
 from __future__ import annotations
 
 import json
+import os
+from ..domain.errors import UserError
 import time
 import urllib.error
 import urllib.parse
@@ -196,6 +198,24 @@ class OpenAICompatibleChatClient:
                     continue
                 raise last_error from exc
         raise last_error or ModelWorkerError("worker model request failed after retry")
+
+
+def worker_chat(config):
+    model = (getattr(config, "executor_model", "") or "").strip() or (getattr(config, "evaluator_model", "") or "").strip()
+    endpoint = (config.executor_endpoint or config.evaluator_endpoint).strip()
+    if not endpoint or not model:
+        raise UserError("direct_model requires evaluator_endpoint and executor_model (or evaluator_model)")
+    # A separate Worker endpoint must never inherit evaluator credentials.
+    key_env = config.executor_api_key_env if config.executor_endpoint else config.evaluator_api_key_env
+    api_key = os.environ.get(key_env, "").strip() if key_env else ""
+    return OpenAICompatibleChatClient(
+        endpoint=endpoint,
+        thinking=config.executor_thinking,
+        api_key=api_key,
+        model=model,
+        max_tokens=int(getattr(config, "executor_max_tokens", 4096)),
+        timeout=config.executor_llm_timeout,
+    )
 
 
 def _format_log_line(step: int, name: str, raw_args: str, result: str) -> str:

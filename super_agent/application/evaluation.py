@@ -29,6 +29,7 @@ class EventDecision:
     tool_calls: tuple = ()
     planning_errors: tuple = ()
     inspected: tuple = ()
+    requirements: dict | None = None
 
 
 class FastPathEvaluator:

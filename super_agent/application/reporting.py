@@ -211,7 +211,7 @@ class ReportFormatter:
         summary = redact_sensitive_text(
             payload.get("final_answer") if decision.milestone == "answered" else
             (payload.get("summary") or payload.get("question") or payload.get("error") or decision.reason),
-            max_chars=2000 if decision.milestone == "answered" else 1000,
+            max_chars=16000 if decision.milestone == "clarify" else 2000 if decision.milestone == "answered" else 1000,
         )
         error_text = redact_sensitive_text(payload.get("error") or "", max_chars=600)
         branch = str(payload.get("branch") or "")

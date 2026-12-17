@@ -4,7 +4,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from super_agent.config import Config
-from super_agent.runtime.acceptance import acceptance_plan
+from super_agent.application.requirements import approved, label, report
 from super_agent.runtime.delivery_review import review_delivery
 
 
@@ -43,15 +43,14 @@ class AcceptanceTests(TestCase):
                                    cancelled=lambda: False, plan=dict(criteria=criteria, allow_checks=True,
                                                                     version="version-1"))
 
-    def test_plan_reused_until_requirements_change(self):
-        raw = json.dumps({"allow_checks": True, "criteria": [criterion("test")]})
-        with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", return_value=raw) as gateway:
-            a = acceptance_plan(self.cfg, {"text": "goal"}, [])
-            b = acceptance_plan(self.cfg, {"text": "goal"}, [], a)
-            self.assertIs(a, b)
-            c = acceptance_plan(self.cfg, {"text": "goal"}, [{"payload": '{"text":"change"}'}], b)
-            self.assertNotEqual(c["version"], b["version"])
-            self.assertEqual(gateway.call_count, 2)
+    def test_confirmation_is_bound_to_report_contents(self):
+        data = dict(goal="goal", current="v1", scope="app", delivery="v2", questions=[],
+                    requirements=[dict(text="feature", criteria=[criterion("test")])])
+        plan = report(data, 1, "source")
+        state = dict(plan=plan, reply="确认需求 " + label(plan), status="approved")
+        self.assertIs(approved(state), plan)
+        plan["criteria"][0]["method"] = "inspect"
+        self.assertIsNone(approved(state))
 
     def test_all_checks_and_batches_complete_after_failures(self):
         result = self.review(["compile", "test", "inspect", "inspect"],

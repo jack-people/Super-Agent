@@ -1,7 +1,6 @@
 """Routing contract shared by the standalone and nested project workflows."""
 import importlib.util
 import json
-import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -38,7 +37,8 @@ class ChangeTests(unittest.TestCase):
     def test_push_and_pr_history(self):
         with TemporaryDirectory() as tmp:
             event = Path(tmp) / "event.json"
-            with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event)), patch("scripts.ci_changes.git") as git:
+            # Restoring all of os.environ drops empty Git config values on Windows.
+            with patch("scripts.ci_changes.os.environ", {"GITHUB_EVENT_PATH": str(event)}), patch("scripts.ci_changes.git") as git:
                 event.write_text(json.dumps({"before": "0" * 40}))
                 self.assertIsNone(changed_paths())
                 git.return_value = b"old.py\0docs/new.md\0"

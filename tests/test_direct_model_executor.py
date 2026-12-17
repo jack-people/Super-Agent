@@ -207,10 +207,10 @@ def _commit_file(repo_dir: Path, name: str, content: str) -> None:
     subprocess.run([git, "-C", str(repo_dir), "commit", "-m", f"add {name}"], check=True, capture_output=True)
 
 
-def _plan(*methods):
-    return json.dumps({"allow_checks": True, "criteria": [
-        {"expected": f"goal {i}", "method": method, "verify": f"check {i}"}
-        for i, method in enumerate(methods, 1)]})
+def _draft(count=1, method="inspect"):
+    return dict(goal="Update app.py", current="v1", scope="app.py", delivery="v2", questions=[],
+                requirements=[dict(text="update", criteria=[
+                    dict(expected=f"goal {i}", method=method, verify=f"check {i}") for i in range(count)])])
 
 
 def _judgment(status="passed", fix="", ref="diff", number=1):
@@ -256,7 +256,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         values.update(overrides)
         return Config(**values)
 
-    def _run(self, root: Path, config: Config, chat_client, event=None, mutate_repo=None):
+    def _run(self, root: Path, config: Config, chat_client, event=None, mutate_repo=None, draft=None):
         repo = root / "repo"
         if not repo.exists():
             _init_git_repo(repo)
@@ -268,7 +268,16 @@ class DirectModelExecutorTests(unittest.TestCase):
         if hasattr(old_client, "close"):
             old_client.close()
         try:
-            created = app.engine.receive(event or self.event())
+            if config.executor_review_enabled:
+                request = dict(event or self.event(), thread_key="test:approved")
+                with patch("super_agent.application.requirements.analyze", return_value=draft or _draft()):
+                    proposal = app.engine.receive(request)
+                self.assertIsNone(app.engine.claim(worker_id="not-yet"))
+                approval = proposal["clarification_prompt"].split("「")[-1].split("」")[0]
+                created = app.engine.receive(dict(request, external_id="approve", text=approval))
+                self.assertEqual(created["decision"], "accepted", created)
+            else:
+                created = app.engine.receive(event or self.event())
             claimed = app.engine.claim(worker_id="w-dm")
             self.assertIsNotNone(claimed)
             app.workers.execute(claimed)
@@ -281,6 +290,67 @@ class DirectModelExecutorTests(unittest.TestCase):
         finally:
             app.close()
             sandbox.close()
+
+    def test_requirement_revision_survives_restart_and_cannot_enter_subscription(self):
+        with TemporaryDirectory() as tmp, patch("super_agent.application.requirements.analyze") as analyze:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            cfg = self._config(repo, evaluator_mode="model_gateway", executor_review_enabled=True)
+            analyze.side_effect = [dict(_draft(), questions=["which version?"]), _draft(), _draft(), _draft()]
+            app = Application(root / "state", cfg)
+            def send(n, text, **kw):
+                return app.engine.receive(self.event(external_id=str(n), thread_key="test:report",
+                                                     text=text, **kw))
+            try:
+                first = send(1, "Update app.py")
+                self.assertIn("which version?", first["clarification_prompt"])
+                self.assertIsNone(send(2, "确认需求 V1-1234567890")["task_id"])
+                v2 = send(3, "v2")["clarification_prompt"].split("「")[-1].split("」")[0]
+                v3 = send(4, "also update docs")["clarification_prompt"].split("「")[-1].split("」")[0]
+                self.assertNotEqual(v2, v3)
+                self.assertIsNone(send(5, v2)["task_id"])
+                self.assertIsNone(send(6, v3, addressed=False)["task_id"])
+                self.assertIsNone(app.engine.claim(worker_id="no-approval"))
+            finally:
+                app.close()
+            app = Application(root / "state", cfg)
+            try:
+                accepted = send(7, v3)
+                self.assertTrue(send(7, v3)["duplicate"])
+                task = app.engine.claim(worker_id="approved")
+                self.assertEqual(task["id"], accepted["task_id"])
+                self.assertEqual(task["requirements"]["plan"]["number"], 3)
+                self.assertEqual(send(8, "补充要求，加上新接口")["decision"], "clarify")
+                self.assertEqual(analyze.call_count, 4)
+            finally:
+                app.close()
+
+    def test_worker_startup_precedes_independent_executable_functional_check(self):
+        test = "import unittest, app\nclass Verify(unittest.TestCase):\n    def test_run(self): self.assertEqual(app.run(), 'v2')"
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[json.dumps(dict(code=test)), _verdict(_judgment(ref="case:AC01:1"))]
+        ) as gateway:
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               verifier_permissions=["workspace.read", "checks.run"], verifier_max_revisions=2,
+                               mandate_permissions=["workspace.read", "workspace.write", "checks.run", "commands.run"])
+            chat = FakeChatClient([
+                _reply_tool(("write_file", {"path": "app.py", "content": "raise RuntimeError('broken')"})),
+                _reply_text("First"),
+                _reply_tool(("write_file", {"path": "app.py", "content": "def run(): return 'v2'"})),
+                _reply_text("Fixed"),
+            ])
+            _, _, details, report = self._run(root, cfg, chat, draft=_draft(method="test"))
+            first, final = report["review_history"]
+            self.assertIn("python_start", first["reason"])
+            self.assertEqual(first["stage"], "worker")
+            self.assertEqual(final["checks"][0]["cases"]["case:AC01:1"]["outcome"], "ok")
+            self.assertEqual(json.loads(gateway.call_args.args[1])["approved_report"], report["acceptance_plan"])
+            self.assertNotIn("run_command", [t["function"]["name"] for t in chat.requests[0]["tools"]])
+            self.assertEqual(details["task"]["status"], "ready_for_review")
+            self.assertFalse((Path(report["worktree"]) / "_sa_independent_case.py").exists())
 
     def test_tool_loop_reads_edits_verifies_and_reports(self):
         with TemporaryDirectory(prefix="sa-dm-") as tmp:
@@ -774,7 +844,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             (TimeoutError(), "blocked"),
         ):
             with self.subTest(response=response), TemporaryDirectory() as tmp, patch(
-                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[_plan("inspect"), response]
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[response]
             ) as reviewer, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
             ):
@@ -858,7 +928,7 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_independent_failure_repaired_in_same_worktree(self):
         with TemporaryDirectory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[_plan("inspect"), _verdict(_judgment(ref="file:added.py")),
+            side_effect=[
                          '{"read":"added.py","offset":0}', _verdict(_judgment(ref="chunk:1"))]
         ) as reviewer, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
@@ -892,7 +962,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         for verdict, count in [(_verdict(_judgment("failed", "return v2")), 2), ("{}", 1),
                                ('{"read":"../secret"}', 1), (TimeoutError(), 1)]:
             with self.subTest(verdict=verdict), TemporaryDirectory() as tmp, patch(
-                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[_plan("inspect")] + [verdict] * count
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[verdict] * count
             ) as reviewer, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
             ):
@@ -905,7 +975,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                 ])
                 _, _, details, report = self._run(root, cfg, chat)
                 self.assertEqual(details["task"]["status"], "blocked")
-                self.assertEqual(reviewer.call_count, count + 1)
+                self.assertEqual(reviewer.call_count, count)
                 self.assertEqual(len(report["review_history"]), count)
                 if count == 2:
                     self.assertIn("return v2", chat.requests[-1]["messages"][1]["content"])
@@ -913,7 +983,7 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_missing_changes_cannot_pass_on_verifier_approval(self):
         with TemporaryDirectory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[_plan("inspect")] + [_verdict(_judgment("failed", "missing", ""))] * 2,
+            side_effect=[_verdict(_judgment("failed", "missing", ""))] * 2,
         ), patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError):
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway",
@@ -929,7 +999,7 @@ class DirectModelExecutorTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[_plan(*(["inspect"] * 4)), batch([1, 2, 3], "failed"), batch([4], "failed"),
+            side_effect=[batch([1, 2, 3], "failed"), batch([4], "failed"),
                          batch([1, 2, 3], "passed"), batch([4], "passed")],
         ) as gateway, patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger",
                             side_effect=TimeoutError):
@@ -940,9 +1010,9 @@ class DirectModelExecutorTests(unittest.TestCase):
                 _reply_tool(("write_file", {"path": "app.py", "content": "x = 1"})), _reply_text("First"),
                 _reply_tool(("write_file", {"path": "app.py", "content": "x = 2"})), _reply_text("Fixed"),
             ])
-            _, _, details, report = self._run(root, cfg, chat)
+            _, _, details, report = self._run(root, cfg, chat, draft=_draft(4))
             self.assertEqual(details["task"]["status"], "ready_for_review")
-            self.assertEqual(gateway.call_count, 5)
+            self.assertEqual(gateway.call_count, 4)
             self.assertEqual(len(report["review_history"]), 2)
             before, after = report["review_history"]
             self.assertEqual(before["plan"]["version"], after["plan"]["version"])

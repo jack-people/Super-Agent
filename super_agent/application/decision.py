@@ -95,7 +95,7 @@ def _resolve_work(db, event, thread, decision, intent, clarification, resume_sou
     return decision, None, clarification, None
 
 
-def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed, *, inspected=()):
+def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed, *, inspected=(), approved_revision=False):
     """Resolve the selected work again under the owner lock, before any task writes."""
     decision = action.decision
     task_id = resume_source = None
@@ -114,7 +114,7 @@ def resolve_dispatch(db, event, thread, action, subject, matches, work_id, mixed
             if len(inspected) != 1 or len(matches) != 1:
                 return "clarify", None, "请指定要继续开发的任务。", None, None
             resume = True
-        elif decision == "reopened":
+        elif decision == "reopened" and not approved_revision:
             resume = True
     if resume or action.intent == "restart" or (decision == "continued" and event["kind"] != "ci"):
         matches = matches or work_items.candidates(db, event, thread, subject)

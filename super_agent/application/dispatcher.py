@@ -178,6 +178,10 @@ class Dispatcher:
                 router_plan = (router_plan + goal
                                + "\nPrior user instructions (history only):\n" + "\n".join(notes)).strip()
             task["router_plan"] = router_plan
+            state = evaluation_plan.get("requirements")
+            if state and state.get("event_id") == task["event_id"]:
+                task["requirements"] = state
+                task["router_plan"] = ""
             self.store.log(db, task["id"], f"Worker claimed attempt {task['attempt']} as Assignment {assignment_id} (permissions={list(mandate_check.permissions)}).")
             db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                        (uuid.uuid4().hex, "assignment.started", assignment_id, json.dumps({"ticket_id": task["id"], "assignment_id": assignment_id}), "pending", stamp))
