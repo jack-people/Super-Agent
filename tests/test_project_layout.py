@@ -33,5 +33,11 @@ class ProjectLayoutTests(unittest.TestCase):
     def test_backup_and_install_entry_points(self):
         for path in ("scripts/backup/backup-all.ps1", "scripts/backup/restore-postgres-test.ps1",
                      "scripts/backup/backup_sqlite.py", "scripts/runtime-python.ps1",
-                     "install.ps1", "install.sh", "run.ps1", "run-postgres.ps1"):
+                     "install.ps1", "install.sh", "run.ps1"):
             self.assertTrue((ROOT / path).is_file(), path)
+        self.assertFalse((ROOT / "run-postgres.ps1").exists())
+        launcher = (ROOT / "run.ps1").read_text(encoding="utf-8")
+        self.assertIn('[ValidateSet("postgres", "sqlite")][string]$Database = "postgres"', launcher)
+        self.assertNotIn("Read-Host", launcher)
+        self.assertIn("PGPASSWORD", launcher)
+        self.assertIn(".env.local", launcher)

@@ -7,8 +7,8 @@
 | 操作 | 命令或路径 |
 | --- | --- |
 | 查看执行器和消息渠道配置 | [配置模板索引](../config/README.md) |
+| 使用本机 PostgreSQL 启动（默认） | `.\run.ps1` |
 | 使用 SQLite 启动 | `.\run.ps1 -Database sqlite` |
-| 使用本机 PostgreSQL 启动 | `.\run.ps1 -Database postgres` |
 | 给当前运行环境安装项目和 PostgreSQL 驱动 | `.\install.ps1 -Extras postgres -CurrentRuntime` |
 | 备份数据库和工作区 | `.\scripts\backup\backup-all.ps1` |
 | 验证 PostgreSQL 备份 | `.\scripts\backup\restore-postgres-test.ps1 -BackupFile <备份路径> -TargetDatabase super_agent_restore_test` |
@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 .\run.ps1
 ```
 
-安装脚本建立 .venv 并安装项目；Git 克隆会自动启用推送前密钥检查钩子，run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认状态目录为 log，其中 SQLite 数据库位于 log/super-agent.sqlite。
+安装脚本建立 .venv 并安装项目；Git 克隆会自动启用推送前密钥检查钩子，run.ps1 优先使用该环境。打开终端打印的 Dashboard 登录链接，默认网页端口为 8765，默认状态目录为 log。run.ps1 默认使用本机 PostgreSQL；密码通过 `PGPASSWORD` 环境变量或项目根目录的 `.env.local`、`.env` 文件提供，脚本不会交互询问密码。需要 SQLite 时使用 `.\run.ps1 -Database sqlite`，SQLite 数据库位于 log/super-agent.sqlite。
 
 需要 PostgreSQL 或 OpenSandbox 驱动时，安装对应的可选依赖。
 
@@ -58,13 +58,13 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 
 ## Windows 启动时自动准备配套服务
 
-默认 `run.ps1` 沿用已有数据库连接设置，未指定连接时使用 SQLite。使用 `run.ps1 -Database sqlite` 可在本次运行忽略环境中的数据库连接。使用 `run.ps1 -Database postgres` 启动本机 PostgreSQL 模式，旧命令 `run-postgres.ps1` 仍可用。
+`run.ps1` 是唯一的启动脚本，默认 `-Database postgres`。使用 `run.ps1 -Database sqlite` 可在本次运行忽略环境中的数据库连接。PostgreSQL 密码只从环境读取：优先使用调用环境中的 `PGPASSWORD`，缺失时依次读取项目根目录的 `.env.local` 和 `.env`（已存在的环境变量不会被覆盖）。密码也可直接写在 `SUPER_AGENT_DATABASE_URL` 中；该变量未设置时使用本机 `postgresql://super_agent_app@127.0.0.1:8001/super_agent`。缺少密码时脚本会在启动前明确报错。
 
 需要为当前运行环境补装项目和 PostgreSQL 依赖时，执行 `install.ps1 -Extras postgres -CurrentRuntime`。默认安装仍使用项目虚拟环境。
 
-运行 run.ps1 或 run-postgres.ps1 时，启动脚本会按所选配置准备依赖，并在应用启动前等待服务就绪。
+运行 run.ps1 时，启动脚本会按所选配置准备依赖，并在应用启动前等待服务就绪。
 
-- PostgreSQL 使用本机连接地址且端口尚未监听时，尝试启动指定的 Windows 服务，再等待端口就绪。run-postgres.ps1 继续验证数据库账号和密码。
+- PostgreSQL 使用本机连接地址且端口尚未监听时，尝试启动指定的 Windows 服务，再等待端口就绪，并用 `psql` 验证账号和密码。
 - 本机 OpenSandbox 配置会检查 Docker Engine，必要时启动已安装的 Docker Desktop 并等待。
 - OpenSandbox Server 尚未运行时，使用现有 ~/.sandbox.toml 隐藏启动，等待带认证的 /sandboxes 接口返回正常。
 - 已运行的服务直接复用；模拟配置与 SQLite 不会额外启动相应服务。远程沙箱进行 API 检查；远程或复杂 PostgreSQL 配置交由数据库驱动在应用初始化时解析和验证。远端服务由对应主机管理。
@@ -73,8 +73,14 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 首次使用需已安装并配置对应服务。沙箱运行时优先使用本机独立的 Super-Agent/opensandbox-server 虚拟环境，也可通过 SandboxPython 参数指定；若未找到独立运行时，会尝试项目 Python。该运行时需安装 opensandbox-server==1.3.0。
 
 ```powershell
-.\run.ps1 -Database postgres -ServiceTimeout 180
-.\run.ps1 -Config config.local.json -SandboxPython 'C:\path\to\server-env\Scripts\python.exe'
+.\run.ps1 -ServiceTimeout 180
+.\run.ps1 -Database sqlite -Config config.local.json -SandboxPython 'C:\path\to\server-env\Scripts\python.exe'
+```
+
+PostgreSQL 密码可以放在 `.env.local` 中（该文件已被 `.gitignore` 忽略，不要提交）：
+
+```text
+PGPASSWORD=你的数据库密码
 ```
 
 PostgresService 参数默认 postgresql-x64-19，可按实际服务名修改。启动 Windows 数据库服务需要对应权限；权限不足时，在有服务管理权限的终端运行启动脚本。
