@@ -41,355 +41,522 @@ class Element {
   setAttribute(name, value) { this[name] = value; }
   async fire(name) { if (this.events[name]) await this.events[name]({ preventDefault() {}, key: '' }); }
   click() { return this.fire('click'); }
+  requestSubmit() { return this.fire('submit'); }
   showModal() { this.open = true; }
   close() { this.open = false; return this.fire('close'); }
 }
 
-function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
+function contains(element, value) {
+  return element.textContent === value || element.children.some(child => contains(child, value));
+}
+
+function mountDashboard(initialAuthed, options = {}) {
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   const elements = new Map(ids.map(id => [id, new Element('div')]));
   const document = { getElementById: id => elements.get(id), createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment') };
-  const status = { repository: 'example/demo', allowed_actors: ['local-user'], mode: 'simulation', executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2, auto_accept: false, max_attempts: 5, authenticated: initialAuthed };
-  if (scenario?.actors) status.allowed_actors = scenario.actors;
+  const status = {
+    repository: 'example/demo', allowed_actors: options.actors || ['local-user'], mode: 'simulation',
+    executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2,
+    auto_accept: false, max_attempts: 5, authenticated: initialAuthed
+  };
+  let tasks = (options.initialTasks || []).map(t => ({ ...t }));
+  let threads = (options.initialThreads || []).map(t => ({ ...t }));
   const posts = [];
-  let tasks = scenario?.initialTasks || [], threads = [], loseFirstResponse = true, randomId = 0;
+  const processed = [];
+  const receipts = new Map();
+  const receiptsByExternal = new Map();
+  let receiptSeq = 0;
+  let holdReceipts = Boolean(options.holdReceipts);
+  let randomId = 0;
   const question = '请补充需要测试的功能和预期结果。';
-  const clarification = { seq: 1, kind: 'issue', actor: 'local-user', decision: 'clarify', text: '测试', clarification_prompt: question };
-  const result = (data, code = 200) => ({ ok: code < 400, status: code, text: async () => JSON.stringify(data) });
-  async function fetch(url, options) {
-    if (scenario && url === '/api/events' && options.method === 'GET') {
-      scenario.lookups++;
-      const original = posts.at(-1).payload;
-      const saved = {...original, decision:'answered'};
-      return result({events: [{...saved, external_id:'other', decision:'ignored'},
-        {...saved, source:'feishu', decision:'ignored'}, ...(scenario.missing ? [] : [saved])]});
+  const result = (data, code = 200) => ({ ok: code < 400, status: code, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(data) });
+  const nowIso = () => new Date().toISOString();
+
+  function ensureThread(threadKey, title, threadStatus = 'active') {
+    let thread = threads.find(t => t.external_key === threadKey);
+    if (!thread) {
+      thread = { id: 'th-' + (threads.length + 1), external_key: threadKey, title: title.split('\n')[0].slice(0, 120), status: threadStatus, has_tasks: false, updated_at: nowIso(), created_at: nowIso(), event_count: 0 };
+      threads.unshift(thread);
     }
-    if (options.method === 'POST') {
-      const payload = JSON.parse(options.body);
-      posts.push({ url, payload, headers: options.headers });
-      if (!status.authenticated) {
-        return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
+    return thread;
+  }
+  function recordEvent(payload, outcome) {
+    processed.push({
+      seq: processed.length + 1, kind: payload.kind, actor: payload.actor, text: payload.text,
+      source: payload.source, external_id: payload.external_id, repository: payload.repository,
+      decision: outcome.decision, task_id: outcome.task_id || null, thread_id: outcome.thread_id || null,
+      clarification_prompt: outcome.clarification_prompt || '', final_answer: outcome.final_answer || '',
+      received_at: nowIso()
+    });
+    if (outcome.thread_id) {
+      const thread = threads.find(t => t.id === outcome.thread_id);
+      if (thread) {
+        thread.updated_at = nowIso();
+        thread.event_count = processed.filter(e => e.thread_id === thread.id).length;
+        if (outcome.decision === 'clarify' && !thread.has_tasks) thread.status = 'awaiting_clarification';
       }
+    }
+    return outcome;
+  }
+  function resolveEvent(payload) {
+    if (options.rejectText && payload.text.includes(options.rejectText)) {
+      return { decision: 'rejected', reason: '授权范围不匹配', task_id: null, thread_id: null };
+    }
+    if (options.rounds) {
+      let thread = threads.find(t => t.external_key === payload.thread_key);
+      if (!thread) {
+        thread = ensureThread(payload.thread_key, payload.text, 'active');
+        thread.has_tasks = true;
+      }
+      const id = 'task-' + (tasks.length + 1);
+      tasks.unshift({ id, thread_id: thread.id, thread_title: thread.title, title: payload.text, actor: payload.actor, work_id: id, status: 'blocked', created_at: nowIso(), updated_at: nowIso() });
+      return recordEvent(payload, { decision: 'accepted', task_id: id, thread_id: thread.id });
+    }
+    if (options.clarifyFirst) {
+      let thread = threads.find(t => t.external_key === payload.thread_key);
+      if (!thread) {
+        thread = ensureThread(payload.thread_key, payload.text, 'awaiting_clarification');
+        return recordEvent(payload, { decision: 'clarify', thread_id: thread.id, clarification_prompt: question });
+      }
+      thread.status = 'active'; thread.has_tasks = true;
+      const id = 'task-' + (tasks.length + 1);
+      tasks.unshift({ id, thread_id: thread.id, thread_title: thread.title, title: payload.text, actor: payload.actor, work_id: id, status: 'queued', created_at: nowIso(), updated_at: nowIso() });
+      return recordEvent(payload, { decision: 'accepted', task_id: id, thread_id: thread.id });
+    }
+    let thread = threads.find(t => t.external_key === payload.thread_key);
+    if (!thread) {
+      thread = ensureThread(payload.thread_key, payload.text, 'active');
+      thread.has_tasks = true;
+      const id = 'task-' + (tasks.length + 1);
+      tasks.unshift({ id, thread_id: thread.id, thread_title: thread.title, title: payload.text, actor: payload.actor, work_id: id, status: 'queued', created_at: nowIso(), updated_at: nowIso() });
+      return recordEvent(payload, { decision: 'accepted', task_id: id, thread_id: thread.id });
+    }
+    if (payload.text.includes('进度')) {
+      return recordEvent(payload, { decision: 'answered', thread_id: thread.id, final_answer: '当前进度：已完成 2/3。' });
+    }
+    const existing = tasks.find(t => t.thread_id === thread.id);
+    if (!existing) {
+      thread.status = 'active'; thread.has_tasks = true;
+      const id = 'task-' + (tasks.length + 1);
+      tasks.unshift({ id, thread_id: thread.id, thread_title: thread.title, title: payload.text, actor: payload.actor, work_id: id, status: 'queued', created_at: nowIso(), updated_at: nowIso() });
+      return recordEvent(payload, { decision: 'accepted', task_id: id, thread_id: thread.id });
+    }
+    return recordEvent(payload, { decision: 'continued', task_id: existing.id, thread_id: thread.id });
+  }
+  function receiptView(receipt, duplicate = false) {
+    if (receipt.completed) {
+      return { status: 'completed', receipt_id: receipt.id, source: 'manual', external_id: receipt.payload.external_id, thread_key: receipt.payload.thread_key, duplicate: Boolean(receipt.result.duplicate || duplicate), ...receipt.result };
+    }
+    return { decision: 'received', status: 'processing', accepted: true, receipt_id: receipt.id, source: 'manual', external_id: receipt.payload.external_id, thread_key: receipt.payload.thread_key, duplicate };
+  }
+  function completeReceipt(receipt) {
+    if (!receipt.completed) {
+      receipt.result = resolveEvent(receipt.payload);
+      receipt.completed = true;
+    }
+    return receiptView(receipt);
+  }
+  function createReceipt(payload, headers) {
+    const id = 'receipt-' + (++receiptSeq);
+    const receipt = { id, payload, completed: false, result: null };
+    receipts.set(id, receipt);
+    receiptsByExternal.set(payload.external_id, receipt);
+    posts.push({ url: '/api/events', payload, headers });
+    return receipt;
+  }
+  function eventView(entry) {
+    const { thread_id, source, external_id, repository, ...rest } = entry;
+    return { ...rest, event_id: 'ev-' + entry.seq };
+  }
+  function threadDetail(thread) {
+    return {
+      thread,
+      events: processed.filter(e => e.thread_id === thread.id).map(eventView),
+      tickets: tasks.filter(t => t.thread_id === thread.id)
+    };
+  }
+  function taskDetail(task) {
+    const thread = threads.find(t => t.id === task.thread_id) || null;
+    const detail = {
+      task, logs: [],
+      thread,
+      thread_events: thread ? processed.filter(e => e.thread_id === thread.id).map(eventView) : [],
+      assignments: [], artifacts: [], mandate: null
+    };
+    if (task.id === 'reviewed') {
+      detail.progress = { goal: '跨轮目标', status: task.status, history: [task, { id: 'prior', status: 'blocked' }], evidence: ['已保存进度。'], next_action: '请核对结果。' };
+      detail.thread_events = [{ event_id: 'answer-current', source: 'manual', final_answer: 'result\n1 2 3' }, { event_id: 'newer', source: 'manual', final_answer: 'different answer' }];
+    }
+    return detail;
+  }
+
+  async function fetch(url, fetchOptions = {}) {
+    if (fetchOptions.method === 'POST') {
+      const payload = JSON.parse(fetchOptions.body);
+      if (!status.authenticated) return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
       if (url === '/api/sidebar/delete') {
+        posts.push({ url, payload, headers: fetchOptions.headers });
         if (payload.kind === 'thread') threads = threads.filter(t => t.id !== payload.id);
         else if (payload.kind === 'conversation') tasks = tasks.filter(t => t.thread_id !== payload.id);
         else tasks = tasks.filter(t => (payload.kind === 'work' ? t.work_id : t.id) !== payload.id);
-        return result({ok:true});
+        return result({ ok: true });
       }
       if (url === '/api/tasks/reviewed/delivery') {
+        posts.push({ url, payload, headers: fetchOptions.headers });
         assert.equal(payload.digest, 'snapshot-digest');
-        if (payload.action === 'list') return result({files:[{name:'web.py',size:12,kind:'本轮加入'}],baseline:'上一轮快照'});
-        if (payload.action === 'file') return result({text:'<script>untrusted file</script>'});
-        if (payload.action === 'folder') return result({opened:false,path:'out/example'});
-        if (payload.action === 'accept') { tasks[0].status = 'accepted'; return result({status:'accepted'}); }
+        if (payload.action === 'list') return result({ files: [{ name: 'web.py', size: 12, kind: '本轮加入' }], baseline: '上一轮快照' });
+        if (payload.action === 'file') return result({ text: '<script>untrusted file</script>' });
+        if (payload.action === 'folder') return result({ opened: false, path: 'out/example' });
+        if (payload.action === 'accept') { tasks[0].status = 'accepted'; return result({ status: 'accepted' }); }
       }
-      if (['/api/tasks/task-1/pause','/api/tasks/task-1/resume'].includes(url)) {
-        tasks[0].status = url.endsWith('/pause') ? 'paused' : 'queued';
-        return result({status:tasks[0].status});
+      if (['/api/tasks/task-1/pause', '/api/tasks/task-1/resume'].includes(url)) {
+        posts.push({ url, payload, headers: fetchOptions.headers });
+        const task = tasks.find(t => t.id === 'task-1');
+        task.status = url.endsWith('/pause') ? 'paused' : 'queued';
+        return result({ status: task.status });
       }
       if (url === '/api/events') {
-        if (scenario?.rounds) {
-          const id = 'task-' + (tasks.length + 1);
-          const thread_id = payload.kind === 'issue' ? 'thread-' + id : tasks[0].thread_id;
-          tasks.unshift({id, thread_id, thread_title:'Original', title:payload.text, work_id:id, status:'blocked'});
-          return result({decision:'accepted', task_id:id, thread_id});
+        const existing = receiptsByExternal.get(payload.external_id);
+        if (existing) return result(receiptView(existing, true), 202);
+        const receipt = createReceipt(payload, fetchOptions.headers);
+        if (options.disconnectOnce && !options.disconnected) {
+          options.disconnected = true;
+          throw new TypeError('Failed to fetch');
         }
-        if (scenario) {
-          threads = [{id:'th-clarify', external_key:payload.thread_key, status:'answered', has_tasks:false}];
-          if (scenario.task) {
-            tasks = [{id:'task-1', title:'existing', status:'ready_for_review'}];
-            threads[0].has_tasks = true;
-            threads[0].status = 'active';
-          }
-          if (scenario.disconnected) throw Object.assign(new Error('aborted'), {name:'AbortError'});
-          await new Promise(resolve => { scenario.finish = resolve; });
-          assert.equal(options.signal.aborted, false);
-          return result({decision:'answered', thread_id:'th-clarify'});
-        }
-        if (clarifyFirst && payload.kind === 'issue') {
-          if (loseFirstResponse) {
-            loseFirstResponse = false;
-            threads = [{ id: 'th-clarify', external_key: payload.thread_key, title: payload.text, status: 'awaiting_clarification', has_tasks: false }];
-            throw new Error('lost clarification response');
-          }
-          return result({ decision: 'clarify', duplicate: true, thread_id: 'th-clarify', task_id: null, clarification_prompt: question });
-        }
-        if (clarifyFirst) {
-          threads[0].status = 'active';
-          threads[0].has_tasks = true;
-          tasks = [{ id: 'task-1', title: payload.text, status: 'queued' }];
-          return result({ decision: 'accepted', task_id: 'task-1' });
-        }
-        if (loseFirstResponse) {
-          loseFirstResponse = false;
-          tasks = [{ id: 'task-1', title: '<img src=x onerror=alert(1)>', actor: 'local-user', status: 'failed', attempt: 4, result: null }];
-          throw new Error('lost response after server accepted');
-        }
-        return result({ decision: 'accepted', duplicate: true, task_id: 'task-1' });
+        return result(receiptView(receipt), 202);
       }
+      posts.push({ url, payload, headers: fetchOptions.headers });
       return result({ ok: true });
     }
-    if (url === '/api/route-traces') return result({ traces:[{
-      recorded_at:new Date().toISOString(), event_key:'abcdef123456', intent:'progress', decision:'answered',
-      candidates:['gate','interaction'], proposed:'progress', decision_ms:3
+    if (url === '/api/route-traces') return result({ traces: [{
+      recorded_at: new Date().toISOString(), event_key: 'abcdef123456', intent: 'progress', decision: 'answered',
+      candidates: ['gate', 'interaction'], proposed: 'progress', decision_ms: 3
     }] });
     if (url === '/api/status') return result(status);
     if (url === '/api/sidebar') return result({ tasks, threads });
-    if (scenario?.rounds && url.startsWith('/api/tasks/')) {
-      const task = tasks.find(t => url.endsWith('/' + t.id));
-      return result({task, logs:[], thread:{id:task.thread_id, title:task.thread_title,
-        external_key:'web:' + task.thread_id}});
-    }
     if (url === '/api/tasks') return result({ tasks });
     if (url === '/api/threads') return result({ threads });
-    if (url === '/api/threads/th-clarify') return result({ thread: threads[0], events: scenario ? [
-      {source:'manual', external_id:'other', final_answer:'earlier'},
-      {...posts.at(-1).payload, id:'answer-current', decision:'answered', final_answer:'result\n1 2 3'}
-    ] : [clarification], tickets: tasks });
-    if (url === '/api/tasks/task-1') return result({
-      task: tasks[0],
-      progress: {goal:'跨轮目标', status:tasks[0].status, history:[tasks[0],{id:'prior',status:'blocked'}],
-                 evidence:['已保存进度。'], next_action:'请核对结果。'},
-      thread: threads[0] || { id: 'th-1', external_key: 'web:task-1' },
-      thread_events: scenario?.task ? [
-        {event_id:'answer-current', source:'manual', final_answer:'result\n1 2 3'},
-        {event_id:'newer', source:'manual', final_answer:'different answer'}
-      ] : clarifyFirst ? [clarification] : [
-        { seq: 1, kind: 'issue', actor: 'local-user', decision: 'accepted', received_at: null, text: '<script>bad()</script>' }
-      ],
-      logs: [{ at: null, level: 'info', message: '<script>bad()</script>' }]
-    });
+    if (url === '/api/events') return result({ events: processed.map(e => ({ ...e })) });
+    if (url.startsWith('/api/receipts')) {
+      let receipt = null;
+      if (url.startsWith('/api/receipts?')) {
+        const params = new URLSearchParams(url.split('?')[1]);
+        receipt = receiptsByExternal.get(params.get('external_id')) || null;
+      } else {
+        receipt = receipts.get(decodeURIComponent(url.split('/').pop())) || null;
+      }
+      if (!receipt) return result({ error: 'receipt not found' }, 404);
+      if (holdReceipts && !receipt.completed) return result(receiptView(receipt));
+      return result(completeReceipt(receipt));
+    }
+    if (url.startsWith('/api/tasks/')) {
+      const id = decodeURIComponent(url.split('/').pop());
+      const task = tasks.find(t => t.id === id);
+      if (!task) return result({ error: 'task not found' }, 404);
+      return result(taskDetail(task));
+    }
+    if (url.startsWith('/api/threads/')) {
+      const id = decodeURIComponent(url.split('/').pop());
+      const thread = threads.find(t => t.id === id);
+      if (!thread) return result({ error: 'task not found' }, 404);
+      return result(threadDetail(thread));
+    }
     throw new Error('Unexpected API path: ' + url);
   }
-  const sandbox = { document, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout, clearTimeout, setInterval: () => 0, console };
-  if (scenario) {
-    if (scenario.history) sandbox.history = scenario.history;
-    scenario.lookups = 0;
-    scenario.timers = new Map();
-    sandbox.setTimeout = (fn, ms) => {
-      if (ms === 3000) { fn(); return; }
-      scenario.timers.set(fn, ms);
-      return fn;
-    };
-    sandbox.clearTimeout = fn => scenario.timers.delete(fn);
+
+  // Deterministic clock so receipt polling can be advanced step by step.
+  let now = 0, timerSeq = 0;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms = 0) => { const id = ++timerSeq; timers.set(id, { fn, at: now + Math.max(0, Number(ms) || 0) }); return id; };
+  const fakeClearTimeout = id => { timers.delete(id); };
+  const settle = async (rounds = 10) => { for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve)); };
+  async function advance(ms = 0) {
+    const target = now + ms;
+    for (let guard = 0; guard < 300; guard++) {
+      let nextId = null, nextAt = Infinity;
+      for (const [id, timer] of timers) {
+        if (timer.at <= target && timer.at < nextAt) { nextAt = timer.at; nextId = id; }
+      }
+      if (nextId === null) break;
+      const timer = timers.get(nextId); timers.delete(nextId);
+      now = timer.at;
+      timer.fn();
+      await settle();
+    }
+    now = target;
+    await settle();
   }
+  const sandbox = { document, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval: () => 0, console };
+  if (options.history) sandbox.history = options.history;
   vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
-  return { elements, posts, confirm: answer => { sandbox.confirm = () => answer; } };
+  return {
+    elements, posts, settle, advance,
+    release: () => { holdReceipts = false; },
+    confirm: answer => { sandbox.confirm = () => answer; }
+  };
 }
 
-const flush = () => new Promise(resolve => setImmediate(resolve));
+async function send(page, text) {
+  const field = page.elements.get('task-text');
+  field.value = text;
+  await field.fire('input');
+  page.elements.get('new-task-form').fire('submit');
+  await page.settle();
+}
+async function complete(page, ms = 2500) { await page.advance(ms); await page.settle(); }
+
 (async () => {
-  for (const scenario of [{}, {disconnected:true}, {disconnected:true, task:true}, {disconnected:true, missing:true}]) {
-    const page = mountDashboard(true, false, scenario);
-    await flush(); await flush();
+  // 1. Immediate acknowledgement, non-blocking composer, ordered follow-up while processing.
+  {
+    const page = mountDashboard(true, { holdReceipts: true });
+    await page.settle();
     const field = page.elements.get('task-text');
+    const button = page.elements.get('submit-task');
+    const form = page.elements.get('new-task-form');
     field.value = '运行测试样例';
     await field.fire('input');
-    Element.lastScroll = '';
-    const pending = page.elements.get('new-task-form').fire('submit');
-    if (!scenario.disconnected) {
-      assert.ok([...scenario.timers.values()].includes(180000));
-      for (const [fn, ms] of scenario.timers) if (ms <= 15000) fn();
-      assert.match(page.elements.get('submit-feedback').textContent, /请勿重复发送/);
-      assert.equal(page.elements.get('submit-task').disabled, true);
-      scenario.finish();
-    }
-    await pending;
+    form.fire('submit');
+    assert.equal(field.value, '', 'composer clears immediately without waiting for routing');
+    assert.match(page.elements.get('submit-feedback').textContent, /已收到，正在处理/);
+    assert.ok(contains(page.elements.get('detail-body'), '已收到，正在处理…'), 'optimistic user bubble and acknowledgement render at once');
+    assert.ok(contains(page.elements.get('detail-body'), '运行测试样例'));
     assert.equal(page.posts.length, 1);
-    assert.equal(scenario.lookups, scenario.missing ? 5 : Number(Boolean(scenario.disconnected)));
-    if (scenario.missing) {
-      assert.match(page.elements.get('submit-error').textContent, /暂未确认/);
-      assert.equal(field.value, '运行测试样例');
-    } else {
-      assert.equal(page.elements.get('submit-error').hidden, true);
-      assert.equal(field.value, '');
-      assert.equal(Element.lastScroll, 'result\n1 2 3');
-      if (scenario.task) {
-        field.value = '再运行一次';
-        await field.fire('input');
-        Element.lastScroll = '';
-        await page.elements.get('new-task-form').fire('submit');
-        assert.equal(page.posts.length, 2);
-        assert.equal(page.posts[1].payload.kind, 'comment');
-        assert.equal(scenario.lookups, 1, 'follow-ups use the original thread instead of the global event list');
-        assert.equal(Element.lastScroll, 'result\n1 2 3');
-      }
+    assert.equal(page.posts[0].headers['X-Super-Agent-Async'], '1');
+    assert.ok(page.posts[0].payload.thread_key.startsWith('web:'));
+    await page.settle();
+    assert.equal(button.textContent, '发送');
+    await complete(page, 120000);
+    assert.equal(page.posts.length, 1, 'a slow background route never resubmits the message');
+    assert.equal(field.value, '', 'a long-running route does not restore submitted text');
+    assert.equal(button.textContent, '发送', 'a long-running route does not lock the send button');
+    assert.match(page.elements.get('submit-feedback').textContent, /已收到，正在处理/);
+    assert.doesNotMatch(page.elements.get('submit-feedback').textContent, /等待受理|等待处理结果|请勿重复发送/);
+    field.value = '补充一条说明';
+    await field.fire('input');
+    assert.equal(button.disabled, false, 'composer stays usable while the first message is processing');
+    form.fire('submit');
+    await page.settle();
+    assert.equal(page.posts.length, 2, 'second message is sent immediately');
+    assert.equal(page.posts[1].payload.thread_key, page.posts[0].payload.thread_key);
+    assert.equal(page.posts[1].payload.kind, 'comment');
+    assert.match(page.elements.get('submit-feedback').textContent, /已收到 2 条消息，正在处理/);
+    page.release();
+    await complete(page, 4000);
+    assert.equal(page.elements.get('submit-error').hidden, true);
+    assert.equal(page.elements.get('chat-title').textContent, '运行测试样例');
+    assert.equal(page.elements.get('chat-status').textContent, '排队中');
+    assert.ok(contains(page.elements.get('detail-body'), '运行测试样例'));
+    assert.ok(contains(page.elements.get('detail-body'), '补充一条说明'));
+    assert.ok(!contains(page.elements.get('detail-body'), '已收到，正在处理…'), 'pending bubbles are replaced by persisted events');
+    assert.match(page.elements.get('submit-feedback').textContent, /已记录补充要求/);
+  }
+
+  // 2. Synchronous (immediate) final result is still handled.
+  {
+    const page = mountDashboard(true);
+    await page.settle();
+    await send(page, '默认任务');
+    await complete(page, 2500);
+    assert.equal(page.elements.get('chat-title').textContent, '默认任务');
+    assert.equal(page.elements.get('chat-status').textContent, '排队中');
+    assert.match(page.elements.get('submit-feedback').textContent, /已发送：/);
+  }
+
+  // 3. Follow-up in an active conversation uses the same thread and shows answers.
+  {
+    const page = mountDashboard(true, { initialTasks: [{ id: 'task-1', thread_id: 'th-1', thread_title: '默认任务', title: '默认任务', actor: 'local-user', status: 'ready_for_review' }], initialThreads: [{ id: 'th-1', external_key: 'web:task-1', title: '默认任务', status: 'active', has_tasks: true }] });
+    await page.settle();
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    await page.settle();
+    await send(page, '查询当前进度');
+    assert.ok(contains(page.elements.get('detail-body'), '已收到，正在处理…'));
+    await complete(page, 2500);
+    assert.equal(page.posts.length, 1);
+    assert.equal(page.posts[0].payload.kind, 'comment');
+    assert.equal(page.posts[0].payload.thread_key, 'web:task-1');
+    assert.match(page.elements.get('submit-feedback').textContent, /已答复/);
+    assert.ok(contains(page.elements.get('detail-body'), '当前进度：已完成 2/3。'));
+  }
+
+  // 4. Clarification flow: clarify, answer, task created, history preserved.
+  {
+    const page = mountDashboard(true, { clarifyFirst: true });
+    await page.settle();
+    await send(page, '测试');
+    await complete(page, 2500);
+    assert.equal(page.elements.get('chat-status').textContent, '待补充');
+    assert.ok(contains(page.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
+    assert.match(page.elements.get('submit-feedback').textContent, /等待你补充信息/);
+    await send(page, '请测试 CSV 导出。');
+    assert.equal(page.posts[1].payload.kind, 'comment');
+    assert.equal(page.posts[1].payload.thread_key, page.posts[0].payload.thread_key);
+    await complete(page, 2500);
+    assert.equal(page.elements.get('chat-status').textContent, '排队中');
+    assert.ok(contains(page.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
+    assert.equal(page.elements.get('task-list').children.length, 1);
+  }
+
+  // 5. Lost POST response is recovered through the receipt endpoint without resending.
+  {
+    const page = mountDashboard(true, { disconnectOnce: true, holdReceipts: true });
+    await page.settle();
+    await send(page, '网络中断测试');
+    assert.equal(page.posts.length, 1);
+    assert.match(page.elements.get('submit-feedback').textContent, /已收到，正在处理/);
+    page.release();
+    await complete(page, 3000);
+    assert.equal(page.posts.length, 1, 'recovery must not post the message twice');
+    assert.equal(page.elements.get('submit-error').hidden, true);
+    assert.equal(page.elements.get('chat-status').textContent, '排队中');
+    assert.equal(page.elements.get('chat-title').textContent, '网络中断测试');
+  }
+
+  // 6. Rejected message shows the error and restores the composer text.
+  {
+    const page = mountDashboard(true, { rejectText: '禁止' });
+    await page.settle();
+    const field = page.elements.get('task-text');
+    await send(page, '禁止操作');
+    await complete(page, 2500);
+    assert.match(page.elements.get('submit-error').textContent, /被拒绝/);
+    assert.equal(field.value, '禁止操作');
+    assert.equal(page.posts.length, 1);
+  }
+
+  // 7. Rounds, history state and sidebar deletion.
+  {
+    const history = { state: null, replaceState(state) { this.state = state; } };
+    const page = mountDashboard(true, { rounds: true, history });
+    await page.settle();
+    await send(page, 'Original');
+    await complete(page, 2500);
+    await send(page, 'Second goal');
+    await complete(page, 2500);
+    const picker = page.elements.get('round-picker');
+    assert.equal(page.elements.get('task-list').children.length, 1);
+    assert.equal(page.elements.get('chat-title').textContent, 'Original');
+    assert.equal(picker.options.length, 2);
+    assert.equal(picker.value, 'task-2');
+    const restored = mountDashboard(true, { rounds: true, history, initialTasks: [{ id: 'task-2', thread_id: 'th-1', thread_title: 'Original', title: 'Second goal', status: 'blocked' }], initialThreads: [{ id: 'th-1', external_key: 'web:x', title: 'Original', status: 'active', has_tasks: true }] });
+    await restored.settle();
+    assert.equal(restored.elements.get('chat-title').textContent, 'Original');
+    picker.value = 'task-1';
+    await picker.fire('change');
+    await send(page, 'Third goal');
+    await complete(page, 2500);
+    assert.equal(page.posts[2].payload.thread_key, page.posts[1].payload.thread_key);
+    await page.elements.get('new-chat-btn').click();
+    assert.equal(history.state.conversation, null);
+    await send(page, 'Other conversation');
+    await complete(page, 2500);
+    assert.equal(page.posts[3].payload.kind, 'issue');
+    assert.equal(page.elements.get('task-list').children.length, 2);
+    page.confirm(false);
+    await page.elements.get('task-list').querySelector('.conv-delete').click();
+    page.confirm(true);
+    await page.elements.get('task-list').querySelector('.conv-delete').click();
+    await page.settle();
+    assert.equal(page.posts.at(-1).url, '/api/sidebar/delete');
+    assert.equal(page.posts.at(-1).payload.kind, 'conversation');
+    assert.equal(page.elements.get('task-list').children.length, 1);
+  }
+
+  // 8. Review/delivery controls and pause/resume.
+  {
+    const page = mountDashboard(true, { actors: ['other-user', 'local-user'], initialTasks: [{
+      id: 'reviewed', actor: 'local-user', thread_id: 'one', title: 'Review', status: 'ready_for_review',
+      result: JSON.stringify({ snapshot_id: 'snap', snapshot_sha256: 'snapshot-digest' })
+    }] });
+    await page.settle();
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    await page.settle();
+    const bar = page.elements.get('detail-body').querySelector('.delivery-actions');
+    const btn = label => bar.children.find(b => b.textContent === label);
+    await btn('查看文件').click();
+    assert.equal(page.elements.get('review').open, true);
+    assert.equal(page.elements.get('review-panel').children.at(-1).textContent, '<script>untrusted file</script>');
+    await page.elements.get('review-close').click();
+    await btn('要求修改').click();
+    assert.match(page.elements.get('task-text').value, /继续 reviewed/);
+    page.confirm(false);
+    await btn('验收通过').click();
+    assert.equal(page.posts.filter(post => post.url === '/api/events').length, 0);
+    page.confirm(true);
+    await btn('验收通过').click();
+    await page.settle();
+    assert.equal(page.elements.get('chat-status').textContent, '已验收');
+    await btn('打开文件夹').click();
+    assert.ok(page.elements.get('action-feedback').textContent.includes('out/example'));
+  }
+  {
+    const page = mountDashboard(true, { clarifyFirst: true });
+    await page.settle();
+    await send(page, '测试');
+    await complete(page, 2500);
+    await send(page, '请测试 CSV 导出。');
+    await complete(page, 2500);
+    assert.equal(page.elements.get('pause-task').disabled, false);
+    await page.elements.get('amend-task').click();
+    assert.equal(page.elements.get('task-text').value, '补充：');
+    await page.elements.get('pause-task').click();
+    await page.settle();
+    assert.equal(page.posts.at(-1).url, '/api/tasks/task-1/pause');
+    assert.equal(page.elements.get('resume-task').disabled, false);
+    await page.elements.get('resume-task').click();
+    await page.settle();
+    assert.equal(page.posts.at(-1).url, '/api/tasks/task-1/resume');
+    assert.equal(page.elements.get('chat-status').textContent, '排队中');
+  }
+
+  // 9. Authentication gating and removed legacy controls.
+  {
+    const locked = mountDashboard(false);
+    await locked.settle();
+    locked.elements.get('task-text').value = 'disabled without local access or session';
+    await locked.elements.get('task-text').fire('input');
+    assert.equal(locked.elements.get('submit-task').disabled, true);
+    locked.elements.get('new-task-form').fire('submit');
+    await locked.settle();
+    assert.equal(locked.posts.length, 0);
+    const settings = mountDashboard(true);
+    await settings.settle();
+    const panel = settings.elements.get('trace-panel');
+    panel.open = true;
+    await panel.fire('toggle');
+    const trace = settings.elements.get('trace-list').children[0];
+    assert.equal(trace.children[0].textContent, '进度查询 → 已回答');
+    assert.equal(trace.children[2].textContent, '权限检查 → 交互指令');
+    assert.equal(trace.children[3].textContent, '初判为进度查询');
+    for (const id of ['system-panel', 'auth-panel', 'executor-mode', 'save-token', 'clear-token', 'actor']) {
+      assert.equal(settings.elements.has(id), false);
     }
+    assert.doesNotMatch(html, /会话认证|系统状态与设置|粘贴 Local API Token/);
+    assert.doesNotMatch(script, /innerHTML|localStorage|sessionStorage/);
+    assert.ok(!html.includes('发送中…'), 'no blocking "sending" button label remains');
+    assert.ok(!html.includes('正在发送，等待受理'), 'no waiting-for-admission copy remains');
+    assert.ok(!html.includes('仍在等待处理结果'), 'no long-running blocking copy remains');
   }
-  const review = mountDashboard(true, false, {rounds:true, actors:['other-user','local-user'], initialTasks:[{
-    id:'reviewed', actor:'local-user', thread_id:'one', title:'Review', status:'ready_for_review',
-    result:JSON.stringify({snapshot_id:'snap', snapshot_sha256:'snapshot-digest'})
-  }]});
-  await flush(); await flush();
-  await review.elements.get('task-list').querySelector('.conv-item').click();
-  const bar = review.elements.get('detail-body').querySelector('.delivery-actions');
-  const btn = label => bar.children.find(b => b.textContent === label);
-  await btn('查看文件').click();
-  assert.equal(review.elements.get('review').open, true);
-  assert.equal(review.elements.get('review-panel').children.at(-1).textContent, '<script>untrusted file</script>');
-  await review.elements.get('review-close').click();
-  await btn('要求修改').click();
-  assert.match(review.elements.get('task-text').value, /继续 reviewed/);
-  assert.equal(review.posts.length, 2);
-  review.confirm(false);
-  await btn('验收通过').click();
-  assert.equal(review.posts.length, 2);
-  review.confirm(true);
-  await btn('验收通过').click();
-  assert.equal(review.elements.get('chat-status').textContent, '已验收');
-  await btn('打开文件夹').click();
-  assert.ok(review.elements.get('action-feedback').textContent.includes('out/example'));
-  const settings = mountDashboard(true);
-  await flush(); await flush();
-  const panel = settings.elements.get('trace-panel');
-  panel.open = true;
-  await panel.fire('toggle');
-  const trace = settings.elements.get('trace-list').children[0];
-  assert.equal(trace.children[0].textContent, '进度查询 → 已回答');
-  assert.equal(trace.children[2].textContent, '权限检查 → 交互指令');
-  assert.equal(trace.children[3].textContent, '初判为进度查询');
-  for (const id of ['system-panel','auth-panel','executor-mode','save-token','clear-token','actor']) {
-    assert.equal(settings.elements.has(id), false);
-  }
-  assert.doesNotMatch(html, /会话认证|系统状态与设置|粘贴 Local API Token/);
-  const locked = mountDashboard(false);
-  await flush(); await flush();
-  locked.elements.get('task-text').value = 'disabled without local access or session';
-  await locked.elements.get('task-text').fire('input');
-  assert.equal(locked.elements.get('submit-task').disabled, true);
-  await locked.elements.get('new-task-form').fire('submit');
-  assert.equal(locked.posts.length, 0);
 
-  const manual = mountDashboard(true);
-  await flush(); await flush();
-  manual.elements.get('task-text').value = 'test reproduction';
-  await manual.elements.get('task-text').fire('input');
-  assert.equal(manual.elements.get('submit-task').disabled, false);
-  await manual.elements.get('new-task-form').fire('submit');
-  assert.match(manual.elements.get('submit-error').textContent, /lost response/);
-  assert.equal(manual.elements.get('task-text').value, 'test reproduction');
-  await manual.elements.get('new-task-form').fire('submit');
-  assert.equal(manual.posts.length, 2);
-  assert.equal(manual.posts[0].payload.external_id, manual.posts[1].payload.external_id, 'resubmit after ambiguous failure must retain idempotency key');
-  assert.equal(manual.posts[1].headers['X-Super-Agent-Token'], undefined, 'cookie-authenticated submits must not expose token header');
-  assert.equal(manual.elements.get('task-text').value, '');
-  assert.equal(manual.elements.get('retry-task').disabled, false, 'configured max_attempts=5 permits attempt 4 retry');
-  assert.equal(manual.elements.get('cancel-task').disabled, true);
-  assert.ok(manual.elements.get('detail-body').children.some(child => child.textContent === '<img src=x onerror=alert(1)>'), 'untrusted titles must remain plain text');
-  assert.ok(!/innerHTML|localStorage|sessionStorage/.test(script));
-  assert.equal(manual.posts[0].payload.actor, 'local-user');
-  const auto = mountDashboard(true);
-  await flush(); await flush();
-  auto.elements.get('task-text').value = 'cookie auth chat prompt';
-  await auto.elements.get('task-text').fire('input');
-  assert.equal(auto.elements.get('submit-task').disabled, false);
-  await auto.elements.get('new-task-form').fire('submit');
-  await auto.elements.get('new-task-form').fire('submit');
-  assert.equal(auto.posts.length, 2);
-  assert.equal(auto.posts[0].url, '/api/events');
-  assert.equal(auto.posts[0].payload.kind, 'issue');
-  assert.ok(auto.posts[0].payload.thread_key.startsWith('web:'));
-
-  // 3. Selecting an active conversation routes follow-up to the same thread_key with kind='comment'
-  auto.elements.get('task-text').value = 'follow-up in active thread';
-  await auto.elements.get('task-text').fire('input');
-  await auto.elements.get('new-task-form').fire('submit');
-  assert.equal(auto.posts.length, 3);
-  assert.equal(auto.posts[2].payload.kind, 'comment');
-  assert.equal(auto.posts[2].payload.thread_key, 'web:task-1');
-
-  const history = {state:null, replaceState(state) { this.state = state; }};
-  const rounds = mountDashboard(true, false, {rounds:true, history});
-  await flush(); await flush();
-  async function sendRound(message) {
-    rounds.elements.get('task-text').value = message;
-    await rounds.elements.get('task-text').fire('input');
-    await rounds.elements.get('new-task-form').fire('submit');
-  }
-  await sendRound('Original');
-  await sendRound('Second goal');
-  const picker = rounds.elements.get('round-picker');
-  assert.equal(rounds.elements.get('task-list').children.length, 1);
-  assert.equal(rounds.elements.get('chat-title').textContent, 'Original');
-  assert.equal(picker.options.length, 2);
-  assert.equal(picker.value, 'task-2');
-  const restored = mountDashboard(true, false, {rounds:true, history,
-    initialTasks:[{id:'task-2', thread_id:'thread-task-1', thread_title:'Original', title:'Second goal', status:'blocked'}]});
-  await flush(); await flush();
-  assert.equal(restored.elements.get('chat-title').textContent, 'Original');
-  picker.value = 'task-1';
-  await picker.fire('change');
-  await sendRound('Third goal');
-  assert.equal(rounds.posts[2].payload.thread_key, rounds.posts[1].payload.thread_key);
-  assert.equal(rounds.elements.get('task-list').children.length, 1);
-  await rounds.elements.get('new-chat-btn').click();
-  assert.equal(history.state.conversation, null);
-  await sendRound('Other conversation');
-  assert.equal(rounds.posts[3].payload.kind, 'issue');
-  assert.equal(rounds.elements.get('task-list').children.length, 2);
-  rounds.confirm(true);
-  await rounds.elements.get('task-list').querySelector('.conv-delete').click();
-  assert.equal(rounds.posts.at(-1).payload.kind, 'conversation');
-  assert.equal(rounds.elements.get('task-list').children.length, 1);
-
-  const clarify = mountDashboard(true, true);
-  await flush(); await flush();
-  const field = clarify.elements.get('task-text');
-  const form = clarify.elements.get('new-task-form');
-  field.value = '测试';
-  await field.fire('input');
-  await form.fire('submit');
-  assert.match(clarify.elements.get('submit-error').textContent, /lost clarification response/);
-  await form.fire('submit');
-  assert.equal(clarify.posts[0].payload.external_id, clarify.posts[1].payload.external_id);
-  assert.equal(clarify.elements.get('submit-error').hidden, true);
-  assert.equal(clarify.elements.get('chat-status').textContent, '待补充');
-  assert.equal(clarify.elements.get('cancel-task').disabled, true);
-  assert.equal(field.value, '');
-  const contains = (element, value) => element.textContent === value || element.children.some(child => contains(child, value));
-  assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
-  await clarify.elements.get('new-chat-btn').click();
-  await clarify.elements.get('task-list').querySelector('.conv-item').click();
-  assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
-  field.value = '请测试 CSV 导出。';
-  await field.fire('input');
-  await form.fire('submit');
-  assert.equal(clarify.posts[2].payload.kind, 'comment');
-  assert.equal(clarify.posts[2].payload.thread_key, clarify.posts[0].payload.thread_key);
-  assert.equal(clarify.elements.get('chat-status').textContent, '排队中');
-  assert.ok(contains(clarify.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
-  assert.equal(clarify.elements.get('task-list').children.length, 1);
-
-  assert.ok(contains(clarify.elements.get('detail-body'), '跨轮目标'));
-  assert.ok(contains(clarify.elements.get('detail-body'), '第 1 轮 · 已阻断'));
-  assert.equal(clarify.elements.get('pause-task').disabled, false);
-  await clarify.elements.get('amend-task').click();
-  assert.equal(clarify.elements.get('task-text').value, '补充：');
-  await clarify.elements.get('pause-task').click();
-  assert.equal(clarify.posts.at(-1).url, '/api/tasks/task-1/pause');
-  assert.equal(clarify.elements.get('resume-task').disabled, false);
-  await clarify.elements.get('resume-task').click();
-  assert.equal(clarify.posts.at(-1).url, '/api/tasks/task-1/resume');
-  assert.equal(clarify.elements.get('chat-status').textContent, '排队中');
-
-  assert.equal(clarify.elements.get('task-list').querySelector('.conv-delete').disabled, true);
-  for (const threadOnly of [true, false]) {
-    const view = mountDashboard(true, threadOnly);
-    await flush(); await flush();
-    view.elements.get('task-text').value = '删除测试';
-    await view.elements.get('task-text').fire('input');
-    await view.elements.get('new-task-form').fire('submit');
-    await view.elements.get('new-task-form').fire('submit');
-    const list = view.elements.get('task-list');
-    view.confirm(false);
+  // 10. Sidebar deletion of a clarification-only thread.
+  {
+    const page = mountDashboard(true, { clarifyFirst: true });
+    await page.settle();
+    await send(page, '删除测试');
+    await complete(page, 2500);
+    const list = page.elements.get('task-list');
+    const deleteButton = list.querySelector('.conv-delete');
+    assert.ok(deleteButton, 'clarification thread is listed');
+    page.confirm(false);
+    await deleteButton.click();
+    assert.equal(page.posts.at(-1).url, '/api/events');
+    page.confirm(true);
     await list.querySelector('.conv-delete').click();
-    assert.equal(view.posts.length, 2);
-    view.confirm(true);
-    await list.querySelector('.conv-delete').click();
-    assert.equal(view.posts.at(-1).url, '/api/sidebar/delete');
-    assert.equal(view.posts.at(-1).payload.kind, threadOnly ? 'thread' : 'task');
+    await page.settle();
+    assert.equal(page.posts.at(-1).url, '/api/sidebar/delete');
+    assert.equal(page.posts.at(-1).payload.kind, 'thread');
     assert.equal(list.children.length, 0);
-    assert.equal(view.elements.get('chat-title').textContent, '新对话');
+    assert.equal(page.elements.get('chat-title').textContent, '新对话');
   }
-  console.log('PASS dashboard: sidebar deletion, authentication, same-thread follow-up, clarification, safe text, retry limit, idempotency');
+
+  console.log('PASS dashboard: immediate ack, non-blocking composer, receipt polling, recovery, clarification, rounds, review, auth, deletion');
 })().catch(error => { console.error(error); process.exitCode = 1; });

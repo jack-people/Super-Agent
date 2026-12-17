@@ -843,7 +843,8 @@ button,input,textarea,select{font:inherit}
   const supportedModes = new Set(Object.keys(modeLabels));
   const state = {
     status:null, tasks:[], selectedId:null, detail:null, detailBundle:null,
-    submitting:false, actionBusy:false, polling:false, pendingRefresh:false, sequence:0, pendingEvent:null,
+    actionBusy:false, polling:false, pendingRefresh:false, sequence:0,
+    pending:[], pendingTimer:null, draftKey:null,
     sidebarCollapsed:false, eventSource:null, streamThreadId:null, liveJobs:[], streamTimer:null
   };
   const isAuthed = () => Boolean(state.status?.authenticated);
@@ -854,7 +855,7 @@ button,input,textarea,select{font:inherit}
   function badge(status) { return node('span', labels[status] || text(status), 'badge' + (Object.prototype.hasOwnProperty.call(labels, status) ? ' ' + status : '')); }
 
   async function api(path, body, opts = {}) {
-    const options = { method:body === undefined ? 'GET' : 'POST', cache:'no-store', credentials:'same-origin', headers:{ Accept:'application/json' } };
+    const options = { method:body === undefined ? 'GET' : 'POST', cache:'no-store', credentials:'same-origin', headers:{ Accept:'application/json', ...(opts.headers || {}) } };
     if (body !== undefined) {
       if (!isAuthed()) throw new Error('请使用服务启动链接打开页面。');
       options.headers['Content-Type'] = 'application/json';
@@ -876,41 +877,202 @@ button,input,textarea,select{font:inherit}
     finally { clearTimeout(timeout); }
   }
 
-  // The model and its sandbox tools finish before the synchronous POST returns.
-  // A lost response is not a failed execution. Look up the exact event, never repost it.
-  async function findReceipt(payload, threadId) {
-    const {events} = await api(threadId ? '/api/threads/' + encodeURIComponent(threadId) : '/api/events');
-    const match = events.find(row => row.source === payload.source && row.external_id === payload.external_id
-      && row.repository === payload.repository);
-    if (!match) return null;
-    if (!threadId && ['answered','clarify'].includes(match.decision)) {
-      const {threads} = await api('/api/threads');
-      threadId = threads.find(row => row.external_key === payload.thread_key)?.id;
-      if (!threadId) return null;
-    }
-    return {...match, duplicate:true, thread_id:threadId};
+  // The dashboard submits messages asynchronously: the server acknowledges
+  // receipt immediately and routes in the background, while the chat shows the
+  // message at once and polls its receipt until the result is ready.
+  function threadKeyOf(thread) {
+    return thread ? (thread.external_key || ('thread:' + thread.id)) : '';
   }
-
-  async function submitEvent(payload, threadId) {
-    const waiting = setTimeout(() => {
-      $('submit-feedback').textContent = '仍在等待处理结果，运行工具可能需要一些时间，请勿重复发送。';
-    }, 5000);
-    try {
-      return await api('/api/events', payload, {timeoutMs:180000});
-    } catch (err) {
-      if (err.name !== 'AbortError' && err.name !== 'TypeError') throw err;
-    } finally {
-      clearTimeout(waiting);
+  function currentContextKey() {
+    return state.selectedId || (state.draftKey ? 'draft:' + state.draftKey : '');
+  }
+  function draftPending() {
+    return state.draftKey ? state.pending.filter(item => item.threadKey === state.draftKey && item.contextKey === 'draft:' + state.draftKey) : [];
+  }
+  function pendingForThread(thread) {
+    if (!thread) return [];
+    const key = threadKeyOf(thread);
+    return state.pending.filter(item => item.threadKey === key || (item.threadId && item.threadId === thread.id));
+  }
+  function pendingRows(container, items, fallbackActor) {
+    for (const item of items) {
+      const userRow = node('div', undefined, 'msg-row user');
+      const userMeta = node('div', undefined, 'msg-meta');
+      userMeta.append(node('span', item.actor || fallbackActor || 'user'), node('span', date(item.createdAt)));
+      userRow.append(userMeta, node('div', item.text, 'msg-bubble'));
+      container.append(userRow);
+      const replyRow = node('div', undefined, 'msg-row assistant');
+      const replyMeta = node('div', undefined, 'msg-meta');
+      const failed = item.status === 'failed';
+      replyMeta.append(node('span', 'Super-Agent'), node('span', failed ? '处理失败' : '已收到', 'badge ' + (failed ? 'failed' : 'running')));
+      replyRow.append(replyMeta, node('div', failed ? (item.error || '处理失败，请稍后重试。') : '已收到，正在处理…', 'msg-bubble'));
+      container.append(replyRow);
     }
-    $('submit-feedback').textContent = '连接中断，正在核对原消息的处理结果…';
+  }
+  function updatePendingFeedback() {
+    const active = state.pending.filter(item => item.status === 'sending' || item.status === 'processing');
+    if (active.length === 1) $('submit-feedback').textContent = '已收到，正在处理…';
+    else if (active.length > 1) $('submit-feedback').textContent = '已收到 ' + active.length + ' 条消息，正在处理…';
+  }
+  function renderPendingView() {
+    const items = draftPending();
+    if (!items.length) { renderWelcome(); return; }
+    const latest = items[items.length - 1];
+    const title = (latest.text.split('\n')[0] || '新对话').slice(0, 120);
+    $('round-picker').hidden = true;
+    $('chat-title').textContent = title;
+    $('chat-status').textContent = '处理中';
+    $('chat-status').className = 'badge running';
+    $('chat-status').hidden = false;
+    const fragment = document.createDocumentFragment();
+    fragment.append(node('h3', title, 'chat-thread-title'));
+    pendingRows(fragment, items, latest.actor);
+    $('detail-body').replaceChildren(fragment);
+    controls();
+  }
+  function rerenderCurrent() {
+    if (state.selectedId && state.detailBundle) {
+      renderDetail(state.detail, (state.detailBundle && state.detailBundle.logs) || [], state.detailBundle);
+    } else if (!state.selectedId) {
+      if (draftPending().length) renderPendingView();
+      else renderWelcome();
+    }
+  }
+  function restoreComposer(item) {
+    if (!$('task-text').value.trim()) {
+      $('task-text').value = item.text;
+      autoSizeComposer();
+    }
+    controls();
+  }
+  function uniqueToken() {
+    return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
+  }
+  async function finishPending(item, data) {
+    const index = state.pending.indexOf(item);
+    if (index < 0) return;
+    state.pending.splice(index, 1);
+    const decision = data && data.decision;
+    const currentThread = state.detailBundle?.thread || null;
+    const sameConversation = item.contextKey === currentContextKey()
+      || Boolean(currentThread && item.threadKey === threadKeyOf(currentThread));
+    if (['accepted', 'reopened', 'continued', 'inspect'].includes(decision) && data.task_id) {
+      $('submit-feedback').textContent = decision === 'continued' ? '已记录补充要求，执行器将在可接收时读取。'
+        : decision === 'reopened' ? '已触发新一轮迭代：' + text(data.task_id)
+        : (data.duplicate ? '已关联任务：' : '已发送：') + text(data.task_id);
+      if (sameConversation) {
+        if (state.selectedId === data.task_id) await loadDetail(data.task_id, state.sequence);
+        else await selectConversation(data.task_id);
+      }
+    } else if (['clarify', 'answered'].includes(decision)) {
+      $('submit-feedback').textContent = decision === 'answered' ? '已答复。' : '已发送，等待你补充信息。';
+      if (sameConversation && data.thread_id) {
+        if (currentThread && currentThread.id === data.thread_id) await loadDetail(state.selectedId, state.sequence);
+        else await selectConversation('thread:' + data.thread_id, item.payload);
+      }
+    } else if (['rejected', 'ignored'].includes(decision)) {
+      error('submit-error', '任务' + (decision === 'rejected' ? '被拒绝' : '被忽略') + '：' + text(data.reason || data.error || '请检查授权范围与任务内容。'));
+      $('submit-feedback').textContent = '';
+      restoreComposer(item);
+      if (sameConversation) rerenderCurrent();
+    } else {
+      error('submit-error', '提交失败：' + text(data.error || data.reason || '未收到有效的任务接受结果，请检查对话列表。'));
+      $('submit-feedback').textContent = '';
+      restoreComposer(item);
+      if (sameConversation) rerenderCurrent();
+    }
+    await refresh();
+    updatePendingFeedback();
+    controls();
+  }
+  async function lookupReceipt(item) {
+    const path = item.receiptId
+      ? '/api/receipts/' + encodeURIComponent(item.receiptId)
+      : '/api/receipts?source=' + encodeURIComponent(item.payload.source) + '&external_id=' + encodeURIComponent(item.payload.external_id);
+    return api(path, undefined, { timeoutMs: 10000 });
+  }
+  async function lookupPersistedEvent(item) {
+    const { events } = await api('/api/events');
+    const match = events.find(row => row.source === item.payload.source && row.external_id === item.payload.external_id && row.repository === item.payload.repository);
+    if (!match) return null;
+    let threadId = item.threadId || null;
+    if (!threadId) {
+      const { threads } = await api('/api/threads');
+      threadId = threads.find(row => row.external_key === item.threadKey)?.id || null;
+    }
+    return { ...match, duplicate: true, status: 'completed', thread_id: threadId };
+  }
+  async function recoverPending(item) {
     for (let attempt = 0; attempt < 5; attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 3000));
       try {
-        const receipt = await findReceipt(payload, threadId);
-        if (receipt) return receipt;
-      } catch (_) { break; }
+        const data = await lookupReceipt(item);
+        if (data.status === 'processing') {
+          item.status = 'processing';
+          item.receiptId = data.receipt_id || item.receiptId;
+          updatePendingFeedback();
+          schedulePendingPoll(500);
+          return;
+        }
+        if (data.status === 'completed' || data.status === 'failed') { await finishPending(item, data); return; }
+      } catch (_) {
+        try {
+          const receipt = await lookupPersistedEvent(item);
+          if (receipt) { await finishPending(item, receipt); return; }
+        } catch (_) {}
+      }
     }
-    return null;
+    await finishPending(item, { status: 'failed', decision: 'error', error: '连接中断，暂未确认消息是否已受理，请检查对话列表后再决定是否重发。' });
+  }
+  function schedulePendingPoll(delay = 600) {
+    if (state.pendingTimer) return;
+    state.pendingTimer = setTimeout(async () => {
+      state.pendingTimer = null;
+      const active = state.pending.filter(item => item.status === 'processing');
+      for (const item of active) {
+        if (state.pending.indexOf(item) < 0) continue;
+        try {
+          const data = await lookupReceipt(item);
+          if (data.status === 'completed' || data.status === 'failed') await finishPending(item, data);
+          else if (data.receipt_id) item.receiptId = data.receipt_id;
+        } catch (err) {
+          if (err && /HTTP 404/.test(err.message || '')) {
+            item.notFound = (item.notFound || 0) + 1;
+            if (item.notFound >= 3) {
+              try {
+                const receipt = await lookupPersistedEvent(item);
+                if (receipt) await finishPending(item, receipt);
+                else await finishPending(item, { status: 'failed', decision: 'error', error: '消息处理状态未知，请刷新对话列表确认后再决定是否重发。' });
+              } catch (_) {}
+            }
+          }
+        }
+      }
+      if (state.pending.some(item => item.status === 'processing')) schedulePendingPoll(800);
+    }, delay);
+  }
+  async function dispatchPending(item) {
+    try {
+      const data = await api('/api/events', item.payload, { timeoutMs: 15000, headers: { 'X-Super-Agent-Async': '1' } });
+      if (data && (data.status === 'processing' || data.decision === 'received')) {
+        item.status = 'processing';
+        item.receiptId = data.receipt_id || null;
+        item.threadId = data.thread_id || item.threadId;
+        updatePendingFeedback();
+        schedulePendingPoll(350);
+        return;
+      }
+      await finishPending(item, data);
+    } catch (err) {
+      if (err && (err.name === 'TypeError' || err.name === 'AbortError' || /请求超时|network|fetch/i.test(err.message || ''))) {
+        item.status = 'processing';
+        void recoverPending(item);
+      } else {
+        await finishPending(item, { decision: 'error', error: err && err.message ? err.message : '发送失败' });
+      }
+    }
   }
 
   function updateSidebarToggle() {
@@ -931,10 +1093,9 @@ button,input,textarea,select{font:inherit}
     const allowed = Boolean(currentActor());
     const modeOk = state.status && supportedModes.has(state.status.mode);
     const emptyRevision = /^继续 [a-f0-9]{32}，修改要求：\s*$/i.test($('task-text').value);
-    $('submit-task').disabled = !authed || !allowed || !modeOk || !$('task-text').value.trim() || emptyRevision || state.submitting || Boolean(state.selectedId && !state.detailBundle);
-    $('submit-task').textContent = state.submitting ? '发送中…' : '发送';
-    if ($('example')) $('example').disabled = state.submitting;
-    $('task-text').disabled = state.submitting;
+    $('submit-task').disabled = !authed || !allowed || !modeOk || !$('task-text').value.trim() || emptyRevision || Boolean(state.selectedId && !state.detailBundle);
+    $('submit-task').textContent = '发送';
+    if ($('example')) $('example').disabled = false;
     const task = state.detail;
     const unavailable = !authed || !modeOk || state.actionBusy || !task || Boolean(task.cancel_requested);
     $('amend-task').hidden = unavailable || !['queued','running'].includes(task.status);
@@ -1010,7 +1171,10 @@ button,input,textarea,select{font:inherit}
 
   function renderStatus() {
     controls();
-    if (!state.selectedId) renderWelcome();
+    if (!state.selectedId) {
+      if (draftPending().length) renderPendingView();
+      else renderWelcome();
+    }
   }
 
   let deleting = false, listRevision = 0;
@@ -1130,7 +1294,7 @@ button,input,textarea,select{font:inherit}
     if (task.status === 'ready_for_review') {
       bar.append(reviewButton('要求修改', () => {
         const input = $('task-text');
-        if (state.selectedId !== ctx.id || state.submitting) return;
+        if (state.selectedId !== ctx.id) return;
         if (currentActor() !== task.actor) {
           error('action-error', '原任务发起人已不在授权名单中。');
           return;
@@ -1149,7 +1313,7 @@ button,input,textarea,select{font:inherit}
         } catch (err) { error('action-error', err.message); }
       }, 'approve'));
     }
-    for (const b of bar.children) b.disabled = !isAuthed() || state.submitting;
+    for (const b of bar.children) b.disabled = !isAuthed();
     container.append(bar);
   }
 
@@ -1405,7 +1569,7 @@ button,input,textarea,select{font:inherit}
     const exampleBtn = node('button', '填充示例任务', 'chip-btn');
     exampleBtn.id = 'example';
     exampleBtn.type = 'button';
-    exampleBtn.disabled = state.submitting;
+    exampleBtn.disabled = false;
     exampleBtn.addEventListener('click', () => {
       $('task-text').value = '模拟任务：检查大文件导出失败的问题。\n目标：验证任务排队、日志记录和待验收状态。\n验收标准：产生模拟执行结果；不调用真实模型，不修改 GitHub。';
       autoSizeComposer();
@@ -1482,7 +1646,7 @@ button,input,textarea,select{font:inherit}
             const confirm = node('button', '确认需求并开始执行', 'btn');
             confirm.type = 'button';
             confirm.addEventListener('click', () => {
-              if (state.submitting || $('task-text').value.trim()) return;
+              if ($('task-text').value.trim()) return;
               $('task-text').value = approval[1];
               controls();
               $('new-task-form').requestSubmit();
@@ -1506,6 +1670,9 @@ button,input,textarea,select{font:inherit}
       userRow.append(userMeta, userBubble);
       fragment.append(userRow);
     }
+
+    const pendingItems = pendingForThread(thread);
+    if (pendingItems.length) pendingRows(fragment, pendingItems, task?.actor);
 
     if (!task) {
       body.replaceChildren(fragment);
@@ -1732,6 +1899,7 @@ button,input,textarea,select{font:inherit}
 
   async function selectConversation(id, focus = 'latest') {
     rememberSelection(id);
+    state.draftKey = null;
     $('round-picker').hidden = true;
     if (state.selectedId !== id) { closeStream(); state.liveJobs = []; }
     state.selectedId = id; state.detail = null; state.detailBundle = null; const sequence = ++state.sequence;
@@ -1745,7 +1913,7 @@ button,input,textarea,select{font:inherit}
   function startNewChat() {
     rememberSelection(null);
     closeStream(); state.liveJobs = [];
-    state.selectedId = null; state.detail = null; state.detailBundle = null; ++state.sequence;
+    state.selectedId = null; state.detail = null; state.detailBundle = null; state.draftKey = null; ++state.sequence;
     error('action-error', ''); $('action-feedback').textContent = '';
     renderTasks(); renderWelcome(); controls();
     $('task-text').focus();
@@ -1800,72 +1968,50 @@ button,input,textarea,select{font:inherit}
   $('task-text').addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      if (!$('submit-task').disabled && !state.submitting) $('new-task-form').dispatchEvent(new Event('submit', { cancelable: true }));
+      if (!$('submit-task').disabled) $('new-task-form').dispatchEvent(new Event('submit', { cancelable: true }));
     }
   });
   $('search').addEventListener('input', renderTasks);
   $('round-picker').addEventListener('change', () => selectConversation($('round-picker').value));
   $('filter').addEventListener('change', renderTasks);
 
-  $('new-task-form').addEventListener('submit', async event => {
+  $('new-task-form').addEventListener('submit', event => {
     event.preventDefault();
-    if ($('submit-task').disabled || state.submitting) return;
+    if ($('submit-task').disabled) return;
     const taskText = $('task-text').value.trim();
+    if (!taskText) return;
     const actor = currentActor();
     const activeThread = state.selectedId && state.detailBundle && state.detailBundle.thread ? state.detailBundle.thread : null;
     if (state.selectedId && !activeThread?.id) {
-      error('submit-error', '当前对话尚未加载完成，请刷新后再发送。');
+      error('submit-error', '当前对话尚未加载完成，请稍后再发送。');
       return;
     }
-    const activeThreadKey = activeThread ? (activeThread.external_key || ('thread:' + activeThread.id)) : '';
-    const reqKind = activeThreadKey ? 'comment' : 'issue';
-    state.submitting = true; controls(); error('submit-error', ''); $('submit-feedback').textContent = '正在发送，等待受理…';
-    const signature = JSON.stringify([state.status.repository, actor, activeThreadKey, reqKind, taskText]);
-    if (!state.pendingEvent || state.pendingEvent.signature !== signature) {
-      const unique = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
-      const threadKey = activeThreadKey || ('web:' + unique);
-      state.pendingEvent = { signature, payload:{ source:'manual', external_id:'manual-' + unique, repository:state.status.repository, actor, kind:reqKind, thread_key:threadKey, text:taskText, addressed:true } };
+    let threadKey = activeThread ? threadKeyOf(activeThread) : '';
+    let reqKind = threadKey ? 'comment' : 'issue';
+    if (!threadKey && state.draftKey) {
+      threadKey = state.draftKey;
+      reqKind = 'comment';
     }
-    const payload = state.pendingEvent.payload;
-    const origin = state.sequence;
-    try {
-      const data = await submitEvent(payload, activeThread?.id);
-      if (!data) {
-        $('submit-feedback').textContent = '';
-        error('submit-error', '暂未确认处理结果，服务可能仍在运行。请先查看原对话，原消息已保留。');
-        return;
-      }
-      if (['accepted', 'reopened', 'continued', 'inspect'].includes(data.decision) && data.task_id) {
-        state.pendingEvent = null;
-        if (data.decision === 'continued') $('submit-feedback').textContent = '已记录补充要求，执行器将在可接收时读取。';
-        else if (data.decision === 'reopened') $('submit-feedback').textContent = '已触发新一轮迭代：' + text(data.task_id);
-        else $('submit-feedback').textContent = (data.duplicate ? '已关联任务：' : '已发送：') + text(data.task_id);
-        if ($('task-text').value.trim() === taskText) $('task-text').value = '';
-        autoSizeComposer();
-        if (state.sequence === origin) await selectConversation(data.task_id);
-      } else if (['clarify', 'answered'].includes(data.decision) && data.thread_id) {
-        state.pendingEvent = null;
-        $('submit-feedback').textContent = data.decision === 'answered' ? '已答复。' : '已发送，等待你补充信息。';
-        if ($('task-text').value.trim() === taskText) $('task-text').value = '';
-        autoSizeComposer();
-        if (state.sequence === origin) {
-          await selectConversation('thread:' + data.thread_id, payload);
-        }
-      } else if (['rejected', 'ignored'].includes(data.decision)) {
-        $('submit-feedback').textContent = '';
-        error('submit-error', '任务' + (data.decision === 'rejected' ? '被拒绝' : '被忽略') + '：' + text(data.reason || data.error || '请检查授权范围与任务内容。'));
-      } else {
-        throw new Error('未收到有效的任务接受结果，请检查对话列表。');
-      }
-      await refresh();
-    } catch (err) {
-      $('submit-feedback').textContent = '';
-      error('submit-error', '提交失败：' + err.message);
-    } finally {
-      state.submitting = false; controls();
+    const unique = uniqueToken();
+    if (!threadKey) {
+      threadKey = 'web:' + unique;
+      state.draftKey = threadKey;
     }
+    const payload = { source:'manual', external_id:'manual-' + unique, repository:state.status.repository, actor, kind:reqKind, thread_key:threadKey, text:taskText, addressed:true };
+    const item = {
+      id: unique, text: taskText, actor, threadKey, payload,
+      status: 'sending', error: '',
+      createdAt: new Date().toISOString(),
+      contextKey: state.selectedId ? state.selectedId : 'draft:' + threadKey,
+      threadId: activeThread?.id || null,
+    };
+    state.pending.push(item);
+    error('submit-error', '');
+    if ($('task-text').value.trim() === taskText) { $('task-text').value = ''; autoSizeComposer(); }
+    $('submit-feedback').textContent = '已收到，正在处理…';
+    rerenderCurrent();
+    controls();
+    void dispatchPending(item);
   });
 
   async function action(kind) {

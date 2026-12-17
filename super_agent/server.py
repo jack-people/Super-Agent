@@ -76,6 +76,8 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 return False
             if path in ("/api/status", "/api/route-traces", "/api/events", "/api/sidebar/delete"):
                 return True
+            if path == "/api/receipts" or path.startswith("/api/receipts/"):
+                return True
             parts = path.split("/")
             return (len(parts) == 5 and parts[1:3] == ["api", "tasks"]
                     and parts[4] in ("cancel", "pause", "resume", "retry", "delivery"))
@@ -203,6 +205,27 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     self.send(200, {"tasks": app.store.tasks()})
                 elif path == "/api/events":
                     self.send(200, {"events": app.store.events()})
+                elif path == "/api/receipts" or path.startswith("/api/receipts/"):
+                    if not self.local_dashboard(path) and not self.is_authenticated():
+                        self.send(401, {"error": "authentication required"})
+                        return
+                    if path == "/api/receipts":
+                        query = parse_qs(urlsplit(self.path).query)
+                        source = (query.get("source") or [""])[0]
+                        external_id = (query.get("external_id") or [""])[0]
+                        if not source or not external_id:
+                            raise UserError("source and external_id are required")
+                        receipt = app.inbox.find(source, external_id)
+                    else:
+                        parts = path.strip("/").split("/")
+                        if len(parts) != 3:
+                            self.send(404, {"error": "not found"})
+                            return
+                        receipt = app.inbox.get(parts[2])
+                    if receipt is None:
+                        self.send(404, {"error": "receipt not found"})
+                    else:
+                        self.send(200, receipt)
                 elif path == "/api/threads":
                     self.send(200, {"threads": app.thread_manager.list()})
                 elif path.startswith("/api/threads/") and path.endswith("/jobs"):
@@ -255,6 +278,8 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     self.send(200, bundle)
                 else:
                     self.send(404, {"error": "not found"})
+            except UserError as exc:
+                self.send(400, {"error": str(exc)})
             except KeyError:
                 self.send(404, {"error": "task not found"})
             except Exception:
@@ -320,7 +345,11 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 elif path == "/api/events":
                     if data.get("source") != "manual":
                         raise UserError("manual endpoint only accepts source=manual; GitHub requires signed webhook")
-                    self.send(200, app.engine.receive(data))
+                    async_header = self.headers.get("X-Super-Agent-Async", "").strip().lower()
+                    if async_header in ("1", "true", "yes"):
+                        self.send(202, app.inbox.submit(data))
+                    else:
+                        self.send(200, app.engine.receive(data))
                 elif path == "/api/feishu/events":
                     from .adapters.feishu import FEISHU_THREAD_RE
                     cfg = app.engine.config

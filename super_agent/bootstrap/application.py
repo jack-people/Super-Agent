@@ -6,6 +6,7 @@ from ..adapters.github_poller import GitHubPoller
 from ..application.engine import Engine
 from ..application.evaluation import EvaluationPipeline
 from ..application.event_bus import ThreadEventBus
+from ..application.inbox import MessageInbox
 from ..application.memory import MemoryService
 from ..application.outbox import OutboxDispatcher
 from ..application.thread_manager import ThreadManager
@@ -72,6 +73,7 @@ class Application:
             self.memory = MemoryService(self.store, config, self.state_dir,
                                         context_store=self.context_store)
             self.engine = Engine(self.store, config, evaluator=resolved_evaluator, memory=self.memory, event_bus=self.event_bus)
+            self.inbox = MessageInbox(self.engine)
             self.jobs = BackgroundJobManager(self.engine, config, self.state_dir, self.event_bus)
             art_dir = (getattr(config, "artifact_store_dir", "") or "").strip()
             snapshot_dir = Path(art_dir).expanduser().resolve() if art_dir else (self.state_dir / "snapshots")
@@ -148,6 +150,7 @@ class Application:
         if role in ("all", "control-plane"):
             self.jobs.recover_interrupted()
             self.store.expire_stale_subscriptions()
+            self.inbox.start()
         if role == "all":
             self.workers.start()
             self.outbox.start()
@@ -162,6 +165,7 @@ class Application:
             self.workers.start()
 
     def close(self):
+        self.inbox.close()
         self.delivery.sandbox.close()
         self.github_poller.close()
         self.watchdog.close()
