@@ -613,6 +613,27 @@ class Router:
                 )
 
             if creates_ticket and task_id:
+                base_commit = ""
+                if effective_project_id:
+                    from ..runtime.workspace_binding import read_repo_head, verify_base_commit
+                    from .projects import validate_registered_root
+                    project = db.execute(
+                        "SELECT root_ref FROM projects WHERE id=? AND status='active'",
+                        (effective_project_id,),
+                    ).fetchone()
+                    if project is None:
+                        raise UserError("Project is unavailable at task approval")
+                    repo_root = validate_registered_root(project["root_ref"])
+                    if resume_source:
+                        source = db.execute(
+                            "SELECT base_commit FROM tasks WHERE id=? AND project_id=? AND actor=? AND repository=?",
+                            (resume_source, effective_project_id, event["actor"], event["repository"]),
+                        ).fetchone()
+                        if source is None or not source["base_commit"]:
+                            raise UserError("Recovery source has no fixed baseline")
+                        base_commit = verify_base_commit(repo_root, source["base_commit"])
+                    else:
+                        base_commit = read_repo_head(repo_root)
                 plan = requirements.approved(getattr(evaluated, "requirements", None))
                 task_text = plan["goal"] if plan else action_text or event["text"]
                 title = task_text.splitlines()[0][:120]
@@ -622,9 +643,9 @@ class Router:
                 )
                 b_ver = proj_row["binding_version"] if proj_row else 0
                 db.execute(
-                    "INSERT INTO tasks(id,event_id,repository,actor,title,text,status,created_at,updated_at,project_id,binding_version) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (task_id, event_id, event["repository"], event["actor"], title, task_text, "queued", stamp, stamp, effective_project_id, b_ver),
+                    "INSERT INTO tasks(id,event_id,repository,actor,title,text,status,created_at,updated_at,project_id,binding_version,base_commit) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (task_id, event_id, event["repository"], event["actor"], title, task_text, "queued", stamp, stamp, effective_project_id, b_ver, base_commit),
                 )
                 db.execute(
                     "INSERT INTO tickets(id,thread_id,status,created_at,updated_at) VALUES(?,?,?,?,?)",

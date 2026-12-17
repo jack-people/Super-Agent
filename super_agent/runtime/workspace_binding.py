@@ -135,9 +135,8 @@ def resolve_task_binding(
 
     base_commit = str(task.get("base_commit") or "").strip()
     if not base_commit:
-        base_commit = read_repo_head(root, git_bin=git_bin)
-    else:
-        verify_base_commit(root, base_commit, git_bin=git_bin)
+        raise WorkspaceBindingError("approved task has no fixed base_commit")
+    verify_base_commit(root, base_commit, git_bin=git_bin)
 
     assignment_id = str(task.get("assignment_id") or "none")
     attempt = int(task.get("attempt") or 1)
@@ -174,6 +173,39 @@ def resolve_task_binding(
                 ),
             )
     return binding
+
+
+def verified_linked_worktree(repo_root: str | Path, candidate: str | Path, *,
+                             ticket_id: str, git_bin: str = "git",
+                             expected_branch: str = "") -> str:
+    """Verify a registered task worktree against its owning repository."""
+    repo = Path(repo_root).resolve()
+    tree = Path(candidate).resolve()
+    if tree == repo or not tree.is_dir():
+        raise WorkspaceBindingError("invalid task worktree path")
+
+    def value(path: Path, *args: str) -> str:
+        result = _git(path, git_bin, *args)
+        if result.returncode:
+            raise WorkspaceBindingError("task worktree is not available")
+        return result.stdout.strip()
+
+    if Path(value(tree, "rev-parse", "--show-toplevel")).resolve() != tree:
+        raise WorkspaceBindingError("task worktree top-level mismatch")
+    if Path(value(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != Path(
+        value(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    ).resolve():
+        raise WorkspaceBindingError("task worktree belongs to another repository")
+    branch = value(tree, "symbolic-ref", "--short", "HEAD")
+    if expected_branch and branch != expected_branch:
+        raise WorkspaceBindingError("task worktree branch mismatch")
+    if not branch.startswith(f"sa/{ticket_id[:12]}-"):
+        raise WorkspaceBindingError("task worktree belongs to another ticket")
+    listing = value(repo, "worktree", "list", "--porcelain")
+    registered = [line[9:] for line in listing.splitlines() if line.startswith("worktree ")]
+    if not any(Path(item).resolve() == tree for item in registered):
+        raise WorkspaceBindingError("task worktree is not registered")
+    return branch
 
 
 def binding_from_task(task: dict[str, Any], *, verify: bool = True, git_bin: str = "git") -> WorkspaceBinding | None:
