@@ -93,8 +93,11 @@ def main():
                 print(f"GitHub Poller: ENABLED ({', '.join(config.github_poll_events)}, every {config.github_poll_interval}s)", flush=True)
             print(f"State directory: {app.state_dir}", flush=True)
             print(f"Output directory: {app.outputs.root}", flush=True)
-            print(f"Dashboard (auto-login): http://127.0.0.1:{server.server_port}/?token={token}", flush=True)
-            print(f"Local API token (API / fallback): {token}", flush=True)
+            if config.local_dashboard_access and args.host == "127.0.0.1":
+                print(f"Dashboard: http://127.0.0.1:{server.server_port}/", flush=True)
+            else:
+                print(f"Dashboard (auto-login): http://127.0.0.1:{server.server_port}/?token={token}", flush=True)
+                print(f"Local API token (API / fallback): {token}", flush=True)
             print("Simulation is default. Local process execution is opt-in and is not a security sandbox. Ctrl+C to stop.", flush=True)
             while not stopping.is_set():
                 if feishu_process is not None and feishu_process.poll() is not None:

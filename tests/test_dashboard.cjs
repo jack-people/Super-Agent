@@ -47,9 +47,10 @@ class Element {
 
 function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
-  const elements = new Map(ids.map(id => [id, new Element(['actor', 'executor-mode'].includes(id) ? 'select' : 'div')]));
+  const elements = new Map(ids.map(id => [id, new Element('div')]));
   const document = { getElementById: id => elements.get(id), createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment') };
   const status = { repository: 'example/demo', allowed_actors: ['local-user'], mode: 'simulation', executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2, auto_accept: false, max_attempts: 5, authenticated: initialAuthed };
+  if (scenario?.actors) status.allowed_actors = scenario.actors;
   const posts = [];
   let tasks = scenario?.initialTasks || [], threads = [], loseFirstResponse = true, randomId = 0;
   const question = '请补充需要测试的功能和预期结果。';
@@ -66,16 +67,7 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
     if (options.method === 'POST') {
       const payload = JSON.parse(options.body);
       posts.push({ url, payload, headers: options.headers });
-      if (url === '/api/auth/session') {
-        if (payload.token !== 'local-test-token-123456') return result({ error: 'invalid token' }, 401);
-        status.authenticated = true;
-        return result({ authenticated: true });
-      }
-      if (url === '/api/auth/logout') {
-        status.authenticated = false;
-        return result({ authenticated: false });
-      }
-      if (!status.authenticated && options.headers['X-Super-Agent-Token'] !== 'local-test-token-123456') {
+      if (!status.authenticated) {
         return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
       }
       if (url === '/api/sidebar/delete') {
@@ -90,10 +82,6 @@ function mountDashboard(initialAuthed, clarifyFirst = false, scenario = null) {
         if (payload.action === 'file') return result({text:'<script>untrusted file</script>'});
         if (payload.action === 'folder') return result({opened:false,path:'out/example'});
         if (payload.action === 'accept') { tasks[0].status = 'accepted'; return result({status:'accepted'}); }
-      }
-      if (url === '/api/settings/executor-mode') {
-        status.mode = payload.mode;
-        return result({ mode: status.mode });
       }
       if (['/api/tasks/task-1/pause','/api/tasks/task-1/resume'].includes(url)) {
         tasks[0].status = url.endsWith('/pause') ? 'paused' : 'queued';
@@ -228,7 +216,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
       }
     }
   }
-  const review = mountDashboard(true, false, {rounds:true, initialTasks:[{
+  const review = mountDashboard(true, false, {rounds:true, actors:['other-user','local-user'], initialTasks:[{
     id:'reviewed', actor:'local-user', thread_id:'one', title:'Review', status:'ready_for_review',
     result:JSON.stringify({snapshot_id:'snap', snapshot_sha256:'snapshot-digest'})
   }]});
@@ -260,33 +248,20 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(trace.children[0].textContent, '进度查询 → 已回答');
   assert.equal(trace.children[2].textContent, '权限检查 → 交互指令');
   assert.equal(trace.children[3].textContent, '初判为进度查询');
-  settings.elements.get('executor-mode').value = 'opensandbox';
-  await settings.elements.get('executor-mode').fire('change');
-  assert.equal(settings.elements.get('apply-executor-mode').disabled, false);
-  await settings.elements.get('apply-executor-mode').fire('click');
-  assert.equal(settings.posts[0].url, '/api/settings/executor-mode');
-  assert.equal(settings.elements.get('mode').textContent, 'OpenSandbox');
-  assert.equal(settings.elements.get('database-backend').textContent, 'PostgreSQL');
-
-  // 1. Unauthenticated flow -> fallback sidebar token login -> submit idempotency -> logout
-  const manual = mountDashboard(false);
+  for (const id of ['system-panel','auth-panel','executor-mode','save-token','clear-token','actor']) {
+    assert.equal(settings.elements.has(id), false);
+  }
+  assert.doesNotMatch(html, /会话认证|系统状态与设置|粘贴 Local API Token/);
+  const locked = mountDashboard(false);
   await flush(); await flush();
-  assert.equal(manual.elements.get('repository').textContent, 'example/demo');
-  assert.equal(manual.elements.get('submit-task').disabled, true);
-  assert.equal(manual.elements.get('executor-mode').disabled, false);
-  assert.deepEqual(manual.elements.get('executor-mode').options.map(option => option.textContent), ['OpenSandbox', '模拟执行']);
-  assert.equal(manual.elements.get('executor-mode-auth').hidden, false);
-  manual.elements.get('executor-mode').value = 'opensandbox';
-  await manual.elements.get('executor-mode').fire('change');
-  assert.equal(manual.elements.get('apply-executor-mode').disabled, true);
-  assert.equal(manual.elements.get('auth-manual-view').hidden, false);
-  assert.equal(manual.elements.get('auth-cookie-view').hidden, true);
-  manual.elements.get('token').value = 'local-test-token-123456';
-  await manual.elements.get('save-token').fire('click');
-  assert.equal(manual.elements.get('token').value, '');
-  assert.equal(manual.posts[0].url, '/api/auth/session');
-  assert.equal(manual.elements.get('auth-cookie-view').hidden, false);
-  assert.equal(manual.elements.get('auth-manual-view').hidden, true);
+  locked.elements.get('task-text').value = 'disabled without local access or session';
+  await locked.elements.get('task-text').fire('input');
+  assert.equal(locked.elements.get('submit-task').disabled, true);
+  await locked.elements.get('new-task-form').fire('submit');
+  assert.equal(locked.posts.length, 0);
+
+  const manual = mountDashboard(true);
+  await flush(); await flush();
   manual.elements.get('task-text').value = 'test reproduction';
   await manual.elements.get('task-text').fire('input');
   assert.equal(manual.elements.get('submit-task').disabled, false);
@@ -294,26 +269,17 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.match(manual.elements.get('submit-error').textContent, /lost response/);
   assert.equal(manual.elements.get('task-text').value, 'test reproduction');
   await manual.elements.get('new-task-form').fire('submit');
-  assert.equal(manual.posts.length, 3);
-  assert.equal(manual.posts[1].payload.external_id, manual.posts[2].payload.external_id, 'resubmit after ambiguous failure must retain idempotency key');
+  assert.equal(manual.posts.length, 2);
+  assert.equal(manual.posts[0].payload.external_id, manual.posts[1].payload.external_id, 'resubmit after ambiguous failure must retain idempotency key');
   assert.equal(manual.posts[1].headers['X-Super-Agent-Token'], undefined, 'cookie-authenticated submits must not expose token header');
   assert.equal(manual.elements.get('task-text').value, '');
   assert.equal(manual.elements.get('retry-task').disabled, false, 'configured max_attempts=5 permits attempt 4 retry');
   assert.equal(manual.elements.get('cancel-task').disabled, true);
   assert.ok(manual.elements.get('detail-body').children.some(child => child.textContent === '<img src=x onerror=alert(1)>'), 'untrusted titles must remain plain text');
   assert.ok(!/innerHTML|localStorage|sessionStorage/.test(script));
-  manual.elements.get('trace-panel').open = true;
-  await manual.elements.get('trace-panel').fire('toggle');
-  await manual.elements.get('clear-token').fire('click');
-  assert.equal(manual.elements.get('trace-list').children[0].textContent, '请先认证后查看');
-  assert.equal(manual.posts[3].url, '/api/auth/logout');
-  assert.equal(manual.elements.get('retry-task').disabled, true);
-
-  // 2. Auto-authenticated launch URL cookie flow (zero token interaction)
+  assert.equal(manual.posts[0].payload.actor, 'local-user');
   const auto = mountDashboard(true);
   await flush(); await flush();
-  assert.equal(auto.elements.get('auth-cookie-view').hidden, false);
-  assert.equal(auto.elements.get('auth-manual-view').hidden, true);
   auto.elements.get('task-text').value = 'cookie auth chat prompt';
   await auto.elements.get('task-text').fire('input');
   assert.equal(auto.elements.get('submit-task').disabled, false);

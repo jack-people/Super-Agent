@@ -319,70 +319,6 @@ button,input,textarea,select{font:inherit}
 #trace-list{max-height:32vh;overflow:auto;overflow-wrap:anywhere}
 #trace-list article{padding:8px 0;border-bottom:1px solid var(--line);line-height:1.6}
 #trace-list article div{opacity:.8}
-.kv-grid{
-  display:grid;
-  grid-template-columns:68px minmax(0,1fr);
-  gap:4px 8px;
-  align-items:center;
-}
-.kv-label{color:var(--muted)}
-.kv-val{
-  color:var(--text);
-  font-weight:500;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
-  font-family:var(--mono);
-  font-size:11.5px;
-}
-.mode-note{
-  margin:0;
-  padding:6px 8px;
-  border-radius:6px;
-  background:var(--surface-subtle);
-  border:1px solid var(--line);
-  color:var(--text-secondary);
-  font-size:11.5px;
-  line-height:1.45;
-}
-.side-field{
-  display:flex;
-  flex-direction:column;
-  gap:4px;
-}
-.side-field label{
-  font-size:11.5px;
-  color:var(--muted);
-  font-weight:600;
-}
-.side-field select,
-.side-field input{
-  width:100%;
-  padding:6px 8px;
-  border:1px solid var(--line);
-  border-radius:7px;
-  background:var(--surface);
-  color:var(--text);
-  font-size:12px;
-}
-.side-actions{
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:6px;
-}
-.refresh-meta{
-  font-size:11px;
-  color:var(--muted);
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
-}
-.auth-row{
-  display:flex;
-  gap:6px;
-}
-.auth-row input{flex:1;min-width:0}
 .feedback{font-size:11.5px;color:var(--muted);min-height:16px;line-height:1.4}
 .feedback.ok{color:var(--success)}
 .feedback.err{color:var(--danger)}
@@ -841,57 +777,6 @@ button,input,textarea,select{font:inherit}
           <div id="trace-list">展开后读取</div>
         </div>
       </details>
-      <details id="system-panel" class="side-panel">
-        <summary>
-          <span>系统状态与设置</span>
-          <span id="mode" class="badge neutral">读取中</span>
-        </summary>
-        <div class="side-panel-body">
-          <div class="kv-grid">
-            <span class="kv-label">目标仓库</span><span id="repository" class="kv-val">—</span>
-            <span class="kv-label">并发数</span><span id="workers" class="kv-val">—</span>
-            <span class="kv-label">自动验收</span><span id="auto-accept" class="kv-val">—</span>
-            <span class="kv-label">数据库</span><span id="database-backend" class="kv-val">—</span>
-          </div>
-          <p id="mode-notice-text" class="mode-note">正在获取运行环境配置…</p>
-          <div class="side-field">
-            <label for="executor-mode">执行模式</label>
-            <select id="executor-mode" disabled></select>
-            <button id="apply-executor-mode" class="btn" type="button" disabled>切换模式</button>
-            <div id="executor-mode-auth" class="feedback">登录后可切换模式，请使用启动链接或下方「会话认证」。</div>
-            <div id="executor-mode-feedback" class="feedback" role="status"></div>
-          </div>
-          <div class="side-field">
-            <label for="actor">发起身份（白名单）</label>
-            <select id="actor" disabled><option value="">等待授权名单</option></select>
-          </div>
-          <div class="side-actions">
-            <span id="last-updated" class="refresh-meta">等待刷新…</span>
-            <button id="refresh" class="btn" type="button">刷新</button>
-          </div>
-        </div>
-      </details>
-
-      <details id="auth-panel" class="side-panel">
-        <summary>
-          <span>会话认证</span>
-          <span id="auth-status-pill" class="badge neutral">检查中</span>
-        </summary>
-        <div class="side-panel-body">
-          <div id="auth-cookie-view" hidden>
-            <div class="feedback ok" style="margin-bottom:6px">当前会话已认证（HttpOnly Cookie），刷新页面无需重填。</div>
-            <button id="clear-token" class="btn" type="button">退出会话</button>
-          </div>
-          <div id="auth-manual-view">
-            <div class="feedback" style="margin-bottom:6px">建议使用终端打印的一键免密链接打开，或在此粘贴 API Token 登录：</div>
-            <div class="auth-row">
-              <input id="token" type="password" autocomplete="off" placeholder="粘贴 Local API Token">
-              <button id="save-token" class="btn primary" type="button">登录</button>
-            </div>
-          </div>
-          <div id="token-feedback" class="feedback" role="status"></div>
-        </div>
-      </details>
     </div>
   </aside>
 
@@ -957,11 +842,11 @@ button,input,textarea,select{font:inherit}
   const modeLabels = { simulation:'模拟执行', agy_cli:'Antigravity CLI', local_process:'本地进程', opensandbox:'OpenSandbox', direct_model:'直连模型' };
   const supportedModes = new Set(Object.keys(modeLabels));
   const state = {
-    token:'', cookieAuth:false, status:null, tasks:[], selectedId:null, detail:null, detailBundle:null,
+    status:null, tasks:[], selectedId:null, detail:null, detailBundle:null,
     submitting:false, actionBusy:false, polling:false, pendingRefresh:false, sequence:0, pendingEvent:null,
-    sidebarCollapsed:false, eventSource:null, streamThreadId:null, liveJobs:[], streamTimer:null, modeBusy:false, renderedMode:null
+    sidebarCollapsed:false, eventSource:null, streamThreadId:null, liveJobs:[], streamTimer:null
   };
-  const isAuthed = () => Boolean(state.cookieAuth || state.token);
+  const isAuthed = () => Boolean(state.status?.authenticated);
   const text = value => value == null ? '—' : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
   function node(tag, value, className) { const element = document.createElement(tag); if (value !== undefined) element.textContent = text(value); if (className) element.className = className; return element; }
   function error(id, message) { $(id).textContent = message || ''; $(id).hidden = !message; }
@@ -970,11 +855,9 @@ button,input,textarea,select{font:inherit}
 
   async function api(path, body, opts = {}) {
     const options = { method:body === undefined ? 'GET' : 'POST', cache:'no-store', credentials:'same-origin', headers:{ Accept:'application/json' } };
-    if (path === '/api/route-traces' && state.token) options.headers['X-Super-Agent-Token'] = state.token;
     if (body !== undefined) {
-      if (!opts.skipAuthCheck && !isAuthed()) throw new Error('请先通过启动链接登录，或在侧边栏「会话认证」完成认证。');
+      if (!isAuthed()) throw new Error('请使用服务启动链接打开页面。');
       options.headers['Content-Type'] = 'application/json';
-      if (state.token) options.headers['X-Super-Agent-Token'] = state.token;
       options.body = JSON.stringify(body);
     }
     const controller = new AbortController(); options.signal = controller.signal;
@@ -1035,27 +918,22 @@ button,input,textarea,select{font:inherit}
     $('open-sidebar').hidden = !state.sidebarCollapsed;
   }
 
-  function renderAuthUI() {
-    const authed = isAuthed();
-    $('auth-cookie-view').hidden = !authed;
-    $('auth-manual-view').hidden = authed;
-    $('auth-status-pill').textContent = authed ? '已认证' : '未认证';
-    $('auth-status-pill').className = authed ? 'badge connected' : 'badge neutral';
+  function currentActor() {
+    const actors = state.status?.allowed_actors;
+    if (!Array.isArray(actors)) return '';
+    const owner = state.detail?.actor || state.detailBundle?.thread?.actor;
+    if (owner && actors.includes(owner)) return owner;
+    return actors.find(value => typeof value === 'string' && value && !value.startsWith('feishu:')) || actors[0] || '';
   }
 
   function controls() {
     const authed = isAuthed();
-    const allowed = state.status && Array.isArray(state.status.allowed_actors) && state.status.allowed_actors.includes($('actor').value);
+    const allowed = Boolean(currentActor());
     const modeOk = state.status && supportedModes.has(state.status.mode);
-    const modeSelect = $('executor-mode');
-    modeSelect.disabled = state.modeBusy || !state.status?.executor_modes?.length;
-    $('apply-executor-mode').disabled = !authed || modeSelect.disabled || modeSelect.value === state.status.mode;
-    $('executor-mode-auth').hidden = authed;
     const emptyRevision = /^继续 [a-f0-9]{32}，修改要求：\s*$/i.test($('task-text').value);
     $('submit-task').disabled = !authed || !allowed || !modeOk || !$('task-text').value.trim() || emptyRevision || state.submitting || Boolean(state.selectedId && !state.detailBundle);
     $('submit-task').textContent = state.submitting ? '发送中…' : '发送';
     if ($('example')) $('example').disabled = state.submitting;
-    $('actor').disabled = state.submitting || !allowed;
     $('task-text').disabled = state.submitting;
     const task = state.detail;
     const unavailable = !authed || !modeOk || state.actionBusy || !task || Boolean(task.cancel_requested);
@@ -1069,8 +947,6 @@ button,input,textarea,select{font:inherit}
     $('cancel-task').disabled = unavailable || !['queued','running','paused','pausing'].includes(task.status);
     const maxAttempts = Number(state.status && state.status.max_attempts) || 3;
     $('retry-task').disabled = !authed || !modeOk || state.actionBusy || !task || task.status !== 'failed' || Number(task.attempt) >= maxAttempts;
-    $('save-token').disabled = state.submitting || state.actionBusy;
-    $('clear-token').disabled = state.submitting || state.actionBusy;
     $('cancel-task').title = '取消后不能恢复，已保存的历史记录仍可查看。';
     $('retry-task').title = '仅失败任务可重试，最多执行 ' + maxAttempts + ' 次；取消会撤销授权，需要新建请求。';
     if (state.detailBundle?.thread?.status === 'awaiting_clarification') {
@@ -1084,7 +960,6 @@ button,input,textarea,select{font:inherit}
     } else {
       $('task-text').placeholder = '输入研发需求、问题描述或指令…（Enter 发送，Shift+Enter 换行）';
     }
-    renderAuthUI();
   }
 
   const traceLabels = new Map(Object.entries({
@@ -1134,39 +1009,6 @@ button,input,textarea,select{font:inherit}
   $('trace-panel').addEventListener('toggle', refreshTraces);
 
   function renderStatus() {
-    const status = state.status;
-    if (typeof status.authenticated === 'boolean') state.cookieAuth = status.authenticated;
-    $('repository').textContent = text(status.repository);
-    $('mode').textContent = modeLabels[status.mode] || text(status.mode);
-    $('mode').className = status.mode === 'simulation' ? 'badge neutral' : 'badge running';
-    $('workers').textContent = text(status.workers);
-    $('auto-accept').textContent = status.auto_accept ? '开启' : '关闭';
-    $('database-backend').textContent = ({ postgresql:'PostgreSQL', sqlite:'SQLite' })[status.database_backend] || text(status.database_backend);
-    const modeSelect = $('executor-mode');
-    const available = (status.executor_modes || []).filter(mode => supportedModes.has(mode));
-    const options = available.length ? available : [status.mode];
-    if (JSON.stringify(Array.from(modeSelect.options, option => option.value)) !== JSON.stringify(options)) {
-      modeSelect.replaceChildren(...options.map(mode => {
-        const option = node('option', modeLabels[mode] || text(mode));
-        option.value = mode;
-        return option;
-      }));
-      modeSelect.value = status.mode;
-    }
-    if (state.renderedMode !== status.mode) modeSelect.value = status.mode;
-    state.renderedMode = status.mode;
-    $('mode-notice-text').textContent = status.mode === 'simulation'
-      ? '当前为模拟执行模式（simulation）：不调用真实模型、不读写仓库，用于验证事件路由与验收闭环。'
-      : '当前为真实执行器模式（' + text(status.mode) + '）：所有改动隔离在独立 Worktree，需人工审查。';
-    const actors = Array.isArray(status.allowed_actors) ? status.allowed_actors.filter(value => typeof value === 'string') : [];
-    const oldValue = $('actor').value;
-    const existing = Array.from($('actor').options).map(option => option.value);
-    if (JSON.stringify(existing) !== JSON.stringify(actors.length ? actors : [''])) {
-      $('actor').replaceChildren();
-      if (!actors.length) { const option = node('option', '没有获授权的操作人'); option.value = ''; $('actor').append(option); }
-      for (const actor of actors) { const option = node('option', actor); option.value = actor; $('actor').append(option); }
-      if (actors.includes(oldValue)) $('actor').value = oldValue;
-    }
     controls();
     if (!state.selectedId) renderWelcome();
   }
@@ -1289,8 +1131,8 @@ button,input,textarea,select{font:inherit}
       bar.append(reviewButton('要求修改', () => {
         const input = $('task-text');
         if (state.selectedId !== ctx.id || state.submitting) return;
-        if ($('actor').value !== task.actor) {
-          error('action-error', '请切换到该任务的发起人后再要求修改。');
+        if (currentActor() !== task.actor) {
+          error('action-error', '原任务发起人已不在授权名单中。');
           return;
         }
         const prefix = '继续 ' + task.id + '，修改要求：';
@@ -1557,7 +1399,7 @@ button,input,textarea,select{font:inherit}
     const card = node('div', undefined, 'welcome-card');
     card.append(
       node('h2', '向 Super-Agent 下达研发任务'),
-      node('p', '主区域只保留对话窗口；历史任务列表、系统运行状态与会话认证已收纳在左侧边栏。')
+      node('p', '描述你的需求，或从左侧选择历史对话继续。')
     );
     const actions = node('div', undefined, 'welcome-actions');
     const exampleBtn = node('button', '填充示例任务', 'chip-btn');
@@ -1571,18 +1413,7 @@ button,input,textarea,select{font:inherit}
       $('task-text').focus();
     });
     actions.append(exampleBtn);
-    if (!isAuthed()) {
-      const authHint = node('button', '未认证 · 点击打开侧边栏登录', 'chip-btn');
-      authHint.id = 'open-auth-hint';
-      authHint.type = 'button';
-      authHint.addEventListener('click', () => {
-        state.sidebarCollapsed = false;
-        updateSidebarToggle();
-        $('auth-panel').open = true;
-        $('token').focus();
-      });
-      actions.append(authHint);
-    }
+    if (state.status && !isAuthed()) card.append(node('p', '请使用服务启动链接打开页面。'));
     card.append(actions);
     $('detail-body').replaceChildren(card);
   }
@@ -1917,7 +1748,7 @@ button,input,textarea,select{font:inherit}
 
   async function refresh() {
     if (state.polling) { state.pendingRefresh = true; return; }
-    state.polling = true; $('refresh').disabled = true;
+    state.polling = true;
     try {
       const revision = listRevision;
       const [status, list] = await Promise.all([api('/api/status'), api('/api/sidebar')]);
@@ -1938,13 +1769,13 @@ button,input,textarea,select{font:inherit}
       error('poll-error', '');
       $('connection').textContent = '已连接';
       $('connection').className = 'badge connected';
-      $('last-updated').textContent = '刷新 ' + new Date().toLocaleTimeString('zh-CN', { hour12:false });
+
     } catch (err) {
       error('poll-error', '刷新失败：' + err.message + '\n自动重试中。');
       $('connection').textContent = '连接异常';
       $('connection').className = 'badge disconnected';
     } finally {
-      state.polling = false; $('refresh').disabled = false;
+      state.polling = false;
       if (state.pendingRefresh) { state.pendingRefresh = false; refresh(); }
     }
   }
@@ -1953,41 +1784,6 @@ button,input,textarea,select{font:inherit}
   $('open-sidebar').addEventListener('click', () => { state.sidebarCollapsed = false; updateSidebarToggle(); });
   $('new-chat-btn').addEventListener('click', startNewChat);
 
-  $('save-token').addEventListener('click', async () => {
-    const token = $('token').value.trim();
-    if (!token) { $('token-feedback').textContent = '请输入 Token'; $('token-feedback').className = 'feedback err'; return; }
-    $('save-token').disabled = true;
-    try {
-      const data = await api('/api/auth/session', { token }, { skipAuthCheck: true });
-      if (!data || !data.authenticated) throw new Error('Token 认证未通过。');
-      state.cookieAuth = true; state.token = ''; $('token').value = '';
-      renderTasks();
-      refreshTraces();
-      $('token-feedback').textContent = '会话已登录（HttpOnly Cookie）';
-      $('token-feedback').className = 'feedback ok';
-      if ($('auth-panel')) $('auth-panel').open = false;
-      if (!state.selectedId) renderWelcome();
-    } catch (err) {
-      $('token-feedback').textContent = '登录失败：' + err.message;
-      $('token-feedback').className = 'feedback err';
-    } finally {
-      controls();
-    }
-  });
-
-  $('clear-token').addEventListener('click', async () => {
-    $('clear-token').disabled = true;
-    try { await api('/api/auth/logout', {}, { skipAuthCheck: true }); } catch (_) {}
-    state.cookieAuth = false; state.token = ''; $('token').value = '';
-    renderTasks();
-    refreshTraces();
-    $('token-feedback').textContent = '已退出会话 · 写操作已禁用';
-    $('token-feedback').className = 'feedback';
-    if (!state.selectedId) renderWelcome();
-    controls();
-  });
-
-  $('token').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); $('save-token').click(); } });
   $('task-text').addEventListener('input', () => { autoSizeComposer(); controls(); });
   $('task-text').addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -1995,41 +1791,15 @@ button,input,textarea,select{font:inherit}
       if (!$('submit-task').disabled && !state.submitting) $('new-task-form').dispatchEvent(new Event('submit', { cancelable: true }));
     }
   });
-  $('actor').addEventListener('change', controls);
-  $('executor-mode').addEventListener('change', controls);
-  $('apply-executor-mode').addEventListener('click', async () => {
-    if ($('apply-executor-mode').disabled) return;
-    const mode = $('executor-mode').value;
-    const feedback = $('executor-mode-feedback');
-    state.modeBusy = true;
-    feedback.className = 'feedback';
-    feedback.textContent = '正在切换…';
-    controls();
-    try {
-      const result = await api('/api/settings/executor-mode', { mode });
-      state.status.mode = result.mode;
-      renderStatus();
-      feedback.className = 'feedback ok';
-      feedback.textContent = '已切换为' + modeLabels[result.mode] + '。';
-      await refresh();
-    } catch (err) {
-      feedback.className = 'feedback err';
-      feedback.textContent = err.message;
-    } finally {
-      state.modeBusy = false;
-      controls();
-    }
-  });
   $('search').addEventListener('input', renderTasks);
   $('round-picker').addEventListener('change', () => selectConversation($('round-picker').value));
   $('filter').addEventListener('change', renderTasks);
-  $('refresh').addEventListener('click', refresh);
 
   $('new-task-form').addEventListener('submit', async event => {
     event.preventDefault();
     if ($('submit-task').disabled || state.submitting) return;
     const taskText = $('task-text').value.trim();
-    const actor = $('actor').value;
+    const actor = currentActor();
     const activeThread = state.selectedId && state.detailBundle && state.detailBundle.thread ? state.detailBundle.thread : null;
     if (state.selectedId && !activeThread?.id) {
       error('submit-error', '当前对话尚未加载完成，请刷新后再发送。');

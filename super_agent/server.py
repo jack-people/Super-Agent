@@ -1,4 +1,4 @@
-"""Loopback-only HTTP API. POSTs require a token; GitHub intake requires HMAC."""
+"""HTTP API with optional direct loopback dashboard access and signed GitHub intake."""
 from __future__ import annotations
 
 import hashlib
@@ -68,6 +68,17 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
 
         def is_authenticated(self) -> bool:
             return self.is_header_authenticated() or self.is_cookie_authenticated()
+
+        def local_dashboard(self, path: str) -> bool:
+            # boundary() has already validated Host, Origin and Sec-Fetch-Site.
+            if (host != "127.0.0.1" or self.client_address[0] != "127.0.0.1"
+                    or not app.engine.config.local_dashboard_access):
+                return False
+            if path in ("/api/status", "/api/route-traces", "/api/events", "/api/sidebar/delete"):
+                return True
+            parts = path.split("/")
+            return (len(parts) == 5 and parts[1:3] == ["api", "tasks"]
+                    and parts[4] in ("cancel", "pause", "resume", "retry", "delivery"))
 
         def session_cookie_header(self, clear: bool = False) -> str:
             if clear:
@@ -154,7 +165,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         return
                     self.send(200, WEB_FILE.read_bytes(), "text/html; charset=utf-8")
                 elif path == "/api/route-traces":
-                    if not self.is_authenticated():
+                    if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})
                         return
                     traces = app.engine.router.traces.snapshot()
@@ -176,7 +187,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                                     "feishu_enabled": config.feishu_enabled,
                                     "github_poller": app.github_poller.status(),
                                     "worker_nodes": app.store.list_worker_nodes(),
-                                    "authenticated": self.is_authenticated()})
+                                    "authenticated": self.local_dashboard(path) or self.is_authenticated()})
                 elif path == "/api/notifications":
                     query = parse_qs(urlsplit(self.path).query)
                     status_filter = query.get("status", [None])[0]
@@ -275,7 +286,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 if not webhook_secret:
                     self.send(404, {"error": "GitHub webhook disabled"})
                     return
-            elif not auth_session and not self.is_authenticated():
+            elif not auth_session and not self.local_dashboard(path) and not self.is_authenticated():
                 self.send(401, {"error": "valid session or X-Super-Agent-Token required"})
                 return
             try:

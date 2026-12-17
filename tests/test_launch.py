@@ -18,6 +18,65 @@ from super_agent.server import make_server
 
 
 class LaunchTests(unittest.TestCase):
+    def test_direct_dashboard_access_disabled_on_wildcard_bind(self):
+        from http.server import ThreadingHTTPServer
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        app = Application(Path(temp.name), Config(local_dashboard_access=True))
+        self.addCleanup(app.close)
+        # Exercise the wildcard policy without exposing a test server outside loopback.
+        with patch("super_agent.server.ThreadingHTTPServer",
+                   side_effect=lambda address, handler: ThreadingHTTPServer(("127.0.0.1", 0), handler)):
+            server = make_server(app, 0, os.urandom(16).hex(), host="0.0.0.0")
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/status")
+        self.assertFalse(json.loads(conn.getresponse().read())["authenticated"])
+        conn.request("POST", "/api/events", "{}", {"Content-Type": "application/json"})
+        self.assertEqual(conn.getresponse().status, 401)
+
+    def test_local_dashboard_without_login_preserves_request_boundaries(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        app = Application(Path(temp.name), Config(local_dashboard_access=True))
+        self.addCleanup(app.close)
+        server = make_server(app, 0, os.urandom(16).hex())
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def request(path, body=None, **headers):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                if body is None:
+                    conn.request("GET", path, headers=headers)
+                else:
+                    conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json", **headers})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+
+        self.assertTrue(request("/api/status")[1]["authenticated"])
+        self.assertEqual(request("/api/route-traces")[0], 200)
+        event = dict(source="manual", actor="local-user", repository="example/demo",
+                     external_id="direct-local", kind="issue", text="Add dashboard test", addressed=True)
+        self.assertEqual(request("/api/events", event, Origin="https://example.com")[0], 403)
+        self.assertEqual(request("/api/events", event, Host="example.com")[0], 403)
+        code, task = request("/api/events", event)
+        self.assertEqual(code, 200)
+        self.assertEqual(task["decision"], "accepted")
+        self.assertEqual(request("/api/tasks/" + task["task_id"] + "/cancel", {})[0], 200)
+        self.assertEqual(request("/api/settings/executor-mode", {})[0], 401)
+        self.assertEqual(request("/api/feishu/events", {})[0], 401)
+
     def test_dashboard_switches_configured_executor_and_persists_selection(self):
         with TemporaryDirectory(prefix="super-agent-switch-") as directory:
             state_dir = Path(directory)

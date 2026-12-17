@@ -18,7 +18,7 @@ python -m super_agent --config config/default.example.json
 
 从[模板目录](../config/README.md)中选择一个 JSON 文件，将它复制为根目录的 config.local.json，填写仓库名称、操作者白名单、目标 Git 工作区和执行命令。OpenSandbox 还需要安装 Python SDK、运行沙箱服务并准备执行镜像。
 
-启动 python -m super_agent，在网页左侧「系统状态与设置」中选择执行模式，再点击「切换模式」。模拟执行与本地配置指定的执行器可互相切换。登录后才能提交切换；排队、运行中的任务与后台作业需要先结束。
+运行 `python -m super_agent --config config.local.json` 后，通过终端确认实际执行模式。已有状态目录优先沿用保存的模式。仅在可信单用户环境可设置 `local_dashboard_access` 为 `true`，在回环地址直接打开面板。本机其他进程也能操作任务，请勿转发端口。
 
 模式会保存在状态目录。分离运行的 control-plane 和 worker 使用各自的启动配置。
 

@@ -17,6 +17,7 @@ class Config:
     allowed_actors: tuple[str, ...] = ("local-user",)
     workers: int = 2
     auto_accept: bool = False
+    local_dashboard_access: bool = False
     proactive_kinds: tuple[str, ...] = ("issue",)
     max_attempts: int = 3
     step_delay: float = 0.6
@@ -151,6 +152,8 @@ class Config:
     mcp_servers: dict = field(default_factory=dict, repr=False, hash=False)
 
     def __post_init__(self):
+        if type(self.local_dashboard_access) is not bool:
+            raise UserError("local_dashboard_access must be boolean")
         from .tools.mcp.config import validate_servers
         validate_servers(self.mcp_enabled, self.mcp_servers)
         if type(self.feishu_enabled) is not bool:

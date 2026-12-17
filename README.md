@@ -50,7 +50,7 @@ Choose an [executor template](config/README.md). Copy it to `config.local.json` 
 | Use an installed Antigravity CLI | [agy_cli](config/executors/agy.json) |
 | Run a trusted command directly on the host | `local_process` runs without container isolation |
 
-Start `python -m super_agent` and sign in. Once the queue, workers, and background jobs are idle, select the configured executor under **系统状态与设置 → 执行模式** and click **切换模式**.
+Start `python -m super_agent --config config.local.json` and check the active mode in the terminal. A saved mode in an existing state directory takes precedence. On a trusted single-user machine, setting `local_dashboard_access` to `true` allows dashboard access without a session on a loopback-only listener. Other local processes can also control tasks. Do not forward the port.
 
 ## Worker tools
 
