@@ -131,6 +131,7 @@ class Dispatcher:
             ).fetchone()
             task["work_id"] = work["id"] if work else None
             resume_source = evaluation_plan.get("resume_source")
+            task["resume_source"] = resume_source
             if resume_source:
                 source_sql = "SELECT title,text,result FROM tasks WHERE id=? AND repository=? AND actor=?"
                 source_params: list = [resume_source, task["repository"], task["actor"]]
@@ -175,6 +176,7 @@ class Dispatcher:
                     prev_worktree, prev_snapshot_id = anchor.get("worktree"), anchor.get("snapshot_id")
                     prev_branch, parent_conv_id = anchor.get("branch"), anchor.get("conversation_id")
                     task["resume_required"] = bool(anchor.get("changed_files"))
+                    task["resume_source"] = task["id"]
             task["parent_conversation_id"] = parent_conv_id
             task["previous_worktree"] = prev_worktree
             task["previous_branch"] = prev_branch
