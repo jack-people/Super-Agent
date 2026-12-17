@@ -54,11 +54,34 @@ class Engine:
             return None
 
     def receive(self, data):
+        from .channel_scope import apply_channel_project
+        # Stage E: attribute authorized channel events to their configured
+        # project before routing. Unbound/legacy events are unchanged.
+        data = apply_channel_project(self.config, data)
         with self.execution_operation():
             return self.router.receive(data, on_admitted=lambda result: self._on_admitted(data, result))
 
-    def receipt(self, source: str, external_id: str):
-        return self.router.receipt(source, external_id)
+    def receipt(self, source: str, external_id: str, *, actor: str | None = None,
+                project_id: str | None = None):
+        result = self.router.receipt(source, external_id, actor=actor)
+        if result is None or not project_id:
+            return result
+        # Stage E: never expose a receipt across project boundaries. The
+        # persisted payload carries project_id when the event was bound.
+        try:
+            import json
+            with self.store.tx(write=False) as db:
+                row = db.execute(
+                    "SELECT payload FROM events WHERE source=? AND external_id=?",
+                    (source, external_id),
+                ).fetchone()
+            if row is not None:
+                payload = json.loads(row["payload"] or "{}")
+                if payload.get("project_id") and payload.get("project_id") != project_id:
+                    return None
+        except (TypeError, ValueError):
+            return None
+        return result
 
     def batching_status(self) -> dict:
         """Redacted Slow-Path batching counters; empty when a custom evaluator is in use."""

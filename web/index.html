@@ -812,6 +812,12 @@ button,input,textarea,select{font:inherit}
     <footer class="chat-composer">
       <div class="composer-inner">
         <div id="submit-error" class="error" role="alert" hidden></div>
+        <div id="project-bar" class="project-bar" hidden>
+          <label for="project-select" class="project-label">项目</label>
+          <select id="project-select" aria-label="选择项目" style="max-width:260px"></select>
+          <button type="button" class="chip-btn" id="project-new">新建空白项目</button>
+          <span id="project-feedback" class="feedback ok" role="status"></span>
+        </div>
         <button type="button" class="chip-btn" id="amend-task" hidden>补充当前任务要求</button>
         <form id="new-task-form" class="composer-box">
           <textarea id="task-text" rows="1" required maxlength="12000" placeholder="输入研发需求、问题描述或指令…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -845,9 +851,19 @@ button,input,textarea,select{font:inherit}
     status:null, tasks:[], selectedId:null, detail:null, detailBundle:null,
     actionBusy:false, polling:false, pendingRefresh:false, sequence:0,
     pending:[], pendingTimer:null, draftKey:null,
+    projects:[], projectId:'',
     sidebarCollapsed:false, eventSource:null, streamThreadId:null, liveJobs:[], streamTimer:null
   };
   const isAuthed = () => Boolean(state.status?.authenticated);
+  // Stage E: a project-qualified scope for pending/draft state. When no project
+  // is selected the scope is empty, keeping legacy context keys byte-identical.
+  function projectScope() { return state.projectId ? 'project:' + state.projectId + '|' : ''; }
+  function projectQuery() {
+    const actor = currentActor();
+    const scope = 'actor=' + encodeURIComponent(actor) + '&source=manual';
+    if (state.status?.repository) scope + '&repository=' + encodeURIComponent(state.status.repository);
+    return scope;
+  }
   const text = value => value == null ? '—' : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
   function node(tag, value, className) { const element = document.createElement(tag); if (value !== undefined) element.textContent = text(value); if (className) element.className = className; return element; }
   function error(id, message) { $(id).textContent = message || ''; $(id).hidden = !message; }
@@ -884,10 +900,11 @@ button,input,textarea,select{font:inherit}
     return thread ? (thread.external_key || ('thread:' + thread.id)) : '';
   }
   function currentContextKey() {
-    return state.selectedId || (state.draftKey ? 'draft:' + state.draftKey : '');
+    return projectScope() + (state.selectedId || (state.draftKey ? 'draft:' + state.draftKey : ''));
   }
   function draftPending() {
-    return state.draftKey ? state.pending.filter(item => item.threadKey === state.draftKey && item.contextKey === 'draft:' + state.draftKey) : [];
+    const scope = projectScope();
+    return state.draftKey ? state.pending.filter(item => item.threadKey === state.draftKey && item.contextKey === scope + 'draft:' + state.draftKey) : [];
   }
   function pendingForThread(thread) {
     if (!thread) return [];
@@ -956,8 +973,13 @@ button,input,textarea,select{font:inherit}
     state.pending.splice(index, 1);
     const decision = data && data.decision;
     const currentThread = state.detailBundle?.thread || null;
-    const sameConversation = item.contextKey === currentContextKey()
-      || Boolean(currentThread && item.threadKey === threadKeyOf(currentThread));
+    // Stage E: a receipt for a different project must never update the current
+    // conversation, even if the thread_key happens to match.
+    const projectMatches = (data?.project_id || '') === (item.projectId || '');
+    const sameConversation = projectMatches && (
+      item.contextKey === currentContextKey()
+      || Boolean(currentThread && item.threadKey === threadKeyOf(currentThread))
+    );
     if (['accepted', 'reopened', 'continued', 'inspect'].includes(decision) && data.task_id) {
       $('submit-feedback').textContent = decision === 'continued' ? '已记录补充要求，执行器将在可接收时读取。'
         : decision === 'reopened' ? '已触发新一轮迭代：' + text(data.task_id)
@@ -988,9 +1010,14 @@ button,input,textarea,select{font:inherit}
     controls();
   }
   async function lookupReceipt(item) {
+    let scope = '';
+    const actor = item.payload.actor || currentActor();
+    if (actor) scope += '&actor=' + encodeURIComponent(actor);
+    if (item.projectId) scope += '&project_id=' + encodeURIComponent(item.projectId);
+    if (item.threadKey) scope += '&thread_key=' + encodeURIComponent(item.threadKey);
     const path = item.receiptId
-      ? '/api/receipts/' + encodeURIComponent(item.receiptId)
-      : '/api/receipts?source=' + encodeURIComponent(item.payload.source) + '&external_id=' + encodeURIComponent(item.payload.external_id);
+      ? '/api/receipts/' + encodeURIComponent(item.receiptId) + (scope ? '?' + scope.slice(1) : '')
+      : '/api/receipts?source=' + encodeURIComponent(item.payload.source) + '&external_id=' + encodeURIComponent(item.payload.external_id) + scope;
     return api(path, undefined, { timeoutMs: 10000 });
   }
   async function lookupPersistedEvent(item) {
@@ -1169,8 +1196,77 @@ button,input,textarea,select{font:inherit}
   }
   $('trace-panel').addEventListener('toggle', refreshTraces);
 
+  async function loadProjects() {
+    try {
+      const { projects } = await api('/api/projects?' + projectQuery(), undefined, { timeoutMs: 10000 });
+      state.projects = Array.isArray(projects) ? projects : [];
+    } catch (_) {
+      state.projects = [];
+    }
+    if (state.projectId && !state.projects.some(p => p.id === state.projectId && p.status !== 'blocked')) {
+      // Selected project lost access or became invalid: fall back to unbound.
+      state.projectId = '';
+    }
+    renderProjectBar();
+  }
+  function renderProjectBar() {
+    const bar = $('project-bar');
+    const select = $('project-select');
+    if (!bar || !select) return;
+    if (!state.status?.project_selection_enabled || !isAuthed()) { bar.hidden = true; return; }
+    bar.hidden = false;
+    const previous = select.value;
+    select.replaceChildren();
+    const unbound = document.createElement('option');
+    unbound.value = ''; unbound.textContent = '未绑定项目';
+    select.append(unbound);
+    for (const project of state.projects) {
+      const option = document.createElement('option');
+      option.value = project.id;
+      option.textContent = (project.display_name || project.id) + ' · ' + (project.status || '');
+      select.append(option);
+    }
+    select.value = state.projectId || '';
+    if (select.value !== (state.projectId || '')) select.value = '';
+    if (previous !== undefined && previous !== select.value) { /* selection normalized */ }
+  }
+  function setProject(projectId) {
+    const next = projectId || '';
+    if (next === state.projectId) return;
+    state.projectId = next;
+    // Switching projects starts a fresh context; pending items stay bound to
+    // their original project via their own contextKey/projectId.
+    state.draftKey = null;
+    startNewChat();
+  }
+  $('project-select')?.addEventListener('change', () => setProject($('project-select').value));
+  $('project-new')?.addEventListener('click', async () => {
+    if (!isAuthed() || $('project-new').disabled) return;
+    const button = $('project-new');
+    button.disabled = true;
+    $('project-feedback').textContent = '';
+    try {
+      const created = await api('/api/projects?' + projectQuery(), {
+        repository: 'managed/' + (state.status.repository || 'project'),
+        display_name: '新建空白项目 ' + new Date().toLocaleString('zh-CN', { hour12: false }),
+        request_id: uniqueToken(),
+      });
+      await loadProjects();
+      if (created && created.id) {
+        state.projectId = created.id;
+        renderProjectBar();
+        $('project-feedback').textContent = '已创建并切换到新项目。';
+      }
+    } catch (err) {
+      $('project-feedback').textContent = '创建失败：' + err.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   function renderStatus() {
     controls();
+    renderProjectBar();
     if (!state.selectedId) {
       if (draftPending().length) renderPendingView();
       else renderWelcome();
@@ -1937,6 +2033,8 @@ button,input,textarea,select{font:inherit}
       const awaiting = list.threads.filter(thread => ['awaiting_clarification', 'answered'].includes(thread.status) && !thread.has_tasks)
         .map(thread => ({ ...thread, id:'thread:' + thread.id }));
       state.status = status;
+      if (status.project_selection_enabled) await loadProjects();
+      else state.projects = [];
       state.tasks = list.tasks.concat(awaiting).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
       if (!state.sequence && typeof history !== 'undefined' && history.state?.conversation) {
         const saved = history.state.conversation;
@@ -1998,11 +2096,13 @@ button,input,textarea,select{font:inherit}
       state.draftKey = threadKey;
     }
     const payload = { source:'manual', external_id:'manual-' + unique, repository:state.status.repository, actor, kind:reqKind, thread_key:threadKey, text:taskText, addressed:true };
+    if (state.projectId) payload.project_id = state.projectId;
     const item = {
       id: unique, text: taskText, actor, threadKey, payload,
+      projectId: state.projectId || '',
       status: 'sending', error: '',
       createdAt: new Date().toISOString(),
-      contextKey: state.selectedId ? state.selectedId : 'draft:' + threadKey,
+      contextKey: projectScope() + (state.selectedId ? state.selectedId : 'draft:' + threadKey),
       threadId: activeThread?.id || null,
     };
     state.pending.push(item);

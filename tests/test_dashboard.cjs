@@ -57,8 +57,11 @@ function mountDashboard(initialAuthed, options = {}) {
   const status = {
     repository: 'example/demo', allowed_actors: options.actors || ['local-user'], mode: 'simulation',
     executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2,
-    auto_accept: false, max_attempts: 5, authenticated: initialAuthed
+    auto_accept: false, max_attempts: 5, authenticated: initialAuthed,
+    workspace_mode: options.workspaceMode || 'legacy',
+    project_selection_enabled: Boolean(options.projects)
   };
+  let projects = (options.projects || []).map(p => ({ ...p }));
   let tasks = (options.initialTasks || []).map(t => ({ ...t }));
   let threads = (options.initialThreads || []).map(t => ({ ...t }));
   const posts = [];
@@ -144,10 +147,15 @@ function mountDashboard(initialAuthed, options = {}) {
     return recordEvent(payload, { decision: 'continued', task_id: existing.id, thread_id: thread.id });
   }
   function receiptView(receipt, duplicate = false) {
+    const scope = {
+      actor: receipt.payload.actor || 'local-user',
+      project_id: receipt.payload.project_id || '',
+      thread_key: receipt.payload.thread_key,
+    };
     if (receipt.completed) {
-      return { status: 'completed', receipt_id: receipt.id, source: 'manual', external_id: receipt.payload.external_id, thread_key: receipt.payload.thread_key, duplicate: Boolean(receipt.result.duplicate || duplicate), ...receipt.result };
+      return { status: 'completed', receipt_id: receipt.id, source: 'manual', external_id: receipt.payload.external_id, thread_key: receipt.payload.thread_key, duplicate: Boolean(receipt.result.duplicate || duplicate), ...scope, ...receipt.result };
     }
-    return { decision: 'received', status: 'processing', accepted: true, receipt_id: receipt.id, source: 'manual', external_id: receipt.payload.external_id, thread_key: receipt.payload.thread_key, duplicate };
+    return { decision: 'received', status: 'processing', accepted: true, receipt_id: receipt.id, source: 'manual', external_id: receipt.payload.external_id, thread_key: receipt.payload.thread_key, duplicate, ...scope };
   }
   function completeReceipt(receipt) {
     if (!receipt.completed) {
@@ -233,19 +241,28 @@ function mountDashboard(initialAuthed, options = {}) {
       candidates: ['gate', 'interaction'], proposed: 'progress', decision_ms: 3
     }] });
     if (url === '/api/status') return result(status);
+    if (url.startsWith('/api/projects')) return result({ projects: projects.map(p => ({ ...p })) });
+    if (url.startsWith('/api/recovery/')) return result({ candidates: [] });
     if (url === '/api/sidebar') return result({ tasks, threads });
     if (url === '/api/tasks') return result({ tasks });
     if (url === '/api/threads') return result({ threads });
     if (url === '/api/events') return result({ events: processed.map(e => ({ ...e })) });
     if (url.startsWith('/api/receipts')) {
+      const qIndex = url.indexOf('?');
+      const base = qIndex >= 0 ? url.slice(0, qIndex) : url;
+      const params = new URLSearchParams(qIndex >= 0 ? url.slice(qIndex + 1) : '');
       let receipt = null;
-      if (url.startsWith('/api/receipts?')) {
-        const params = new URLSearchParams(url.split('?')[1]);
+      if (base === '/api/receipts') {
         receipt = receiptsByExternal.get(params.get('external_id')) || null;
       } else {
-        receipt = receipts.get(decodeURIComponent(url.split('/').pop())) || null;
+        receipt = receipts.get(decodeURIComponent(base.split('/').pop())) || null;
       }
       if (!receipt) return result({ error: 'receipt not found' }, 404);
+      const scopeView = receipt.completed ? completeReceipt(receipt) : receiptView(receipt);
+      const wantedProject = params.get('project_id');
+      if (wantedProject && (scopeView.project_id || '') !== wantedProject) return result({ error: 'receipt not found' }, 404);
+      const wantedActor = params.get('actor');
+      if (wantedActor && scopeView.actor && scopeView.actor !== wantedActor) return result({ error: 'receipt not found' }, 404);
       if (holdReceipts && !receipt.completed) return result(receiptView(receipt));
       return result(completeReceipt(receipt));
     }
@@ -558,5 +575,51 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('chat-title').textContent, '新对话');
   }
 
-  console.log('PASS dashboard: immediate ack, non-blocking composer, receipt polling, recovery, clarification, rounds, review, auth, deletion');
+  // 11. Stage E T26: project selection + per-project receipt isolation.
+  {
+    const projects = [
+      { id: 'proj-a', display_name: '项目 A', status: 'active' },
+      { id: 'proj-b', display_name: '项目 B', status: 'active' },
+    ];
+    const page = mountDashboard(true, { projects, holdReceipts: true });
+    await page.settle();
+    const select = page.elements.get('project-select');
+    assert.equal(page.elements.get('project-bar').hidden, false, 'project selector is shown in isolated mode');
+
+    // Select project A and send a message; payload must carry project_id.
+    select.value = 'proj-a';
+    await select.fire('change');
+    await send(page, 'A 项目的需求');
+    assert.equal(page.posts[0].payload.project_id, 'proj-a', 'submitted payload is scoped to selected project');
+
+    // Switch to project B while A's receipt is still pending.
+    select.value = 'proj-b';
+    await select.fire('change');
+    await page.settle();
+    assert.equal(page.elements.get('chat-title').textContent, '新对话', 'switching project starts a fresh unbound conversation');
+
+    // Release A's receipt; it must not leak into project B's view.
+    page.release();
+    await complete(page, 4000);
+    const detailText = page.elements.get('detail-body').textContent;
+    assert.ok(!detailText.includes('A 项目的需求'), "project A's result never renders in project B");
+    assert.equal(page.elements.get('chat-title').textContent, '新对话', 'project B conversation stays clean');
+  }
+
+  // 12. Stage E T29: switching back to project A still finds its own receipt.
+  {
+    const projects = [{ id: 'proj-a', display_name: '项目 A', status: 'active' }];
+    const page = mountDashboard(true, { projects });
+    await page.settle();
+    const select = page.elements.get('project-select');
+    select.value = 'proj-a';
+    await select.fire('change');
+    await send(page, '在 A 中完成需求');
+    await complete(page, 4000);
+    assert.equal(page.elements.get('chat-title').textContent, '在 A 中完成需求');
+    const lastPost = page.posts[0];
+    assert.equal(lastPost.payload.project_id, 'proj-a');
+  }
+
+  console.log('PASS dashboard: immediate ack, non-blocking composer, receipt polling, recovery, clarification, rounds, review, auth, deletion, project isolation');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -78,6 +78,10 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 return True
             if path == "/api/receipts" or path.startswith("/api/receipts/"):
                 return True
+            # Stage E: project selection and recovery candidate reads are part
+            # of the same trusted local dashboard surface.
+            if path == "/api/projects" or path.startswith("/api/recovery/"):
+                return True
             parts = path.split("/")
             return (len(parts) == 5 and parts[1:3] == ["api", "tasks"]
                     and parts[4] in ("cancel", "pause", "resume", "retry", "delivery"))
@@ -102,6 +106,96 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 self.send(403, {"error": "cross-site request refused"})
                 return False
             return True
+
+        def _scope_actor(self, query: dict) -> str | None:
+            """Stage E: an actor string alone never proves identity. Only accept
+            a query actor that belongs to the configured trusted actor set."""
+            actor = (query.get("actor") or [""])[0].strip()
+            allowed = list(getattr(app.engine.config, "allowed_actors", ()))
+            if actor and actor in allowed:
+                return actor
+            if len(allowed) == 1:
+                return allowed[0]
+            return None
+
+        def _list_projects(self, query_app, query: dict) -> list[dict]:
+            actor = self._scope_actor(query)
+            if actor is None:
+                return []
+            source = (query.get("source") or [None])[0]
+            repository = (query.get("repository") or [None])[0]
+            try:
+                projects = query_app.projects.list_projects(
+                    actor, source=source, repository=repository
+                )
+            except Exception:
+                return []
+            fields = ("id", "repository", "owner", "kind", "display_name",
+                      "binding_version", "status", "created_at", "updated_at")
+            return [{key: row[key] for key in fields if key in row} for row in projects]
+
+        def _recovery_candidates(self, query_app, query: dict) -> list[dict]:
+            """Read-only, scope-filtered recoverable tasks. At most 5 safe fields."""
+            actor = self._scope_actor(query)
+            if actor is None:
+                return []
+            project_id = (query.get("project_id") or [None])[0]
+            source = (query.get("source") or [None])[0]
+            repository = (query.get("repository") or [None])[0]
+            if project_id:
+                row = query_app.projects.get_project(project_id, actor, source=source)
+                if row is None:
+                    return []
+            sql = (
+                "SELECT t.id AS task_id, t.title, t.status, t.updated_at, t.project_id "
+                "FROM tasks t WHERE t.actor=? AND t.status IN "
+                "('paused','pausing','blocked','failed','ready_for_review','accepted','queued','running') "
+            )
+            params: list = [actor]
+            if project_id:
+                sql += " AND t.project_id=?"
+                params.append(project_id)
+            if repository:
+                sql += " AND t.repository=?"
+                params.append(repository)
+            sql += " ORDER BY t.updated_at DESC LIMIT 5"
+            try:
+                with query_app.store.tx(write=False) as db:
+                    rows = db.execute(sql, tuple(params)).fetchall()
+            except Exception:
+                return []
+            return [
+                {
+                    "choice_id": "",
+                    "title": str(r["title"] or "")[:80],
+                    "stage": r["status"],
+                    "task_id": r["task_id"],
+                    "project_id": r["project_id"],
+                }
+                for r in rows
+            ]
+
+        def _lookup_choice(self, query_app, choice_id: str, query: dict) -> dict | None:
+            actor = self._scope_actor(query)
+            if actor is None or not choice_id or len(choice_id) > 128:
+                return None
+            from .application.recovery import lookup_recovery_choice
+            project_id = (query.get("project_id") or [None])[0]
+            with app.store.tx(write=False) as db:
+                row, err = lookup_recovery_choice(
+                    db, choice_id, principal=actor,
+                    source=(query.get("source") or ["manual"])[0],
+                    event_id="lookup:" + choice_id, current_project_id=project_id,
+                )
+            if err or row is None:
+                return {"outcome": "denied", "reason_code": err or "choice_not_found"}
+            return {
+                "outcome": "resolved",
+                "project_id": row.get("project_id"),
+                "target_kind": row.get("target_kind"),
+                "target_id": row.get("target_id"),
+                "choice_id": choice_id,
+            }
 
         def serve_sse(self, thread_id: str, query: dict):
             snapshot = app.thread_manager.get(thread_id)
@@ -189,7 +283,18 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                                     "feishu_enabled": config.feishu_enabled,
                                     "github_poller": app.github_poller.status(),
                                     "worker_nodes": app.store.list_worker_nodes(),
+                                    "workspace_mode": getattr(config, "workspace_mode", "isolated"),
+                                    "project_selection_enabled": getattr(config, "workspace_mode", "isolated") == "isolated",
                                     "authenticated": self.local_dashboard(path) or self.is_authenticated()})
+                elif path == "/api/projects":
+                    self.send(200, {"projects": self._list_projects(app, parse_qs(urlsplit(self.path).query))})
+                elif path == "/api/recovery/candidates":
+                    self.send(200, {"candidates": self._recovery_candidates(app, parse_qs(urlsplit(self.path).query))})
+                elif path.startswith("/api/recovery/choices/"):
+                    choice_id = path[len("/api/recovery/choices/"):]
+                    query = parse_qs(urlsplit(self.path).query)
+                    row = self._lookup_choice(app, choice_id, query)
+                    self.send(200, row if row else {"outcome": "denied", "reason_code": "choice_not_found"})
                 elif path == "/api/notifications":
                     query = parse_qs(urlsplit(self.path).query)
                     status_filter = query.get("status", [None])[0]
@@ -209,19 +314,26 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})
                         return
+                    query = parse_qs(urlsplit(self.path).query)
+                    # Stage E: scope a receipt lookup to the requesting context so
+                    # a receipt cannot be reused across projects/actors/threads.
+                    scope = {
+                        "actor": (query.get("actor") or [None])[0],
+                        "project_id": (query.get("project_id") or [None])[0],
+                        "thread_key": (query.get("thread_key") or [None])[0],
+                    }
                     if path == "/api/receipts":
-                        query = parse_qs(urlsplit(self.path).query)
                         source = (query.get("source") or [""])[0]
                         external_id = (query.get("external_id") or [""])[0]
                         if not source or not external_id:
                             raise UserError("source and external_id are required")
-                        receipt = app.inbox.find(source, external_id)
+                        receipt = app.inbox.find(source, external_id, **scope)
                     else:
                         parts = path.strip("/").split("/")
                         if len(parts) != 3:
                             self.send(404, {"error": "not found"})
                             return
-                        receipt = app.inbox.get(parts[2])
+                        receipt = app.inbox.get(parts[2], **scope)
                     if receipt is None:
                         self.send(404, {"error": "receipt not found"})
                     else:
@@ -342,6 +454,26 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     return
                 if path == "/api/settings/executor-mode":
                     self.send(200, {"mode": app.set_executor_mode(data.get("mode"))})
+                elif path == "/api/projects":
+                    actor = self._scope_actor(parse_qs(urlsplit(self.path).query))
+                    if actor is None:
+                        raise UserError("a trusted actor is required to create a project")
+                    if getattr(app.engine.config, "workspace_mode", "isolated") != "isolated":
+                        raise UserError("project creation is disabled in legacy mode")
+                    # Only a controlled logical repository name is accepted; no
+                    # root path, Git URL or snapshot reference is ever trusted.
+                    repository = str(data.get("repository") or "").strip()[:200]
+                    display_name = str(data.get("display_name") or "").strip()
+                    request_id = str(data.get("request_id") or "").strip()[:120]
+                    if not repository or "://" in repository or ".." in repository:
+                        raise UserError("repository must be a controlled logical name")
+                    created = app.projects.create_managed_project(
+                        repository=repository, owner=actor,
+                        source="manual", display_name=display_name or repository,
+                        request_id=request_id,
+                    )
+                    self.send(201, {key: created.get(key) for key in
+                                    ("id", "repository", "display_name", "status", "binding_version")})
                 elif path == "/api/events":
                     if data.get("source") != "manual":
                         raise UserError("manual endpoint only accepts source=manual; GitHub requires signed webhook")

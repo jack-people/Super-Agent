@@ -9,6 +9,7 @@ from ..application.event_bus import ThreadEventBus
 from ..application.inbox import MessageInbox
 from ..application.memory import MemoryService
 from ..application.outbox import OutboxDispatcher
+from ..application.projects import ProjectService
 from ..application.thread_manager import ThreadManager
 from ..config import Config
 from ..domain.errors import UserError
@@ -62,6 +63,8 @@ class Application:
                 default_mode = "simulation" if start_in_simulation else config.executor_mode
                 config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
             self.store = create_store(self.state_dir, database_url)
+            # Stage E: project registry service shared by the HTTP layer.
+            self.projects = ProjectService(self.store, config, self.state_dir)
             self.context_store = (ContextStore(self.store)
                                   if getattr(config, "context_management_enabled", False) else None)
             resolved_evaluator = evaluator

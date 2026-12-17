@@ -13,6 +13,14 @@ Updated 2026-12-17.
 - Next step — Run authorized integration acceptance; Stage E (channels and UI, T26–T30) can proceed separately.
 - Plan record — `.plan/2026-12-17-stage-d-file-execution-isolation.md`.
 
+## Channels and UI (Stage E, 2026-12-17; local regression green, real acceptance pending)
+
+- Status — Implemented T26–T30 per `.plan/2026-12-17-stage-e-channel-ui.md`. Wired ProjectService into Application and added project-selection and recovery-candidate APIs; channel-to-project mapping is applied centrally in Engine.receive (manual/Feishu/GitHub); receipts are scoped by actor/project/thread with idempotent payload-conflict semantics preserved; the web UI adds a project selector and project-qualified pending/draft context so a receipt from project A never updates project B's conversation.
+- Basis — Stages A–D built the backend capabilities but lacked channel/UI wiring: source review confirmed Application did not assemble ProjectService, the server had no project endpoints, inbox receipts were not scope-bound, `channel_project_mappings` was unused, and web payloads carried no `project_id`.
+- Verification — Added `tests/test_channel_scope.py` (11), `tests/test_async_intake.py` (+1 HTTP receipt scope), `tests/test_dashboard.cjs` (+2 UI isolation); full regression 603 tests passed (8 skips), `node tests/test_dashboard.cjs` and `compileall` passed.
+- Boundaries (not accepted) — Project endpoints use the local shared token/cookie (trusted single-user local mode); multi-user isolation is not claimed. Real Feishu group/GitHub identity mapping, real-channel receipts, and real models are not tested. The web actor is a query dimension only; authority is enforced server-side via project_access.
+- Updated 2026-12-17.
+
 ## Execution book (v2) and per-case verification
 
 - Status — Open; disabled by default (`planner_model` is empty).

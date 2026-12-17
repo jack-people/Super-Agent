@@ -54,6 +54,17 @@ class MessageInbox:
         self._queue.put(None)
 
     # -- public API --------------------------------------------------------
+    @staticmethod
+    def _in_scope(record: dict, *, actor=None, project_id=None, thread_key=None) -> bool:
+        """Stage E: a receipt must match every scope the caller supplied."""
+        if actor is not None and record.get("actor") not in (None, actor):
+            return False
+        if project_id is not None and record.get("project_id") not in (None, project_id):
+            return False
+        if thread_key is not None and record.get("thread_key") not in (None, thread_key):
+            return False
+        return True
+
     def submit(self, data: dict) -> dict:
         """Validate and enqueue a manual event, returning its immediate receipt."""
         event = validate_event(data)
@@ -75,6 +86,8 @@ class MessageInbox:
                 "source": event["source"],
                 "external_id": event["external_id"],
                 "thread_key": event.get("thread_key"),
+                "actor": event.get("actor"),
+                "project_id": event.get("project_id"),
                 "payload": payload,
                 "status": "queued",
                 "result": None,
@@ -88,19 +101,35 @@ class MessageInbox:
             self._queue.put((receipt_id, event))
             return self._public(record, duplicate=False)
 
-    def get(self, receipt_id: str) -> dict | None:
+    def get(self, receipt_id: str, *, actor=None, project_id=None, thread_key=None) -> dict | None:
         with self._lock:
             record = self._records.get(receipt_id)
-            return self._public(record, duplicate=False) if record is not None else None
+            if record is None or not self._in_scope(
+                record, actor=actor, project_id=project_id, thread_key=thread_key
+            ):
+                return None
+            return self._public(record, duplicate=False)
 
-    def find(self, source: str, external_id: str) -> dict | None:
+    def find(self, source: str, external_id: str, *, actor=None, project_id=None,
+             thread_key=None) -> dict | None:
         key = (source, external_id)
         with self._lock:
             receipt_id = self._by_event.get(key)
             record = self._records.get(receipt_id) if receipt_id else None
             if record is not None:
+                if not self._in_scope(
+                    record, actor=actor, project_id=project_id, thread_key=thread_key
+                ):
+                    return None
                 return self._public(record, duplicate=False)
-        persisted = self.engine.receipt(source, external_id)
+        try:
+            persisted = self.engine.receipt(
+                source, external_id, actor=actor, project_id=project_id
+            )
+        except TypeError:
+            # Backward compatibility with custom engines implementing the
+            # original two-argument receipt(source, external_id) signature.
+            persisted = self.engine.receipt(source, external_id)
         if persisted is None:
             return None
         return {
@@ -162,6 +191,8 @@ class MessageInbox:
                 "source": record["source"],
                 "external_id": record["external_id"],
                 "thread_key": record["thread_key"],
+                "actor": record.get("actor"),
+                "project_id": record.get("project_id"),
                 "duplicate": bool(out.get("duplicate") or duplicate),
             })
             return out
@@ -173,6 +204,8 @@ class MessageInbox:
                 "source": record["source"],
                 "external_id": record["external_id"],
                 "thread_key": record["thread_key"],
+                "actor": record.get("actor"),
+                "project_id": record.get("project_id"),
                 "duplicate": duplicate,
                 "error": record["error"],
             }
@@ -184,6 +217,8 @@ class MessageInbox:
             "source": record["source"],
             "external_id": record["external_id"],
             "thread_key": record["thread_key"],
+            "actor": record.get("actor"),
+            "project_id": record.get("project_id"),
             "duplicate": duplicate,
         }
 

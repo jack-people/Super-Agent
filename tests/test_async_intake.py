@@ -174,6 +174,27 @@ class AsyncHTTPTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertIn("error", missing)
 
+    def test_t29_receipt_http_scope_filters_cross_project_lookup(self):
+        """Stage E: /api/receipts must not expose a receipt across projects."""
+        self.evaluator.release.set()
+        scoped = manual_event(external_id="scoped-1", project_id="pA")
+        status, receipt = self.request("/api/events", scoped, {"X-Super-Agent-Async": "1"})
+        self.assertEqual(status, 202)
+        receipt_id = receipt["receipt_id"]
+
+        status, same = self.request(
+            "/api/receipts/" + receipt_id + "?actor=local-user&project_id=pA", method="GET")
+        self.assertEqual(status, 200)
+        self.assertEqual(same["project_id"], "pA")
+
+        status, cross = self.request(
+            "/api/receipts/" + receipt_id + "?actor=local-user&project_id=pB", method="GET")
+        self.assertEqual(status, 404)
+
+        status, cross_actor = self.request(
+            "/api/receipts/" + receipt_id + "?actor=someone-else&project_id=pA", method="GET")
+        self.assertEqual(status, 404)
+
     def test_sync_events_endpoint_remains_unchanged(self):
         self.evaluator.release.set()
         status, result = self.request("/api/events", manual_event(external_id="sync-1"))
