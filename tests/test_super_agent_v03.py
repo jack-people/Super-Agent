@@ -268,7 +268,7 @@ class V03SuperAgentTests(unittest.TestCase):
                 "    resp = 'Completed iteration 1'\n"
                 "else:\n"
                 "    assert pathlib.Path('STEP1.txt').read_text(encoding='utf-8').strip() == 'from-iter-1', 'missing STEP1 overlay'\n"
-                "    assert '[Thread Conversation History]' in prompt, 'missing thread history in prompt'\n"
+                "    assert 'Continuing conversation conv-iter-1' in prompt, 'missing resumed conversation in prompt'\n"
                 "    pathlib.Path('STEP2.txt').write_text('from-iter-2\\n', encoding='utf-8')\n"
                 "    conv = 'conv-iter-2'\n"
                 "    resp = 'Completed iteration 2 on top of iteration 1'\n"

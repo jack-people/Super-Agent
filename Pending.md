@@ -4,12 +4,12 @@ Updated 2026-12-17.
 
 ## Workspace isolation and execution isolation (Stage D)
 
-- Status — Implemented and verified locally; not yet validated in an integration environment.
+- Status — Implemented and verified locally; earlier-stage regressions are fixed locally; pending dual-repository sync and CI re-check.
 - Observation — Project-scoped tasks now pin a trusted repository and fixed base commit, snapshots carry ownership metadata, agy resume fallback is limited to explicit session errors with no side effects, and background jobs and memory recall are project-scoped. Unprovable bindings block the task instead of falling back to a global repository.
-- Verification — 11 new offline tests pass; full regression: 593 tests, 12 failures, 3 errors, 8 skips. The remaining failures come from earlier routing/schema changes and are tracked separately. No real model or external service calls were made.
+- Verification — 11 new offline tests pass; full regression: 593 tests, 8 skips, `OK`. Targeted rerun of 151 tests passed (1 skip). Stage A/B/C regressions fixed: migration order, manual-source memory gate, tool-planning actor contract, explicit resume/amendment targets, legacy workspace-mode config test, subscription race, pause release, and memory approval `candidate_project` 500.
 - CI — Run 50021148494: `checks` and `docker` passed, `frontend` was skipped, and both Ubuntu Python 3.10/3.12 test jobs failed. Windows jobs were still running at the last query. CI failure logs require repository admin access; no anonymous annotations were published.
-- Impact — Local and CI regressions are not green; real-service and cross-node recovery remain unverified.
-- Next step — Re-run the remaining earlier-stage contract failures, then validate on an authorized integration environment.
+- Impact — Local regression is green; this fix round has not yet been pushed to either repository, so CI remains unverified for it. Real-service and cross-node recovery remain unverified.
+- Next step — Push this fix round to both repositories, re-run CI, then validate on an authorized integration environment.
 - Plan record — `.plan/2026-12-17-stage-d-file-execution-isolation.md`.
 
 ## Execution book (v2) and per-case verification

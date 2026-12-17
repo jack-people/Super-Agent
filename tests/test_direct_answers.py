@@ -230,7 +230,8 @@ class DirectAnswerTests(unittest.TestCase):
                 app.engine.finish(next_work["task_id"], "ready_for_review", result=json.dumps({
                     "changed_files": ["index.html"], "worktree": tmp,
                 }))
-                resumed = send("om_resume", "继续 " + next_work["task_id"], "om_resume")
+                # Stage C requires an explicit amendment to revise a delivered task.
+                resumed = send("om_resume", "继续 " + next_work["task_id"] + "，补充棋盘样式", "om_resume")
                 self.assertEqual(resumed["decision"], "reopened")
                 resumed_task = app.engine.claim()
                 self.assertEqual(resumed_task["previous_worktree"], tmp)

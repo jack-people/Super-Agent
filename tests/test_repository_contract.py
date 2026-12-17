@@ -60,7 +60,13 @@ class RepositoryContractMixin:
         one = self.engine.receive(dict(self.event("first"), thread_key="web:sidebar"))
         self.engine.claim()
         self.engine.finish(one["task_id"], "blocked", result=json.dumps({"snapshot_id": "s1"}))
-        two = self.engine.receive(dict(self.event("second"), thread_key="web:sidebar", text="继续"))
+        # Stage A/C require an explicit target for a resume; a bare "继续" is
+        # only a local clarification and must not silently reopen prior work.
+        link = self.engine.receive(dict(self.event("link"), thread_key="web:sidebar",
+                                        text="确认关联任务 " + one["task_id"] + " 别名 sidebar"))
+        self.assertEqual(link["work_id"], one["work_id"])
+        two = self.engine.receive(dict(self.event("second"), thread_key="web:sidebar",
+                                       text="继续 sidebar"))
         self.assertEqual(two["work_id"], one["work_id"])
         with self.assertRaises(UserError):
             self.store1.delete_sidebar_item("work", one["work_id"])
@@ -166,8 +172,8 @@ class RepositoryContractMixin:
         with self.store2.tx(write=False) as db:
             info = report(db, task)
             self.assertIn("已记录工作区快照。", info["evidence"])
-        self.assertIn("未重复运行", send("release", "继续")["final_answer"])
-        self.assertTrue(send("release", "继续")["duplicate"])
+        self.assertIn("未重复运行", send("release", "恢复任务")["final_answer"])
+        self.assertTrue(send("release", "恢复任务")["duplicate"])
         self.assertIsNone(other.claim())
         bundle = self.store1.task(task)
         self.assertEqual(bundle["task"]["status"], "ready_for_review")
@@ -411,7 +417,10 @@ class RepositoryContractMixin:
                     return admit(*args, **kwargs)
 
                 with patch.object(engine.router, "_admit", side_effect=gated_admit), ThreadPoolExecutor(max_workers=1) as pool:
-                    pending = pool.submit(engine.receive, dict(self.event(key + ":followup"), thread_key=key, text="继续当前任务"))
+                    # Stage A reserves "继续" for explicit recovery; an in-flight
+                    # subscription update uses an explicit supplement instruction.
+                    pending = pool.submit(engine.receive, dict(
+                        self.event(key + ":followup"), thread_key=key, text="补充：检查当前任务边界"))
                     try:
                         self.assertTrue(ready.wait(timeout=5))
                         if finish:
@@ -422,7 +431,9 @@ class RepositoryContractMixin:
                     finally:
                         release.set()
                     result = pending.result(timeout=5)
-                self.assertEqual(model.call_count, 1)
+                # The stale subscription target is retried once through the
+                # normal model path after the race is observed.
+                self.assertEqual(model.call_count, 2)
                 if finish:
                     self.assertEqual(result["decision"], "clarify")
                     self.assertIsNone(result["task_id"])

@@ -179,12 +179,11 @@ class TicketManager:
                 return
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
-            elif status in ("ready_for_review", "accepted"):
-                proj_ok, proj_reason = verify_project_binding(db, dict(row))
-                if not proj_ok:
-                    status, result, error = "failed", None, f"Project binding check failed: {proj_reason}"
             elif row["status"] == "pausing":
-                # A pending amendment needs a continuation wave from the saved worktree.
+                # A pending amendment needs a continuation wave from the saved
+                # worktree. This branch must precede the final review checks:
+                # a pausing task has not completed yet, so its project binding
+                # is verified when the held outcome is released.
                 if status == "ready_for_review" and db.execute(
                     "SELECT 1 FROM events e JOIN thread_events te ON te.event_id=e.id "
                     "WHERE e.task_id=? AND e.decision='continued' AND te.seq>? LIMIT 1", (task_id, cursor_seq)
@@ -195,6 +194,10 @@ class TicketManager:
                 status = "paused"
             elif status == "ready_for_review" and row["decision"] == "inspect":
                 status = "inspection_completed"
+            elif status in ("ready_for_review", "accepted"):
+                proj_ok, proj_reason = verify_project_binding(db, dict(row))
+                if not proj_ok:
+                    status, result, error = "failed", None, f"Project binding check failed: {proj_reason}"
             stamp = now()
             db.execute("UPDATE tasks SET status=?,result=?,error=?,workspace=?,updated_at=? WHERE id=?", (status, result, error, workspace, stamp, task_id))
             db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (status, stamp, task_id))

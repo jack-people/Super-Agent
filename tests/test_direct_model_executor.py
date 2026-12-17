@@ -1068,8 +1068,10 @@ class DirectModelExecutorTests(unittest.TestCase):
                 executor_mode="direct_model", workspace_root=str(repo),
                 evaluator_endpoint="http://127.0.0.1:9/v1", evaluator_model="m", opensandbox_domain="http://127.0.0.1:8080",
             )
+            # Stage B allows an empty global workspace_root in isolated mode;
+            # the missing-root check still applies to the legacy compatibility mode.
             with self.assertRaises(UserError):
-                Config(**{**base, "workspace_root": ""})
+                Config(**{**base, "workspace_mode": "legacy", "workspace_root": ""})
             with self.assertRaises(UserError):
                 Config(**{**base, "evaluator_provider": "anthropic"})
             with self.assertRaises(UserError):

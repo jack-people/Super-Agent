@@ -1,8 +1,10 @@
 """Additive schema shared by SQLite, PostgreSQL and legacy imports."""
 import json
 
+from .projects import add_column_if_missing
 
-def migrate_work_items(db):
+
+def migrate_work_items(db, backend: str = "sqlite"):
     for statement in (
         "CREATE TABLE IF NOT EXISTS delivery_checks (ticket_id TEXT PRIMARY KEY REFERENCES tickets(id), "
         "digest TEXT NOT NULL, checked_at TEXT NOT NULL, exit_code INTEGER NOT NULL, output TEXT NOT NULL)",
@@ -11,7 +13,7 @@ def migrate_work_items(db):
         "CREATE TABLE IF NOT EXISTS task_pauses (ticket_id TEXT PRIMARY KEY REFERENCES tickets(id), "
         "outcome TEXT NOT NULL, cursor_seq BIGINT NOT NULL, stage INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS work_items (id TEXT PRIMARY KEY REFERENCES tickets(id), "
-        "repository TEXT NOT NULL, owner TEXT NOT NULL, goal TEXT NOT NULL)",
+        "repository TEXT NOT NULL, owner TEXT NOT NULL, goal TEXT NOT NULL, project_id TEXT)",
         "CREATE TABLE IF NOT EXISTS work_tickets (ticket_id TEXT PRIMARY KEY REFERENCES tickets(id), "
         "work_id TEXT NOT NULL REFERENCES work_items(id))",
         "CREATE INDEX IF NOT EXISTS work_history ON work_tickets(work_id)",
@@ -22,6 +24,10 @@ def migrate_work_items(db):
         "work_id TEXT NOT NULL REFERENCES work_items(id), PRIMARY KEY(thread_id,actor))",
     ):
         db.execute(statement)
+    # Legacy v1 databases already have work_items without the project scope column.
+    # Add it before attach() inserts to that column; migrate_projects remains
+    # idempotent and still owns the shared project-scope schema contract.
+    add_column_if_missing(db, "work_items", "project_id", "TEXT", backend)
     rows = db.execute(
         "SELECT t.id,t.repository,t.actor,v.plan_json FROM tasks t JOIN tickets k ON k.id=t.id "
         "LEFT JOIN evaluations v ON v.trigger_id=t.event_id LEFT JOIN work_tickets l ON l.ticket_id=t.id "

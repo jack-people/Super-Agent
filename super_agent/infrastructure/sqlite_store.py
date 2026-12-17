@@ -247,7 +247,7 @@ class Store(StoreQueries):
                            (thread_id, row["event_id"], "issue", row["created_at"]))
                 db.execute("INSERT INTO mandates(id,ticket_id,scope,permissions_json,created_at) VALUES(?,?,?,?,?)",
                            (uuid.uuid4().hex, row["id"], row["repository"], '["simulation.execute"]', row["created_at"]))
-            migrate_work_items(db)
+            migrate_work_items(db, "sqlite")
             migrate_projects(db, "sqlite")
             # Just-in-time context tables are additive; existing databases keep
             # every row and the old execution path never reads them.

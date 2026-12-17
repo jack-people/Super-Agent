@@ -109,7 +109,11 @@ class DeliveryTests(unittest.TestCase):
 
     def test_diff_accept_and_stale_round(self):
         self.files["app/other.py"] = "after"
-        second = self.create("two", dict(self.event, kind="comment", external_id="second", text="继续"))
+        # An explicit target plus an amendment is required for a post-review
+        # revision; a bare "继续" is only a local clarification after Stage A/C.
+        second = self.create("two", dict(
+            self.event, kind="comment", external_id="second",
+            text="继续 " + self.first[0] + "，补充界面样式"))
         diff = self.call("diff", second, path="app/other.py")["text"]
         self.assertIn("-before\n+after", diff)
         self.assertIn("继承", [row["kind"] for row in self.call("list", second)["files"]])

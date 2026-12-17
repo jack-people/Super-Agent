@@ -172,6 +172,7 @@ class MemoryService:
     def approve(self, entry_id: str) -> dict[str, Any]:
         promoted = None
         deduped = False
+        candidate_project = None
         if self.context_store is not None:
             candidates = [item for item in self.context_store.candidates()
                           if item.get("candidate_id") == entry_id]
@@ -212,7 +213,8 @@ class MemoryService:
                 )
                 entry_id = promoted
         item = self.store.update_memory_status(entry_id, "approved")
-        self.sync_markdown_file(candidate_project if candidates else None)
+        entry_project = candidate_project or (str(item.get("project_id") or "") or None)
+        self.sync_markdown_file(entry_project)
         return {**item, "promoted_from_context_candidate": bool(promoted), "deduped": deduped}
 
     def reject(self, entry_id: str) -> dict[str, Any]:

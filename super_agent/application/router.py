@@ -249,8 +249,11 @@ class Router:
                     {"title": redact_sensitive_text(row["goal"], max_chars=80), "status": row["status"]}
                     for row in items[:4]
                 ]
+        # Stage A blocks implicit project files and global memory only on the
+        # unbound manual *requirements* path (`requirements.route`). Informational
+        # manual messages still use the repository/actor-scoped chain recall here.
         project_memory = None
-        if self.memory is not None and event.get("source") != "manual":
+        if self.memory is not None:
             try:
                 project_memory = self.memory.recall(
                     event["repository"], event["text"], exclude_thread_id=thread["id"] if thread else None,

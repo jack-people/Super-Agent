@@ -190,7 +190,7 @@ class PostgresStore(StoreQueries):
             db.execute("INSERT INTO mandates(id,ticket_id,scope,permissions_json,created_at) VALUES(?,?,?,?,?)",
                        (uuid.uuid4().hex, row['id'], row['repository'], json.dumps(["simulation.execute"]), row['created_at']))
 
-        migrate_work_items(db)
+        migrate_work_items(db, "postgres")
         migrate_projects(db, "postgres")
 
     @contextmanager

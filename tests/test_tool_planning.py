@@ -115,8 +115,15 @@ class ToolPlanningTests(unittest.TestCase):
             if i == 3:
                 with self.store.tx() as db:
                     db.execute("UPDATE mandates SET permissions_json=?", (json.dumps(["workspace.read"]),))
-            self.send(call("run", id=self.tid, path="src/game/start.py"), call("ask", text="请核对权限"),
-                      external_id=str(i), **changes)
+            result = self.send(call("run", id=self.tid, path="src/game/start.py"),
+                               call("ask", text="请核对权限"), external_id=str(i), **changes)
+            if i == 0:
+                # Stage B actor isolation blocks a different principal before
+                # the planning model sees the existing private thread.
+                self.assertEqual(result["decision"], "clarify")
+                self.assertIn("scope", result["reason"])
+                self.assertFalse(self.prompts)
+                continue
             self.assertNotIn("BOARD-52", self.prompts[-1]["observations"][0]["result"])
         self.client.create_sandbox.assert_not_called()
 

@@ -17,7 +17,8 @@ def _existing_columns(db, table: str, backend: str) -> set[str]:
     return {row["name"] for row in rows}
 
 
-def _add_column_if_missing(db, table: str, column: str, definition: str, backend: str) -> None:
+def add_column_if_missing(db, table: str, column: str, definition: str, backend: str) -> None:
+    """Add a column to either store without assuming a pre-existing legacy table."""
     if column in _existing_columns(db, table, backend):
         return
     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
@@ -100,12 +101,12 @@ def migrate_projects(db, backend: str = "sqlite") -> None:
     for stmt in statements:
         db.execute(stmt)
 
-    _add_column_if_missing(db, "work_items", "project_id", "TEXT", backend)
-    _add_column_if_missing(db, "tasks", "project_id", "TEXT", backend)
-    _add_column_if_missing(db, "tasks", "binding_version", "INTEGER NOT NULL DEFAULT 0", backend)
-    _add_column_if_missing(db, "tasks", "base_commit", "TEXT NOT NULL DEFAULT ''", backend)
-    _add_column_if_missing(db, "events", "project_id", "TEXT", backend)
-    _add_column_if_missing(db, "memory_entries", "project_id", "TEXT", backend)
+    add_column_if_missing(db, "work_items", "project_id", "TEXT", backend)
+    add_column_if_missing(db, "tasks", "project_id", "TEXT", backend)
+    add_column_if_missing(db, "tasks", "binding_version", "INTEGER NOT NULL DEFAULT 0", backend)
+    add_column_if_missing(db, "tasks", "base_commit", "TEXT NOT NULL DEFAULT ''", backend)
+    add_column_if_missing(db, "events", "project_id", "TEXT", backend)
+    add_column_if_missing(db, "memory_entries", "project_id", "TEXT", backend)
 
     for idx in (
         "CREATE INDEX IF NOT EXISTS work_items_project ON work_items(repository, owner, project_id)",
