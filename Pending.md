@@ -4,12 +4,13 @@ Updated 2026-12-17.
 
 ## Workspace isolation and execution isolation (Stage D)
 
-- Status — Implemented and verified locally; earlier-stage regressions are fixed locally; pending dual-repository sync and CI re-check.
+- Status — Implemented; local regression and public CI are green; real-service acceptance is still pending.
 - Observation — Project-scoped tasks now pin a trusted repository and fixed base commit, snapshots carry ownership metadata, agy resume fallback is limited to explicit session errors with no side effects, and background jobs and memory recall are project-scoped. Unprovable bindings block the task instead of falling back to a global repository.
-- Verification — 11 new offline tests pass; full regression: 593 tests, 8 skips, `OK`. Targeted rerun of 151 tests passed (1 skip). Stage A/B/C regressions fixed: migration order, manual-source memory gate, tool-planning actor contract, explicit resume/amendment targets, legacy workspace-mode config test, subscription race, pause release, and memory approval `candidate_project` 500.
-- CI — Run 50021148494: `checks` and `docker` passed, `frontend` was skipped, and both Ubuntu Python 3.10/3.12 test jobs failed. Windows jobs were still running at the last query. CI failure logs require repository admin access; no anonymous annotations were published.
-- Impact — Local regression is green; this fix round has not yet been pushed to either repository, so CI remains unverified for it. Real-service and cross-node recovery remain unverified.
-- Next step — Push this fix round to both repositories, re-run CI, then validate on an authorized integration environment.
+- Verification — 11 new offline tests pass; full regression: 593 tests, 8 skips, `OK`. Targeted rerun of 151 tests passed (1 skip). Stage A/B/C regressions fixed: migration order, manual-source memory gate, tool-planning actor contract, explicit resume/amendment targets, legacy workspace-mode config test, subscription race, pause release, and memory approval `candidate_project` 500. Both checkouts reran 19 targeted regressions and passed.
+- Sync — Private commit `7f20b4e`, public commit `75ceb7c`; `push_both.py` secret checks passed and both pushes succeeded; both worktrees clean and tracking `origin/main`.
+- CI — Run `50031021892` (commit `75ceb7c`) completed success: Ubuntu/Windows Python 3.10/3.12 tests, `checks`, and `docker` all succeeded; `frontend` skipped by path filtering. Earlier failure `50021148494` is superseded. Private CI is not anonymously queryable.
+- Impact — Local regression and public CI are green; real model, business-database restart, real-channel, and cross-node recovery acceptance have not been executed.
+- Next step — Run authorized integration acceptance; Stage E (channels and UI, T26–T30) can proceed separately.
 - Plan record — `.plan/2026-12-17-stage-d-file-execution-isolation.md`.
 
 ## Execution book (v2) and per-case verification
