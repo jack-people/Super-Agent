@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from ..domain.errors import UserError
+from .startup_timing import mark_timing, tool_kind
 import time
 import urllib.error
 import urllib.parse
@@ -351,8 +352,11 @@ def run_tool_loop(
         version_at_request = context_manager.state.instruction_version if context_manager else None
         readonly_at_request = context_manager.state.readonly if context_manager else None
         try:
+            mark_timing("model_request")
             reply = client.complete(messages, tools, budget=budget) if budget else client.complete(messages, tools)
+            mark_timing("model_response")
         except ModelOutputTruncated as exc:
+            mark_timing("model_truncated")
             # Keep the finished turns and the tool protocol intact: the cut-off reply never
             # enters the conversation, so no partial content or reasoning is passed back.
             partial = exc.result
@@ -379,6 +383,7 @@ def run_tool_loop(
             status, error = "blocked", str(exc)
             break
         except ModelWorkerError as exc:
+            mark_timing("model_error")
             # Endpoint failures end the run, but the work already done stays accountable.
             status, error = "error", str(exc)
             break
@@ -391,6 +396,8 @@ def run_tool_loop(
         completion_tokens += reply.get("completion_tokens", 0)
         content = reply.get("content", "")
         calls = reply.get("tool_calls") or []
+        for call in calls:
+            mark_timing("tool_request", kind=tool_kind(call["name"]))
         assistant_message: dict[str, Any] = {"role": "assistant", "content": content}
         if calls:
             # Keep provider-required thinking only in the live tool conversation.

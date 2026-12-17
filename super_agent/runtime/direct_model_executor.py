@@ -347,6 +347,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
     def _execute_round(self, task, workspace, *, heartbeat, cancelled, stopping, poll_inbox,
                        ack_inbox, state_for_review):
+        from .startup_timing import mark_timing, tool_kind
+        mark_timing("round_start")
         reviews = state_for_review["reviews"]
         perms = self._effective_permissions(task)
         v2_plan = None
@@ -440,7 +442,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
         tracked = managed and bool(task.get("requirements"))
         if tracked:
             workflow.bind(jit_manager, task["requirements"])
+        mark_timing("worktree_start")
         repo_worktree, branch = self._prepare_worktree(task, workspace)
+        mark_timing("worktree_ready")
         if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
             self._restore_resume_state(jit_manager, repo_worktree)
         user_prompt = self._build_prompt(task, workspace=workspace)
@@ -468,7 +472,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 + reviews[-1]["reason"]
             )
         env = self._build_env()
+        mark_timing("collect_start")
         upload_bundle = self._collect_upload_files(repo_worktree)
+        mark_timing("upload_bundle_ready", bundle=upload_bundle)
         if self.config.executor_review_enabled:
             state_for_review.setdefault("baseline", upload_bundle)
         image = getattr(self.config, "opensandbox_image", "python:3.12-slim")
@@ -477,12 +483,14 @@ class DirectModelExecutor(OpenSandboxExecutor):
         max_steps = int(getattr(self.config, "executor_max_steps", 24))
         model_name = getattr(self.chat_client, "model", "") or getattr(self.config, "executor_model", "") or getattr(self.config, "evaluator_model", "")
 
+        mark_timing("sandbox_create_start")
         sandbox_id = self.client.create_sandbox(
             image=image,
             timeout_seconds=sb_timeout,
             env=env,
             network_policy=net_policy,
         )
+        mark_timing("sandbox_created")
         rejected_paths: list[str] = []
         log_lines: list[str] = []
         stdout = ""
@@ -505,7 +513,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
         try:
             if cancelled() or stopping.is_set():
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
+            mark_timing("sandbox_upload_start")
             self.client.upload_files(sandbox_id, upload_bundle)
+            mark_timing("sandbox_ready")
             if jit_manager is not None and resume_plan.get("needs_verification"):
                 self._verify_pending_intents(jit_manager, sandbox_id)
             try:
@@ -563,6 +573,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                             for path, raw in upload_bundle.items()}
 
             def execute_tool(name: str, args: dict[str, Any]) -> str:
+                mark_timing("tool_start", kind=tool_kind(name))
                 if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
                     raise RuntimeError("Unsafe patch state; no further tools allowed")
                 if jit_manager is not None and is_side_effect_tool(name):
@@ -572,6 +583,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 ):
                     return '{"ok":false,"error":"Only syntax checks are available to Worker"}'
                 raw_result = registry.execute(name, args, context)
+                mark_timing("tool_done", ok=bool(raw_result.ok))
                 if name == "read_file" and getattr(raw_result, "ok", False) and isinstance(args.get("path"), str):
                     state_for_review["inspected"].add(args["path"])
                 serialized = serialize_for_model(raw_result)
@@ -821,6 +833,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 budget = WorkerBudget(ledger, task["id"], self.config)
             with self._command_heartbeat(heartbeat):
                 try:
+                    mark_timing("model_loop_start")
                     loop_result = run_tool_loop(
                         client=self.chat_client,
                         system_prompt=system_prompt,
@@ -857,7 +870,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 stderr = loop_error[-self.OUTPUT_LIMIT:]
             if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
                 raise RuntimeError("Patch state uncertain; refusing to import this sandbox")
+            mark_timing("final_download_start")
             changes = self.client.download_changes(sandbox_id)
+            mark_timing("final_download_done")
             files = decode_files(changes)
             removed = context.extras.get("deleted_paths", set()).difference(files)
             if removed:
@@ -869,6 +884,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if verification and verification["snapshot_sha256"] != snapshot(files):
                 verification = None
             rejected_paths = self._apply_sandbox_changes(repo_worktree, changes)
+            mark_timing("import_done")
             if verification and (rejected_paths or snapshot(self._collect_upload_files(repo_worktree)) != verification["snapshot_sha256"]):
                 verification = None
         finally:
@@ -877,6 +893,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     close_artifacts(context)
             finally:
                 self._release_sandbox(sandbox_id)
+
 
         delivery_gate: dict[str, Any] | None = None
         report_verification: dict[str, Any] = {"status": "not_verified"}
@@ -927,6 +944,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         final_text = str(loop_result.get("final_text", "")) if loop_result else ""
         stop_reason = loop_result.get("error") if loop_result and loop_result["status"] == "blocked" else None
         usage = budget.snapshot() if budget else {}
+        mark_timing("budget", estimated_usd=usage.get("task_estimated_usd"))
         if delivery_gate is not None and not delivery_gate.get("ok") and not stop_reason:
             code = str(delivery_gate.get("reason_code") or "")
             detail = delivery_gate.get("reason") or delivery_gate.get("status")
@@ -989,6 +1007,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     if tracked:
                         workflow.verifying(jit_manager, snapshot(current_files))
                         review_task["workflow"] = jit_manager.state.workflow
+                    mark_timing("review_start")
                     review = review_delivery(
                         self.config, review_task,
                         git_changes, basic, final_text, files=current_files,
@@ -996,6 +1015,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         client=self.client, cancelled=lambda: cancelled() or stopping.is_set(),
                         plan=plan, missing_changes=missing_changes, inspected=state_for_review["inspected"],
                     )
+                    mark_timing("review_done")
             if cancelled() or stopping.is_set():
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             if snapshot(self._collect_upload_files(repo_worktree)) != review["snapshot_sha256"]:

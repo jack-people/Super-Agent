@@ -2,9 +2,11 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from ..application.engine import Engine
 from .executors import create_executor
+from .startup_timing import measure_worker, mark_timing
 
 
 class Workers:
@@ -79,6 +81,8 @@ class Workers:
                 with self.engine.execution_operation():
                     try:
                         task = self.engine.claim(worker_id=worker_id)
+                        if task and os.getenv("SA_TIMING_DIR") and self.engine.config.executor_mode == "direct_model":
+                            task["_timing_claim"] = time.perf_counter()
                     except Exception as exc:
                         logging.getLogger(__name__).warning(
                             "%s claim failed (%s), retrying in %ds", worker_id, type(exc).__name__, retry_delay
@@ -121,6 +125,7 @@ class Workers:
             for item in events:
                 handle.write(json.dumps(item, ensure_ascii=False) + "\n")
 
+    @measure_worker
     def execute(self, task):
         import inspect
 
@@ -331,6 +336,7 @@ class Workers:
                     f"Consuming {len(unconsumed)} in-flight Thread follow-up event(s) in continuation wave {wave}.",
                 )
 
+        mark_timing('finish_start')
         self.engine.finish(
             task["id"], result.get("status", "failed"),
             result=result.get("result"), error=result.get("error"),
@@ -338,3 +344,4 @@ class Workers:
             cursor_seq=max([key[1] for key in consumed_keys] or [task.get("start_seq", 0)]),
             stage=result.get("stage", task.get("checkpoint_stage", 0)),
         )
+        mark_timing("finish_done", status=result.get("status"))

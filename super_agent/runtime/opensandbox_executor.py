@@ -439,8 +439,12 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
 
     def _release_sandbox(self, sandbox_id: str) -> None:
         try:
+            from .startup_timing import mark_timing
+            mark_timing("release_start")
             self.client.delete_sandbox(sandbox_id)
+            mark_timing("sandbox_released")
         except Exception as exc:
+            mark_timing("release_failed")
             if self.config.opensandbox_timeout_seconds is None:
                 logging.getLogger(__name__).error(
                     "Sandbox %s has no expiry and needs manual cleanup (%s)", sandbox_id, type(exc).__name__
