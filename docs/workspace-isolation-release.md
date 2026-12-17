@@ -53,7 +53,7 @@ inventory_legacy_data(db)
      unresolved_threads, drafts_total
 ```
 
-1. **备份**：按 [备份/迁移/启动 Runbook](implementation/S03-Backup-Migration-Startup-Runbook.md) 分别备份数据库、制品与未提交工作树；停服后操作，验证归档可读。
+1. **备份**：按 [安装与部署](installation.md) 中的备份入口分别备份数据库、制品与未提交工作树；停服后操作，验证归档可读。内部详细 Runbook 见私有仓库 `docs/implementation/S03-Backup-Migration-Startup-Runbook.md`（不属于公开发布内容）。
 2. **迁移预览**：对旧库执行 `migrate_legacy_data(db, dry_run=True, project_mappings=...)`，检查 `threads_marked_unresolved` 与 `threads_bound`。未提供可信映射或基线未知的旧 Thread 会标为 `legacy_unresolved`，允许授权只读查看，禁止自动注入、执行和交付。旧草稿不会自动获批。
 3. **应用迁移**：设置 `workspace_mode=isolated`（默认新安装即是），配置 `managed_workspace_root`，按需配置 `registered_projects` 与 `channel_project_mappings`，再启动服务。迁移在存储初始化时自动完成，重复执行幂等。
 4. **受控启用**：先在合成数据影子环境比较新旧路由；先启用网页入口，再验证飞书/GitHub 映射，最后开放多 Worker。控制面与 Worker 必须同时支持绑定版本，旧 Worker 不领取隔离票。
