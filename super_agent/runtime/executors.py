@@ -24,6 +24,7 @@ from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.mandates import effective_permission_ceiling, verify_mandate
 from .workspace_binding import (
+    verified_linked_worktree,
     WorkspaceBindingError,
     binding_from_task,
     resolve_task_binding,
@@ -658,12 +659,10 @@ class ConfiguredProcessExecutor:
         # worktree reuse and no silent global-dir switch).
         if reuse_existing and repo_worktree.exists():
             if bound:
-                top = subprocess.run(
-                    [self.git, "-C", str(repo_worktree), "rev-parse", "--show-toplevel"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
+                verified_linked_worktree(
+                    source_repo, repo_worktree, ticket_id=task["id"], git_bin=self.git,
+                    expected_branch=str(task.get("previous_branch") or ""),
                 )
-                if top.returncode != 0 or Path(top.stdout.strip()).resolve() != source_repo:
-                    raise RuntimeError("existing worktree belongs to a different project; refusing to reuse")
             branch_proc = subprocess.run(
                 [self.git, "-C", str(repo_worktree), "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
@@ -682,12 +681,12 @@ class ConfiguredProcessExecutor:
         prev_wt_path = Path(prev_wt) if prev_wt else None
         local_source = bool(prev_wt_path and prev_wt_path.is_dir())
         if bound and local_source:
-            # The previous worktree must still be a worktree of the SAME project repo.
-            top = subprocess.run(
-                [self.git, "-C", str(prev_wt_path), "rev-parse", "--show-toplevel"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
-            )
-            if top.returncode != 0 or Path(top.stdout.strip()).resolve() != source_repo:
+            try:
+                verified_linked_worktree(
+                    source_repo, prev_wt_path, ticket_id=str(task.get("resume_source") or task["id"]),
+                    git_bin=self.git, expected_branch=str(task.get("previous_branch") or ""),
+                )
+            except Exception:
                 local_source = False
         restored = self._overlay_previous_worktree(prev_wt_path, repo_worktree) if local_source else 0
         if local_source and (restored or not task.get("resume_required")):
@@ -698,7 +697,7 @@ class ConfiguredProcessExecutor:
                 restore_kwargs = {
                     "expected_project_id": binding.project_id,
                     "expected_base_commit": binding.base_commit,
-                    "expected_ticket_id": task["id"],
+                    "expected_ticket_id": str(task.get("resume_source") or task["id"]),
                 }
             self.snapshot_store.restore(task["previous_snapshot_id"], repo_worktree, **restore_kwargs)
         elif task.get("resume_required"):
