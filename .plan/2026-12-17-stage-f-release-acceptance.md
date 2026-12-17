@@ -29,7 +29,7 @@
 - 前端 `node tests/test_dashboard.cjs`：通过（含项目隔离用例）；`python -B -m compileall -q super_agent tests`：通过。
 - 关键恢复用例定向复跑（T01–T04、T19、T21/T22、T25 等，`test_recovery_routing`/`test_resume_safety`/`test_workspace_binding`/`test_project_migration`）：26 项通过。
 - 隔离 PostgreSQL 15 演练（一次性容器、合成凭据、独立库 `super_agent_test`、用完即删）：仓库契约 **40 项通过**（修复前 38 项中 1 项错误，定位为本记录第二节两处缺陷）；双重幂等迁移、旧数据盘点 dry-run、重复应用幂等均通过，六张新表存在。
-- 公共 CI：阶段 E 提交 `727fdfe`（运行 50037127242）与 `bdba97a`（50037573559）均 confirmed success。阶段 F 首次运行 50041644822（提交 `a203be1`）的 `checks` 因发布文档链接到公共仓未发布的 `docs/implementation/S03-...` 失败；改为公共 `installation.md` 链接 + 纯文本内部引用后，运行 50042256952（提交 `bfdefef`）`checks` success，但 `tests/frontend/docker` 按路径过滤跳过。为使远端完整测试矩阵实际覆盖阶段 F 的代码改动，最后一笔提交触碰 `tests/test_repository_contract.py`（增强 drafts_total 断言），等待完整 CI 矩阵结论。私有 CI 匿名不可查。
+- 公共 CI（阶段 F 代码提交 `e719217`，运行 50043104611）：**全部作业成功**——`checks`、`docker`、`tests (ubuntu-latest, 3.10/3.12)`、`tests (windows-latest, 3.10/3.12)` 均 success；`frontend` 按路径过滤跳过（前端测试已含在全量回归中）。过程：首次运行 50041644822（提交 `a203be1`）的 `checks` 因发布文档链接到公共仓未发布的 `docs/implementation/S03-...` 失败；改为公共 `installation.md` 链接 + 纯文本引用后运行 50042256952（提交 `bfdefef`）`checks` success 但测试矩阵按路径跳过；追加触碰 `tests/test_repository_contract.py`（增强 drafts_total 断言）的 `e719217` 触发完整矩阵并全绿。阶段 E 提交 `727fdfe`（50037127242）与 `bdba97a`（50037573559）亦 confirmed success。私有 CI 匿名不可查。
 - 未执行（如实标注）：真实付费模型、真实飞书/GitHub 渠道回执、业务库重启回填、跨节点/多 Worker 接管；以上均不计达标，记入 Pending.md 与发布文档第 10 节。
 - 双仓提交：代码/文档私有 `ededc2f`、公共 `a203be1`；链接修复为后续提交（推送后补号）。
 
