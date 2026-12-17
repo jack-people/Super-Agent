@@ -141,8 +141,11 @@ def inventory_legacy_data(db) -> dict:
     unresolved_threads = db.execute(
         "SELECT COUNT(*) AS c FROM thread_bindings WHERE scope_status='legacy_unresolved'"
     ).fetchone()["c"]
+    # Bind the LIKE pattern as a parameter: a literal '%' inside the SQL string
+    # is parsed as a placeholder by psycopg and fails on PostgreSQL.
     drafts_total = db.execute(
-        "SELECT COUNT(*) AS c FROM evaluations WHERE plan_json LIKE '%\"requirements\"%'"
+        "SELECT COUNT(*) AS c FROM evaluations WHERE plan_json LIKE ?",
+        ('%"requirements"%',),
     ).fetchone()["c"]
     return {
         "threads_total": threads_total,

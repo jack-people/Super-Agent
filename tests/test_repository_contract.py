@@ -135,14 +135,38 @@ class RepositoryContractMixin:
         self.assertEqual(task["previous_snapshot_id"], "s2")
         self.assertIn("开发象棋游戏", task["router_plan"])
         self.assertEqual(task["work_id"], first["task_id"])
+        # Normalize the store's backend tag to the token expected by the
+        # migration helpers ("postgres"), so this shared contract also runs on
+        # PostgreSQL instead of issuing SQLite PRAGMA statements.
+        migration_backend = "postgres" if self.store1.backend == "postgresql" else "sqlite"
         with self.store1.tx() as db:
             db.execute("DELETE FROM work_tickets WHERE ticket_id=?", (third["task_id"],))
-            migrate_work_items(db)
-            migrate_work_items(db)
+            migrate_work_items(db, migration_backend)
+            migrate_work_items(db, migration_backend)
         self.assertEqual(send("query", "棋盘进度")["work_id"], first["task_id"])
         count = self.store2.db.execute("SELECT count(*) AS n FROM work_tickets WHERE work_id=?",
                                        (first["task_id"],)).fetchone()["n"]
         self.assertEqual(count, 3)
+
+    def test_project_inventory_and_legacy_migration_are_backend_portable(self):
+        # Stage F: inventory/migration must run on both SQLite and PostgreSQL.
+        # A literal '%' in a LIKE pattern breaks psycopg, so this shared
+        # contract guards the parameterization fix.
+        from super_agent.infrastructure.projects import (
+            inventory_legacy_data,
+            migrate_legacy_data,
+        )
+
+        with self.store1.tx(write=False) as db:
+            inv = inventory_legacy_data(db)
+        for key in ("threads_total", "tasks_total", "drafts_total", "mixed_threads"):
+            self.assertIn(key, inv)
+
+        with self.store1.tx() as db:
+            migrate_legacy_data(db, dry_run=True)
+            first = migrate_legacy_data(db, dry_run=False)
+            second = migrate_legacy_data(db, dry_run=False)
+        self.assertEqual(first["threads_marked_unresolved"], second["threads_marked_unresolved"])
 
     def test_paused_result_is_released_without_rerunning(self):
         from super_agent.domain.errors import UserError

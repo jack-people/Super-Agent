@@ -23,6 +23,14 @@ Updated 2026-12-17.
 - Boundaries (not accepted) — Project endpoints use the local shared token/cookie (trusted single-user local mode); multi-user isolation is not claimed. Real Feishu group/GitHub identity mapping, real-channel receipts, and real models are not tested. The web actor is a query dimension only; authority is enforced server-side via project_access.
 - Updated 2026-12-17.
 
+## Release acceptance (Stage F, 2026-12-17; local regression and isolated PostgreSQL rehearsal green, real acceptance and CI pending)
+
+- Done — Completed stages A–F acceptance per `.plan/2026-12-17-stage-f-release-acceptance.md`; added the public release guide `docs/workspace-isolation-release.md` (data-structure diff, upgrade preview, project registration and channel mapping, permission matrix, backup/restore/rollback, three user paths, evidence index, limitations).
+- Verification — Full regression `python -B -m unittest discover -s tests` 606 passed (8 skips, up from the stage-E baseline of 603); UI test and `compileall` passed; 26 key recovery cases passed. Isolated PostgreSQL 15 rehearsal (synthetic credentials, `super_agent_test`, disposed afterwards): 40 repository-contract cases passed; double idempotent migration, legacy dry-run inventory, and repeated application all passed; all six new tables present.
+- Fixed during rehearsal — Two PostgreSQL-only defects: (1) `tests/test_repository_contract.py` called `migrate_work_items(db)` with the default sqlite backend, issuing `PRAGMA`; (2) `inventory_legacy_data` used a literal `%` in `LIKE '%"requirements"%'`, parsed as a placeholder by psycopg. The production path `PostgresStore._migrate()` was already correct; both are now covered by regressions.
+- Not accepted — Real paid models, real Feishu/GitHub channel receipts, business-DB restart backfill, and cross-node/multi-worker takeover with shared snapshots are untested. Public CI for the stage E/F commits could not be queried (`gh` unavailable locally, anonymous API HTTP 403 rate limit); private CI is not anonymously queryable. Local regression and the isolated PG rehearsal do not replace remote CI. Next: perform authorized integration acceptance and recheck both repos' CI.
+- Updated 2026-12-17.
+
 ## Execution book (v2) and per-case verification
 
 - Status — Open; disabled by default (`planner_model` is empty).
