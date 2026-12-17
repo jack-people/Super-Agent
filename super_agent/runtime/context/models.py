@@ -111,7 +111,15 @@ class TaskState:
         )
 
     def projection(self) -> dict[str, Any]:
-        """The bounded state view handed to the model; no raw evidence is included."""
+        """The bounded state view handed to the model; no raw evidence is included.
+
+        For a v2 execution book the full approved document is stored once in the
+        persisted state but never inlined into every request: only the index
+        (step/case/criteria statuses) is projected, and the working-set builder
+        attaches the current step's full text deterministically.
+        """
+        workflow = {key: value for key, value in self.workflow.items() if key != "plan"} \
+            if self.workflow else {}
         return {
             "task_id": self.task_id,
             "revision": self.revision,
@@ -128,7 +136,7 @@ class TaskState:
             "finished": self.finished,
             "suspended": self.suspended,
             "required_checks": list(self.required_checks),
-            **({"workflow": self.workflow} if self.workflow else {}),
+            **({"workflow": workflow} if workflow else {}),
         }
 
 

@@ -1,0 +1,221 @@
+"""End-to-end v2 execution book scenario through the real Application event entry (V01/V10/V13)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from super_agent.application import execution_book as book
+from super_agent.bootstrap.application import Application
+from super_agent.tools.cli.testing import snapshot
+
+from test_direct_model_executor import (
+    FakeChatClient, LocalSandboxClient, _init_git_repo, _judgment, _reply_text,
+    _reply_tool, _verdict,
+)
+from test_execution_book import StubPlanner, v2_config
+
+
+def scenario_proposal():
+    return {
+        "goal": "更新 app.py 使 run() 返回 v2",
+        "current": "app.py 目前返回 v1",
+        "scope": "仅修改 app.py，保留现有接口",
+        "delivery": "app.py 改动及独立验证证据",
+        "questions": [],
+        "requirements": [{"id": "R1", "text": "run() 返回 v2", "criteria": [
+            {"id": "C1", "method": "inspect", "verify": "运行独立用例核对 run() 返回值",
+             "expected": "run() 返回 v2"}]}],
+        "cases": [{"id": "T1", "criterion": "C1", "preconditions": ["仓库可运行 app.py"],
+                   "actions": ["导入 app 并调用 run()", "断言返回值等于 v2"],
+                   "expected": "run() 返回 v2", "evidence": "独立用例输出与产物快照",
+                   "profile": "python_unittest"}],
+        "steps": [{"id": "P1", "objective": "修改 app.py 并运行回归验证",
+                   "requires": [], "artifacts": ["app.py"], "case_ids": ["T1"]}],
+    }
+
+
+def passing_case_verifier(calls):
+    """Stub independent verifier: one passed record per required case on the current snapshot."""
+    def verify(config, client, gateway, *, files, baseline, plan, step, permissions, cancelled):
+        calls.append({"step_id": step.get("id"), "case_ids": list(step.get("case_ids") or [])})
+        current = snapshot(files)
+        rows = []
+        for case_id in step.get("case_ids") or []:
+            rows.append({
+                "case_id": case_id, "status": "passed", "snapshot_sha256": current,
+                "actual": "独立用例通过", "profile": "python_unittest",
+                "evidence_ref": f"case:{case_id}:1", "executor": "independent_verifier",
+                "at": "2026-12-17T00:00:00Z",
+            })
+        return rows
+    return verify
+
+
+class ExecutionBookScenarioTests(unittest.TestCase):
+    def _config(self, repo: Path):
+        return v2_config(
+            workspace_root=str(repo), workers=1,
+            evaluator_endpoint="http://127.0.0.1:9/v1",
+            evaluator_provider="openai_compatible",
+            executor_endpoint="https://worker.example/v1",
+            opensandbox_domain="http://127.0.0.1:8080",
+            opensandbox_image="python:3.12-slim",
+            opensandbox_network_policy="deny_all",
+            opensandbox_timeout_seconds=120,
+            executor_max_steps=8, executor_max_tokens=2048,
+            verifier_permissions=["workspace.read", "checks.run"],
+            mandate_permissions=("workspace.read", "workspace.write", "checks.run", "commands.run"),
+            verifier_max_revisions=2,
+        )
+
+    def _run(self, root: Path, chat_replies, gateway_replies):
+        repo = root / "repo"
+        _init_git_repo(repo)
+        cfg = self._config(repo)
+        sandbox = LocalSandboxClient()
+        self.addCleanup(sandbox.close)
+        app = Application(root / "state", cfg)
+        self.addCleanup(app.close)
+        planner = StubPlanner([scenario_proposal()])
+        app.engine.router.planner = planner
+        executor = app.workers.executor
+        executor.client = sandbox
+        executor.chat_client = FakeChatClient(chat_replies)
+        verifier_calls = []
+        executor.case_verifier = passing_case_verifier(verifier_calls)
+        event = {
+            "source": "manual", "external_id": "v2-1", "repository": "example/demo",
+            "actor": "local-user", "kind": "issue", "thread_key": "test:v2",
+            "text": "更新 app.py 使 run() 返回 v2 并验证", "addressed": True,
+        }
+        draft = app.engine.receive(event)
+        self.assertEqual(draft["decision"], "clarify", draft)
+        self.assertIsNone(draft["task_id"])
+        self.assertEqual(len(planner.calls), 1)
+        confirm = draft["clarification_prompt"].split("「")[-1].split("」")[0]
+        self.assertTrue(confirm.startswith("确认需求 V1-"))
+        accepted = app.engine.receive(dict(event, external_id="v2-confirm", text=confirm))
+        self.assertEqual(accepted["decision"], "accepted", accepted)
+        claimed = app.engine.claim(worker_id="w-v2")
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], accepted["task_id"])
+        self.assertEqual(len(planner.calls), 1, "approval must not call the planner again")
+        with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+                   side_effect=gateway_replies) as gateway:
+            app.workers.execute(claimed)
+        details = app.store.task(accepted["task_id"])
+        report = None
+        result = json.loads(details["task"]["result"]) if details["task"].get("result") else {}
+        if result.get("artifact") and Path(result["artifact"]).exists():
+            report = json.loads(Path(result["artifact"]).read_text(encoding="utf-8"))
+        return {
+            "app": app, "planner": planner, "executor": executor, "gateway": gateway,
+            "details": details, "report": report, "verifier_calls": verifier_calls,
+            "claimed": claimed,
+        }
+
+    def test_v01_v10_approved_v2_task_runs_through_worker_and_independent_review(self):
+        tmp = TemporaryDirectory(prefix="sa-v2-scenario-")
+        self.addCleanup(tmp.cleanup)
+        if True:
+            run = self._run(
+                Path(tmp.name),
+                chat_replies=[
+                    _reply_tool(("write_file", {"path": "app.py",
+                                                "content": "def run():\n    return 'v2'\n"})),
+                    _reply_text("已将 app.py 的 run() 更新为返回 v2"),
+                ],
+                gateway_replies=[_verdict(_judgment(ref="file:app.py"))],
+            )
+            details, report = run["details"], run["report"]
+            self.assertIsNotNone(report)
+            self.assertEqual(details["task"]["status"], "ready_for_review",
+                             (details["task"].get("error"), (report or {}).get("completion_error")))
+            # Planner (Pro) called exactly once at initial planning; zero after approval.
+            self.assertEqual(len(run["planner"].calls), 1)
+            self.assertEqual(run["gateway"].call_count, 1)
+            # Worker requests carry the current step's full approved case text.
+            requests = run["executor"].chat_client.requests
+            self.assertTrue(requests)
+            first_messages = requests[0]["messages"]
+            briefs = [m["content"] for m in first_messages
+                      if m["role"] == "system" and m["content"].startswith("APPROVED STEP REQUIREMENTS ")]
+            self.assertEqual(len(briefs), 1)
+            self.assertIn("TC01", briefs[0])
+            self.assertIn("导入 app 并调用 run()", briefs[0])
+            self.assertIn("run() 返回 v2", briefs[0])
+            # The approved plan is persisted and projected; per-case evidence is recorded.
+            self.assertEqual(report["acceptance_plan"]["schema_version"], 2)
+            workflow = report["context"]["state"]["workflow"]
+            self.assertEqual(workflow["phase"], "ready_for_review")
+            self.assertEqual(workflow["steps"], {"S01": "done"})
+            self.assertEqual(workflow["cases"], {"TC01": "passed"})
+            verification = report["verification"]
+            self.assertEqual(verification["cases"], {"TC01": "passed"})
+            self.assertTrue(verification["final_gate"]["ok"])
+            completed = report["verification"]["steps"]
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(completed[0]["step_id"], "S01")
+            rows = completed[0]["case_results"]
+            self.assertEqual([row["case_id"] for row in rows], ["TC01"])
+            self.assertEqual(rows[0]["status"], "passed")
+            self.assertEqual(rows[0]["executor"], "independent_verifier")
+            self.assertEqual(report["context"]["state"]["completed_refs"], ["S01"])
+            self.assertEqual([call["step_id"] for call in run["verifier_calls"]], ["S01"])
+            self.assertEqual([call["case_ids"] for call in run["verifier_calls"]], [["TC01"]])
+            # The delivered worktree really changed app.py.
+            self.assertIn("return 'v2'", (Path(report["worktree"]) / "app.py").read_text(encoding="utf-8"))
+
+    def test_v13_review_rejection_creates_repair_round_then_approves(self):
+        tmp = TemporaryDirectory(prefix="sa-v2-repair-")
+        self.addCleanup(tmp.cleanup)
+        if True:
+            run = self._run(
+                Path(tmp.name),
+                chat_replies=[
+                    _reply_tool(("write_file", {"path": "app.py",
+                                                "content": "def run():\n    return 'v2-draft'\n"})),
+                    _reply_text("初版修改完成"),
+                    _reply_tool(("write_file", {"path": "app.py",
+                                                "content": "def run():\n    return 'v2'\n"})),
+                    _reply_text("按复核意见完成整改"),
+                ],
+                gateway_replies=[
+                    _verdict(_judgment("failed", "返回值仍需与预期一致", "file:app.py")),
+                    _verdict(_judgment(ref="file:app.py")),
+                ],
+            )
+            details, report = run["details"], run["report"]
+            self.assertIsNotNone(report)
+            self.assertEqual(details["task"]["status"], "ready_for_review",
+                             (details["task"].get("error"), (report or {}).get("completion_error")))
+            self.assertEqual(len(run["planner"].calls), 1)
+            self.assertEqual(run["gateway"].call_count, 2)
+            history = report["review_history"]
+            self.assertEqual(len(history), 2)
+            self.assertFalse(history[0]["approved"])
+            self.assertTrue(history[1]["approved"])
+            # Repair step inherited the failed case and was re-verified independently.
+            self.assertEqual([call["step_id"] for call in run["verifier_calls"]], ["S01", "repair-1"])
+            self.assertEqual([call["case_ids"] for call in run["verifier_calls"]],
+                             [["TC01"], ["TC01"]])
+            workflow = report["context"]["state"]["workflow"]
+            self.assertEqual(workflow["phase"], "ready_for_review")
+            self.assertEqual(workflow["round"], 2)
+            self.assertEqual(workflow["steps"]["S01"], "done")
+            self.assertEqual(workflow["steps"]["repair-1"], "done")
+            self.assertEqual(workflow["cases"], {"TC01": "passed"})
+            completed = report["verification"]["steps"]
+            self.assertEqual([item["step_id"] for item in completed], ["S01", "repair-1"])
+            self.assertEqual(completed[1]["case_results"][0]["case_id"], "TC01")
+            self.assertEqual(completed[1]["case_results"][0]["status"], "passed")
+            self.assertEqual(report["context"]["state"]["completed_refs"], ["S01", "repair-1"])
+            self.assertEqual(report["verification"]["final_gate"]["ok"], True)
+            self.assertIn("return 'v2'", (Path(report["worktree"]) / "app.py").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

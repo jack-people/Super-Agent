@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import json
 from typing import Any
 
+from ...application import execution_book as book
 from ...application.context_builder import estimate_tokens, redact_sensitive_text
 from .config import ContextSettings
 from .models import TaskState
@@ -12,6 +13,21 @@ from .pressure import PressureHook
 from .storage import ContextStore
 
 MAX_BRIEF_TOKENS = 1200
+STEP_BRIEF_PREFIX = "APPROVED STEP REQUIREMENTS "
+
+
+def _step_brief(state: TaskState, step_id: str) -> str:
+    """Deterministic current-step text from the approved v2 execution book."""
+    flow = state.workflow or {}
+    if flow.get("schema_version") != book.SCHEMA_VERSION:
+        return ""
+    plan = flow.get("plan")
+    if not isinstance(plan, dict):
+        return ""
+    brief = book.render_step_brief(plan, flow, step_id)
+    if not brief and state.current_step.get("case_ids"):
+        brief = book.render_repair_brief(plan, flow, state.current_step)
+    return brief
 
 
 class ContextBudgetError(RuntimeError):
@@ -163,6 +179,13 @@ class WorkingSetBuilder:
         if len(messages) > 1:
             fixed_messages.append({"role": "user", "content": redact_sensitive_text(
                 str(messages[1].get("content") or ""), max_chars=0)})
+        step_brief = _step_brief(state, step_id)
+        if step_brief:
+            fixed_messages.append({
+                "role": "system",
+                "content": STEP_BRIEF_PREFIX + "(program-owned, authoritative; from the approved execution book):\n"
+                           + redact_sensitive_text(step_brief, max_chars=0),
+            })
         fixed_tokens = estimate_tokens(_dump(fixed_messages)) + estimate_tokens(_dump(tools))
         base_metrics = {
             "fixed_tokens": fixed_tokens, "target_tokens": target,
@@ -185,6 +208,10 @@ class WorkingSetBuilder:
                 metrics=metrics,
             )
 
+        # Stale program-owned step briefs from an earlier assembly are rebuilt below.
+        messages = [message for message in messages if not (
+            message.get("role") == "system"
+            and str(message.get("content", "")).startswith(STEP_BRIEF_PREFIX))]
         if review is not None:
             # Reference and archive projections are rebuilt from task-owned storage.
             messages = [*messages[:2], *(m for m in messages[2:] if not (

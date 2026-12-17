@@ -26,6 +26,9 @@ class Config:
     executor_command: tuple[str, ...] = ()
     workspace_root: str = ""
     executor_model: str = ""
+    # Initial planning only. Empty keeps the legacy v1 requirements flow; a non-empty
+    # value enables the v2 execution book and an isolated planner client.
+    planner_model: str = ""
     executor_effort: str = ""
     executor_sandbox: bool = True
     executor_env_passthrough: tuple[str, ...] = ()
@@ -233,6 +236,24 @@ class Config:
             raise UserError("executor_api_key_env requires a valid variable name and executor_endpoint")
         if type(self.executor_review_enabled) is not bool:
             raise UserError("executor_review_enabled must be boolean")
+        if not isinstance(self.planner_model, str) or len(self.planner_model) > 120 or "\x00" in self.planner_model:
+            raise UserError("planner_model must be a string of at most 120 characters")
+        if self.planner_model.strip():
+            missing = []
+            if self.executor_mode != "direct_model":
+                missing.append("executor_mode=direct_model")
+            if not self.executor_review_enabled:
+                missing.append("executor_review_enabled=true")
+            if not self.context_management_enabled:
+                missing.append("context_management_enabled=true")
+            if self.evaluator_mode != "model_gateway":
+                missing.append("evaluator_mode=model_gateway")
+            if not isinstance(self.evaluator_endpoint, str) or not self.evaluator_endpoint.strip():
+                missing.append("evaluator_endpoint")
+            if not isinstance(self.evaluator_model, str) or not self.evaluator_model.strip():
+                missing.append("evaluator_model")
+            if missing:
+                raise UserError("planner_model requires " + ", ".join(missing))
         if self.executor_mode == "direct_model" and self.executor_review_enabled and (self.evaluator_mode != "model_gateway"
                 or not self.evaluator_endpoint.strip() or not self.evaluator_model.strip()):
             raise UserError("executor_review_enabled requires a configured model_gateway evaluator")

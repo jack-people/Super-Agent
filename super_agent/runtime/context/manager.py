@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any, Callable
 
+from ...application import execution_book as book
 from ...application.context_builder import estimate_tokens
 from ...domain.clock import now
 from .checkpoint import CheckpointManager, LeaseConflict
@@ -538,6 +539,17 @@ class JITContextManager:
             raise ContextPolicyError(
                 f"model may not update program-owned fields: {sorted(unknown | (set(delta) & _FORBIDDEN_KEYS))}"
             )
+        state = self.state
+        flow = state.workflow or {}
+        if flow.get("schema_version") == book.SCHEMA_VERSION and flow.get("approval_event"):
+            # The approved book owns the step order and progress; the model may only
+            # annotate the current work or propose extra sub-steps, never rewrite them.
+            locked = sorted(set(delta) & {"current_step", "milestones", "decision_refs", "artifact_refs"})
+            if locked:
+                raise ContextPolicyError(
+                    "approved execution book owns milestones/current_step; model may not update: "
+                    + ",".join(locked)
+                )
         step = delta.get("current_step")
         if step is not None:
             if not isinstance(step, dict) or set(step) - _STEP_KEYS:
@@ -929,9 +941,59 @@ class JITContextManager:
             return block("stale", "EVIDENCE_STALE", "evidence predates the current snapshot",
                          stale=[str(evidence.get("check_id") or evidence.get("profile") or "evidence")])
 
+        flow = state.workflow or {}
+        plan = flow.get("plan") if flow.get("schema_version") == book.SCHEMA_VERSION else None
+        step_def: dict[str, Any] | None = None
+        case_eval: dict[str, Any] | None = None
+        if plan is not None:
+            try:
+                book.load_approved_plan(flow)
+            except book.ExecutionBookError as exc:
+                return block("not_verified", "EXECUTION_BOOK_INVALID", str(exc))
+            step_def = book.step_by_id(plan, request["step_id"])
+            if step_def is None:
+                # Verifier-created repair step inherits the failed cases of the approved book.
+                step_def = {"id": request["step_id"], "repair": True,
+                            "case_ids": [str(item) for item in (state.current_step.get("case_ids") or [])]}
+            case_eval = book.verify_case_set(plan, step_def, snapshot_sha256, evidence)
+            if case_eval["stale"]:
+                return block("stale", "CASE_EVIDENCE_STALE",
+                             "case evidence was produced on another snapshot: " + ",".join(case_eval["stale"]),
+                             stale=case_eval["stale"], missing=case_eval["missing"],
+                             failed=case_eval["failed"])
+            if case_eval["missing"]:
+                return block("not_verified", "CASE_EVIDENCE_MISSING",
+                             "missing required case evidence: " + ",".join(case_eval["missing"]),
+                             missing=case_eval["missing"], failed=case_eval["failed"])
+            if case_eval["failed"]:
+                priority = ("DEPENDENCY_MISSING", "CASE_TIMEOUT", "ZERO_TESTS", "ALL_SKIPPED",
+                            "MISSING_TESTS", "CASE_UNSUPPORTED", "CASE_DENIED",
+                            "CASE_UNVERIFIED", "CASE_SKIPPED")
+                code = next((item for item in priority if item in case_eval["failed"].values()), "CASE_FAILED")
+                status = "not_verified" if code in (
+                    "ZERO_TESTS", "CASE_TIMEOUT", "DEPENDENCY_MISSING", "ALL_SKIPPED",
+                    "MISSING_TESTS", "CASE_UNSUPPORTED", "CASE_DENIED",
+                    "CASE_UNVERIFIED", "CASE_SKIPPED") else "failed"
+                return block(status, code,
+                             "required cases did not pass: " + ",".join(sorted(case_eval["failed"])),
+                             missing=[], failed=case_eval["failed"])
+
         records = self._check_records(evidence)
+        if case_eval is not None and not effective_required:
+            # Non-case program checks (syntax/startup) reported by the trusted runner still
+            # apply: a failed basic check can never be overridden by passing cases alone.
+            evidence_status = str(evidence.get("status") or "").strip()
+            if evidence_status and evidence_status != "passed":
+                return block(
+                    "failed" if evidence_status == "failed" else "not_verified",
+                    "BASIC_CHECK_FAILED",
+                    f"program check evidence status is {evidence_status}",
+                    failed={"program_checks": "BASIC_CHECK_FAILED"} if evidence_status == "failed" else {},
+                    checks=records,
+                )
         evaluated = self._evaluate_checks(effective_required, records, snapshot_sha256)
-        exemption = (not effective_required and int(state.mutation_count or 0) == 0
+        exemption = (not effective_required and case_eval is None
+                     and int(state.mutation_count or 0) == 0
                      and (state.readonly or str(evidence.get("status") or "") == "not_applicable"))
         if effective_required:
             if evaluated["stale"]:
@@ -953,6 +1015,12 @@ class JITContextManager:
                              missing=[], failed=evaluated["failed"], checks=evaluated["records"])
             final_status = "passed"
             stored_checks = evaluated["records"]
+            reason_code, reason = "", ""
+        elif case_eval is not None:
+            # Every approved case of this step passed on the current snapshot; the
+            # case-set gate is the authority, no extra generic check is required.
+            final_status = "passed"
+            stored_checks = []
             reason_code, reason = "", ""
         elif exemption:
             final_status = "not_applicable"
@@ -978,6 +1046,8 @@ class JITContextManager:
             "scope_hashes": dict(evidence.get("scope_hashes") or {}),
             "required_checks": effective_required,
             "checks": stored_checks,
+            "case_results": list((case_eval or {}).get("records") or []),
+            "case_ids": list((step_def or {}).get("case_ids") or []),
             "exemption": "program_decision" if final_status == "not_applicable" else "",
             "reason_code": reason_code, "reason": reason,
             "source": "program_decision" if final_status == "not_applicable" else "trusted_check_runner",
@@ -996,6 +1066,7 @@ class JITContextManager:
                 "scope_hashes": dict(normalized_evidence["scope_hashes"]),
                 "required_checks": list(effective_required),
                 "checks": list(stored_checks),
+                "case_results": list(normalized_evidence["case_results"]),
                 "artifact_refs": list(request["artifact_refs"]),
             })
             for milestone in current.milestones:
@@ -1006,6 +1077,17 @@ class JITContextManager:
             current.current_step = dict(remaining[0]) if remaining else {}
             current.finished = not remaining
             current.next_action = str(current.current_step.get("objective") or "准备交付")
+            if plan is not None and step_def is not None:
+                current.workflow.setdefault("steps", {})[completed] = "done"
+                for case_id in (case_eval or {}).get("passed", []):
+                    current.workflow.setdefault("cases", {})[case_id] = "passed"
+                if current.current_step.get("id"):
+                    current.workflow["steps"][current.current_step["id"]] = "in_progress"
+                elif current.finished and current.workflow.get("phase") in ("revising", "verifying"):
+                    # A completed repair round returns to delivery review, not to revising.
+                    current.workflow["phase"] = "executing"
+                # The next step uses its own requirements; never carry the previous list.
+                current.required_checks = list(current.workflow.get("config_checks") or [])
 
         updated = self.mutate(mutate, expected_revision=state.revision)
         if not updated.get("ok"):
@@ -1093,6 +1175,23 @@ class JITContextManager:
                                               f"step {step_id} required checks not satisfied",
                                               step_id=step_id, missing=evaluated["missing"],
                                               failed=evaluated["failed"], stale=evaluated["stale"])
+            flow = state.workflow or {}
+            if flow.get("phase") == "blocked":
+                return self._blocked_gate(state, "REVIEW_BLOCKED",
+                                          "workflow is blocked by unresolved review issues")
+            plan = flow.get("plan") if flow.get("schema_version") == book.SCHEMA_VERSION else None
+            if plan is not None:
+                try:
+                    book.load_approved_plan(flow)
+                except book.ExecutionBookError as exc:
+                    return self._blocked_gate(state, "EXECUTION_BOOK_INVALID", str(exc))
+                coverage = book.verify_plan_coverage(plan, completed)
+                if coverage["missing"] or coverage["failed"] or coverage["stale"]:
+                    return self._blocked_gate(
+                        state, "CASE_EVIDENCE_INCOMPLETE",
+                        "approved cases lack current-snapshot passed evidence",
+                        missing=coverage["missing"], failed=coverage["failed"],
+                        stale=coverage["stale"])
             # A later verified step supersedes earlier evidence for the same path; only the
             # latest verified step covering each path must match the final deliverable.
             latest_scope: dict[str, tuple[str, str]] = {}
@@ -1125,7 +1224,8 @@ class JITContextManager:
                 return {**existing, "reused": True, "committed": True}
 
             def mutate(current: TaskState) -> None:
-                current.final_gate = dict(gate)
+                # Store the revision this commit produces so a later call can reuse it.
+                current.final_gate = {**gate, "revision": int(current.revision) + 1}
 
             result = self.mutate(mutate, expected_revision=state.revision)
             if result.get("ok"):
@@ -1154,6 +1254,7 @@ class JITContextManager:
                 "snapshot_sha256": item.get("snapshot_sha256"),
                 "required_checks": list(item.get("required_checks") or evidence.get("required_checks") or []),
                 "checks": list(item.get("checks") or evidence.get("checks") or []),
+                "case_results": list(item.get("case_results") or evidence.get("case_results") or []),
                 "scope_hashes": dict(item.get("scope_hashes") or evidence.get("scope_hashes") or {}),
                 "artifact_refs": list(item.get("artifact_refs") or []),
                 "exemption": evidence.get("exemption") or "",
@@ -1170,9 +1271,20 @@ class JITContextManager:
         else:
             status = "not_verified"
         gate = dict(state.final_gate or {})
+        cases: dict[str, str] = {}
+        flow = state.workflow or {}
+        plan = flow.get("plan") if flow.get("schema_version") == book.SCHEMA_VERSION else None
+        if plan is not None:
+            for item in state.completed_steps:
+                evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+                for case_id, row in book._result_index(evidence).items():
+                    cases[case_id] = str(row.get("status") or "not_verified")
+            for case in plan.get("cases") or []:
+                cases.setdefault(case["id"], "pending")
         return {
             "status": status,
             "steps": steps,
+            "cases": cases,
             "final_gate": {"ok": bool(gate.get("ok")), "status": gate.get("status") or "",
                            "reason_code": gate.get("reason_code") or ""},
             "pending_completion": bool(state.pending_completion),
@@ -1201,6 +1313,21 @@ class JITContextManager:
         except LeaseConflict as exc:
             return {"ok": False, "error": "LEASE_CONFLICT", "reason": str(exc)}
         return {"ok": True, "checkpoint": checkpoint.to_dict()}
+
+    def plan_read(self, section: str, ids: list[str] | None = None, cursor: int = 0,
+                  limit: int = 5) -> dict[str, Any]:
+        """Read-only, ID-addressable access to the owning task's approved execution book."""
+        state = self.state
+        flow = state.workflow or {}
+        if flow.get("schema_version") != book.SCHEMA_VERSION:
+            return {"ok": False, "code": "NO_EXECUTION_BOOK",
+                    "error": "task has no approved v2 execution book"}
+        try:
+            plan = book.load_approved_plan(flow)
+            result = book.plan_read_section(plan, section, ids=ids, cursor=cursor, limit=limit)
+        except book.ExecutionBookError as exc:
+            return {"ok": False, "code": "INVALID_ARGUMENTS", "error": str(exc)}
+        return {"ok": True, **result}
 
     def resume(self, *, authorize: Callable[[str, Any], bool] | None = None,
                expected_snapshot_sha256: str = "") -> dict[str, Any]:

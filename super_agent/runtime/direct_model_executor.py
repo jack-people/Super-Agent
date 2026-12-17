@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..application import execution_book as book
 from ..application.requirements import approved, render
 from ..domain.clock import now
 from ..domain.mandates import verify_mandate
@@ -175,10 +176,19 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
     name = "direct_model"
 
-    def __init__(self, config, client=None, chat_client=None, context_store: ContextStore | None = None):
+    def __init__(self, config, client=None, chat_client=None, context_store: ContextStore | None = None,
+                 case_verifier=None):
         super().__init__(config, client=client)
         self.context_store = context_store
         self.chat_client = chat_client or worker_chat(config)
+        # Injectable per-case verifier for v2 execution books (tests substitute a stub).
+        self.case_verifier = case_verifier
+
+    def _verifier_gateway(self):
+        from dataclasses import replace
+        from ..adapters.models import HttpJsonModelGateway
+        model = (getattr(self.config, "verifier_model", "") or "").strip() or self.config.evaluator_model
+        return HttpJsonModelGateway(replace(self.config, evaluator_model=model))
 
     def set_budget_path(self, path: Path):
         self.budget_path = path
@@ -339,6 +349,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                        ack_inbox, state_for_review):
         reviews = state_for_review["reviews"]
         perms = self._effective_permissions(task)
+        v2_plan = None
         if self.config.executor_review_enabled:
             plan = approved(task.get("requirements"))
             if not plan:
@@ -349,6 +360,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if state_for_review["events"]:
                 return {"status": "blocked", "error": "存在未确认的补充要求，请重新确认需求报告。"}
             state_for_review["plan"] = plan
+            if plan.get("schema_version") == book.SCHEMA_VERSION:
+                v2_plan = plan
             perms = tuple(p for p in perms if p not in ("commands.run", "mcp.access", "network.access"))
         budget = None
         ledger = None
@@ -385,14 +398,23 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     required_checks = task.get("required_checks")
                     if required_checks is None:
                         required_checks = list(getattr(self.config, "context_required_checks", ()) or ())
+                    milestones = None
+                    first_step = {"id": "S1", "objective": str(task.get("title") or task.get("text") or ""),
+                                  "requires": [], "checks": []}
+                    if v2_plan is not None:
+                        milestones = [{
+                            "id": step["id"], "objective": step["objective"],
+                            "requires": list(step["requires"]), "artifacts": list(step["artifacts"]),
+                            "case_ids": list(step["case_ids"]), "status": "pending",
+                        } for step in v2_plan["steps"]]
+                        first_step = dict(milestones[0], status="in_progress")
                     jit_manager.start_task(
                         task_id=task["id"], goal=str(task.get("title") or task.get("text") or ""),
                         constraints=[f"mandate={','.join(sorted(perms))}", "no commit/push/deploy"],
                         acceptance=[str(x) for x in (task.get("acceptance") or [])],
                         user_prompt=str(task.get("text") or ""),
                         instruction_event_id=f"task:{task['id']}:attempt:{task.get('attempt', 0)}:wave:{wave}",
-                        first_step={"id": "S1", "objective": str(task.get("title") or task.get("text") or ""),
-                                    "requires": [], "checks": []},
+                        milestones=milestones, first_step=first_step,
                         budget_ref=str(ledger) if ledger is not None else "",
                         required_checks=[str(item) for item in required_checks if str(item or "").strip()],
                     )
@@ -688,6 +710,24 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         checked["records"] = records
                     if missing or any(r["status"] != "passed" for r in records):
                         records = [r for r in records if r["status"] != "passed"]
+                case_results: list[dict[str, Any]] = []
+                step_def = None
+                if tracked and v2_plan is not None:
+                    step_id = str(request.get("step_id") or "")
+                    step_def = book.step_by_id(v2_plan, step_id)
+                    if step_def is None:
+                        # Verifier repair step inherits the failed cases of the current step.
+                        step_def = {"id": step_id, "repair": True,
+                                    "case_ids": [str(item) for item in (state.current_step.get("case_ids") or [])]}
+                    from .step_verifier import verify_step_cases
+                    runner = self.case_verifier or verify_step_cases
+                    with self._command_heartbeat(heartbeat):
+                        case_results = runner(
+                            self.config, self.client, self._verifier_gateway(),
+                            files=files, baseline=state_for_review["baseline"], plan=v2_plan,
+                            step=step_def, permissions=self._effective_permissions(task),
+                            cancelled=cancelled,
+                        )
                 statuses = {str(r.get("status") or "not_verified") for r in records}
                 if missing:
                     status, reason = "not_verified", "missing artifact refs: " + ",".join(missing)
@@ -699,7 +739,22 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     status, reason = "not_verified", "program check did not pass"
                 else:
                     status, reason = "not_verified", "no program check evidence"
-                if managed and not writable and not missing and not required:
+                case_eval = None
+                if step_def is not None and v2_plan is not None:
+                    case_eval = book.verify_case_set(v2_plan, step_def, current_snapshot,
+                                                     {"case_results": case_results})
+                    if case_eval["missing"]:
+                        status = "not_verified"
+                        reason = "missing case evidence: " + ",".join(case_eval["missing"])
+                    elif case_eval["stale"]:
+                        status = "not_verified"
+                        reason = "case evidence snapshot mismatch"
+                    elif case_eval["failed"]:
+                        if status == "passed":
+                            status = "failed" if set(case_eval["failed"].values()) == {"CASE_FAILED"} else "not_verified"
+                        reason = (reason + "; " if reason else "") + "cases not passed: " + ",".join(
+                            sorted(case_eval["failed"]))
+                if managed and not writable and not missing and not required and case_eval is None:
                     status = "not_applicable"
                 context.extras.pop("verification", None)
                 return {
@@ -708,6 +763,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     "profile": records[0].get("profile") if records else "",
                     "check_id": records[0].get("check_id") if records else "",
                     "checks": records, "required_checks": required,
+                    "case_results": case_results,
                     "snapshot_sha256": current_snapshot, "scope_hashes": scope_hashes,
                     "instruction_version": state.instruction_version,
                     "source": "trusted_check_runner", "reason": reason,

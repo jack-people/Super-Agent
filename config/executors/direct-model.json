@@ -12,6 +12,7 @@
   "evaluator_endpoint": "https://api.deepseek.com",
   "evaluator_thinking": false,
   "evaluator_model": "deepseek-v4-flash",
+  "planner_model": "",
   "evaluator_api_key_env": "SUPER_AGENT_LLM_API_KEY",
   "evaluator_timeout": 15.0,
   "evaluator_max_tokens": 1024,

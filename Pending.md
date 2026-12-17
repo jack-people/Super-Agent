@@ -1,6 +1,13 @@
 # Known limitations
 
-Updated 2026-12-15.
+Updated 2026-12-17.
+
+## Execution book (v2) and per-case verification
+
+- Status — Open; disabled by default (`planner_model` is empty).
+- Observation — v2 tasks add an approved execution book, isolated initial planning, per-case host verification and repair steps. Offline tests pass, including an Application-level scenario.
+- Impact — Blocked question/reply resume and a web view of the full book are not implemented; the `dashboard_dom` profile has no adapter and is reported unsupported; PostgreSQL migration and real-model/browser acceptance remain unverified.
+- Next step — Validate with real models, add blocked-resume and browser support, and publish integration evidence.
 
 ## Optional service integration
 

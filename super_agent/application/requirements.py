@@ -2,14 +2,24 @@
 import hashlib
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
+from . import execution_book as book
 from .context_builder import redact_sensitive_text
 from .evaluation import EventDecision
+
+MODEL_NAME = "worker-requirements"
+PLANNER_NAME = "worker-planner"
 
 
 def enabled(config):
     return config.executor_mode == "direct_model" and config.executor_review_enabled
+
+
+def v2_enabled(config):
+    """A non-empty planner_model selects the v2 execution book for new tasks."""
+    return enabled(config) and bool((getattr(config, "planner_model", "") or "").strip())
 
 
 def digest(value):
@@ -22,8 +32,8 @@ def latest(db, thread, event):
     rows = db.execute(
         "SELECT v.plan_json,e.payload FROM thread_events te JOIN events e ON e.id=te.event_id "
         "JOIN evaluations v ON v.trigger_id=e.id WHERE te.thread_id=? AND e.repository=? "
-        "AND e.source=? AND v.model=? ORDER BY te.seq DESC",
-        (thread["id"], event["repository"], event["source"], "worker-requirements"),
+        "AND e.source=? AND v.model IN (?,?) ORDER BY te.seq DESC",
+        (thread["id"], event["repository"], event["source"], MODEL_NAME, PLANNER_NAME),
     ).fetchall()
     for row in rows:
         if json.loads(row["payload"])["actor"] == event["actor"]:
@@ -57,14 +67,48 @@ PROMPT = """你是 Worker，处于只读需求分析阶段。根据用户原始�
 不增加用户未要求的功能。"""
 
 
-def analyze(config, inputs):
+PLANNER_PROMPT = """你只负责本任务的初始规划。基于用户原始目标和已确认事实列出范围、交付物、依赖有序的步骤、可观察验收标准和可重复测试用例。每条用例写明前置条件、操作、预期结果和所需证据。覆盖正常路径、关键失败路径和回归风险。缺少决定范围的事实时集中提出问题，不擅自替用户选择。仅输出约定的结构化数据，不声称已执行，不写入工作区，不授予权限，不批准计划。
+仅返回一个 JSON 对象，格式如下（id 为临时编号，在各自类型内唯一）：
+{"goal":"目标","current":"现状","scope":"范围与限制","delivery":"交付物","questions":[],
+"requirements":[{"id":"R1","text":"功能或约束","criteria":[{"id":"C1","method":"test|compile|inspect","verify":"条件和操作","expected":"可观察结果"}]}],
+"cases":[{"id":"T1","criterion":"C1","preconditions":["前置条件"],"actions":["操作步骤"],"expected":"预期结果","evidence":"所需证据","profile":"python_unittest|python_compile|inspect|dashboard_dom"}],
+"steps":[{"id":"P1","objective":"本步骤工作","requires":[],"artifacts":["相对路径"],"case_ids":["T1"]}]}
+规则：每项需求至少一条验收标准，每条标准至少一条用例，每条用例至少归属一个步骤；requires 只能引用其他步骤且不得成环；artifacts 使用工作区相对路径；profile 必须是 python_compile、python_unittest、inspect、dashboard_dom 之一；不得输出 approved、version、status、permissions、evidence_results 等审批、权限、通过状态或证据字段；文档不超过 64 KiB。"""
+
+
+def planner_gateway(config):
+    """Isolated planning client: cloud evaluator endpoint and credentials, planner model.
+
+    Never reuses the Worker endpoint/key, so a planner key cannot leak to an arbitrary
+    local Worker address and a global Config replacement is unnecessary.
+    """
+    from ..adapters.models import HttpJsonModelGateway
+    model = (getattr(config, "planner_model", "") or "").strip()
+    if not model:
+        raise ValueError("planner_model is not configured")
+    return HttpJsonModelGateway(replace(
+        config, evaluator_model=model,
+        evaluator_max_tokens=max(int(getattr(config, "evaluator_max_tokens", 1024) or 1024), 4096),
+    ))
+
+
+def analyze(config, inputs, *, planner=None):
     from ..runtime.model_worker import worker_chat
     inputs = dict(inputs, project=project_context(config))
-    response = worker_chat(config).complete([
-        {"role": "system", "content": PROMPT},
-        {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
-    ])
-    text = response["content"].strip()
+    if planner is None and v2_enabled(config):
+        planner = planner_gateway(config)
+    if planner is not None:
+        inputs.setdefault("capabilities", list(book.ALLOWED_PROFILES))
+        response_text = planner.complete_text(
+            PLANNER_PROMPT, json.dumps(inputs, ensure_ascii=False), max_tokens=4096,
+        )
+        text = str(response_text or "").strip()
+    else:
+        response = worker_chat(config).complete([
+            {"role": "system", "content": PROMPT},
+            {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
+        ])
+        text = response["content"].strip()
     return json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text))
 
 
@@ -97,11 +141,36 @@ def report(data, number, event_id):
     return plan
 
 
+def build_report(config, data, number, event_id):
+    """Pick the parser from configuration: planner_model selects v2, empty keeps v1."""
+    if v2_enabled(config):
+        return book.normalize(data, number, event_id)
+    return report(data, number, event_id)
+
+
 def label(plan):
     return f"V{plan['number']}-{plan['version'][:10]}"
 
 
+def consistent(plan):
+    """True only when the stored plan still matches its digest and structure."""
+    if not isinstance(plan, dict) or "version" not in plan:
+        return False
+    if plan.get("schema_version") == book.SCHEMA_VERSION:
+        try:
+            book.validate_plan(plan)
+        except (book.ExecutionBookError, KeyError, TypeError):
+            return False
+        return True
+    try:
+        return digest({k: v for k, v in plan.items() if k != "version"}) == plan["version"]
+    except (KeyError, TypeError):
+        return False
+
+
 def render(plan):
+    if plan.get("schema_version") == book.SCHEMA_VERSION:
+        return book.render(plan)
     lines = ["需求分析报告 " + label(plan), "目标　" + plan["goal"], "现状　" + plan["current"],
              "范围与限制　" + plan["scope"], "交付物　" + plan["delivery"]]
     for req in plan["requirements"]:
@@ -119,7 +188,11 @@ def render(plan):
 def approved(state):
     if not state or state.get("status") != "approved":
         return None
-    plan = state["plan"]
+    plan = state.get("plan")
+    if not isinstance(plan, dict):
+        return None
+    if plan.get("schema_version") == book.SCHEMA_VERSION:
+        return book.approved(state)
     if (plan["questions"] or not plan["criteria"] or state["reply"] != "确认需求 " + label(plan)
             or digest({k: v for k, v in plan.items() if k != "version"}) != plan["version"]):
         return None
@@ -127,6 +200,8 @@ def approved(state):
 
 
 def workflow(plan, phase, approval_event=None):
+    if plan.get("schema_version") == book.SCHEMA_VERSION:
+        return book.workflow(plan, phase, approval_event)
     return {
         "phase": phase, "version": plan["version"], "number": plan["number"],
         "approval_event": approval_event, "approved": bool(approval_event),
@@ -135,11 +210,15 @@ def workflow(plan, phase, approval_event=None):
     }
 
 
-def route(config, event, previous, event_id, intent):
-    def decision(kind, message="", state=None):
-        return EventDecision(kind, "Worker 需求确认", model="worker-requirements",
-                             clarification_prompt=message, requirements=state,
-                             final_answer=message if kind == "answered" else "")
+def route(config, event, previous, event_id, intent, *, planner=None):
+    planner_mode = v2_enabled(config)
+    model_name = PLANNER_NAME if planner_mode else MODEL_NAME
+
+    def decision(kind, message="", state=None, planning_errors=()):
+        return EventDecision(kind, "Worker 需求确认" if not planner_mode else "Worker 初始规划",
+                             model=model_name, clarification_prompt=message, requirements=state,
+                             final_answer=message if kind == "answered" else "",
+                             planning_errors=tuple(planning_errors))
 
     text = event["text"].strip()
     draft = previous and previous["status"] == "draft"
@@ -151,7 +230,8 @@ def route(config, event, previous, event_id, intent):
     if text.startswith("确认需求") or text in ("通过", "确认", "同意"):
         if not draft:
             return decision("answered", "没有可确认的需求报告。")
-        if text != "确认需求 " + label(prior) or prior["questions"] or event.get("read_only"):
+        if (text != "确认需求 " + label(prior) or prior["questions"] or event.get("read_only")
+                or not consistent(prior)):
             return decision("clarify", "未确认，请核对当前报告。\n" + render(prior))
         return decision("reopened" if previous.get("revision") else "accepted",
                         state=dict(previous, status="approved", reply=text, event_id=event_id,
@@ -160,14 +240,29 @@ def route(config, event, previous, event_id, intent):
         return EventDecision("inspect", "转交 Worker 只读处理", requested_permissions=("workspace.read",))
     base = None if intent == "fresh" else prior
     revision = bool(base and (previous["status"] == "approved" or previous.get("revision")))
+    previous_workflow = previous.get("workflow") if base else None
+    if isinstance(previous_workflow, dict):
+        previous_workflow = {k: v for k, v in previous_workflow.items() if k != "plan"}
     try:
         data = analyze(config, {"phase": "analysis", "previous": base,
-                                "previous_workflow": previous.get("workflow") if base else None,
-                                "request": redact_sensitive_text(text, max_chars=12000)})
-        plan = report(data, prior["number"] + 1 if prior else 1, event_id)
-    except Exception:
-        return decision("clarify", "Worker 未能生成有效需求报告，请重新发送需求或修改意见。未授权执行。",
-                        {"status": "invalid", "plan": prior, "revision": revision})
+                                "previous_workflow": previous_workflow,
+                                "request": redact_sensitive_text(text, max_chars=12000)}, planner=planner)
+        plan = build_report(config, data, prior["number"] + 1 if prior else 1, event_id)
+    except book.ExecutionBookError as exc:
+        reason = redact_sensitive_text(str(exc), max_chars=300)
+        return decision("clarify", "任务执行书未通过校验：" + reason + "。未授权执行，请修改后重试。",
+                        {"status": "invalid", "plan": prior, "revision": revision},
+                        planning_errors=({"stage": "planning", "code": "INVALID_EXECUTION_BOOK",
+                                          "message": reason},))
+    except Exception as exc:
+        message = "Worker 未能生成有效需求报告，请重新发送需求或修改意见。未授权执行。"
+        if planner_mode:
+            message = "初始规划未生成有效执行书，请重新发送需求或修改意见。未授权执行。"
+        return decision("clarify", message,
+                        {"status": "invalid", "plan": prior, "revision": revision},
+                        planning_errors=({"stage": "planning",
+                                          "code": "PLANNING_FAILED" if planner_mode else "ANALYSIS_FAILED",
+                                          "message": type(exc).__name__},))
     phase = "needs_clarification" if plan["questions"] else "awaiting_approval"
     return decision("clarify", render(plan), {"status": "draft", "plan": plan,
                                              "workflow": workflow(plan, phase), "revision": revision})

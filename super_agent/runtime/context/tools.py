@@ -238,6 +238,44 @@ class StepCompleteTool(JITTool):
         return ToolResult.success(result)
 
 
+class PlanReadTool(JITTool):
+    name = "plan_read"
+    description = (
+        "Read the owning task's approved execution book by section and exact IDs "
+        "(overview, requirements, criteria, steps, cases). Task and version are host-injected."
+    )
+    parameters = {
+        "type": "object", "properties": {
+            "section": {"type": "string",
+                        "enum": ["overview", "requirements", "criteria", "steps", "cases"]},
+            "ids": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 40},
+            "cursor": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+        }, "required": ["section"],
+    }
+
+    def execute(self, context: ToolContext, arguments: dict) -> ToolResult:
+        manager = _manager(context)
+        if manager is None:
+            return ToolResult.failure(PERMISSION_DENIED, "JIT context is disabled for this task")
+        denied = _scoped(context, manager)
+        if denied:
+            return denied
+        ids = arguments.get("ids")
+        if ids is not None and (not isinstance(ids, list)
+                                or any(not isinstance(item, str) for item in ids)):
+            return ToolResult.failure("INVALID_ARGUMENTS", "ids must be a list of strings")
+        result = manager.plan_read(
+            str(arguments.get("section") or ""), ids=ids,
+            cursor=arguments.get("cursor") if arguments.get("cursor") is not None else 0,
+            limit=arguments.get("limit") if arguments.get("limit") is not None else 5,
+        )
+        if not result.get("ok"):
+            return ToolResult.failure(str(result.get("code") or "NOT_FOUND"),
+                                      str(result.get("error") or ""))
+        return ToolResult.success({k: v for k, v in result.items() if k != "ok"})
+
+
 def state_hint(context: ToolContext) -> str:
     manager = _manager(context)
     if manager is None:
@@ -250,7 +288,7 @@ def state_hint(context: ToolContext) -> str:
 
 ALL_CONTEXT_TOOLS = (
     MemorySearchTool(), MemoryLoadTool(), MemorySaveTool(), MemoryPinTool(),
-    MemoryReleaseTool(), UpdateTaskStateTool(), StepCompleteTool(),
+    MemoryReleaseTool(), UpdateTaskStateTool(), StepCompleteTool(), PlanReadTool(),
 )
 
 

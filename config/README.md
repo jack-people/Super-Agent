@@ -63,6 +63,56 @@ Each attempt reserves the UTF-8 request size plus a margin and the maximum respo
 
 executor_repeat_limit stops identical consecutive rounds of tools and results. executor_stall_limit stops consecutive rounds where all tools fail. Zero disables either detector. Stops preserve partial changes and report blocked with a reason and usage estimates. Review the work before continuing.
 
+## Execution book (v2 planning, Flash execution)
+
+`planner_model` is empty by default and keeps the legacy v1 requirements flow. Set it to a
+non-empty model name to enable v2 execution books for new tasks. Planning runs once at the
+initial stage through an isolated client that reuses the evaluator endpoint and API-key
+environment variable; the worker/executor endpoint and key are never sent to the planner.
+After the user confirms `确认需求 V{number}-{digest prefix}`, the planner is never called again
+for execution, repair, verification or resume.
+
+Required composition for a non-empty `planner_model` (startup validation names every missing
+field): `executor_mode=direct_model`, `executor_review_enabled=true`,
+`context_management_enabled=true`, `evaluator_mode=model_gateway`, a configured
+`evaluator_endpoint` and `evaluator_model`. Example fragment to merge into a working
+direct-model configuration:
+
+```json
+{
+  "executor_mode": "direct_model",
+  "evaluator_mode": "model_gateway",
+  "evaluator_endpoint": "https://api.deepseek.com",
+  "evaluator_api_key_env": "SUPER_AGENT_LLM_API_KEY",
+  "evaluator_model": "deepseek-v4-flash",
+  "planner_model": "deepseek-v4-pro",
+  "executor_endpoint": "https://api.deepseek.com",
+  "executor_api_key_env": "SUPER_AGENT_LLM_API_KEY",
+  "executor_model": "deepseek-v4-flash",
+  "verifier_model": "deepseek-v4-flash",
+  "executor_review_enabled": true,
+  "context_management_enabled": true,
+  "verifier_permissions": ["workspace.read", "checks.run"],
+  "mandate_permissions": ["workspace.read", "workspace.write", "checks.run"]
+}
+```
+
+`verifier_permissions` must include `checks.run` and the task mandate must also grant
+`checks.run` for per-case independent checks to run. Without that intersection, every case is
+recorded as `denied` and the step can never complete. Case profiles currently supported by the
+host: `inspect` (step artifacts exist), `python_compile` (changed Python files compile) and
+`python_unittest` (independent Flash verifier generates a unittest per case, preserving the
+case ID, actions and expected result, and runs it in a disposable offline sandbox). A
+`dashboard_dom` case can be approved in a book but has no adapter, so it is reported as
+`unsupported` and never passes. Zero tests, all skipped, missing tests, timeouts, missing
+dependencies, denied permissions and unsupported profiles are all recorded as not verified.
+
+Rollback: set `planner_model` to `""` (or remove it) to stop creating new v2 tasks. Tasks
+already approved under v2 keep their persisted `workflow.plan` and digest in the context
+store and continue to be validated against it; an older binary that does not understand
+`schema_version: 2` must not take them over. Approved records, checkpoints and workspace
+changes are never deleted by rollback.
+
 ## Batch 06 and 07 worker tools
 
 The direct executor registers three additional tools. No MCP client or package installation is needed.

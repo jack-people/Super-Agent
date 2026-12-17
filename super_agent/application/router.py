@@ -25,10 +25,12 @@ _DECISIONS = {"rejected", "ignored", "answered", "progress", "accepted", "contin
 
 
 class Router:
-    def __init__(self, store: Repository, config: Config, evaluator=None, memory=None):
+    def __init__(self, store: Repository, config: Config, evaluator=None, memory=None, planner=None):
         self.store, self.config = store, config
         self.evaluator = evaluator or EvaluationPipeline()
         self.memory = memory
+        # Injectable planning client; None builds the isolated planner gateway from config.
+        self.planner = planner
         self.traces = RouteTraceCollector()
         self.artifacts = None
 
@@ -234,28 +236,38 @@ class Router:
                 needs_context = fast_decision is None or fast_decision.decision == "defer"
                 thread = self._find_thread(db, thread_key) if needs_context else None
                 revision = self._thread_revision(db, thread)
-                previous = requirements.latest(db, thread, event) if gated and needs_context else None
-                transfer = gated and needs_context and intent not in ("progress", "pause", "release", "manage")
-                if transfer and intent == "cancel" and (not previous or previous["status"] != "draft"):
-                    transfer = False
-                if transfer:
-                    intent = intent if intent in ("inspect", "question", "fresh") else "work"
                 direct = intent in ("progress", "cancel", "pause", "release", "mixed", "resume", "restart", "manage") and needs_context
                 subscription_intent = (intent == "resume" and not argument
                                        or intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
-                target, subscription_candidates = self._subscription_route(db, thread, event) if needs_context and subscription_intent and not gated else (None, 0)
+                # Priority 3 before 4: an in-scope follow-up on an active subscription goes
+                # straight to its Worker. Pending drafts have no active subscription, so their
+                # supplements still reach the original planning session below.
+                target, subscription_candidates = (
+                    self._subscription_route(db, thread, event)
+                    if needs_context and subscription_intent
+                    and intent not in ("pause", "release", "cancel", "manage") else (None, 0)
+                )
+                previous = (requirements.latest(db, thread, event)
+                            if gated and needs_context and target is None else None)
+                transfer = (gated and needs_context and target is None
+                            and intent not in ("progress", "pause", "release", "manage"))
+                if transfer and intent == "cancel" and (not previous or previous["status"] != "draft"):
+                    transfer = False
+                if transfer:
+                    intent = intent if intent in ("inspect", "question", "fresh") else "work"
                 bundle = self._load_thread_bundle(db, thread) if needs_context and not direct and not transfer and target is None else None
 
             paths = ["gate"]
             if needs_context and subscription_intent:
                 paths.append("subscription")
-            if transfer:
-                evaluated = requirements.route(self.config, event, previous, event_id, intent)
-                paths.append("worker")
-            elif target is not None:
+            if target is not None:
                 ambiguity = f"; {subscription_candidates} active subscriptions, latest selected" if subscription_candidates > 1 else ""
                 evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
+            elif transfer:
+                evaluated = requirements.route(self.config, event, previous, event_id, intent,
+                                               planner=self.planner)
+                paths.append("worker")
             elif direct:
                 paths.append("interaction")
                 decision = {"progress": "progress", "cancel": "cancel", "pause": "answered", "release": "answered",

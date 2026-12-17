@@ -52,7 +52,8 @@ class Application:
             self._executor_mode_file = self.state_dir / "executor-mode"
             if role == "all" and config.executor_mode != "simulation":
                 self._executor_configs["simulation"] = replace(
-                    config, executor_mode="simulation", evaluator_mode="rules", mandate_permissions=(),
+                    config, executor_mode="simulation", evaluator_mode="rules",
+                    mandate_permissions=(), planner_model="",
                 )
                 try:
                     saved_mode = self._executor_mode_file.read_text(encoding="utf-8").strip()
