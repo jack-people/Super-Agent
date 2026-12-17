@@ -7,7 +7,7 @@ Updated 2026-12-17.
 - Status — Open; disabled by default (`planner_model` is empty).
 - Observation — v2 tasks add an approved execution book, isolated initial planning, per-case host verification and repair steps. Offline tests pass, including an Application-level scenario and rollback validation of an approved book.
 - Impact — Blocked question/reply resume and a web view of the full book are not implemented; the `dashboard_dom` profile has no adapter and is reported unsupported; PostgreSQL migration and real-model/browser acceptance remain unverified.
-- CI note — The first code commit had one Ubuntu 3.12 full-regression failure whose log requires repository access; the follow-up docs-only commit skipped tests by path filter. Local Windows regression passed; the cause is not yet located.
+- CI note — The first code commit had one Ubuntu 3.12 full-regression failure whose log requires repository access; the final commit rerun 50000980289 passed all jobs (Status Success), so the earlier failure appears transient.
 - Next step — Validate with real models, add blocked-resume and browser support, rerun CI with repository access, and publish integration evidence.
 ## Optional service integration
 
