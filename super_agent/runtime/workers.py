@@ -314,7 +314,7 @@ class Workers:
                 break
             try:
                 result = _invoke_executor(task)
-            except RuntimeError:
+            except Exception:
                 if lease_lost.is_set():
                     return
                 raise
