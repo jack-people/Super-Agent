@@ -7,6 +7,7 @@ Updated 2026-12-17.
 - Done — Added `super_agent/runtime/sandbox_session.py` and migrated the DirectModelExecutor main sandbox (create, upload, export, release) to a per-round `SandboxSession` with an explicit state machine, single preparation shared by concurrent waiters, ownership registration before upload, idempotent close, retryable cleanup records for failed deletes verified by owner, alerts for creates without an id, and generation-bound handles that discard stale or late results. Temporary check containers remain independently created and cleaned.
 - Verification — A before/after probe over normal, cancel, upload-error and review-revision paths produced identical sandbox call order, tool schemas, changed files, review verdicts and result fields. `tests/test_sandbox_session.py` (12 tests) passes; `tests/test_direct_model_executor.py` adds an upload-failure cleanup test. Full regression: 622 tests, 4 known source-copy model-identity subtest failures, 7 skips, 0 errors. Startup timing, workspace binding, recovery routing, JIT context and worker tests pass.
 - Not yet done — Workspace probe regression assertions (authorization chain, snapshot tampering, historical empty baseline), S2–S6 (parallel/lazy start, session log, sandbox replacement, takeover, cross-node), and real OpenSandbox performance re-measurement. The cleanup registry is process-local.
+- Sync — Private `960875b`, public `4d9c88a`; `push_both.py` secret checks passed and both pushes succeeded. Public CI run 50215290779 for final commit `26b3d78` succeeded across all jobs; private CI is not anonymously queryable.
 - Plan record — `.plan/2026-12-17-s1-sandbox-session.md`.
 - Updated 2026-12-17.
 
@@ -15,6 +16,7 @@ Updated 2026-12-17.
 
 - Done — Added three explicit-assertion regressions to `tests/test_workspace_binding.py` (9 tests pass in total), turning the passing `s0_approval_probe.py` and `s0_workspace_probe.py` paths into durable tests: approval pins the base commit across restart, HEAD move and duplicate approval; empty base commit and invalid commit are blocked; linked-worktree same-ticket reuse, cross-ticket inheritance, other-ticket/wrong-branch/foreign-repo rejections; same-ticket and authorized-source snapshot restore with cross-project rejection. No production code changed. Record: `.plan/2026-12-17-workspace-probe-regressions.md`.
 - Still open (W1–W3 are not finally closed) — End-to-end Router→Dispatcher A→B→B authorization chain with the original worktree isolated; snapshot trusted digest, binding version, tampering and incomplete manifests; historical empty-baseline migration, project rebinding, unavailable commit and delivery diff consistency; managed-path reparse points and out-of-bounds paths; cross-node workspaces and PostgreSQL.
+- Sync — Private `bcfa080`, public `26b3d78`; `push_both.py` secret checks passed and both pushes succeeded. Public CI run 50215290779 (commit `26b3d78`) succeeded across all jobs; private CI is not anonymously queryable.
 - Updated 2026-12-17.
 
 ## Workspace isolation and execution isolation (Stage D)

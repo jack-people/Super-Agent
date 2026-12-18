@@ -20,3 +20,8 @@
 - 计划 `.plan/2026-12-17-managed-agent-decoupling.md` 1.2 节与下一批工作第 1 项；[S0 验收报告](2026-12-17-s0-acceptance.md) 第四节；[W1–W3 修复方案](2026-12-17-w1-w2-w3-repair.md) 的 T01/T03/T05 验收设计。
 - 运行 `python -B -m unittest discover -s tests -p test_workspace_binding.py`：9 项通过（Python 3.13.14，临时 Git 仓库与 SQLite）。
 - 剩余未覆盖（已记入 `Pending.md`）：经 Router 选择来源、Dispatcher 领取并隔离原工作树的 A→B→B 授权链；快照可信摘要、绑定版本、篡改与不完整清单；历史空基线证据迁移、项目重绑、提交不可用和交付差异一致性；受管路径重解析点与越界路径。
+
+## 四、双仓同步与 CI
+
+- 私有提交 `bcfa080`、公共提交 `26b3d78`，`scripts/push_both.py` 双边密钥预检 PASS 并推送成功；两检出分别复跑 `test_workspace_binding.py` 均 9 项通过。
+- 公共 CI 运行 [50215290779](https://github.com/jack-people/Super-Agent/actions/runs/50215290779)（提交 `26b3d78`）全部作业 success，`frontend` 按路径过滤跳过；私有 CI 匿名不可查。

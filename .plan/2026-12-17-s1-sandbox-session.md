@@ -34,3 +34,8 @@
   - `test_startup_timing.py` 1 项、`test_workspace_binding.py` 6 项、`test_recovery_routing.py` 13 项、`test_jit_context.py` 18 项（1 跳过）、`test_worker*.py` 7 项通过。
   - 全量 `python -B -m unittest discover -s tests`：622 项，4 failures、7 skipped、0 errors（较改造前记录 609 项 5 failures、5 errors、5 skipped，本次未复现临时 Git 与文件占用错误；4 个失败仍为同一模型标识子用例）。日志见 `out/s1/full_tests.log`。
 - 边界：本轮只做 eager 等价抽取；并行/延迟启动（S2）、会话日志（S3）、同票沙箱替换（S4）、跨进程接管（S5）、跨节点（S6）未开始；清理项注册表为进程内，真实 OpenSandbox 性能与 W3 复验未执行。
+
+## 四、双仓同步与 CI
+
+- 两个检出仅同步本次任务文件，未混入源码副本本地未同步的 `post_approval_model`/`case_verifier` 差异。私有提交 `960875b`、公共提交 `4d9c88a`，`scripts/push_both.py` 双边密钥预检 PASS、钩子安装并推送成功；两检出定向复跑 `test_sandbox_session.py`（12 项）与 `test_direct_model_executor.py`（私有 31 项、公共重点 4 项）均通过。
+- 公共 CI 最终提交 `26b3d78`（运行 [50215290779](https://github.com/jack-people/Super-Agent/actions/runs/50215290779)）全部作业成功：`checks`、`docker`、`tests (ubuntu-latest, 3.10/3.12)`、`tests (windows-latest, 3.10/3.12)` 均 success，`frontend` 按路径过滤跳过。私有 CI 匿名不可查。
