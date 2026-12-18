@@ -268,7 +268,11 @@ class ComputeStateEnvSeparationTests(unittest.TestCase):
             finally:
                 if proc.poll() is None:
                     proc.terminate()
-                proc.wait(timeout=10)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
                 proc.stdout.close()
 
 
