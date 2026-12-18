@@ -14,6 +14,10 @@ import uuid
 from typing import Any, Callable, Mapping
 
 
+class SandboxUnavailable(RuntimeError):
+    """The task's main sandbox is not available for this tool call."""
+
+
 @dataclass(frozen=True)
 class ToolContext:
     task_id: str
@@ -33,6 +37,32 @@ class ToolContext:
     repository: str = ""
     executor_mode: str = "direct_model"
     permission_verifier: Callable[[], tuple[bool, str, frozenset[str]]] | None = None
+    # Optional resolver returning a ready generation-bound handle. When present,
+    # tools obtain the current sandbox id from it on demand (lazy start) instead
+    # of assuming a pre-created instance. An empty sandbox_id without a resolver
+    # is never treated as ready.
+    sandbox_provider: Callable[[], Any] | None = None
+
+    def require_sandbox(self) -> tuple[str, object]:
+        """Return ``(sandbox_id, client)`` for the current generation.
+
+        Raises :class:`SandboxUnavailable` when the main sandbox has not been
+        prepared and no resolver is attached, so tools cannot run against an
+        empty id or a fake client.
+        """
+        if self.sandbox_provider is not None:
+            try:
+                handle = self.sandbox_provider()
+            except Exception as exc:  # noqa: BLE001 - normalized for the tool dispatcher
+                raise SandboxUnavailable(
+                    f"sandbox preparation failed: {type(exc).__name__}: {exc}") from exc
+            sandbox_id = str(getattr(handle, "sandbox_id", "") or "")
+            if not sandbox_id:
+                raise SandboxUnavailable("sandbox handle is not ready")
+            return sandbox_id, self.sandbox_client
+        if not self.sandbox_id or self.sandbox_client is None:
+            raise SandboxUnavailable("sandbox is not ready")
+        return self.sandbox_id, self.sandbox_client
 
     def is_cancelled(self) -> bool:
         try:
@@ -70,13 +100,14 @@ class ToolContext:
 def make_context(
     *,
     task_id: str,
-    sandbox_id: str,
-    sandbox_client: object,
+    sandbox_id: str = "",
+    sandbox_client: object = None,
     permissions,
     deadline: float,
     cancelled: Callable[[], bool],
     heartbeat: Callable[..., None],
     assignment_id: str = "",
+    sandbox_provider: Callable[[], Any] | None = None,
     **extras: Any,
 ) -> ToolContext:
     return ToolContext(
@@ -84,6 +115,7 @@ def make_context(
         assignment_id=assignment_id,
         sandbox_id=sandbox_id,
         sandbox_client=sandbox_client,
+        sandbox_provider=sandbox_provider,
         permissions=frozenset(permissions),
         deadline=deadline,
         cancelled=cancelled,
@@ -99,18 +131,18 @@ def run_sandbox_python(context: ToolContext, script: str, args: list[str] | None
     arguments come from validated tool input; the host never executes the
     model-supplied path or command directly.
     """
-    client = context.sandbox_client
+    sandbox_id, client = context.require_sandbox()
     argv_args = list(args or [])
     python = str(context.extras.get("sandbox_python") or "python3")
     timeout = max(0.5, min(float(timeout), max(0.5, context.remaining_seconds())))
     result = client.run_command(
-        context.sandbox_id, [python, "-I", "-S", "-c", script, *argv_args], context.workspace_root, timeout
+        sandbox_id, [python, "-I", "-S", "-c", script, *argv_args], context.workspace_root, timeout
     )
     exit_code = int(result.get("exit_code", 0) or 0)
     stderr = str(result.get("stderr") or "")
     if exit_code == 127 or (exit_code != 0 and "not found" in stderr.lower() and python == "python3"):
         retry = client.run_command(
-            context.sandbox_id, ["python", "-I", "-S", "-c", script, *argv_args], context.workspace_root, timeout
+            sandbox_id, ["python", "-I", "-S", "-c", script, *argv_args], context.workspace_root, timeout
         )
         if int(retry.get("exit_code", 0) or 0) == 0:
             context.extras["sandbox_python"] = "python"
@@ -144,5 +176,6 @@ def upload_helper_request(context: ToolContext, payload: dict | list, *, prefix:
     """
     name = f".sa-{prefix}-{uuid.uuid4().hex}.json"
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    context.sandbox_client.upload_files(context.sandbox_id, {name: data})
+    sandbox_id, client = context.require_sandbox()
+    client.upload_files(sandbox_id, {name: data})
     return name

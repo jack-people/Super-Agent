@@ -46,6 +46,8 @@ class RunCommandTool(ToolBase):
     timeout_seconds = MAX_COMMAND_TIMEOUT + 5.0
     max_output_chars = 6_000
     read_only = False
+    requires_sandbox = True
+    has_side_effects = True
 
     def execute(self, context: ToolContext, arguments: dict) -> ToolResult:
         argv = arguments.get("argv")
@@ -65,8 +67,9 @@ class RunCommandTool(ToolBase):
         # Reserve a small margin so the tool returns before the dispatcher timeout.
         effective = min(float(requested), MAX_COMMAND_TIMEOUT, max(0.1, remaining - 0.25))
         try:
-            res = context.sandbox_client.run_command(
-                context.sandbox_id, list(argv), context.workspace_root, effective
+            sandbox_id, client = context.require_sandbox()
+            res = client.run_command(
+                sandbox_id, list(argv), context.workspace_root, effective
             )
         except Exception as exc:  # noqa: BLE001 - normalized into ToolResult
             name = type(exc).__name__

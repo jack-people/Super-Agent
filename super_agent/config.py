@@ -9,6 +9,27 @@ _KNOWN_CHANNELS = ("local_sink", "github", "feishu", "feishu_app", "webhook", "w
 _KNOWN_GITHUB_POLL_EVENTS = ("issues", "comments", "ci", "pulls")
 _KNOWN_EVALUATOR_PROVIDERS = ("openai_compatible", "anthropic", "gemini")
 _KNOWN_SANDBOX_NETWORK_POLICIES = ("deny_all", "allow_llm_only", "unrestricted")
+DIRECT_MODEL_SANDBOX_START_POLICIES = ("eager", "parallel", "lazy")
+
+
+def post_approval_model(config):
+    """Return the model allowed after the initial planner approval.
+
+    A v2 execution book reserves ``planner_model`` for the initial analysis.
+    All subsequent worker/verifier calls must use a separate non-Pro model.
+    """
+    planner = str(getattr(config, "planner_model", "") or "").strip()
+    model = (str(getattr(config, "verifier_model", "") or "").strip()
+             or str(getattr(config, "executor_model", "") or "").strip()
+             or str(getattr(config, "evaluator_model", "") or "").strip())
+    if not planner:
+        return model
+    if planner and not model:
+        raise UserError("approved execution requires a post-approval model")
+    if planner and (model.casefold() == planner.casefold()
+                    or re.search(r"(^|[-_/])pro($|[-_/])", model.casefold())):
+        raise UserError("planner_model is reserved for initial planning; approved execution must use Flash")
+    return model
 
 
 @dataclass(frozen=True)
@@ -47,6 +68,8 @@ class Config:
     executor_max_steps: int = 24
     executor_max_tokens: int = 4096
     executor_llm_timeout: float | None = 120.0
+    # S2 start policy for the direct_model main sandbox: eager | parallel | lazy.
+    direct_model_sandbox_start: str = "eager"
     executor_endpoint: str = ""
     executor_api_key_env: str = ""
     executor_review_enabled: bool = False
@@ -259,6 +282,13 @@ class Config:
                 missing.append("evaluator_model")
             if missing:
                 raise UserError("planner_model requires " + ", ".join(missing))
+            # Keep the Pro planner out of every post-approval path, including
+            # the worker executor and independent verifier.
+            post_approval_model(self)
+            executor_name = self.executor_model.strip()
+            if (executor_name.casefold() == self.planner_model.strip().casefold()
+                    or re.search(r"(^|[-_/])pro($|[-_/])", executor_name.casefold())):
+                raise UserError("executor_model must be Flash after planner approval")
         if self.executor_mode == "direct_model" and self.executor_review_enabled and (self.evaluator_mode != "model_gateway"
                 or not self.evaluator_endpoint.strip() or not self.evaluator_model.strip()):
             raise UserError("executor_review_enabled requires a configured model_gateway evaluator")
@@ -307,6 +337,8 @@ class Config:
             raise UserError("executor_llm_timeout must be null or between 5 and 600 seconds")
         if not isinstance(self.executor_model, str) or len(self.executor_model) > 120 or "\x00" in self.executor_model:
             raise UserError("executor_model must be a string of at most 120 characters")
+        if not isinstance(self.direct_model_sandbox_start, str) or self.direct_model_sandbox_start not in DIRECT_MODEL_SANDBOX_START_POLICIES:
+            raise UserError("direct_model_sandbox_start must be eager, parallel, or lazy")
         if not isinstance(self.executor_effort, str) or self.executor_effort not in ("", "low", "medium", "high", "xhigh", "max"):
             raise UserError("executor_effort must be empty or one of low, medium, high, xhigh, max")
         if type(self.executor_sandbox) is not bool:

@@ -129,6 +129,8 @@ class ApplyPatchTool(ToolBase):
         "type": "array", "items": _ITEM, "minItems": 1, "maxItems": 32}}, "required": ["changes"]}
     required_permissions = frozenset({"workspace.read", "workspace.write"})
     read_only = False
+    requires_sandbox = True
+    has_side_effects = True
 
     def execute(self, context, arguments):
         changes = arguments["changes"]

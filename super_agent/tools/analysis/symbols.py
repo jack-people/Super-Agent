@@ -15,6 +15,8 @@ _OFFSET = {"type": "integer", "minimum": 0}
 
 class Symbols(ToolBase):
     required_permissions = frozenset({"workspace.read"})
+    requires_sandbox = True
+    has_side_effects = False
 
     def execute(self, context, arguments):
         target, error = safe_tool_path(arguments.get("path", ""), allow_root=self.name != "list_symbols")
@@ -24,8 +26,9 @@ class Symbols(ToolBase):
         # Use isolated mode with site-packages to allow optional sandbox grammars.
         if self.name == "list_symbols" and not target:
             return ToolResult.failure("INVALID_ARGUMENTS", "Specify a source file")
-        result = context.sandbox_client.run_command(
-            context.sandbox_id, ["python3", "-I", "-c", _SCRIPT, target, json.dumps(list(cache))],
+        sandbox_id, client = context.require_sandbox()
+        result = client.run_command(
+            sandbox_id, ["python3", "-I", "-c", _SCRIPT, target, json.dumps(list(cache))],
             context.workspace_root, min(context.remaining_seconds(), 20))
         payload, error = parse_helper_result(result)
         if not payload or "error" in payload:

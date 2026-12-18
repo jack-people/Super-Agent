@@ -200,6 +200,8 @@ class ListFilesTool(ToolBase):
     timeout_seconds = 30.0
     max_output_chars = 12_000
     read_only = True
+    requires_sandbox = True
+    has_side_effects = False
 
     def execute(self, context: ToolContext, arguments: dict) -> ToolResult:
         raw_path = arguments.get("path", "")
@@ -241,6 +243,8 @@ class ReadFileTool(ToolBase):
     timeout_seconds = 30.0
     max_output_chars = 8_000
     read_only = True
+    requires_sandbox = True
+    has_side_effects = False
 
     def execute(self, context: ToolContext, arguments: dict) -> ToolResult:
         rel, error = safe_tool_path(arguments.get("path"))
@@ -302,6 +306,8 @@ class WriteFileTool(ToolBase):
     timeout_seconds = 30.0
     max_output_chars = 2_000
     read_only = False
+    requires_sandbox = True
+    has_side_effects = True
 
     def execute(self, context: ToolContext, arguments: dict) -> ToolResult:
         rel, error = safe_tool_path(arguments.get("path"))
@@ -319,6 +325,7 @@ class WriteFileTool(ToolBase):
             return ToolResult.failure(INTERNAL_ERROR, message)
         if not parsed.get("ok"):
             return ToolResult.failure(str(parsed.get("code") or PATH_NOT_ALLOWED), str(parsed.get("message") or "write rejected"))
-        context.sandbox_client.upload_files(context.sandbox_id, {rel: data})
+        sandbox_id, client = context.require_sandbox()
+        client.upload_files(sandbox_id, {rel: data})
         context.invalidate(rel)
         return ToolResult.success({"written": rel, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})

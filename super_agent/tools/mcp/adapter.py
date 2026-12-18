@@ -8,6 +8,9 @@ from .client import call_tool
 
 
 class RemoteTool(ToolBase):
+    requires_sandbox = False
+    has_side_effects = True
+
     def __init__(self, namespace, server, name, policy):
         self.name = f"mcp_{namespace}_{name}"
         self.server = server

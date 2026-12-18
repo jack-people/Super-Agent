@@ -31,6 +31,7 @@
   "executor_max_steps": 24,
   "executor_max_tokens": 4096,
   "executor_llm_timeout": 120.0,
+  "direct_model_sandbox_start": "eager",
   "executor_env_passthrough": [],
   "mandate_permissions": ["workspace.read", "workspace.write", "checks.run", "commands.run"],
   "workspace_root": "",

@@ -1,6 +1,7 @@
 """Tool interface declarations and argument schema validation."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import re
 from typing import Protocol
@@ -36,6 +37,11 @@ class ToolBase:
     timeout_seconds: float = 30.0
     max_output_chars: int = 6000
     read_only: bool = True
+    # Capability declarations (S2). None means "unclassified": callers must
+    # conservatively wait for the main sandbox and keep the original
+    # authorization checks.
+    requires_sandbox: bool | None = None
+    has_side_effects: bool | None = None
 
     def execute(self, context: ToolContext, arguments: dict) -> ToolResult:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -223,3 +229,30 @@ def _validate_value(schema: dict, value, name: str) -> str | None:
 
 def invalid_arguments(message: str) -> ToolResult:
     return ToolResult.failure(INVALID_ARGUMENTS, message)
+
+
+@dataclass(frozen=True)
+class ToolCapabilities:
+    requires_sandbox: bool
+    has_side_effects: bool
+    classified: bool
+
+
+def tool_capabilities(tool: object) -> ToolCapabilities:
+    """Resolve a tool's declared sandbox/side-effect capabilities.
+
+    Tools that do not declare both flags are treated conservatively: they wait
+    for the main sandbox before dispatch and keep the original authorization
+    check. Missing tools are treated the same way.
+    """
+    if tool is None:
+        return ToolCapabilities(requires_sandbox=True, has_side_effects=True, classified=False)
+    requires = getattr(tool, "requires_sandbox", None)
+    side_effects = getattr(tool, "has_side_effects", None)
+    requires_ok = type(requires) is bool
+    side_ok = type(side_effects) is bool
+    return ToolCapabilities(
+        requires_sandbox=requires if requires_ok else True,
+        has_side_effects=side_effects if side_ok else True,
+        classified=requires_ok and side_ok,
+    )

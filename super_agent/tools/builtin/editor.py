@@ -163,6 +163,8 @@ class EditFileTool(ToolBase):
     timeout_seconds = 30.0
     max_output_chars = 4_000
     read_only = False
+    requires_sandbox = True
+    has_side_effects = True
 
     def execute(self, context: ToolContext, arguments: dict) -> ToolResult:
         rel, error = safe_tool_path(arguments.get("path"))

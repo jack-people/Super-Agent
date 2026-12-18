@@ -203,6 +203,8 @@ class GetDiffTool(ToolBase):
     timeout_seconds = 30.0
     max_output_chars = 8_000
     read_only = True
+    requires_sandbox = True
+    has_side_effects = False
 
     def _parse_cursor(self, raw: Any) -> tuple[int | None, ToolResult | None]:
         if raw is None or raw == "":

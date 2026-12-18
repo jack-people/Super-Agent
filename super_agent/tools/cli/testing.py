@@ -36,6 +36,8 @@ class RunCheckTool(ToolBase):
                    "python_compile checks Python syntax only. Reads no caller-provided command.")
     required_permissions = frozenset({"checks.run", "workspace.read"})
     timeout_seconds = 120
+    requires_sandbox = True
+    has_side_effects = False
     parameters = {"type": "object", "properties": {
         "profile": {"type": "string", "enum": list(PROFILES)}}, "required": ["profile"]}
 
@@ -50,14 +52,14 @@ class RunCheckTool(ToolBase):
                    if isinstance(r, dict) and r.get("profile") != profile]
         context.extras["verification_records"] = records
         context.extras.pop("verification", None)
-        client = context.sandbox_client
-        files = decode_files(client.download_changes(context.sandbox_id))
+        main_id, client = context.require_sandbox()
+        files = decode_files(client.download_changes(main_id))
         if not any(name.endswith(".py") for name in files):
             return ToolResult.failure("NOT_VERIFIED", "No Python files")
         digest = snapshot(files)
         sid = client.create_sandbox(image=context.extras.get("check_image", "python:3.12-slim"),
                                     timeout_seconds=120, env={}, network_policy="deny_all")
-        if sid == context.sandbox_id:
+        if sid == main_id:
             raise RuntimeError("Check requires a distinct sandbox")
         try:
             client.upload_files(sid, files)

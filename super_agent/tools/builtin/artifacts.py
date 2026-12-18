@@ -36,6 +36,8 @@ class ReadArtifactTool(ToolBase):
     name = "read_artifact"
     description = "Read this task's long tool output by opaque artifact_id, using character offsets."
     required_permissions = frozenset({"workspace.read"})
+    requires_sandbox = False
+    has_side_effects = False
     parameters = {"type": "object", "properties": {
         "artifact_id": {"type": "string", "minLength": 1, "maxLength": 64},
         "offset": {"type": "integer", "minimum": 0},

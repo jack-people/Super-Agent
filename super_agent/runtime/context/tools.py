@@ -27,6 +27,8 @@ def _scoped(context: ToolContext, manager: JITContextManager) -> ToolResult | No
 class JITTool(ToolBase):
     required_permissions = frozenset({"workspace.read"})
     read_only = True
+    requires_sandbox = False
+    has_side_effects = False
     timeout_seconds = 15.0
     max_output_chars = 6000
 
@@ -90,6 +92,7 @@ class MemoryLoadTool(JITTool):
 
 
 class MemorySaveTool(JITTool):
+    has_side_effects = True
     name = "memory_save"
     description = "Save an observation or inference into task memory with its source and confidence."
     parameters = {
@@ -126,6 +129,7 @@ class MemorySaveTool(JITTool):
 
 
 class MemoryPinTool(JITTool):
+    has_side_effects = True
     name = "memory_pin"
     description = "Ask the program to keep a bounded reference resident until a given step."
     parameters = {
@@ -155,6 +159,7 @@ class MemoryPinTool(JITTool):
 
 
 class MemoryReleaseTool(JITTool):
+    has_side_effects = True
     name = "memory_release"
     description = "Request residency release for a work-set item; original evidence is retained."
     parameters = {
@@ -178,6 +183,7 @@ class MemoryReleaseTool(JITTool):
 
 
 class UpdateTaskStateTool(JITTool):
+    has_side_effects = True
     name = "update_task_state"
     description = "Refine milestones, current step, dependencies and open issues with an expected revision."
     parameters = {
@@ -207,6 +213,7 @@ class UpdateTaskStateTool(JITTool):
 
 
 class StepCompleteTool(JITTool):
+    has_side_effects = True
     name = "step_complete"
     description = "Request completion of the current step; the program runs checks before accepting it."
     parameters = {

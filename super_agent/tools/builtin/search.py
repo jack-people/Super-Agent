@@ -173,6 +173,8 @@ class SearchTextTool(ToolBase):
     timeout_seconds = 30.0
     max_output_chars = 8_000
     read_only = True
+    requires_sandbox = True
+    has_side_effects = False
 
     def execute(self, context: ToolContext, arguments: dict) -> ToolResult:
         query = arguments.get("query")
