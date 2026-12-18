@@ -10,6 +10,13 @@ Updated 2026-12-17.
 - Plan record — `.plan/2026-12-17-s1-sandbox-session.md`.
 - Updated 2026-12-17.
 
+
+## Workspace probe regressions (first batch, 2026-12-17; remaining scenarios pending)
+
+- Done — Added three explicit-assertion regressions to `tests/test_workspace_binding.py` (9 tests pass in total), turning the passing `s0_approval_probe.py` and `s0_workspace_probe.py` paths into durable tests: approval pins the base commit across restart, HEAD move and duplicate approval; empty base commit and invalid commit are blocked; linked-worktree same-ticket reuse, cross-ticket inheritance, other-ticket/wrong-branch/foreign-repo rejections; same-ticket and authorized-source snapshot restore with cross-project rejection. No production code changed. Record: `.plan/2026-12-17-workspace-probe-regressions.md`.
+- Still open (W1–W3 are not finally closed) — End-to-end Router→Dispatcher A→B→B authorization chain with the original worktree isolated; snapshot trusted digest, binding version, tampering and incomplete manifests; historical empty-baseline migration, project rebinding, unavailable commit and delivery diff consistency; managed-path reparse points and out-of-bounds paths; cross-node workspaces and PostgreSQL.
+- Updated 2026-12-17.
+
 ## Workspace isolation and execution isolation (Stage D)
 
 - Status — Implemented; local regression and public CI are green; real-service acceptance is still pending.

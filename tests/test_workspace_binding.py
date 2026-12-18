@@ -20,6 +20,7 @@ from super_agent.runtime.workspace_binding import (
     read_repo_head,
     resolve_task_binding,
     verify_base_commit,
+    verified_linked_worktree,
 )
 from super_agent.runtime.workspace_snapshot import WorkspaceSnapshotStore
 
@@ -203,6 +204,171 @@ class WorkspaceBindingTests(unittest.TestCase):
             store.restore(snap["snapshot_id"], target, expected_project_id="projA")
         # Legacy call (no expectations) still works.
         self.assertGreater(store.restore(snap["snapshot_id"], target), 0)
+
+    def test_w3_approval_pins_base_commit_across_restart_and_head_move(self):
+        from unittest.mock import patch
+        import test_direct_model_executor as dm
+
+        root = self._temp()
+        repo = root / "repo"
+        _init_repo(repo, "APPROVED_BASE")
+        base = read_repo_head(repo)
+        fixture = dm.DirectModelExecutorTests()
+        cfg = fixture._config(
+            repo, evaluator_mode="model_gateway", executor_review_enabled=True,
+            workspace_mode="isolated", managed_workspace_root=str(root / "managed"),
+            allowed_actors=("local-user",),
+        )
+        state = root / "state"
+        app = Application(state, cfg)
+        try:
+            project = ProjectService(app.store, cfg, state).register_project(
+                project_id="projA", repository="example/demo", owner="local-user", source="manual",
+                display_name="A", root_ref=str(repo),
+            )
+            request = fixture.event(project_id=project["id"], thread_key="test:approved")
+            with patch("super_agent.application.requirements.analyze", return_value=dm._draft()):
+                proposal = app.engine.receive(request)
+            self.assertEqual(proposal["decision"], "clarify")
+            self.assertIsNone(proposal.get("task_id"))
+            approval = proposal["clarification_prompt"].split("「")[-1].split("」")[0]
+            created = app.engine.receive(dict(request, external_id="approval", text=approval))
+            self.assertEqual(created["decision"], "accepted")
+            task = app.store.task(created["task_id"])["task"]
+            self.assertEqual(task["project_id"], project["id"])
+            self.assertEqual(task["base_commit"], base)
+
+            # Move HEAD, then replay the approval: the original baseline must survive both.
+            dm._commit_file(repo, "after.py", "x = 3")
+            moved = read_repo_head(repo)
+            self.assertNotEqual(moved, base)
+            duplicate = app.engine.receive(dict(request, external_id="approval", text=approval))
+            self.assertTrue(duplicate.get("duplicate"))
+            self.assertEqual(app.store.task(created["task_id"])["task"]["base_commit"], base)
+        finally:
+            app.close()
+
+        reopened = Application(state, cfg)
+        try:
+            claimed = reopened.engine.claim(worker_id="w-approval")
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed["id"], created["task_id"])
+            self.assertEqual(claimed["base_commit"], base)
+            self.assertNotEqual(claimed["base_commit"], moved)
+        finally:
+            reopened.close()
+
+    def test_w3_empty_base_commit_is_blocked_and_pinned_value_survives_head_move(self):
+        root = self._temp()
+        repo = root / "repo"
+        base = _init_repo(repo, "BASE")
+        cfg = _cfg(root)
+        app = Application(root / "state", cfg)
+        self.addCleanup(app.close)
+        project = ProjectService(app.store, cfg, root / "state").register_project(
+            project_id="projW3", repository="example/demo", owner="u1", source="manual",
+            display_name="W3", root_ref=str(repo),
+        )
+        task = {
+            "id": "d" * 32, "project_id": project["id"], "binding_version": project["binding_version"],
+            "attempt": 1, "assignment_id": "asgW3", "base_commit": base,
+        }
+        (repo / "README.md").write_text("moved", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "commit", "-am", "move"], check=True, capture_output=True)
+        resolved = resolve_task_binding(task, app.store, cfg, persist=False)
+        self.assertEqual(resolved.base_commit, base)
+
+        with self.assertRaises(WorkspaceBindingError) as caught:
+            resolve_task_binding(dict(task, base_commit=""), app.store, cfg, persist=False)
+        self.assertIn("base_commit", str(caught.exception))
+        with self.assertRaises(WorkspaceBindingError) as caught:
+            resolve_task_binding(dict(task, base_commit="f" * 40), app.store, cfg, persist=False)
+        self.assertIn("does not belong", str(caught.exception))
+
+    def test_w1_w2_linked_worktree_reuse_inheritance_snapshot_and_rejections(self):
+        root = self._temp()
+        cfg = _cfg(root)
+        repo = root / "source"
+        base = _init_repo(repo, "approved")
+        app = Application(root / "state", cfg)
+        self.addCleanup(app.close)
+        project = ProjectService(app.store, cfg, root / "state").register_project(
+            project_id="projW1", repository="example/demo", owner="u1", source="manual",
+            display_name="W1", root_ref=str(repo),
+        )
+        task = {
+            "id": "a" * 32, "project_id": "projW1", "binding_version": project["binding_version"],
+            "attempt": 1, "assignment_id": "a1", "base_commit": base,
+        }
+        binding = resolve_task_binding(task, app.store, cfg, persist=False)
+        task["workspace_binding"] = binding.to_dict()
+        runner = object.__new__(ConfiguredProcessExecutor)
+        runner.git = "git"
+        runner.snapshot_store = WorkspaceSnapshotStore(root / "snap")
+        tree, branch = runner._prepare_worktree(task, root / "one")
+        self.assertEqual(branch[: len(f"sa/{task['id'][:12]}-1-")], f"sa/{task['id'][:12]}-1-")
+        self.assertEqual(read_repo_head(tree), base)
+        self.assertTrue(verified_linked_worktree(repo, tree, ticket_id=task["id"]) == branch)
+
+        # Same-ticket reuse returns the same worktree and keeps uncommitted changes.
+        (tree / "README.md").write_text("changed", encoding="utf-8")
+        (tree / "empty.txt").write_text("", encoding="utf-8")
+        reused, reused_branch = runner._prepare_worktree(dict(task, reuse_existing_workspace=True), root / "one")
+        self.assertEqual(reused.resolve(), tree.resolve())
+        self.assertEqual(reused_branch, branch)
+        self.assertEqual((reused / "README.md").read_text(encoding="utf-8"), "changed")
+        self.assertEqual((reused / "empty.txt").read_text(encoding="utf-8"), "")
+
+        # Another ticket of the same repository cannot reuse this worktree.
+        other_task = dict(task, id="b" * 32, attempt=1, assignment_id="b1")
+        runner._prepare_worktree(other_task, root / "other")
+        with self.assertRaises(WorkspaceBindingError) as caught:
+            runner._prepare_worktree(dict(task, reuse_existing_workspace=True), root / "other")
+        self.assertIn("another ticket", str(caught.exception))
+
+        # Cross-round inheritance copies the authorized changes into a fresh worktree.
+        inherited, inherit_branch = runner._prepare_worktree(
+            dict(task, previous_worktree=str(tree), resume_required=True, resume_source=task["id"],
+                 id="c" * 32, attempt=2, assignment_id="a2"),
+            root / "inherit",
+        )
+        self.assertEqual(inherit_branch[: len(f"sa/{'c' * 12}-2-")], f"sa/{'c' * 12}-2-")
+        self.assertEqual((inherited / "README.md").read_text(encoding="utf-8"), "changed")
+        self.assertEqual((inherited / "empty.txt").read_text(encoding="utf-8"), "")
+
+        # Snapshot recovery works for the same ticket and for an authorized source ticket.
+        snap = runner.snapshot_store.capture(
+            tree, "git", ticket_id=task["id"], attempt=1,
+            project_id="projW1", binding_version=project["binding_version"], base_commit=base,
+        )
+        self.assertIsNotNone(snap)
+        same_tree, _ = runner._prepare_worktree(
+            dict(task, previous_snapshot_id=snap["snapshot_id"], resume_required=True, attempt=2),
+            root / "two",
+        )
+        self.assertEqual((same_tree / "README.md").read_text(encoding="utf-8"), "changed")
+        cross_task = dict(
+            task, id="e" * 32, attempt=1, assignment_id="e1",
+            previous_snapshot_id=snap["snapshot_id"], resume_required=True, resume_source=task["id"],
+        )
+        cross_tree, _ = runner._prepare_worktree(cross_task, root / "three")
+        self.assertEqual((cross_tree / "README.md").read_text(encoding="utf-8"), "changed")
+        with self.assertRaises(Exception):
+            runner.snapshot_store.restore(
+                snap["snapshot_id"], tree, expected_project_id="projOther",
+                expected_ticket_id=task["id"], expected_base_commit=base,
+            )
+
+        # Wrong branch and external repository are rejected with distinct reasons.
+        subprocess.run(["git", "-C", str(tree), "switch", "-c", "unexpected"], check=True, capture_output=True)
+        with self.assertRaises(WorkspaceBindingError) as caught:
+            runner._prepare_worktree(dict(task, reuse_existing_workspace=True), root / "one")
+        self.assertIn("another ticket", str(caught.exception))
+        foreign_ws = root / "foreign"
+        _init_repo(foreign_ws / "repo", "foreign")
+        with self.assertRaises(WorkspaceBindingError) as caught:
+            runner._prepare_worktree(dict(task, reuse_existing_workspace=True), foreign_ws)
+        self.assertIn("another repository", str(caught.exception))
 
 
 if __name__ == "__main__":
