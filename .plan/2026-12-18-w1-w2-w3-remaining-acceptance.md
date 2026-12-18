@@ -67,3 +67,8 @@
 - PostgreSQL：使用一次性隔离容器 `postgres:15-alpine`（合成凭据、库名 `super_agent_test`、端口 55433，用后删除）运行 `tests.test_repository_contract`，40 项全部通过；另在干净 schema 上验证 `migrate_projects` 新表、`inventory_legacy_data` 与 `migrate_legacy_data` 空基线证据回填、幂等二次执行通过。
 - 全量回归：`python -B -m unittest discover -s tests` 共 633 项，4 failures（均为源码副本既有评审模型标识子用例）、7 skipped、0 errors，日志 `out/w3_remaining/full_tests_final.log`；私有检出同步后专项 12+4+3+13 项与仓库契约 SQLite 20 项（1 跳过）通过。
 - 未执行：真实两节点/跨进程跨节点工作区与共享状态接管（本机无第二节点环境），继续记录在 `Pending.md`。
+
+## 四、双仓同步与 CI
+
+- 两个检出仅同步本次任务文件（`super_agent/application/{router,dispatcher,delivery}.py`、`super_agent/infrastructure/projects.py`、`super_agent/runtime/{direct_model_executor,executors,workspace_binding,workspace_snapshot}.py`、`tests/test_workspace_binding.py`、`tests/test_project_migration.py`、`tests/test_authorization_chain.py`、`.plan/2026-12-18-w1-w2-w3-remaining-acceptance.md`、`Pending.md`），未混入源码副本本地的 `post_approval_model`/`case_verifier` 差异。私有提交 `e6d3046`、公共提交 `515f7a7`，`scripts/push_both.py` 双边密钥预检 PASS、钩子安装并推送成功；公共检出定向复跑 `test_workspace_binding`、`test_authorization_chain`、`test_project_migration` 共 19 项通过。
+- 公共 CI 运行 [50220485930](https://github.com/jack-people/Super-Agent/actions/runs/50220485930)（代码提交 `515f7a7`）全部作业成功：`checks`、`docker`、`tests (ubuntu-latest, 3.10/3.12)`、`tests (windows-latest, 3.10/3.12)` 均 success，`frontend` 按路径过滤跳过。私有 CI 匿名不可查。
