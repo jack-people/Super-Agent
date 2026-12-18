@@ -49,3 +49,10 @@
 - 兼容回归：`test_direct_model_executor.py` 31 项中仅 4 个既有评审模型标识子用例失败，与 S2 前工作区结果一致；该差异源于本地副本的 `post_approval_model`/`case_verifier` 测试钩子，同步到双仓时按既有方式剔除。
 - 全量回归：从仓库根目录执行 `python -B -m unittest discover -s tests -p 'test_*.py'` 共 648 项，4 failures（同一既有评审模型标识子用例）、7 skipped、0 errors，日志 `.plan/s2-full-suite-root.log`；从 `tests/` 目录启动时 `test_baseline.CliTests.test_cli_output_file_and_compare` 因相对路径 `scripts/eval_baseline.py` 找不到而额外失败，改用仓库根目录启动后该项通过，与 S2 改动无关。
 - 未执行/未完成：真实 OpenSandbox 环境中的 p50/p95 对比与放量阈值判定未做（本机只有假客户端与确定性屏障）；W3 真实环境复验、跨节点演练和真实模型费用样本仍属后续阶段。缺省仍为 eager，parallel/lazy 只作为按任务/配置显式开启的实验策略，可独立回退。
+
+## 四、双仓同步与 CI
+
+- 代码提交：私有 `43ee6c6`、公共 `89192c1`（`Complete S2 sandbox start policies (eager/parallel/lazy)`，21 文件）。同步时沿用既有方式剔除本地副本的 `post_approval_model` 与新增 `case_verifier=self.case_verifier` 测试钩子，只对双仓写入 CRLF 文本；私有 `Pending.md` 用中文、公共 `Pending.md` 用英文，各自的变更记录与代码一致。解耦计划仍按内部文档留在工作区，不进入双仓。
+- `python -B scripts/push_both.py --private D:/A_ZJJ_Project/sync-work/private/Super-Agent --public D:/A_ZJJ_Project/sync-work/public --secrets-dir D:/A_ZJJ_Project/super-agent_v1.1`：双边密钥预检 PASS，推送完成（`d2b965e..43ee6c6`、`ccfa10f..89192c1`）。
+- 双仓专项：私有与公共各自的 `test_sandbox_start.py`、`test_sandbox_session.py`、`test_direct_model_executor.py` 共 58 项全部通过；公共干净检出从仓库根目录执行全量 646 项为 OK（7 skipped），无本地副本的 4 个模型标识差异。
+- 公共 CI：代码提交 `89192c1` 对应 [运行 50234072853](https://github.com/jack-people/Super-Agent/actions/runs/50234072853) 结论 success；`checks`、`docker`、Ubuntu/Windows 3.10/3.12 四组测试全部 success，`frontend` 按路径过滤跳过。私有 CI 匿名不可查。
