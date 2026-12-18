@@ -24,13 +24,15 @@ from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.mandates import effective_permission_ceiling, verify_mandate
 from .workspace_binding import (
+    ensure_no_reparse_components,
     verified_linked_worktree,
     WorkspaceBindingError,
     binding_from_task,
+    read_repo_head,
     resolve_task_binding,
     verify_base_commit,
 )
-from .workspace_snapshot import WorkspaceSnapshotStore
+from .workspace_snapshot import WorkspaceSnapshotIncomplete, WorkspaceSnapshotStore
 
 
 # Session-level failures that are safe to retry once without --resume. Anything
@@ -279,6 +281,7 @@ class ConfiguredProcessExecutor:
                 project_id=binding.project_id if binding else "",
                 binding_version=binding.binding_version if binding else 0,
                 base_commit=binding.base_commit if binding else "",
+                request_id=f"{task['id']}:{task.get('assignment_id') or 'attempt-' + str(task.get('attempt', 0))}",
             )
             if snap:
                 report["snapshot_id"] = snap["snapshot_id"]
@@ -287,8 +290,21 @@ class ConfiguredProcessExecutor:
                 extra_meta["snapshot_id"] = snap["snapshot_id"]
                 extra_meta["snapshot_uri"] = snap["uri"]
                 extra_meta["snapshot_sha256"] = snap["sha256"]
-        except Exception:
-            pass
+            else:
+                report["snapshot_resumable"] = False
+                extra_meta["snapshot_resumable"] = False
+        except WorkspaceSnapshotIncomplete as exc:
+            # Never record a partial bundle as a resumable recovery point.
+            report["snapshot_error"] = str(exc)
+            report["snapshot_resumable"] = False
+            extra_meta["snapshot_error"] = str(exc)
+            extra_meta["snapshot_resumable"] = False
+        except Exception as exc:
+            reason = f"capture_failed:{type(exc).__name__}"
+            report["snapshot_error"] = reason
+            report["snapshot_resumable"] = False
+            extra_meta["snapshot_error"] = reason
+            extra_meta["snapshot_resumable"] = False
 
     def _resolve_executable(self, config):
         cmd0 = config.executor_command[0]
@@ -648,12 +664,40 @@ class ConfiguredProcessExecutor:
         result["error"] = None if returncode == 0 else f"executor exit code {returncode}"
         return result
 
+    def _discard_worktree(self, source_repo: Path, repo_worktree: Path, branch: str) -> None:
+        """Best-effort cleanup of a worktree created during this attempt after a failed restore."""
+        try:
+            subprocess.run(
+                [self.git, "-C", str(source_repo), "worktree", "remove", "--force", str(repo_worktree)],
+                capture_output=True, text=True, timeout=30, shell=False,
+            )
+        except Exception:
+            pass
+        try:
+            if branch:
+                subprocess.run(
+                    [self.git, "-C", str(source_repo), "branch", "-D", branch],
+                    capture_output=True, text=True, timeout=15, shell=False,
+                )
+        except Exception:
+            pass
+        try:
+            if repo_worktree.exists():
+                shutil.rmtree(repo_worktree, ignore_errors=True)
+        except Exception:
+            pass
+
     def _prepare_worktree(self, task, workspace: Path) -> tuple[Path, str]:
         reuse_existing = bool(task.get("reuse_existing_workspace"))
         repo_worktree = workspace / "repo"
         binding = self._binding(task)
         bound = binding is not None
         source_repo = self._repo_for(task)
+        if bound:
+            resolved_workspace = ensure_no_reparse_components(workspace)
+            ensure_no_reparse_components(repo_worktree)
+            if resolved_workspace == source_repo or resolved_workspace.is_relative_to(source_repo):
+                raise WorkspaceBindingError("task workspace cannot be inside project repository")
         # Reuse is allowed for legacy tasks, and for bound tasks only after proving the
         # existing worktree still belongs to the same project repository (no cross-project
         # worktree reuse and no silent global-dir switch).
@@ -663,6 +707,8 @@ class ConfiguredProcessExecutor:
                     source_repo, repo_worktree, ticket_id=task["id"], git_bin=self.git,
                     expected_branch=str(task.get("previous_branch") or ""),
                 )
+                if read_repo_head(repo_worktree, git_bin=self.git) != binding.base_commit:
+                    raise WorkspaceBindingError("task worktree HEAD does not match fixed base_commit")
             branch_proc = subprocess.run(
                 [self.git, "-C", str(repo_worktree), "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
@@ -677,31 +723,44 @@ class ConfiguredProcessExecutor:
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False)
         if add.returncode != 0:
             raise RuntimeError(f"git worktree creation failed: {add.stderr[-2000:]}")
-        prev_wt = task.get("previous_worktree")
-        prev_wt_path = Path(prev_wt) if prev_wt else None
-        local_source = bool(prev_wt_path and prev_wt_path.is_dir())
-        if bound and local_source:
-            try:
-                verified_linked_worktree(
-                    source_repo, prev_wt_path, ticket_id=str(task.get("resume_source") or task["id"]),
-                    git_bin=self.git, expected_branch=str(task.get("previous_branch") or ""),
-                )
-            except Exception:
-                local_source = False
-        restored = self._overlay_previous_worktree(prev_wt_path, repo_worktree) if local_source else 0
-        if local_source and (restored or not task.get("resume_required")):
-            return repo_worktree, branch
-        if task.get("previous_snapshot_id") and self.snapshot_store is not None:
-            restore_kwargs = {}
-            if bound:
-                restore_kwargs = {
-                    "expected_project_id": binding.project_id,
-                    "expected_base_commit": binding.base_commit,
-                    "expected_ticket_id": str(task.get("resume_source") or task["id"]),
-                }
-            self.snapshot_store.restore(task["previous_snapshot_id"], repo_worktree, **restore_kwargs)
-        elif task.get("resume_required"):
-            raise RuntimeError("The selected task's worktree or snapshot is unavailable; no fresh implementation was started.")
+        try:
+            prev_wt = task.get("previous_worktree")
+            prev_wt_path = Path(prev_wt) if prev_wt else None
+            local_source = bool(prev_wt_path and prev_wt_path.is_dir())
+            if bound and local_source:
+                try:
+                    verified_linked_worktree(
+                        source_repo, prev_wt_path, ticket_id=str(task.get("resume_source") or task["id"]),
+                        git_bin=self.git, expected_branch=str(task.get("previous_branch") or ""),
+                    )
+                    if read_repo_head(prev_wt_path, git_bin=self.git) != binding.base_commit:
+                        local_source = False
+                except Exception:
+                    local_source = False
+            restored = self._overlay_previous_worktree(prev_wt_path, repo_worktree) if local_source else 0
+            if local_source and (restored or not task.get("resume_required")):
+                return repo_worktree, branch
+            if task.get("previous_snapshot_id") and self.snapshot_store is not None:
+                restore_kwargs: dict[str, object] = {}
+                if bound:
+                    restore_kwargs = {
+                        "expected_project_id": binding.project_id,
+                        "expected_base_commit": binding.base_commit,
+                        "expected_ticket_id": str(task.get("resume_source") or task["id"]),
+                        "expected_binding_version": binding.binding_version,
+                    }
+                    digest = str(task.get("previous_snapshot_digest") or "")
+                    if digest:
+                        restore_kwargs["expected_digest"] = digest
+                    request_id = str(task.get("resume_request_id") or "")
+                    if request_id:
+                        restore_kwargs["expected_request_id"] = request_id
+                self.snapshot_store.restore(task["previous_snapshot_id"], repo_worktree, **restore_kwargs)
+            elif task.get("resume_required"):
+                raise RuntimeError("The selected task's worktree or snapshot is unavailable; no fresh implementation was started.")
+        except Exception:
+            self._discard_worktree(source_repo, repo_worktree, branch)
+            raise
         return repo_worktree, branch
 
     def _enforce_mandate_after_run(

@@ -496,6 +496,8 @@ class Router:
             final_answer = ""
             clarification = action.question or evaluated.clarification_prompt
             work_id = task_id = resume_source = None
+            base_commit = ""
+            resume_authorization = None
             login = (self.config.github_identities or {}).get(event["actor"]) if event["source"] == "feishu" else None
             matches = []
             if decision == "rejected":
@@ -614,26 +616,72 @@ class Router:
 
             if creates_ticket and task_id:
                 base_commit = ""
+                resume_authorization = None
                 if effective_project_id:
                     from ..runtime.workspace_binding import read_repo_head, verify_base_commit
                     from .projects import validate_registered_root
                     project = db.execute(
-                        "SELECT root_ref FROM projects WHERE id=? AND status='active'",
+                        "SELECT root_ref, binding_version FROM projects WHERE id=? AND status='active'",
                         (effective_project_id,),
                     ).fetchone()
                     if project is None:
                         raise UserError("Project is unavailable at task approval")
                     repo_root = validate_registered_root(project["root_ref"])
+                    project_version = int(project["binding_version"] or 0)
                     if resume_source:
                         source = db.execute(
-                            "SELECT base_commit FROM tasks WHERE id=? AND project_id=? AND actor=? AND repository=?",
+                            "SELECT base_commit, binding_version, result FROM tasks "
+                            "WHERE id=? AND project_id=? AND actor=? AND repository=?",
                             (resume_source, effective_project_id, event["actor"], event["repository"]),
                         ).fetchone()
                         if source is None or not source["base_commit"]:
                             raise UserError("Recovery source has no fixed baseline")
+                        if int(source["binding_version"] or 0) != project_version:
+                            raise UserError("Recovery source is not authorized for the current project binding")
                         base_commit = verify_base_commit(repo_root, source["base_commit"])
+                        try:
+                            anchor = json.loads(source["result"] or "{}")
+                        except (TypeError, ValueError):
+                            anchor = {}
+                        if not isinstance(anchor, dict):
+                            anchor = {}
+                        resume_authorization = {
+                            "source_task_id": resume_source,
+                            "project_id": effective_project_id,
+                            "binding_version": project_version,
+                            "base_commit": base_commit,
+                            "repository": event["repository"],
+                            "actor": event["actor"],
+                            "snapshot_id": str(anchor.get("snapshot_id") or ""),
+                            "snapshot_sha256": str(anchor.get("snapshot_sha256") or ""),
+                        }
                     else:
                         base_commit = read_repo_head(repo_root)
+                if resume_source and resume_authorization is None:
+                    # Legacy unbound tasks keep ticket-scoped recovery without a project baseline.
+                    source = db.execute(
+                        "SELECT result FROM tasks WHERE id=? AND actor=? AND repository=? "
+                        "AND (project_id IS NULL OR project_id='')",
+                        (resume_source, event["actor"], event["repository"]),
+                    ).fetchone()
+                    if source is None:
+                        raise UserError("Recovery source is not authorized")
+                    try:
+                        anchor = json.loads(source["result"] or "{}")
+                    except (TypeError, ValueError):
+                        anchor = {}
+                    if not isinstance(anchor, dict):
+                        anchor = {}
+                    resume_authorization = {
+                        "source_task_id": resume_source,
+                        "project_id": "",
+                        "binding_version": 0,
+                        "base_commit": "",
+                        "repository": event["repository"],
+                        "actor": event["actor"],
+                        "snapshot_id": str(anchor.get("snapshot_id") or ""),
+                        "snapshot_sha256": str(anchor.get("snapshot_sha256") or ""),
+                    }
                 plan = requirements.approved(getattr(evaluated, "requirements", None))
                 task_text = plan["goal"] if plan else action_text or event["text"]
                 title = task_text.splitlines()[0][:120]
@@ -749,6 +797,10 @@ class Router:
                 plan_obj["final_answer"] = final_answer
             if resume_source:
                 plan_obj["resume_source"] = resume_source
+            if resume_authorization:
+                plan_obj["resume_authorization"] = resume_authorization
+            if base_commit:
+                plan_obj["base_commit"] = base_commit
             recovery_payload = None
             if recovery_decision is not None:
                 recovery_payload = recovery_decision.to_public_dict()

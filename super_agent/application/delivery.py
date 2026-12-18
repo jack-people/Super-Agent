@@ -87,17 +87,32 @@ class DeliveryReview:
         with self.store.tx(write=False) as db:
             evaluation = db.execute("SELECT plan_json FROM evaluations WHERE trigger_id=? ORDER BY created_at DESC LIMIT 1",
                                     (task["event_id"],)).fetchone()
-            source = json.loads(evaluation["plan_json"] or "{}").get("resume_source") if evaluation else None
+            plan = json.loads(evaluation["plan_json"] or "{}") if evaluation else {}
+            source = plan.get("resume_source") if isinstance(plan, dict) else None
             if not source:
                 return None
+            auth = plan.get("resume_authorization") if isinstance(plan, dict) else None
             row = db.execute(
-                "SELECT t.result FROM tasks t JOIN work_tickets a ON a.ticket_id=t.id "
+                "SELECT t.result, t.project_id, t.binding_version FROM tasks t "
+                "JOIN work_tickets a ON a.ticket_id=t.id "
                 "JOIN work_tickets b ON b.work_id=a.work_id WHERE b.ticket_id=? AND t.id=? "
                 "AND t.repository=? AND t.actor=?", (task["id"], source, task["repository"], task["actor"])
             ).fetchone()
         if not row:
             raise UserError("无法验证上一轮来源。")
-        return self._read(source, json.loads(row["result"] or "{}"))[1]
+        if task.get("project_id"):
+            if (str(row["project_id"] or "") != str(task.get("project_id") or "")
+                    or int(row["binding_version"] or 0) != int(task.get("binding_version") or 0)):
+                raise UserError("无法验证上一轮来源。")
+        source_result = json.loads(row["result"] or "{}")
+        if isinstance(auth, dict):
+            auth_snapshot = str(auth.get("snapshot_id") or "")
+            if auth_snapshot and str(source_result.get("snapshot_id") or "") != auth_snapshot:
+                raise UserError("无法验证上一轮来源。")
+            auth_digest = str(auth.get("snapshot_sha256") or "")
+            if auth_digest and str(source_result.get("snapshot_sha256") or "") != auth_digest:
+                raise UserError("无法验证上一轮来源。")
+        return self._read(source, source_result)[1]
 
     def _base_file(self, manifest, path, task=None):
         executor = self.engine.router.artifacts.executor()

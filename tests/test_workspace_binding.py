@@ -1,13 +1,17 @@
 """Stage D tests: per-project workspace binding, fixed baseline and snapshot ownership (T18/T21/T22)."""
 from __future__ import annotations
 
+import base64
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from super_agent.application.projects import ProjectService
 from super_agent.bootstrap.application import Application
@@ -22,7 +26,10 @@ from super_agent.runtime.workspace_binding import (
     verify_base_commit,
     verified_linked_worktree,
 )
-from super_agent.runtime.workspace_snapshot import WorkspaceSnapshotStore
+from super_agent.runtime.workspace_snapshot import (
+    WorkspaceSnapshotIncomplete,
+    WorkspaceSnapshotStore,
+)
 
 
 def _init_repo(repo: Path, marker: str) -> str:
@@ -47,6 +54,53 @@ def _cfg(root: Path, **overrides) -> Config:
     )
     base.update(overrides)
     return Config(**base)
+
+
+def _write_snapshot(
+    store: WorkspaceSnapshotStore,
+    snapshot_id: str,
+    files: dict[str, bytes],
+    deleted: list[str] | None = None,
+    *,
+    project_id: str = "",
+    binding_version: int = 0,
+    base_commit: str = "",
+    ticket_id: str = "",
+    request_id: str = "",
+    complete: bool = True,
+) -> dict:
+    encoded = {name: base64.b64encode(raw).decode("ascii") for name, raw in files.items()}
+    deleted_list = list(deleted or [])
+    owner = store._owner_block(project_id, binding_version, base_commit, ticket_id)
+    sha = store._compute_manifest_digest(encoded, deleted_list, owner)
+    payload = {
+        "snapshot_id": snapshot_id,
+        "ticket_id": ticket_id,
+        "attempt": 1,
+        "head_sha": "",
+        "sha256": sha,
+        "request_id": request_id,
+        "complete": complete,
+        "created_at": "2026-12-18T00:00:00.000+00:00",
+        "owner": owner,
+        "files": encoded,
+        "deleted": sorted(deleted_list),
+    }
+    store.root_dir.mkdir(parents=True, exist_ok=True)
+    (store.root_dir / f"{snapshot_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+    return {"snapshot_id": snapshot_id, "sha256": sha}
+
+
+def _make_dir_link(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                           check=True, capture_output=True)
+        else:
+            raise
 
 
 class WorkspaceBindingTests(unittest.TestCase):
@@ -369,6 +423,195 @@ class WorkspaceBindingTests(unittest.TestCase):
         with self.assertRaises(WorkspaceBindingError) as caught:
             runner._prepare_worktree(dict(task, reuse_existing_workspace=True), foreign_ws)
         self.assertIn("another repository", str(caught.exception))
+
+
+    def test_w2_snapshot_incomplete_capture_is_reported_and_not_resumable(self):
+        root = self._temp()
+        store = WorkspaceSnapshotStore(root / "snapshots")
+        repo = root / "repo"
+        _init_repo(repo, "base")
+        (repo / "big.txt").write_text("0123456789ABCDEF", encoding="utf-8")
+        original_limit = store.MAX_SNAPSHOT_BYTES
+        store.MAX_SNAPSHOT_BYTES = 4
+        try:
+            with self.assertRaises(WorkspaceSnapshotIncomplete) as caught:
+                store.capture(repo, "git", ticket_id="t" * 32, attempt=1,
+                              project_id="projA", binding_version=1, base_commit="a" * 40)
+            self.assertIn("capacity_exceeded", str(caught.exception))
+            self.assertFalse((root / "snapshots").exists() and any((root / "snapshots").iterdir()))
+        finally:
+            store.MAX_SNAPSHOT_BYTES = original_limit
+
+        # Executor records a sanitized failure and never exposes a resumable snapshot_id.
+        store.MAX_SNAPSHOT_BYTES = 4
+        try:
+            runner = object.__new__(ConfiguredProcessExecutor)
+            runner.git = "git"
+            runner.snapshot_store = store
+            report: dict = {}
+            meta: dict = {}
+            runner._maybe_capture_snapshot(
+                {"id": "t" * 32, "attempt": 1}, repo, {"changed_files": ["big.txt"]}, report, meta,
+            )
+            self.assertNotIn("snapshot_id", report)
+            self.assertIn("incomplete", report.get("snapshot_error", ""))
+            self.assertFalse(report.get("snapshot_resumable", True))
+            self.assertIn("incomplete", meta.get("snapshot_error", ""))
+            self.assertFalse(meta.get("snapshot_resumable", True))
+        finally:
+            store.MAX_SNAPSHOT_BYTES = original_limit
+
+    def test_w2_restore_enforces_digest_binding_request_and_completeness_before_writing(self):
+        root = self._temp()
+        store = WorkspaceSnapshotStore(root / "snapshots")
+        target = root / "target"
+        _init_repo(target, "TARGET_BASE")
+        (target / "keep.txt").write_text("KEEP", encoding="utf-8")
+        snap = _write_snapshot(
+            store, "snap-strict", {"README.md": b"changed", "new.txt": b"new"},
+            project_id="projA", binding_version=2, base_commit="a" * 40,
+            ticket_id="t" * 32, request_id="req-1",
+        )
+        kwargs = dict(
+            expected_project_id="projA", expected_base_commit="a" * 40,
+            expected_ticket_id="t" * 32, expected_binding_version=2,
+        )
+        with self.assertRaises(Exception) as caught:
+            store.restore(snap["snapshot_id"], target, expected_binding_version=3, **{
+                k: v for k, v in kwargs.items() if k != "expected_binding_version"})
+        self.assertIn("binding_version", str(caught.exception))
+        with self.assertRaises(Exception) as caught:
+            store.restore(snap["snapshot_id"], target, expected_digest="f" * 64, **kwargs)
+        self.assertIn("trusted digest", str(caught.exception))
+        with self.assertRaises(Exception) as caught:
+            store.restore(snap["snapshot_id"], target, expected_request_id="req-other", **kwargs)
+        self.assertIn("request mismatch", str(caught.exception))
+        # None of the rejected attempts may have touched the worktree.
+        self.assertEqual((target / "README.md").read_text(encoding="utf-8"), "TARGET_BASE")
+        self.assertFalse((target / "new.txt").exists())
+
+        applied = store.restore(
+            snap["snapshot_id"], target, expected_digest=snap["sha256"],
+            expected_request_id="req-1", **kwargs,
+        )
+        self.assertGreaterEqual(applied, 2)
+        self.assertEqual((target / "README.md").read_text(encoding="utf-8"), "changed")
+        self.assertEqual((target / "new.txt").read_text(encoding="utf-8"), "new")
+
+        # Incomplete manifest flag is rejected.
+        bad = _write_snapshot(store, "snap-incomplete", {"a.txt": b"a"}, project_id="projA",
+                              binding_version=2, base_commit="a" * 40, ticket_id="t" * 32, complete=False)
+        with self.assertRaises(Exception) as caught:
+            store.restore(bad["snapshot_id"], target, **kwargs)
+        self.assertIn("incomplete", str(caught.exception))
+
+        # Unsafe traversal path is rejected before anything is written.
+        unsafe = _write_snapshot(store, "snap-unsafe", {"../escape.txt": b"evil"}, project_id="projA",
+                                 binding_version=2, base_commit="a" * 40, ticket_id="t" * 32)
+        with self.assertRaises(Exception) as caught:
+            store.restore(unsafe["snapshot_id"], target, **kwargs)
+        self.assertIn("unsafe workspace snapshot path", str(caught.exception))
+        self.assertFalse((root / "escape.txt").exists())
+
+        # Path conflicts (file used as directory, duplicate in files/deleted) are rejected.
+        conflict = _write_snapshot(store, "snap-conflict", {"a": b"file", "a/b": b"child"},
+                                   project_id="projA", binding_version=2, base_commit="a" * 40,
+                                   ticket_id="t" * 32)
+        with self.assertRaises(Exception) as caught:
+            store.restore(conflict["snapshot_id"], target, **kwargs)
+        self.assertIn("path conflict", str(caught.exception))
+        overlap = _write_snapshot(store, "snap-overlap", {"x.txt": b"x"}, deleted=["x.txt"],
+                                  project_id="projA", binding_version=2, base_commit="a" * 40,
+                                  ticket_id="t" * 32)
+        with self.assertRaises(Exception) as caught:
+            store.restore(overlap["snapshot_id"], target, **kwargs)
+        self.assertIn("path conflict", str(caught.exception))
+
+        # A junction/symlink inside the target is rejected before writing through it.
+        outside = root / "outside"
+        outside.mkdir()
+        _make_dir_link(target / "linked", outside)
+        linked = _write_snapshot(store, "snap-linked", {"linked/evil.txt": b"evil"}, project_id="projA",
+                                 binding_version=2, base_commit="a" * 40, ticket_id="t" * 32)
+        with self.assertRaises(Exception) as caught:
+            store.restore(linked["snapshot_id"], target, **kwargs)
+        self.assertIn("symlink or junction", str(caught.exception))
+        self.assertFalse((outside / "evil.txt").exists())
+
+        # A failure during apply rolls back already-written files.
+        rollback = _write_snapshot(store, "snap-rollback", {"one.txt": b"one", "README.md": b"rewritten"},
+                                   project_id="projA", binding_version=2, base_commit="a" * 40,
+                                   ticket_id="t" * 32)
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated write failure")
+            return real_replace(src, dst)
+
+        with patch("super_agent.runtime.workspace_snapshot.os.replace", side_effect=flaky_replace):
+            with self.assertRaises(OSError):
+                store.restore(rollback["snapshot_id"], target, **kwargs)
+        self.assertFalse((target / "one.txt").exists())
+        self.assertEqual((target / "README.md").read_text(encoding="utf-8"), "changed")
+
+    def test_w2_jit_resume_state_requires_snapshot_owner_and_binding(self):
+        from super_agent.runtime.direct_model_executor import DirectModelExecutor
+
+        root = self._temp()
+        store = WorkspaceSnapshotStore(root / "snapshots")
+        source = root / "source"
+        base = _init_repo(source, "BASE")
+        (source / "state.txt").write_text("resumed", encoding="utf-8")
+        snap = store.capture(
+            source, "git", ticket_id="a" * 32, attempt=1,
+            project_id="projA", binding_version=2, base_commit=base,
+        )
+        self.assertIsNotNone(snap)
+        target = root / "target"
+        _init_repo(target, "TARGET")
+
+        def fake_jit(task_id: str):
+            checkpoint = SimpleNamespace(
+                snapshot_ref=f"workspace_snapshot:{snap['snapshot_id']}",
+                snapshot_sha256="", evidence=[], budget_ref="",
+            )
+            return SimpleNamespace(
+                task_id=task_id,
+                state=SimpleNamespace(completed_steps=[], budget_ref=""),
+                store=SimpleNamespace(get_checkpoint=lambda _tid: checkpoint),
+            )
+
+        executor = object.__new__(DirectModelExecutor)
+        executor.git = "git"
+        executor.snapshot_store = store
+        binding = {
+            "project_id": "projA", "binding_version": 2, "base_commit": base,
+            "repo_root": str(source), "workspace_ref": str(target), "kind": "registered",
+        }
+        other_task = {
+            "id": "b" * 32, "project_id": "projA", "binding_version": 2,
+            "base_commit": base, "workspace_binding": binding,
+        }
+        with self.assertRaises(RuntimeError) as caught:
+            executor._restore_resume_state(fake_jit(other_task["id"]), target, other_task)
+        self.assertIn("context_resume_blocked[snapshot_mismatch]", str(caught.exception))
+        self.assertIn("ownership", str(caught.exception))
+        self.assertEqual((target / "README.md").read_text(encoding="utf-8"), "TARGET")
+        self.assertFalse((target / "state.txt").exists())
+
+        wrong_version = dict(other_task, id="a" * 32, binding_version=3,
+                             workspace_binding=dict(binding, binding_version=3))
+        with self.assertRaises(RuntimeError) as caught:
+            executor._restore_resume_state(fake_jit(wrong_version["id"]), target, wrong_version)
+        self.assertIn("binding_version", str(caught.exception))
+        self.assertFalse((target / "state.txt").exists())
+
+        same_task = dict(other_task, id="a" * 32)
+        executor._restore_resume_state(fake_jit(same_task["id"]), target, same_task)
+        self.assertEqual((target / "state.txt").read_text(encoding="utf-8"), "resumed")
 
 
 if __name__ == "__main__":

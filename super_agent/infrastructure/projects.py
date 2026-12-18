@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import re
 
 from ..domain.clock import now
+
+_SHA_RE = re.compile(r"[0-9a-f]{40,64}")
 
 
 def _existing_columns(db, table: str, backend: str) -> set[str]:
@@ -97,6 +100,13 @@ def migrate_projects(db, backend: str = "sqlite") -> None:
         "digest TEXT NOT NULL DEFAULT '', "
         "updated_at TEXT NOT NULL)",
         "CREATE INDEX IF NOT EXISTS execution_bindings_project ON execution_bindings(project_id, task_id)",
+        "CREATE TABLE IF NOT EXISTS task_baseline_migrations ("
+        "task_id TEXT PRIMARY KEY REFERENCES tasks(id), "
+        "status TEXT NOT NULL, "
+        "base_commit TEXT NOT NULL DEFAULT '', "
+        "source TEXT NOT NULL DEFAULT '', "
+        "evidence_ref TEXT NOT NULL DEFAULT '', "
+        "updated_at TEXT NOT NULL)",
     )
     for stmt in statements:
         db.execute(stmt)
@@ -114,6 +124,90 @@ def migrate_projects(db, backend: str = "sqlite") -> None:
         "CREATE INDEX IF NOT EXISTS memory_entries_project ON memory_entries(repository, project_id, status)",
     ):
         db.execute(idx)
+
+
+def _empty_baseline_rows(db) -> list[dict]:
+    """Project-scoped tasks whose fixed baseline is still empty (legacy rows before W3)."""
+    rows = db.execute(
+        "SELECT t.id, t.project_id, t.binding_version, t.event_id, t.status, t.base_commit "
+        "FROM tasks t WHERE t.project_id IS NOT NULL AND t.project_id<>'' "
+        "AND (t.base_commit IS NULL OR t.base_commit='') ORDER BY t.created_at, t.id"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _baseline_evidence(db, task: dict) -> tuple[dict[str, list[tuple[str, str]]], bool]:
+    """Collect commit evidence for a task from trusted approval and execution records."""
+    commits: dict[str, list[tuple[str, str]]] = {}
+
+    def add(commit: str, source: str, ref: str) -> None:
+        value = str(commit or "").strip()
+        if _SHA_RE.fullmatch(value):
+            commits.setdefault(value, []).append((source, ref))
+
+    event_id = str(task.get("event_id") or "")
+    if event_id:
+        for row in db.execute(
+            "SELECT id, plan_json FROM evaluations WHERE trigger_id=? ORDER BY created_at, id", (event_id,)
+        ).fetchall():
+            try:
+                plan = json.loads(row["plan_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(plan, dict):
+                continue
+            plan_project = str(plan.get("project_id") or "")
+            if plan_project and plan_project != str(task.get("project_id") or ""):
+                continue
+            add(plan.get("base_commit"), "approval", f"evaluation:{row['id']}")
+            auth = plan.get("resume_authorization")
+            if isinstance(auth, dict) and str(auth.get("project_id") or "") == str(task.get("project_id") or ""):
+                add(auth.get("base_commit"), "approval", f"evaluation:{row['id']}")
+
+    task_version = int(task.get("binding_version") or 0)
+    for row in db.execute(
+        "SELECT base_commit, project_id, binding_version FROM execution_bindings WHERE task_id=?",
+        (task["id"],),
+    ).fetchall():
+        if str(row["project_id"] or "") != str(task.get("project_id") or ""):
+            continue
+        if task_version and int(row["binding_version"] or 0) != task_version:
+            continue
+        add(row["base_commit"], "execution_binding", f"execution_bindings:{task['id']}")
+
+    executed = bool(db.execute(
+        "SELECT 1 FROM assignments WHERE ticket_id=? LIMIT 1", (task["id"],)
+    ).fetchone())
+    return commits, executed
+
+
+def _classify_empty_baseline(db, task: dict, confirmations: dict | None = None) -> dict:
+    commits, executed = _baseline_evidence(db, task)
+    confirmed = str((confirmations or {}).get(task["id"]) or "").strip()
+    if not _SHA_RE.fullmatch(confirmed):
+        confirmed = ""
+    if len(commits) == 1:
+        commit = next(iter(commits))
+        source, ref = commits[commit][0]
+        return {
+            "task_id": task["id"], "status": "backfilled", "base_commit": commit,
+            "source": source, "evidence_ref": ref, "executed": executed,
+        }
+    if len(commits) > 1:
+        refs = sorted({f"{src}:{ref}" for entries in commits.values() for src, ref in entries})
+        return {
+            "task_id": task["id"], "status": "conflict", "base_commit": "",
+            "source": "conflict", "evidence_ref": ";".join(refs), "executed": executed,
+        }
+    if confirmed:
+        return {
+            "task_id": task["id"], "status": "confirmed", "base_commit": confirmed,
+            "source": "manual_confirmation", "evidence_ref": "operator", "executed": executed,
+        }
+    return {
+        "task_id": task["id"], "status": "pending", "base_commit": "",
+        "source": "none", "evidence_ref": "", "executed": executed,
+    }
 
 
 def inventory_legacy_data(db) -> dict:
@@ -147,6 +241,9 @@ def inventory_legacy_data(db) -> dict:
         "SELECT COUNT(*) AS c FROM evaluations WHERE plan_json LIKE ?",
         ('%"requirements"%',),
     ).fetchone()["c"]
+
+    empty_rows = _empty_baseline_rows(db)
+    classifications = [_classify_empty_baseline(db, row) for row in empty_rows]
     return {
         "threads_total": threads_total,
         "tasks_total": tasks_total,
@@ -157,10 +254,17 @@ def inventory_legacy_data(db) -> dict:
         "mixed_threads": mixed_threads,
         "unresolved_threads": unresolved_threads,
         "drafts_total": drafts_total,
+        "tasks_empty_base_project": len(empty_rows),
+        "empty_base_unexecuted": sum(1 for c in classifications if not c["executed"]),
+        "empty_base_executed": sum(1 for c in classifications if c["executed"]),
+        "empty_base_with_evidence": sum(1 for c in classifications if c["status"] == "backfilled"),
+        "empty_base_conflict": sum(1 for c in classifications if c["status"] == "conflict"),
+        "empty_base_without_evidence": sum(1 for c in classifications if c["status"] == "pending"),
     }
 
 
-def migrate_legacy_data(db, *, dry_run: bool = True, project_mappings: dict | None = None) -> dict:
+def migrate_legacy_data(db, *, dry_run: bool = True, project_mappings: dict | None = None,
+                        baseline_confirmations: dict | None = None) -> dict:
     """Idempotently classify or backfill legacy rows without auto-binding to dev repos."""
     mappings = dict(project_mappings or {})
     inv = inventory_legacy_data(db)
@@ -171,6 +275,11 @@ def migrate_legacy_data(db, *, dry_run: bool = True, project_mappings: dict | No
         "threads_bound": 0,
         "tasks_bound": 0,
         "work_items_bound": 0,
+        "baseline_backfilled": 0,
+        "baseline_confirmed": 0,
+        "baseline_pending": 0,
+        "baseline_conflicts": 0,
+        "baseline_records": [],
     }
     stamp = now()
     threads = db.execute("SELECT id, updated_at FROM threads ORDER BY created_at, id").fetchall()
@@ -253,4 +362,41 @@ def migrate_legacy_data(db, *, dry_run: bool = True, project_mappings: dict | No
                 "AND (project_id IS NULL OR project_id='')",
                 (pid, t["id"]),
             )
+
+    # Historical empty-baseline backfill: only unique trusted evidence or an explicit
+    # operator confirmation may fill tasks.base_commit; everything else stays pending
+    # so strict claim-time binding keeps blocking it instead of guessing HEAD.
+    confirmations = dict(baseline_confirmations or {})
+    for row in _empty_baseline_rows(db):
+        record = _classify_empty_baseline(db, row, confirmations)
+        status = record["status"]
+        if status == "backfilled":
+            summary["baseline_backfilled"] += 1
+        elif status == "confirmed":
+            summary["baseline_confirmed"] += 1
+        elif status == "conflict":
+            summary["baseline_conflicts"] += 1
+        else:
+            summary["baseline_pending"] += 1
+        summary["baseline_records"].append({
+            "task_id": record["task_id"], "status": status,
+            "base_commit": record["base_commit"], "source": record["source"],
+            "evidence_ref": record["evidence_ref"], "executed": record["executed"],
+        })
+        if dry_run:
+            continue
+        if record["base_commit"] and status in ("backfilled", "confirmed"):
+            db.execute(
+                "UPDATE tasks SET base_commit=?, updated_at=? WHERE id=? "
+                "AND (base_commit IS NULL OR base_commit='')",
+                (record["base_commit"], stamp, record["task_id"]),
+            )
+        db.execute(
+            "INSERT INTO task_baseline_migrations(task_id,status,base_commit,source,evidence_ref,updated_at) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET "
+            "status=excluded.status, base_commit=excluded.base_commit, source=excluded.source, "
+            "evidence_ref=excluded.evidence_ref, updated_at=excluded.updated_at",
+            (record["task_id"], status, record["base_commit"], record["source"],
+             record["evidence_ref"], stamp),
+        )
     return summary

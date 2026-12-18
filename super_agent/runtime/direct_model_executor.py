@@ -230,7 +230,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             except Exception:
                 pass
 
-    def _restore_resume_state(self, jit_manager, repo_worktree: Path) -> None:
+    def _restore_resume_state(self, jit_manager, repo_worktree: Path, task: dict | None = None) -> None:
         """Verify shared snapshot and budget continuity before a resumed executor may continue."""
         state = jit_manager.state
         checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
@@ -257,9 +257,22 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if self.snapshot_store is None:
                 raise RuntimeError(
                     "context_resume_blocked[snapshot_mismatch]: shared snapshot store is not configured")
+            restore_kwargs: dict[str, Any] = {}
+            if task is not None and task.get("id"):
+                # A checkpoint snapshot_ref never grants cross-ticket access: the snapshot
+                # owner must match this task and its trusted workspace binding.
+                restore_kwargs["expected_ticket_id"] = str(task["id"])
+                if str(task.get("project_id") or "").strip():
+                    binding = self._binding(task)
+                    if binding is not None:
+                        restore_kwargs.update({
+                            "expected_project_id": binding.project_id,
+                            "expected_base_commit": binding.base_commit,
+                            "expected_binding_version": binding.binding_version,
+                        })
             self._reset_worktree(repo_worktree)
             try:
-                self.snapshot_store.restore(snapshot_id, repo_worktree)
+                self.snapshot_store.restore(snapshot_id, repo_worktree, **restore_kwargs)
             except Exception as exc:
                 raise RuntimeError(
                     f"context_resume_blocked[snapshot_mismatch]: {exc}") from exc
@@ -447,7 +460,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         repo_worktree, branch = self._prepare_worktree(task, workspace)
         mark_timing("worktree_ready")
         if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
-            self._restore_resume_state(jit_manager, repo_worktree)
+            self._restore_resume_state(jit_manager, repo_worktree, task)
         user_prompt = self._build_prompt(task, workspace=workspace)
         if self.config.executor_review_enabled:
             (workspace / "acceptance.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2),

@@ -10,6 +10,77 @@ from ..runtime.workspace_binding import WorkspaceBindingError, resolve_task_bind
 from ..ports.repositories import Repository
 
 
+def _verify_resume_source(db, task, resume_source, auth, target_work_id):
+    """Re-verify the server-recorded resume authorization at claim time.
+
+    Never derives authorization from the event payload, snapshot owner block, or
+    target ticket number: the source must still match the recorded project,
+    binding version, fixed baseline, work item, and snapshot reference.
+    """
+    if not isinstance(auth, dict):
+        return "resume_authorization_missing", None, {}
+    if str(auth.get("source_task_id") or "") != str(resume_source):
+        return "resume_authorization_mismatch", None, {}
+    for key in ("repository", "actor", "project_id"):
+        if str(auth.get(key) or "") != str(task.get(key) or ""):
+            return "resume_authorization_mismatch", None, {}
+    source = db.execute(
+        "SELECT id, title, text, result, project_id, binding_version, base_commit, actor, repository "
+        "FROM tasks WHERE id=?",
+        (resume_source,),
+    ).fetchone()
+    if source is None:
+        return "resume_source_not_found", None, {}
+    if (str(source["repository"] or "") != str(task.get("repository") or "")
+            or str(source["actor"] or "") != str(task.get("actor") or "")):
+        return "resume_source_not_authorized", None, {}
+    project_id = str(task.get("project_id") or "")
+    if str(source["project_id"] or "") != project_id:
+        return "resume_source_project_mismatch", None, {}
+    source_base = str(source["base_commit"] or "")
+    task_base = str(task.get("base_commit") or "")
+    auth_base = str(auth.get("base_commit") or "")
+    if project_id:
+        task_version = int(task.get("binding_version") or 0)
+        if (int(source["binding_version"] or 0) != task_version
+                or int(auth.get("binding_version") or 0) != task_version):
+            return "resume_source_binding_version_mismatch", None, {}
+        if not source_base or source_base != task_base or auth_base != source_base:
+            return "resume_source_base_mismatch", None, {}
+        access = db.execute(
+            "SELECT 1 FROM project_access WHERE project_id=? AND principal=?",
+            (project_id, task.get("actor") or ""),
+        ).fetchone()
+        if not access:
+            return "resume_source_access_revoked", None, {}
+    elif auth_base != task_base:
+        return "resume_source_base_mismatch", None, {}
+    if target_work_id:
+        linked = db.execute(
+            "SELECT 1 FROM work_tickets WHERE ticket_id=? AND work_id=?",
+            (resume_source, target_work_id),
+        ).fetchone()
+        if not linked:
+            return "resume_source_work_mismatch", None, {}
+    try:
+        anchor = json.loads(source["result"] or "{}")
+    except (TypeError, ValueError):
+        anchor = {}
+    if not isinstance(anchor, dict):
+        anchor = {}
+    auth_snapshot = str(auth.get("snapshot_id") or "")
+    auth_digest = str(auth.get("snapshot_sha256") or "")
+    current_snapshot = str(anchor.get("snapshot_id") or "")
+    current_digest = str(anchor.get("snapshot_sha256") or "")
+    if auth_snapshot and current_snapshot != auth_snapshot:
+        return "resume_source_snapshot_changed", None, {}
+    if auth_digest and current_digest != auth_digest:
+        return "resume_source_snapshot_changed", None, {}
+    if not current_snapshot and not anchor.get("changed_files"):
+        return "resume_source_unrecoverable", None, {}
+    return "", source, anchor
+
+
 class Dispatcher:
     def __init__(self, store: Repository, config: Config, memory=None):
         self.store, self.config = store, config
@@ -131,23 +202,28 @@ class Dispatcher:
             ).fetchone()
             task["work_id"] = work["id"] if work else None
             resume_source = evaluation_plan.get("resume_source")
-            task["resume_source"] = resume_source
+            resume_auth = evaluation_plan.get("resume_authorization")
+            resume_error = ""
+            source_row = None
+            source_anchor: dict = {}
             if resume_source:
-                source_sql = "SELECT title,text,result FROM tasks WHERE id=? AND repository=? AND actor=?"
-                source_params: list = [resume_source, task["repository"], task["actor"]]
-                if task.get("project_id"):
-                    # Never inherit worktree/session from a different project (T28).
-                    source_sql += " AND project_id=?"
-                    source_params.append(task["project_id"])
-                source = db.execute(source_sql, tuple(source_params)).fetchone()
-                anchor = json.loads(source["result"] or "{}") if source else {}
-                prev_worktree = anchor.get("worktree") if anchor.get("changed_files") else None
-                prev_snapshot_id = anchor.get("snapshot_id")
-                prev_branch = anchor.get("branch")
-                parent_conv_id = anchor.get("conversation_id")
-                if source:
-                    original_goal = (work["goal"] if work else source["text"])[:1500]
-                    router_plan = f"Resume the selected task: {source['title']}\nOriginal request:\n{original_goal}\n{router_plan}".strip()
+                resume_error, source_row, source_anchor = _verify_resume_source(
+                    db, task, resume_source, resume_auth, work["id"] if work else None,
+                )
+            task["previous_snapshot_digest"] = ""
+            if resume_error:
+                task["resume_error"] = resume_error
+                task["resume_source"] = None
+                prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
+            elif resume_source:
+                task["resume_source"] = resume_source
+                prev_worktree = source_anchor.get("worktree") if source_anchor.get("changed_files") else None
+                prev_snapshot_id = source_anchor.get("snapshot_id")
+                prev_branch = source_anchor.get("branch")
+                parent_conv_id = source_anchor.get("conversation_id")
+                task["previous_snapshot_digest"] = str(source_anchor.get("snapshot_sha256") or "")
+                original_goal = (work["goal"] if work else source_row["text"])[:1500]
+                router_plan = f"Resume the selected task: {source_row['title']}\nOriginal request:\n{original_goal}\n{router_plan}".strip()
             elif eval_row and eval_row["decision"] != "reopened":
                 prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
             if resume_source or eval_row and eval_row["decision"] != "reopened":
@@ -171,17 +247,25 @@ class Dispatcher:
                 "expires_at": mandate.get("expires_at"),
             }
             if checkpoint and task["result"]:
-                anchor = json.loads(task["result"])
-                if anchor.get("worktree") or anchor.get("snapshot_id"):
-                    prev_worktree, prev_snapshot_id = anchor.get("worktree"), anchor.get("snapshot_id")
-                    prev_branch, parent_conv_id = anchor.get("branch"), anchor.get("conversation_id")
-                    task["resume_required"] = bool(anchor.get("changed_files"))
-                    task["resume_source"] = task["id"]
+                try:
+                    own_anchor = json.loads(task["result"])
+                except (TypeError, ValueError):
+                    own_anchor = {}
+                if not isinstance(own_anchor, dict):
+                    own_anchor = {}
+                if own_anchor.get("worktree") or own_anchor.get("snapshot_id"):
+                    prev_worktree, prev_snapshot_id = own_anchor.get("worktree"), own_anchor.get("snapshot_id")
+                    prev_branch, parent_conv_id = own_anchor.get("branch"), own_anchor.get("conversation_id")
+                    task["resume_required"] = bool(own_anchor.get("changed_files"))
+                else:
+                    prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
+                task["resume_source"] = task["id"]
+                task["previous_snapshot_digest"] = str(own_anchor.get("snapshot_sha256") or "")
             task["parent_conversation_id"] = parent_conv_id
             task["previous_worktree"] = prev_worktree
             task["previous_branch"] = prev_branch
             task["previous_snapshot_id"] = prev_snapshot_id
-            task["resume_required"] = bool(resume_source or task.get("resume_required"))
+            task["resume_required"] = bool(task.get("resume_source") or task.get("resume_required"))
             task["thread_history"] = [dict(r) for r in history_rows]
             if work and work["id"] != task["id"]:
                 # Only carry authorized task instructions, never arbitrary chat or tool output.
@@ -206,6 +290,12 @@ class Dispatcher:
 
         # Resolve the immutable workspace binding OUTSIDE the claim transaction: Git
         # reads (baseline verification) must never run while the store lock is held.
+        if task.get("resume_error"):
+            self._block_after_claim(
+                task, f"resume authorization failed: {task['resume_error']}",
+                code="resume_authorization_failed", prefix="resume authorization failed",
+            )
+            return None
         if task.get("project_id"):
             try:
                 binding = resolve_task_binding(task, self.store, self.config)
@@ -235,27 +325,29 @@ class Dispatcher:
                 task["project_memory"] = None
         return task
 
-    def _block_after_claim(self, task, reason: str) -> None:
-        """A binding that cannot be proven blocks the ticket; never fall back to a global repo."""
+    def _block_after_claim(self, task, reason: str, *, code: str = "workspace_binding_unavailable",
+                           prefix: str = "workspace binding unavailable") -> None:
+        """A binding or resume authorization that cannot be proven blocks the ticket."""
         stamp = now()
         ticket_id = task["id"]
+        error_text = f"{prefix}: {reason}"
         with self.store.tx() as db:
             db.execute(
                 "UPDATE tasks SET status='blocked',error=?,updated_at=? WHERE id=? AND status='running'",
-                (f"workspace binding unavailable: {reason}", stamp, ticket_id),
+                (error_text, stamp, ticket_id),
             )
             db.execute("UPDATE tickets SET status='blocked',updated_at=? WHERE id=?", (stamp, ticket_id))
             db.execute(
                 "UPDATE assignments SET status='failed',ended_at=?,error=? "
                 "WHERE ticket_id=? AND status='running'",
-                (stamp, f"workspace binding unavailable: {reason}", ticket_id),
+                (stamp, error_text, ticket_id),
             )
             db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (task.get("assignment_id"),))
-            self.store.log(db, ticket_id, f"Claim blocked: workspace binding unavailable ({reason}).", "error")
+            self.store.log(db, ticket_id, f"Claim blocked: {error_text}.", "error")
             db.execute(
                 "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                 (uuid.uuid4().hex, "ticket.status_changed", ticket_id,
-                 json.dumps({"ticket_id": ticket_id, "status": "blocked", "reason": "workspace_binding_unavailable"}),
+                 json.dumps({"ticket_id": ticket_id, "status": "blocked", "reason": code}),
                  "pending", stamp),
             )
 

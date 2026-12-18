@@ -7,8 +7,10 @@ so the existing global-workspace behaviour is preserved; see the Phase D plan.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import Any
 
@@ -17,10 +19,42 @@ from ..domain.errors import UserError
 
 _SHA_RE = re.compile(r"[0-9a-f]{40,64}")
 _SAFE_CHOICE_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 
 class WorkspaceBindingError(UserError):
     """Raised when a bound task cannot prove a safe repository / baseline; callers must block."""
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _REPARSE_ATTR)
+
+
+def ensure_no_reparse_components(path: str | Path) -> Path:
+    """Reject workspace paths whose existing components include symlinks, junctions, or reparse points."""
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise WorkspaceBindingError("workspace path must be absolute")
+    chain: list[Path] = []
+    cur = candidate
+    while True:
+        chain.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for item in reversed(chain):
+        if os.path.lexists(item) and _is_reparse_or_symlink(item):
+            raise WorkspaceBindingError("workspace path contains symlink or junction")
+    return candidate.resolve(strict=False)
 
 
 @dataclass(frozen=True)
@@ -179,10 +213,16 @@ def verified_linked_worktree(repo_root: str | Path, candidate: str | Path, *,
                              ticket_id: str, git_bin: str = "git",
                              expected_branch: str = "") -> str:
     """Verify a registered task worktree against its owning repository."""
+    raw_tree = Path(candidate)
+    if not raw_tree.is_absolute():
+        raise WorkspaceBindingError("invalid task worktree path")
+    ensure_no_reparse_components(raw_tree)
     repo = Path(repo_root).resolve()
-    tree = Path(candidate).resolve()
+    tree = raw_tree.resolve()
     if tree == repo or not tree.is_dir():
         raise WorkspaceBindingError("invalid task worktree path")
+    if tree.is_relative_to(repo):
+        raise WorkspaceBindingError("task worktree cannot be nested inside project repository")
 
     def value(path: Path, *args: str) -> str:
         result = _git(path, git_bin, *args)
@@ -196,7 +236,10 @@ def verified_linked_worktree(repo_root: str | Path, candidate: str | Path, *,
         value(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     ).resolve():
         raise WorkspaceBindingError("task worktree belongs to another repository")
-    branch = value(tree, "symbolic-ref", "--short", "HEAD")
+    branch_proc = _git(tree, git_bin, "symbolic-ref", "--short", "HEAD")
+    if branch_proc.returncode:
+        raise WorkspaceBindingError("task worktree has detached HEAD")
+    branch = branch_proc.stdout.strip()
     if expected_branch and branch != expected_branch:
         raise WorkspaceBindingError("task worktree branch mismatch")
     if not branch.startswith(f"sa/{ticket_id[:12]}-"):
