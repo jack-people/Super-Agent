@@ -419,14 +419,11 @@ class ContextStore:
             epoch = int(getattr(state, "epoch", 0) or 0)
             if epoch != int(expected_epoch):
                 return {"ok": False, "reason": "epoch_mismatch", "epoch": epoch}
-            revision = int(row["revision"]) + 1
-            payload = state.to_dict()
-            payload["revision"] = revision
+            revision = int(row["revision"])
             result = db.execute(
-                "UPDATE ctx_task_states SET revision=?,state_json=?,lease_until=?,updated_at=? "
+                "UPDATE ctx_task_states SET lease_until=?,updated_at=? "
                 "WHERE task_id=? AND revision=? AND lease_owner=? AND NOT (lease_until>? AND lease_until<=?)",
-                (revision, compact_json(payload), until, now(), task_id,
-                 int(row["revision"]), owner, now(), now()),
+                (until, now(), task_id, revision, owner, now(), now()),
             )
             if not getattr(result, "rowcount", 0):
                 return {"ok": False, "reason": "lease_lost"}

@@ -11,8 +11,10 @@ from __future__ import annotations
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
+from super_agent.runtime.direct_model_executor import DirectModelExecutor
 from super_agent.runtime.context.config import ContextSettings
 from super_agent.runtime.context.manager import JITContextManager
 from super_agent.runtime.context.storage import ContextStore
@@ -148,6 +150,26 @@ class TakeoverTests(unittest.TestCase):
         self.assertEqual(gate.get("reason_code"), "LEASE_LOST")
         # Budget reference survives unchanged (no reset on takeover).
         self.assertEqual(self.store.get_state("T-S5").budget_ref, "shared-budget.sqlite")
+
+    def test_executor_takeover_switch_blocks_different_owner(self):
+        self._started(owner="worker-a")
+        self._expire_lease(self.store)
+        other = self._manager("worker-b")
+        executor = DirectModelExecutor.__new__(DirectModelExecutor)
+        executor.config = SimpleNamespace(context_takeover_enabled=False)
+        with self.assertRaisesRegex(RuntimeError, "takeover_disabled"):
+            executor._check_takeover(other)
+        executor.config.context_takeover_enabled = True
+        executor._check_takeover(other)
+
+    def test_executor_renews_only_matching_assignment(self):
+        first = self._started(owner="worker-a")
+        second = SimpleNamespace(renew_lease=lambda **kwargs: {"ok": False})
+        executor = DirectModelExecutor.__new__(DirectModelExecutor)
+        executor._jit_managers = {("T-S5", "A1"): first, ("T-OTHER", "B1"): second}
+        self.assertTrue(executor.renew_context_lease("T-S5", "A1"))
+        self.assertFalse(executor.renew_context_lease("T-OTHER", "B1"))
+        self.assertTrue(executor.renew_context_lease("T-UNKNOWN", "C1"))
 
     def test_rollback_stops_new_takeovers(self):
         self._started(owner="worker-a", lease_seconds=0.0)

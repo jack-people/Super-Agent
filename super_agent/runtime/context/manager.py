@@ -175,7 +175,9 @@ class JITContextManager:
         )
         self.store.create_state(self._with_lease_fields(state))
         self.store.append_instruction(task_id, instruction_event_id, user_prompt, "user")
-        self.store.acquire_lease(task_id, self._effective_owner, self._lease_until())
+        claimed = self.claim_execution(assignment=self.assignment)
+        if not claimed.get("ok"):
+            raise RuntimeError(f"context_start_blocked[{claimed.get('reason')}]")
         self.store.record_event(instruction_event_id, task_id, "instruction",
                                 {"version": 1, "readonly": bool(_READONLY_RE.search(user_prompt)),
                                  "required_checks": trusted_checks})

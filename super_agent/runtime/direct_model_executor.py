@@ -210,6 +210,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         self.chat_client = chat_client or worker_chat(config)
         # Injectable per-case verifier for v2 execution books (tests substitute a stub).
         self.case_verifier = case_verifier
+        self._jit_managers = {}
 
     def _verifier_gateway(self):
         from dataclasses import replace
@@ -415,17 +416,27 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if len(events) > 64:
             del events[:-64]
 
-    def renew_context_lease(self) -> bool:
+    def _check_takeover(self, manager) -> None:
+        if bool(getattr(self.config, "context_takeover_enabled", False)):
+            return
+        lease_owner = str(manager.store.lease_state(manager.task_id).get("lease_owner") or "")
+        state = manager.store.get_state(manager.task_id)
+        old_assignment = str(getattr(state, "assignment", "") or "")
+        if (lease_owner and lease_owner != manager._effective_owner
+                or old_assignment and old_assignment != manager.assignment):
+            raise RuntimeError("context_resume_blocked[takeover_disabled]")
+
+    def renew_context_lease(self, task_id: str = "", assignment: str = "") -> bool:
         """S5: extend the active JIT lease during long model/sandbox work.
 
         Returns False when there is no managed context or the lease was lost /
         the epoch drifted; the caller must stop issuing new work.
         """
-        manager = getattr(self, "_active_jit_manager", None)
+        manager = self._jit_managers.get((task_id, assignment)) if task_id else None
         if manager is None:
             return True
         try:
-            return bool(manager.renew_lease().get("ok"))
+            return bool(manager.renew_lease(assignment=assignment).get("ok"))
         except Exception:
             return False
 
@@ -456,18 +467,22 @@ class DirectModelExecutor(OpenSandboxExecutor):
                  "events": list(task.get("follow_up_events") or []),
                  "sandbox_start_policy": normalize_sandbox_start_policy(
                      getattr(self.config, "direct_model_sandbox_start", "eager"))}
-        while True:
-            result = self._execute_round(task, workspace, heartbeat=heartbeat, cancelled=cancelled,
-                                         stopping=stopping, poll_inbox=poll_inbox, ack_inbox=ack_inbox,
-                                         state_for_review=state)
-            if result.get("status") != "revise":
-                return result
-            if cancelled() or stopping.is_set() or getattr(cancelled, "pausing", lambda: False)():
-                return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
-            if time.monotonic() > state["deadline"]:
-                raise TimeoutError("direct_model exceeded task_timeout")
-            task = dict(task, reuse_existing_workspace=True, follow_up_events=list(state["events"]))
-            heartbeat()
+        try:
+            while True:
+                result = self._execute_round(task, workspace, heartbeat=heartbeat, cancelled=cancelled,
+                                             stopping=stopping, poll_inbox=poll_inbox, ack_inbox=ack_inbox,
+                                             state_for_review=state)
+                if result.get("status") != "revise":
+                    return result
+                if cancelled() or stopping.is_set() or getattr(cancelled, "pausing", lambda: False)():
+                    return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
+                if time.monotonic() > state["deadline"]:
+                    raise TimeoutError("direct_model exceeded task_timeout")
+                task = dict(task, reuse_existing_workspace=True, follow_up_events=list(state["events"]))
+                heartbeat()
+
+        finally:
+            self._jit_managers.pop((str(task["id"]), str(task.get("assignment_id") or "")), None)
 
     def _execute_round(self, task, workspace, *, heartbeat, cancelled, stopping, poll_inbox,
                        ack_inbox, state_for_review):
@@ -516,7 +531,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 project=task.get("repository") or self.config.repository,
                 lease_seconds=float(getattr(settings, "lease_seconds", 7200.0)),
             )
-            self._active_jit_manager = jit_manager
+            self._jit_managers[(str(task['id']), str(task.get('assignment_id') or ''))] = jit_manager
             resumed = jit_manager.resume()
             resume_status = str(resumed.get("status") or "")
             if resume_status == "no_checkpoint":
@@ -548,6 +563,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     resume_plan = {"status": "initialized"}
                 else:
                     # Interrupted before the first checkpoint: never re-initialize, take over the state.
+                    self._check_takeover(jit_manager)
                     claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""))
                     if not claimed.get("ok"):
                         raise RuntimeError(
@@ -556,6 +572,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                    "no_checkpoint": True, "epoch": claimed["epoch"]}
             elif resume_status in ("resumed", "needs_verification"):
                 # Take over execution atomically; an active lease held by another executor blocks.
+                self._check_takeover(jit_manager)
                 claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""))
                 if not claimed.get("ok"):
                     raise RuntimeError(

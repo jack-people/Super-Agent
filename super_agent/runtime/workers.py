@@ -181,6 +181,7 @@ class Workers:
                         ack_event(ev)
             return pulled
 
+        lease_lost = threading.Event()
         hb_ticks = 0
 
         def heartbeat(output_bytes: int = 0, force_progress: bool = False):
@@ -192,13 +193,16 @@ class Workers:
                 # together. A lost lease / drifted epoch stops new work; the
                 # executor's guarded write paths re-check the live lease as well.
                 renew = getattr(self.executor, "renew_context_lease", None)
-                if callable(renew) and not renew():
+                if callable(renew) and not renew(str(task["id"]), str(assignment_id)):
+                    lease_lost.set()
                     try:
                         with self.engine.store.tx() as db:
                             self.engine.store.log(
                                 db, task["id"], "Worker lease renewal failed; execution must stop", "error")
                     except Exception:
                         pass
+                if lease_lost.is_set():
+                    raise RuntimeError("context_resume_blocked[lease_lost]")
                 drain_subscription()
                 if force_progress or hb_ticks % 5 == 0:
                     self._touch_worker_node(task.get("worker_id") or threading.current_thread().name, status="alive")
@@ -212,7 +216,7 @@ class Workers:
 
         def cancelled():
             row = self.engine.store.task(task["id"])["task"]
-            return bool(row["cancel_requested"] or row["status"] not in ("running", "pausing"))
+            return bool(lease_lost.is_set() or row["cancel_requested"] or row["status"] not in ("running", "pausing"))
 
         def pausing():
             with self.engine.store.tx(write=False) as db:
@@ -318,6 +322,9 @@ class Workers:
                     if not accepts_ack:
                         ack_event(ev)
 
+            if lease_lost.is_set():
+                result = {"status": "queued", "error": "context lease lost"}
+                break
             if result.get("status") != "ready_for_review" or cancelled() or self.stop.is_set():
                 break
 

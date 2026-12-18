@@ -165,3 +165,7 @@ Updated 2026-12-18.
 - 现象：工作区根目录没有 `tests/` 时，`run_check(python_unittest)` 返回 `dependency_missing`，检查结论失真。
 - 已验证原因：固定检查命令 `python3 -B -m unittest discover -s tests` 在工作区根目录执行，启动目录不存在时抛出 `ImportError: Start directory is not importable`，被关键词归类判为依赖缺失。
 - 下一步：让固定检查在项目子目录执行，或把「启动目录不存在」与「依赖缺失」分开归类；非 Python 任务需要不依赖 Python 单元测试的验收方式。
+
+## P0 execution rights follow-up (2026-12-18)
+
+S5 switch and lease-loss fixes are implemented. Full PostgreSQL five-point takeover and dual-node fault drills remain open. Next: run those drills and confirm late writes and delivery are rejected.
