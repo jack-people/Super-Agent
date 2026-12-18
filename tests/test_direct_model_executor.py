@@ -895,6 +895,18 @@ class DirectModelExecutorTests(unittest.TestCase):
                 if expected == "blocked":
                     self.assertTrue(report["completion_error"])
 
+    def test_lost_context_lease_does_not_finish_old_assignment(self):
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.runtime.direct_model_executor.DirectModelExecutor.renew_context_lease",
+            return_value=False,
+        ):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", context_management_enabled=True)
+            chat = FakeChatClient([_reply_text("late reply")])
+            _, _, details, _ = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "running")
+            self.assertFalse(details["task"].get("result"))
+
     def test_unbounded_worker_deadline_and_explicit_cleanup(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

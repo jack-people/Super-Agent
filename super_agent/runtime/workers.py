@@ -312,7 +312,14 @@ class Workers:
             if wave == 0 and pausing():
                 result = {"status": "queued", "result": task.get("result"), "workspace": task.get("workspace")}
                 break
-            result = _invoke_executor(task)
+            try:
+                result = _invoke_executor(task)
+            except RuntimeError:
+                if lease_lost.is_set():
+                    return
+                raise
+            if lease_lost.is_set():
+                return
             # Flush any events pulled before workspace existed
             unflushed = [ev for ev in inbox_events if event_key(ev) not in flushed_keys]
             if unflushed and directory.exists():
@@ -322,9 +329,6 @@ class Workers:
                     if not accepts_ack:
                         ack_event(ev)
 
-            if lease_lost.is_set():
-                result = {"status": "queued", "error": "context lease lost"}
-                break
             if result.get("status") != "ready_for_review" or cancelled() or self.stop.is_set():
                 break
 
