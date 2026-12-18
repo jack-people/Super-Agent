@@ -2,6 +2,14 @@
 
 Updated 2026-12-17.
 
+## Sandbox session lifecycle extraction (S1, 2026-12-17; eager equivalence verified)
+
+- Done — Added `super_agent/runtime/sandbox_session.py` and migrated the DirectModelExecutor main sandbox (create, upload, export, release) to a per-round `SandboxSession` with an explicit state machine, single preparation shared by concurrent waiters, ownership registration before upload, idempotent close, retryable cleanup records for failed deletes verified by owner, alerts for creates without an id, and generation-bound handles that discard stale or late results. Temporary check containers remain independently created and cleaned.
+- Verification — A before/after probe over normal, cancel, upload-error and review-revision paths produced identical sandbox call order, tool schemas, changed files, review verdicts and result fields. `tests/test_sandbox_session.py` (12 tests) passes; `tests/test_direct_model_executor.py` adds an upload-failure cleanup test. Full regression: 622 tests, 4 known source-copy model-identity subtest failures, 7 skips, 0 errors. Startup timing, workspace binding, recovery routing, JIT context and worker tests pass.
+- Not yet done — Workspace probe regression assertions (authorization chain, snapshot tampering, historical empty baseline), S2–S6 (parallel/lazy start, session log, sandbox replacement, takeover, cross-node), and real OpenSandbox performance re-measurement. The cleanup registry is process-local.
+- Plan record — `.plan/2026-12-17-s1-sandbox-session.md`.
+- Updated 2026-12-17.
+
 ## Workspace isolation and execution isolation (Stage D)
 
 - Status — Implemented; local regression and public CI are green; real-service acceptance is still pending.

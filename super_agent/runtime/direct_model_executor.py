@@ -37,6 +37,7 @@ from .model_worker import (
     run_tool_loop,
 )
 from .opensandbox_executor import OpenSandboxExecutor
+from .sandbox_session import SandboxAborted, SandboxSession
 from .worker_budget import WorkerBudget
 from .context.config import settings_from_config
 from .context.manager import JITContextManager
@@ -299,9 +300,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if connection is not None:
                 connection.close()
 
-    def _verify_pending_intents(self, jit_manager, sandbox_id: str) -> list[dict[str, Any]]:
+    def _verify_pending_intents(self, jit_manager, handle) -> list[dict[str, Any]]:
         """Settle intents left pending by an interrupted executor; block unknown side effects."""
-        files = decode_files(self.client.download_changes(sandbox_id))
+        files = decode_files(handle.export_changes())
         verified: list[dict[str, Any]] = []
         for item in jit_manager.pending_intents():
             payload = item.get("payload") or {}
@@ -483,14 +484,22 @@ class DirectModelExecutor(OpenSandboxExecutor):
         max_steps = int(getattr(self.config, "executor_max_steps", 24))
         model_name = getattr(self.chat_client, "model", "") or getattr(self.config, "executor_model", "") or getattr(self.config, "evaluator_model", "")
 
-        mark_timing("sandbox_create_start")
-        sandbox_id = self.client.create_sandbox(
+        generation = int(state_for_review.get("sandbox_generation", 0)) + 1
+        state_for_review["sandbox_generation"] = generation
+        owner = (f"{task['id']}:{task.get('assignment_id') or 'attempt-' + str(task.get('attempt', 0))}"
+                 f":gen-{generation}")
+        session = SandboxSession(
+            self.client,
             image=image,
             timeout_seconds=sb_timeout,
             env=env,
             network_policy=net_policy,
+            upload_bundle=upload_bundle,
+            owner=owner,
+            generation=generation,
+            should_upload=lambda: bool(cancelled() or stopping.is_set()),
         )
-        mark_timing("sandbox_created")
+        sandbox_id = ""
         rejected_paths: list[str] = []
         log_lines: list[str] = []
         stdout = ""
@@ -511,13 +520,14 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 del log_lines[:100]
 
         try:
-            if cancelled() or stopping.is_set():
+            try:
+                session.prepare()
+            except SandboxAborted:
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
-            mark_timing("sandbox_upload_start")
-            self.client.upload_files(sandbox_id, upload_bundle)
-            mark_timing("sandbox_ready")
+            handle = session.ensure_ready()
+            sandbox_id = handle.sandbox_id
             if jit_manager is not None and resume_plan.get("needs_verification"):
-                self._verify_pending_intents(jit_manager, sandbox_id)
+                self._verify_pending_intents(jit_manager, handle)
             try:
                 heartbeat(output_bytes=64, force_progress=True)
             except TypeError:
@@ -569,11 +579,14 @@ class DirectModelExecutor(OpenSandboxExecutor):
             def _file_hashes(files: dict[str, bytes]) -> dict[str, str]:
                 return {path: hashlib.sha256(raw).hexdigest() for path, raw in files.items()}
 
+            # File observations belong to this sandbox generation/handle; a new
+            # generation starts from a fresh upload bundle and discards old hashes.
             known_hashes = {path: hashlib.sha256(raw).hexdigest()
                             for path, raw in upload_bundle.items()}
 
             def execute_tool(name: str, args: dict[str, Any]) -> str:
                 mark_timing("tool_start", kind=tool_kind(name))
+                handle.ensure_current()
                 if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
                     raise RuntimeError("Unsafe patch state; no further tools allowed")
                 if jit_manager is not None and is_side_effect_tool(name):
@@ -599,7 +612,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                             # Observe the real workspace diff after the side effect so
                             # writes/edits/patches/deletes/commands all invalidate
                             # version-bound observations and dependencies.
-                            current_files = decode_files(self.client.download_changes(sandbox_id))
+                            current_files = decode_files(handle.export_changes())
                             hashes = {path: hashlib.sha256(raw).hexdigest()
                                       for path, raw in current_files.items()}
                             changed = [path for path, value in hashes.items()
@@ -618,13 +631,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return serialized
 
             def snapshot_in_sandbox() -> str:
-                return snapshot(decode_files(self.client.download_changes(sandbox_id)))
+                return snapshot(decode_files(handle.export_changes()))
 
             def verify_intent(intent: dict[str, Any]) -> dict[str, Any]:
                 payload = intent.get("payload") if isinstance(intent.get("payload"), dict) else {}
                 tool = str(payload.get("tool") or "")
                 args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
-                files = decode_files(self.client.download_changes(sandbox_id))
+                files = decode_files(handle.export_changes())
                 if tool == "write_file":
                     path = str(args.get("path") or "")
                     expected = str(args.get("content") or "").encode("utf-8")
@@ -641,7 +654,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 """
                 if self.snapshot_store is None:
                     return ""
-                files = decode_files(self.client.download_changes(sandbox_id))
+                files = decode_files(handle.export_changes())
                 root = Path(repo_worktree).resolve()
                 for rel, raw in files.items():
                     candidate = (root / rel).resolve()
@@ -676,7 +689,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 )
 
             def verify_step(request: dict[str, Any]) -> dict[str, Any]:
-                files = decode_files(self.client.download_changes(sandbox_id))
+                files = decode_files(handle.export_changes())
                 current_snapshot = snapshot(files)
                 state = jit_manager.state
                 records: list[dict[str, Any]] = []
@@ -782,7 +795,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 }
 
             def gate_in_sandbox() -> dict[str, Any]:
-                files = decode_files(self.client.download_changes(sandbox_id))
+                files = decode_files(handle.export_changes())
                 current_snapshot = snapshot(files)
                 state = jit_manager.state
                 if managed and not state.finished and not state.suspended and not state.pending_completion:
@@ -871,7 +884,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
                 raise RuntimeError("Patch state uncertain; refusing to import this sandbox")
             mark_timing("final_download_start")
-            changes = self.client.download_changes(sandbox_id)
+            changes = handle.export_changes()
             mark_timing("final_download_done")
             files = decode_files(changes)
             removed = context.extras.get("deleted_paths", set()).difference(files)
@@ -892,7 +905,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 if context is not None:
                     close_artifacts(context)
             finally:
-                self._release_sandbox(sandbox_id)
+                session.close()
 
 
         delivery_gate: dict[str, Any] | None = None

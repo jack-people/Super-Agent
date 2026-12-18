@@ -930,6 +930,32 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(result["status"], "cancelled")
             self.assertEqual(sandbox.deleted_sandboxes, ["sb-1"])
 
+    def test_upload_failure_releases_created_sandbox(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            sandbox = LocalSandboxClient()
+            self.addCleanup(sandbox.close)
+            cfg = self._config(repo, task_timeout=None, opensandbox_timeout_seconds=None)
+            executor = create_executor(cfg, client=sandbox)
+
+            def failing_upload(sandbox_id, files):
+                raise RuntimeError("upload boom")
+
+            sandbox.upload_files = failing_upload
+            with self.assertRaises(RuntimeError) as caught:
+                executor.execute(
+                    {"id": "upload-fail", "attempt": 1, "title": "Fix", "text": "Update app.py"},
+                    root / "attempt", heartbeat=lambda **_: None, cancelled=lambda: False,
+                    stopping=threading.Event(),
+                )
+            self.assertIn("upload boom", str(caught.exception))
+            self.assertEqual([item["id"] for item in sandbox.created_sandboxes], ["sb-1"])
+            self.assertEqual(sandbox.deleted_sandboxes, ["sb-1"])
+            from super_agent.runtime.sandbox_session import pending_cleanups
+            self.assertEqual(pending_cleanups(), [])
+
     def test_hour_evaluator_timeout_reaches_router_and_review(self):
         from super_agent.adapters.models import HttpJsonModelGateway
         cfg = Config(evaluator_endpoint="http://127.0.0.1:9/v1", evaluator_timeout=3600)
