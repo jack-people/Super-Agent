@@ -12,7 +12,7 @@ from super_agent.runtime.context.config import ContextSettings
 from super_agent.runtime.context.dependencies import DependencyGraph
 from super_agent.runtime.context.manager import JITContextManager
 from super_agent.runtime.context.models import Dependency
-from super_agent.runtime.context.storage import ContextStore, migrate_context_schema
+from super_agent.runtime.context.storage import SCHEMA_VERSION, ContextStore, migrate_context_schema
 from super_agent.runtime.context.tools import (
     MemoryLoadTool, MemoryPinTool, UpdateTaskStateTool, register_context_tools,
 )
@@ -327,7 +327,7 @@ class JITContextTests(unittest.TestCase):
                 ).fetchone()[0]
                 self.assertGreaterEqual(row, 9)
                 with store.tx() as db:
-                    self.assertEqual(migrate_context_schema(db, "sqlite"), 1)
+                    self.assertEqual(migrate_context_schema(db, "sqlite"), SCHEMA_VERSION)
             finally:
                 store.close()
         from super_agent.runtime.context.storage import _DDL
@@ -354,7 +354,7 @@ class JITContextTests(unittest.TestCase):
                                first_step={"id": "S1", "objective": "read"})
             self.assertEqual(manager.state.task_id, "PG-TEST")
             with store.tx() as db:
-                self.assertEqual(migrate_context_schema(db, "postgresql"), 1)
+                self.assertEqual(migrate_context_schema(db, "postgresql"), SCHEMA_VERSION)
         finally:
             store.close()
 

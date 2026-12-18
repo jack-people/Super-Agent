@@ -70,6 +70,9 @@ class Config:
     executor_llm_timeout: float | None = 120.0
     # S2 start policy for the direct_model main sandbox: eager | parallel | lazy.
     direct_model_sandbox_start: str = "eager"
+    # S4: opt-in automatic replacement of a confirmed-invalid sandbox, at most once per round.
+    direct_model_sandbox_replace_enabled: bool = False
+    direct_model_sandbox_max_replacements: int = 1
     executor_endpoint: str = ""
     executor_api_key_env: str = ""
     executor_review_enabled: bool = False
@@ -162,6 +165,13 @@ class Config:
     context_compact_tool_schemas: bool = True
     context_compact_state: bool = True
     context_lease_seconds: float = 7200.0
+    # S3/S5/S6: durable session log, execution-right takeover and shared-node references.
+    context_session_log_enabled: bool = False
+    context_shadow_rebuild_enabled: bool = False
+    context_session_retention_seconds: float = 86400.0
+    context_takeover_enabled: bool = False
+    cross_node_enabled: bool = False
+    shared_state_dir: str = ""
     # V0.5 Section 5 Separation of Compute, State, and Environment
     runtime_role: str = "all"
     artifact_store_dir: str = ""
@@ -339,6 +349,10 @@ class Config:
             raise UserError("executor_model must be a string of at most 120 characters")
         if not isinstance(self.direct_model_sandbox_start, str) or self.direct_model_sandbox_start not in DIRECT_MODEL_SANDBOX_START_POLICIES:
             raise UserError("direct_model_sandbox_start must be eager, parallel, or lazy")
+        if type(self.direct_model_sandbox_replace_enabled) is not bool:
+            raise UserError("direct_model_sandbox_replace_enabled must be boolean")
+        if type(self.direct_model_sandbox_max_replacements) is not int or not 1 <= self.direct_model_sandbox_max_replacements <= 3:
+            raise UserError("direct_model_sandbox_max_replacements must be an integer between 1 and 3")
         if not isinstance(self.executor_effort, str) or self.executor_effort not in ("", "low", "medium", "high", "xhigh", "max"):
             raise UserError("executor_effort must be empty or one of low, medium, high, xhigh, max")
         if type(self.executor_sandbox) is not bool:
@@ -512,6 +526,16 @@ class Config:
         if type(lease) not in (int, float) or isinstance(lease, bool) or not math.isfinite(lease) \
                 or not 0 < lease <= 86400:
             raise UserError("context_lease_seconds must be a number in (0, 86400]")
+        for name in ("context_session_log_enabled", "context_shadow_rebuild_enabled",
+                     "context_takeover_enabled", "cross_node_enabled"):
+            if type(getattr(self, name)) is not bool:
+                raise UserError(f"{name} must be boolean")
+        retention = self.context_session_retention_seconds
+        if type(retention) not in (int, float) or isinstance(retention, bool) or not math.isfinite(retention) \
+                or not 0 < retention <= 30 * 86400:
+            raise UserError("context_session_retention_seconds must be a number in (0, 2592000]")
+        if not isinstance(self.shared_state_dir, str):
+            raise UserError("shared_state_dir must be a string")
         required_checks = self.context_required_checks
         if isinstance(required_checks, str) or not isinstance(required_checks, (tuple, list)):
             raise UserError("context_required_checks must be a list of check profile IDs")

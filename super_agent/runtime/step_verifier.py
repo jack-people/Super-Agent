@@ -43,7 +43,7 @@ def _record(case_id: str, status: str, snapshot_sha256: str, actual: str, *,
             profile: str = "", evidence_ref: str = "", test_count: int | None = None) -> dict:
     record = {
         "case_id": case_id, "status": status, "snapshot_sha256": snapshot_sha256,
-        "actual": excerpt(actual, 300), "profile": profile,
+        "actual": excerpt(actual, 300), "output": excerpt(actual, 300), "profile": profile,
         "evidence_ref": evidence_ref or profile, "executor": "independent_verifier", "at": now(),
     }
     if test_count is not None:

@@ -22,7 +22,9 @@ class CheckpointManager:
     def save(self, state: TaskState, *, cursor: int, snapshot_sha256: str,
              snapshot_ref: str, pending: list[dict[str, Any]] | None = None,
              evidence: list[dict[str, Any]] | None = None,
-             budget_ref: str = "", lease_until: str = "") -> Checkpoint:
+             budget_ref: str = "", lease_until: str = "",
+             last_seq: int = 0, assignment: str = "", epoch: int = 0,
+             tools_version: str = "", prompt_version: str = "") -> Checkpoint:
         # The execution lease owner is authoritative: an old holder whose lease
         # was taken over must not write a checkpoint even if its checkpoint row
         # timestamp has already expired.
@@ -37,7 +39,10 @@ class CheckpointManager:
             lease_owner=self.owner, lease_until=lease_until,
             snapshot_sha256=snapshot_sha256, snapshot_ref=snapshot_ref,
             pending=list(pending or []), evidence=list(evidence or []),
-            budget_ref=budget_ref, next_action=state.next_action, created_at=now(),
+            budget_ref=budget_ref, next_action=state.next_action,
+            last_seq=int(last_seq or 0), assignment=assignment, epoch=int(epoch or 0),
+            tools_version=tools_version, prompt_version=prompt_version,
+            created_at=now(),
         )
         self.store.save_checkpoint(checkpoint)
         # A stable event ID deduplicates replays of the same checkpoint write.

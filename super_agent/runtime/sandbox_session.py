@@ -258,8 +258,21 @@ class SandboxSession:
             return self._error
 
     @property
+    def client(self) -> Any:
+        return self._client
+
+    @property
+    def upload_bundle(self) -> dict[str, bytes]:
+        return dict(self._upload_bundle)
+
+    @property
     def aborted(self) -> bool:
         return isinstance(self.error, SandboxAborted)
+
+    @property
+    def is_ready(self) -> bool:
+        with self._cond:
+            return self._state is SandboxState.READY
 
     # -- lifecycle -------------------------------------------------------
     def prepare(self) -> "SandboxSession":
@@ -313,6 +326,110 @@ class SandboxSession:
             if self._generation != generation:
                 raise SandboxSessionStale("sandbox generation changed while exporting changes; result discarded")
         return changes
+
+    def regenerate(self, *, generation: int | None = None) -> SandboxHandle:
+        """S4: rebind this session to a fresh generation after the old instance is invalid.
+
+        The caller has already verified the replacement instance; this discards
+        the old handle, starts from a fresh upload bundle in the new generation
+        and invalidates every handle bound to an earlier generation. When
+        ``generation`` is given (the verified candidate's generation) it becomes
+        the session generation instead of ``previous + 1``.
+        """
+        with self._cond:
+            if self._state is not SandboxState.READY:
+                raise SandboxSessionError(
+                    f"only a ready session can be regenerated (state={self._state.value})")
+            previous = self._generation
+            target = int(generation) if generation is not None else previous + 1
+            if target <= previous:
+                raise SandboxSessionError("regenerated sandbox generation must increase")
+            self._generation = target
+            previous_owner = self._owner
+            generation = self._generation
+            if self._owner and self._owner.endswith(":gen-%d" % previous):
+                self._owner = self._owner[: -len(":gen-%d" % previous)] + f":gen-{generation}"
+            self._sandbox_id = ""
+            self._state = SandboxState.NEW
+            self._finalized = False
+            self._close_requested = False
+            self._cond.notify_all()
+        try:
+            self.prepare()
+        except BaseException:
+            with self._cond:
+                self._owner = previous_owner
+            raise
+        with self._cond:
+            if self._state is not SandboxState.READY:
+                raise self._stored_error()
+            return SandboxHandle(self, self._generation, self._sandbox_id)
+
+    def adopt_generation(self, *, generation: int, sandbox_id: str) -> "SandboxHandle":
+        """S4: adopt an already-prepared and verified candidate instance as this
+        session's new generation (instead of creating another fresh sandbox).
+
+        The candidate has already created the instance, restored the verified
+        checkpoint content into it and proved the content hash. This method binds
+        the *same* session to that exact instance, advances the generation and
+        owner, moves cleanup ownership to the new owner, and reclaims the old
+        generation instance. Old handles therefore become stale while the
+        restored content remains the live worktree.
+        """
+        with self._cond:
+            if self._state is not SandboxState.READY:
+                raise SandboxSessionError(
+                    f"only a ready session can adopt a generation (state={self._state.value})")
+            previous = self._generation
+            previous_sandbox_id = self._sandbox_id
+            if generation <= previous:
+                raise SandboxSessionError("adopted generation must increase")
+            if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+                raise SandboxSessionError("adopted sandbox id must be a non-empty string")
+            sandbox_id = sandbox_id.strip()
+            new_owner = self._owner
+            if new_owner.endswith(":gen-%d" % previous):
+                new_owner = new_owner[: -len(":gen-%d" % previous)] + f":gen-{generation}"
+            else:
+                new_owner = f"{new_owner}:gen-{generation}"
+            self._generation = generation
+            self._owner = new_owner
+            self._sandbox_id = sandbox_id
+            self._state = SandboxState.READY
+            self._error = None
+            self._cond.notify_all()
+        # Transfer cleanup ownership from the candidate (which used the previous
+        # owner label) to this session's new generation owner.
+        self._registry.mark_released(sandbox_id)
+        self._registry.register(sandbox_id, new_owner)
+        # Reclaim the old generation instance; it is confirmed invalid.
+        if previous_sandbox_id and previous_sandbox_id != sandbox_id:
+            try:
+                self._client.delete_sandbox(previous_sandbox_id)
+                mark_timing("sandbox_released")
+                self._registry.mark_released(previous_sandbox_id)
+            except Exception as exc:  # noqa: BLE001 - recorded for retry, never blocks
+                self._registry.record_pending(
+                    previous_sandbox_id, new_owner, reason="replace_delete_failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                self._registry.alert(owner=new_owner, reason="replace_delete_failed",
+                                     error=str(exc), timeout_seconds=self._timeout_seconds)
+        return SandboxHandle(self, generation, sandbox_id)
+
+    def detach(self) -> None:
+        """Release this session's cleanup claim without deleting the instance.
+
+        Used for a verified candidate whose instance was adopted by another
+        generation of the session; its cleanup is now owned by the adopter.
+        """
+        with self._cond:
+            sandbox_id = self._sandbox_id
+            self._finalized = True
+            self._state = SandboxState.CLOSED
+            self._cond.notify_all()
+        if sandbox_id:
+            self._registry.mark_released(sandbox_id)
 
     def close(self) -> None:
         """Idempotent teardown; waits for no in-flight call, late results are deleted on arrival."""

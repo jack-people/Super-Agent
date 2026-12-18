@@ -188,6 +188,17 @@ class Workers:
             if assignment_id:
                 hb_ticks += 1
                 self.engine.heartbeat(task["id"], assignment_id, output_bytes=output_bytes, force_progress=force_progress)
+                # S5: the assignment heartbeat and the JIT execution lease advance
+                # together. A lost lease / drifted epoch stops new work; the
+                # executor's guarded write paths re-check the live lease as well.
+                renew = getattr(self.executor, "renew_context_lease", None)
+                if callable(renew) and not renew():
+                    try:
+                        with self.engine.store.tx() as db:
+                            self.engine.store.log(
+                                db, task["id"], "Worker lease renewal failed; execution must stop", "error")
+                    except Exception:
+                        pass
                 drain_subscription()
                 if force_progress or hb_ticks % 5 == 0:
                     self._touch_worker_node(task.get("worker_id") or threading.current_thread().name, status="alive")

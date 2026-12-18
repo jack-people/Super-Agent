@@ -167,8 +167,13 @@ class SandboxStartTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         sample = json.loads((root / "config" / "executors" / "direct-model.json").read_text(encoding="utf-8"))
         self.assertEqual(sample["direct_model_sandbox_start"], "eager")
+        # S4 replacement stays off by default in the sample configuration.
+        self.assertEqual(sample["direct_model_sandbox_replace_enabled"], False)
+        self.assertEqual(sample["direct_model_sandbox_max_replacements"], 1)
         loaded = Config(**sample)
         self.assertEqual(loaded.direct_model_sandbox_start, "eager")
+        self.assertEqual(loaded.direct_model_sandbox_replace_enabled, False)
+        self.assertEqual(loaded.direct_model_sandbox_max_replacements, 1)
         with TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             dm._init_git_repo(repo)

@@ -164,8 +164,11 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             self.assertEqual(rows[0]["status"], "passed")
             self.assertEqual(rows[0]["executor"], "independent_verifier")
             self.assertEqual(report["context"]["state"]["completed_refs"], ["S01"])
-            self.assertEqual([call["step_id"] for call in run["verifier_calls"]], ["S01"])
-            self.assertEqual([call["case_ids"] for call in run["verifier_calls"]], [["TC01"]])
+            self.assertEqual([call["step_id"] for call in run["verifier_calls"]], ["S01", "FINAL"])
+            self.assertEqual([call["case_ids"] for call in run["verifier_calls"]], [["TC01"], ["TC01"]])
+            final_cases = [row for row in report["evaluator_review"]["checks"] if row.get("case_id")]
+            self.assertEqual([row["case_id"] for row in final_cases], ["TC01"])
+            self.assertEqual(final_cases[0]["snapshot_sha256"], report["evaluator_review"]["snapshot_sha256"])
             # The delivered worktree really changed app.py.
             self.assertIn("return 'v2'", (Path(report["worktree"]) / "app.py").read_text(encoding="utf-8"))
 
@@ -199,9 +202,9 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             self.assertFalse(history[0]["approved"])
             self.assertTrue(history[1]["approved"])
             # Repair step inherited the failed case and was re-verified independently.
-            self.assertEqual([call["step_id"] for call in run["verifier_calls"]], ["S01", "repair-1"])
+            self.assertEqual([call["step_id"] for call in run["verifier_calls"]], ["S01", "FINAL", "repair-1", "FINAL"])
             self.assertEqual([call["case_ids"] for call in run["verifier_calls"]],
-                             [["TC01"], ["TC01"]])
+                             [["TC01"], ["TC01"], ["TC01"], ["TC01"]])
             workflow = report["context"]["state"]["workflow"]
             self.assertEqual(workflow["phase"], "ready_for_review")
             self.assertEqual(workflow["round"], 2)

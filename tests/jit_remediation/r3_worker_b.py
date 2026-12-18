@@ -26,6 +26,11 @@ def main():
                                 owner="worker-b", lease_seconds=60.0)
     first = manager.resume()
     result = {"pid": os.getpid(), "owner": "worker-b", "first_resume": first.get("status")}
+    # S5: B atomically claims the lease and is granted a strictly higher epoch.
+    claimed = manager.claim_execution(assignment="r3-b")
+    result["claim"] = claimed
+    result["epoch"] = manager.state.epoch
+    result["assignment"] = manager.state.assignment
     if first.get("status") in ("resumed", "needs_verification"):
         finalized = manager.finalize_step(
             verification={"status": "passed", "profile": "takeover_check",

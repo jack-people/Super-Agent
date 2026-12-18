@@ -5,7 +5,7 @@ from ..builtin.artifacts import archive
 from ..base import ToolBase
 from ..builtin.filesystem import truncate_middle
 from ..context import ToolContext
-from ..result import CANCELLED, COMMAND_FAILED, INVALID_ARGUMENTS, TIMEOUT, ToolResult
+from ..result import CANCELLED, COMMAND_FAILED, INTERNAL_ERROR, INVALID_ARGUMENTS, TIMEOUT, ToolResult
 
 MAX_ARGV_ITEMS = 40
 MAX_ARGV_CHARS = 1_000
@@ -73,6 +73,8 @@ class RunCommandTool(ToolBase):
             )
         except Exception as exc:  # noqa: BLE001 - normalized into ToolResult
             name = type(exc).__name__
+            if name == "SandboxInvalid":
+                return ToolResult.failure(INTERNAL_ERROR, f"sandbox instance invalid: {exc}")
             if isinstance(exc, TimeoutError) or name == "TimeoutExpired":
                 return ToolResult.failure(TIMEOUT, f"command timed out after {effective:.1f}s")
             return ToolResult.failure(COMMAND_FAILED, f"command failed to start: {name}: {exc}")

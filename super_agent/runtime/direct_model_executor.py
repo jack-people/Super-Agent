@@ -44,7 +44,14 @@ from .model_worker import (
     run_tool_loop,
 )
 from .opensandbox_executor import OpenSandboxExecutor
-from .sandbox_session import SandboxAborted, SandboxHandle, SandboxSession
+from .sandbox_session import (
+    SandboxAborted, SandboxCleanupRegistry, SandboxHandle, SandboxSession, SandboxSessionError,
+)
+from .sandbox_replacement import (
+    FailureKind, SandboxInvalid, SandboxProfile, SandboxReplacementBlocked,
+    SandboxReplacementController, classify_sandbox_failure, interruption_action,
+    replacement_gate,
+)
 from .sandbox_start import (
     SANDBOX_START_EAGER,
     SANDBOX_START_PARALLEL,
@@ -57,6 +64,7 @@ from .context.config import settings_from_config
 from .context.manager import JITContextManager
 from .context import workflow
 from .worker_checks import basic_checks
+from .context.models import Checkpoint
 from .context.storage import ContextStore
 from .context.tools import register_context_tools
 
@@ -68,6 +76,10 @@ _STOP_REASONS = {
     "stalled_tools": "连续多轮所有工具均失败",
     "output_truncated": "模型连续两次在输出上限处被截断，未能发出有效的工具调用",
 }
+
+# Snapshot refs a replacement may restore from: a stored workspace snapshot or the
+# baseline-content restore point (accepted only when it matches the checkpoint hash).
+_RESTORABLE_SNAPSHOT_PREFIXES = ("workspace_snapshot:",)
 
 _PROMPT_HEADER = (
     "You are the execution worker of an autonomous coding system. You work inside an isolated Linux container; "
@@ -244,17 +256,22 @@ class DirectModelExecutor(OpenSandboxExecutor):
             except Exception:
                 pass
 
-    def _restore_resume_state(self, jit_manager, repo_worktree: Path, task: dict | None = None) -> None:
-        """Verify shared snapshot and budget continuity before a resumed executor may continue."""
+    def _restore_resume_state(self, jit_manager, repo_worktree: Path, task: dict | None = None,
+                              checkpoint: Any = None) -> Any:
+        """Verify shared snapshot and budget continuity before a resumed executor may continue.
+
+        Returns the checkpoint (possibly reconciled from the latest committed step).
+        """
         state = jit_manager.state
-        checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
+        if checkpoint is None:
+            checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
         latest = (state.completed_steps or [{}])[-1] if state.completed_steps else {}
         latest_snapshot = str(latest.get("snapshot_sha256") or "")
         latest_ref = str(latest.get("snapshot_ref") or "")
         ref = str(checkpoint.snapshot_ref or "") if checkpoint is not None else ""
         expected = str(checkpoint.snapshot_sha256 or "") if checkpoint is not None else ""
         reconciled = False
-        if latest_snapshot and latest_ref.startswith("workspace_snapshot:") and latest_snapshot != expected:
+        if latest_snapshot and latest_ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES) and latest_snapshot != expected:
             # The state committed a step but the process died before the checkpoint row
             # was updated; the committed step carries the restorable shared snapshot.
             ref = latest_ref
@@ -265,8 +282,14 @@ class DirectModelExecutor(OpenSandboxExecutor):
             budget_ref = str(getattr(state, "budget_ref", "") or "")
             if budget_ref:
                 self._verify_budget_ledger(budget_ref)
-            return
-        if ref.startswith("workspace_snapshot:"):
+            return checkpoint
+        baseline_restore = ref.startswith("workspace_snapshot:sha256:")
+        if baseline_restore:
+            baseline_files = self._baseline_upload_files(task)
+            if snapshot(baseline_files) != expected:
+                raise RuntimeError(
+                    "context_resume_blocked[snapshot_mismatch]: baseline restore point does not match checkpoint hash")
+        elif ref.startswith("workspace_snapshot:"):
             snapshot_id = ref.split(":", 1)[1]
             if self.snapshot_store is None:
                 raise RuntimeError(
@@ -309,6 +332,26 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 evidence=list((checkpoint.evidence if checkpoint is not None else []) or []),
                 pending=[], budget_ref=budget_ref,
             )
+        if checkpoint is None:
+            checkpoint = Checkpoint(task_id=jit_manager.task_id, revision=state.revision,
+                                    snapshot_sha256=expected, snapshot_ref=ref)
+        checkpoint.snapshot_sha256 = expected
+        checkpoint.snapshot_ref = ref
+        return checkpoint
+
+    def _baseline_upload_files(self, task: dict[str, Any] | None) -> dict[str, bytes]:
+        """Trusted baseline content of this task (source repository at the fixed base)."""
+        try:
+            base = Path(self.repo).resolve()
+            if task and (task.get("project_id") or task.get("repository")):
+                base = Path(self._repo_for(task)).resolve()
+            bundle = self._collect_upload_files(base)
+            if not (base / ".git").exists():
+                # A non-repository baseline cannot be verified: fail closed (no restore point).
+                return {}
+            return bundle
+        except Exception:
+            return {}
 
     def _verify_budget_ledger(self, budget_ref: str) -> None:
         import sqlite3
@@ -353,6 +396,57 @@ class DirectModelExecutor(OpenSandboxExecutor):
             })
             verified.append({"intent_key": key, "tool": tool, "applied": bool(applied)})
         return verified
+
+    @staticmethod
+    def _record_replacement(events: list[dict[str, Any]], controller: Any, *,
+                            allowed: bool, reason: str, tool_name: str, error: str) -> None:
+        """Keep an auditable trail of S4 replacement decisions (including denials)."""
+        entry: dict[str, Any] = {
+            "allowed": bool(allowed),
+            "reason": str(reason),
+            "tool": str(tool_name),
+            "error": str(error)[:300],
+        }
+        status = controller.status() if hasattr(controller, "status") else {}
+        attempts = int(status.get("attempts", 0) or 0)
+        if attempts:
+            entry["attempts"] = attempts
+        events.append(entry)
+        if len(events) > 64:
+            del events[:-64]
+
+    def renew_context_lease(self) -> bool:
+        """S5: extend the active JIT lease during long model/sandbox work.
+
+        Returns False when there is no managed context or the lease was lost /
+        the epoch drifted; the caller must stop issuing new work.
+        """
+        manager = getattr(self, "_active_jit_manager", None)
+        if manager is None:
+            return True
+        try:
+            return bool(manager.renew_lease().get("ok"))
+        except Exception:
+            return False
+
+    def _refresh_task_revision(self, task: dict[str, Any]) -> None:
+        """Keep the in-memory task revision identical to the durable JIT state.
+
+        The JIT manager bumps its state revision on every recorded transition
+        (lease, instruction, step). An S4 replacement compares the checkpoint
+        revision with the task; refreshing from this process's own store keeps
+        the comparison about the same ticket without hiding stale checkpoints.
+        """
+        store = getattr(self, "context_store", None)
+        task_id = str(task.get("id") or "")
+        if store is None or not task_id:
+            return
+        try:
+            state = store.get_state(task_id)
+        except Exception:  # noqa: BLE001 - leave the task untouched when unreadable
+            return
+        if state is not None:
+            task["revision"] = int(state.revision)
 
     def execute(self, task, workspace: Path, *, heartbeat, cancelled, stopping, poll_inbox=None,
                 ack_inbox=None):
@@ -422,6 +516,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 project=task.get("repository") or self.config.repository,
                 lease_seconds=float(getattr(settings, "lease_seconds", 7200.0)),
             )
+            self._active_jit_manager = jit_manager
             resumed = jit_manager.resume()
             resume_status = str(resumed.get("status") or "")
             if resume_status == "no_checkpoint":
@@ -453,18 +548,21 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     resume_plan = {"status": "initialized"}
                 else:
                     # Interrupted before the first checkpoint: never re-initialize, take over the state.
-                    if not store.acquire_lease(task["id"], owner, jit_manager._lease_until()):
+                    claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""))
+                    if not claimed.get("ok"):
                         raise RuntimeError(
-                            "context_resume_blocked[lease_held]: active lease belongs to another executor")
+                            f"context_resume_blocked[lease_held]: {claimed.get('reason')}")
                     resume_plan = {"status": "resumed", "needs_verification": True,
-                                   "no_checkpoint": True}
+                                   "no_checkpoint": True, "epoch": claimed["epoch"]}
             elif resume_status in ("resumed", "needs_verification"):
                 # Take over execution atomically; an active lease held by another executor blocks.
-                if not store.acquire_lease(task["id"], owner, jit_manager._lease_until()):
+                claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""))
+                if not claimed.get("ok"):
                     raise RuntimeError(
-                        "context_resume_blocked[lease_held]: active lease belongs to another executor")
+                        f"context_resume_blocked[lease_held]: {claimed.get('reason')}")
                 resume_plan = {"status": "resumed",
-                               "needs_verification": resume_status == "needs_verification"}
+                               "needs_verification": resume_status == "needs_verification",
+                               "checkpoint": resumed.get("checkpoint"), "epoch": claimed["epoch"]}
             else:
                 raise RuntimeError(
                     f"context_resume_blocked[{resume_status}]: {resumed.get('reason') or resume_status}")
@@ -476,7 +574,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
         repo_worktree, branch = self._prepare_worktree(task, workspace)
         mark_timing("worktree_ready")
         if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
-            self._restore_resume_state(jit_manager, repo_worktree, task)
+            resume_plan["checkpoint"] = self._restore_resume_state(
+                jit_manager, repo_worktree, task,
+                checkpoint=None if resume_plan.get("no_checkpoint") else resume_plan.get("checkpoint"))
         user_prompt = self._build_prompt(task, workspace=workspace)
         if self.config.executor_review_enabled:
             (workspace / "acceptance.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2),
@@ -520,6 +620,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         state_for_review["sandbox_generation"] = generation
         owner = (f"{task['id']}:{task.get('assignment_id') or 'attempt-' + str(task.get('attempt', 0))}"
                  f":gen-{generation}")
+        sandbox_registry = SandboxCleanupRegistry()
         session = SandboxSession(
             self.client,
             image=image,
@@ -529,6 +630,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             upload_bundle=upload_bundle,
             owner=owner,
             generation=generation,
+            registry=sandbox_registry,
             should_upload=lambda: bool(cancelled() or stopping.is_set() or time.monotonic() > deadline),
         )
         controller = SandboxStartController(
@@ -540,6 +642,25 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 or getattr(cancelled, "pausing", lambda: False)()
             ),
         )
+        replace_enabled = bool(getattr(self.config, "direct_model_sandbox_replace_enabled", False))
+        replacement_controller = SandboxReplacementController(
+            SandboxProfile(
+                client=self.client,
+                image=image,
+                timeout_seconds=sb_timeout,
+                env=env,
+                network_policy=net_policy,
+                upload_bundle=upload_bundle,
+                owner=owner,
+                registry=sandbox_registry,
+                should_upload=lambda: bool(cancelled() or stopping.is_set() or time.monotonic() > deadline),
+            ),
+            max_attempts=int(getattr(self.config, "direct_model_sandbox_max_replacements", 1)),
+        )
+        replacement_events: list[dict[str, Any]] = []
+        export_failures: list[dict[str, Any]] = []
+        checkpoint = resume_plan.get("checkpoint") if resume_plan.get("status") == "resumed" else None
+        expected = ""
         sandbox_id = ""
         handle: SandboxHandle | None = None
         rejected_paths: list[str] = []
@@ -613,8 +734,34 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 sandbox_id = resolved.sandbox_id
                 return resolved
 
+            def _record_export_failure(exc: BaseException, stage: str) -> None:
+                detail = f"{type(exc).__name__}: {exc}"
+                entry = {
+                    "stage": stage, "tool": "export_changes",
+                    "failure_kind": classify_sandbox_failure(exc).value,
+                    "error": detail[:300],
+                    "allowed": False, "reason": "export_changes_unknown_result",
+                }
+                if any(item.get("stage") == stage and item.get("error") == entry["error"]
+                       and item.get("reason") == entry["reason"]
+                       for item in export_failures):
+                    return
+                _trace_replacement(entry)
+                export_failures.append(entry)
+                self._record_replacement(replacement_events, replacement_controller,
+                                         allowed=False, reason=entry["reason"],
+                                         tool_name="export_changes", error=detail)
+
             def export_changes() -> dict[str, Any]:
-                return current_handle().export_changes()
+                """Download changes for the current generation; a failed download is never
+                retried on a fresh sandbox (its content cannot be proven to match the
+                old instance), so the failure is recorded as evidence and re-raised."""
+                sandbox = session.sandbox_id
+                try:
+                    return current_handle().export_changes()
+                except Exception as exc:  # noqa: BLE001 - fail closed with evidence
+                    _record_export_failure(exc, "download")
+                    raise
 
             try:
                 if policy == SANDBOX_START_EAGER:
@@ -653,30 +800,334 @@ class DirectModelExecutor(OpenSandboxExecutor):
             known_hashes = {path: hashlib.sha256(raw).hexdigest()
                             for path, raw in upload_bundle.items()}
 
+            # S4 audit trail: every sandbox failure / replacement decision is kept in the
+            # report as evidence (also when automatic replacement is disabled).
+            replacement_trace: list[dict[str, Any]] = []
+
+            def _trace_replacement(entry: dict[str, Any]) -> None:
+                replacement_trace.append(entry)
+                if len(replacement_trace) > 128:
+                    del replacement_trace[:-128]
+
+            def _authorization_ok() -> bool:
+                verifier = self._permission_verifier(task, perms)
+                try:
+                    ok, _reason, _updated = verifier()
+                except Exception:  # noqa: BLE001 - fail closed
+                    return False
+                return bool(ok)
+
+            def _refresh_replacement_owner() -> None:
+                # Each generation carries its own ownership label, so a later
+                # replacement binds its candidate to the new generation.
+                replacement_controller.profile.owner = session.owner
+
+            def _snapshot_restorable(ref: str) -> bool:
+                if not ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES):
+                    return False
+                return ref.startswith("workspace_snapshot:sha256:") or self.snapshot_store is not None
+
+            def _restore_checkpoint_snapshot(candidate: SandboxSession,
+                                             candidate_handle: SandboxHandle) -> dict[str, bytes]:
+                """Materialise the durable checkpoint snapshot into the fresh candidate."""
+                ref = str(checkpoint.snapshot_ref or "")
+                if not _snapshot_restorable(ref):
+                    raise SandboxReplacementBlocked("snapshot_restore_unavailable")
+                snapshot_id = ref.split(":", 1)[1]
+                if snapshot_id.startswith("sha256:"):
+                    # Baseline-content restore point: the trusted baseline upload bundle is
+                    # the snapshot content, accepted only when it matches the checkpoint hash.
+                    baseline = self._baseline_upload_files(task)
+                    if not baseline or snapshot(baseline) != expected:
+                        raise SandboxReplacementBlocked("restored_snapshot_mismatch")
+                    candidate.client.upload_files(candidate_handle.sandbox_id, baseline)
+                    return baseline
+                restore_kwargs: dict[str, Any] = {}
+                if task.get("id"):
+                    restore_kwargs["expected_ticket_id"] = str(task["id"])
+                    if str(task.get("project_id") or "").strip():
+                        binding = self._binding(task)
+                        if binding is not None:
+                            restore_kwargs.update({
+                                "expected_project_id": binding.project_id,
+                                "expected_base_commit": binding.base_commit,
+                                "expected_binding_version": binding.binding_version,
+                            })
+                staging_root = workspace.parent / "replace-staging" / (
+                    f"g{candidate_handle.generation}-{int(time.time() * 1000) % 1_000_000:06d}")
+                staging = staging_root / "repo"
+                try:
+                    staging.mkdir(parents=True, exist_ok=True)
+                    # The snapshot holds only files changed against the trusted base;
+                    # seed the baseline first so the overlay reconstructs the FULL
+                    # sandbox content that `expected` hashes (baseline + changes).
+                    baseline = self._baseline_upload_files(task)
+                    for rel, raw in baseline.items():
+                        target = staging / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(raw)
+                    self.snapshot_store.restore(snapshot_id, staging, **restore_kwargs)
+                    restored: dict[str, bytes] = {}
+                    for path in sorted(staging.rglob("*")):
+                        if not path.is_file() or path.is_symlink():
+                            continue
+                        rel = path.relative_to(staging).as_posix()
+                        if any(part.casefold() == ".git" for part in Path(rel).parts):
+                            continue
+                        restored[rel] = path.read_bytes()
+                finally:
+                    import shutil
+                    shutil.rmtree(staging_root, ignore_errors=True)
+                if not restored or snapshot(restored) != expected:
+                    raise SandboxReplacementBlocked("restored_snapshot_mismatch")
+                candidate.client.upload_files(candidate_handle.sandbox_id, restored)
+                return restored
+
+            def _prove_export_works() -> str:
+                """Prove the instance can still export before a replacement restores a snapshot.
+
+                Returns "" when the snapshot is restorable (either the export succeeded or
+                the failure is a confirmed invalid instance with nothing to preserve yet),
+                otherwise the fail-closed block reason. A snapshot holder that answers an
+                export proves the instance is not lost: replacing it could silently drop
+                content the snapshot does not contain.
+                """
+                if not expected:
+                    return ""
+                try:
+                    current_handle().export_changes()
+                    return "export_succeeded_instance_not_invalid"
+                except Exception as exc:  # noqa: BLE001 - classified below
+                    failure = classify_sandbox_failure(exc)
+                    if failure is FailureKind.INSTANCE_INVALID or failure is FailureKind.TRANSIENT:
+                        return ""
+                    detail = f"{type(exc).__name__}: {exc}"
+                    entry = {"tool": "export_changes", "what": "pre_replace",
+                             "failure_kind": failure.value, "error": detail[:300],
+                             "allowed": False, "reason": "export_changes_unknown_result"}
+                    _trace_replacement(entry)
+                    self._record_replacement(replacement_events, replacement_controller,
+                                             allowed=False, reason=entry["reason"],
+                                             tool_name="export_changes", error=detail)
+                    return "export_changes_unknown_result"
+
+            def _maybe_replace_sandbox(exc: BaseException, tool_name: str, call_ctx: dict[str, Any],
+                                      failed_result: ToolResult | None) -> tuple[SandboxHandle | None, bool]:
+                """S4: replace a confirmed-invalid sandbox once per round, fail-closed.
+
+                Returns ``(handle, retry_tool)``. A tool is retried only when it never
+                reached an effect (READ_ONLY) or its effect is an explicitly idempotent
+                input (IDEMPOTENT, e.g. an uploaded file body); any other unknown outcome
+                keeps the failure (zero blind retry).
+                """
+                nonlocal checkpoint, expected
+                kind = classify_sandbox_failure(exc).value
+                trace_entry: dict[str, Any] = {
+                    "tool": str(tool_name), "failure_kind": kind,
+                    "error": f"{type(exc).__name__}: {exc}"[:300], "allowed": False, "reason": "",
+                }
+                _trace_replacement(trace_entry)
+                checkpoint = None
+                if jit_manager is not None:
+                    try:
+                        checkpoint = jit_manager.store.get_checkpoint(task["id"])
+                    except Exception:
+                        checkpoint = None
+                unresolved: list[dict[str, Any]] = []
+                if jit_manager is not None:
+                    try:
+                        unresolved = [item for item in jit_manager.store.intents(task["id"])
+                                      if item.get("status") != "confirmed"]
+                    except Exception:
+                        unresolved = [{"intent_key": "unreadable"}]
+                expected = ""
+                if checkpoint is not None:
+                    expected = str(getattr(checkpoint, "snapshot_sha256", "") or "")
+                ref = str(getattr(checkpoint, "snapshot_ref", "") or "")
+                trace_entry["checkpoint_seq"] = int(getattr(checkpoint, "last_seq", 0) or 0)
+                trace_entry["checkpoint_snapshot"] = expected
+                snapshot_restorable = bool(expected and _snapshot_restorable(ref))
+                position = str(call_ctx.get("interrupted_at") or "external")
+                table = interruption_action(
+                    position, verified_snapshot=snapshot_restorable, unknown_side_effect=False)
+                trace_entry["interrupted_at"] = position
+                trace_entry["interruption_action"] = str(table.get("action") or "")
+                # Never regress the durable cursor: an older checkpoint row is not a
+                # failure of this attempt, the state snapshot is the latest authority.
+                trace_entry["checkpoint_cursor_stale"] = bool(
+                    checkpoint is not None and not getattr(checkpoint, "last_seq", 0))
+                if checkpoint is not None and jit_manager is not None and not getattr(checkpoint, "last_seq", 0):
+                    # A cursor lagging behind the task state is reconciled from the durable
+                    # log (step committed before checkpoint write); never regress it.
+                    try:
+                        current_state = jit_manager.state
+                        cursor = max(int(jit_manager.store.last_session_seq(task["id"]) or 0),
+                                     int(getattr(checkpoint, "last_seq", 0) or 0))
+                    except Exception:  # noqa: BLE001 - keep the stored row as-is
+                        cursor = int(getattr(checkpoint, "last_seq", 0) or 0)
+                    if cursor > int(getattr(checkpoint, "last_seq", 0) or 0):
+                        checkpoint = Checkpoint(
+                            task_id=checkpoint.task_id, revision=current_state.revision,
+                            cursor=checkpoint.cursor, lease_owner=checkpoint.lease_owner,
+                            lease_until=checkpoint.lease_until, snapshot_sha256=expected,
+                            snapshot_ref=ref, pending=list(checkpoint.pending or []),
+                            evidence=list(checkpoint.evidence or []), budget_ref=checkpoint.budget_ref,
+                            next_action=checkpoint.next_action, last_seq=cursor,
+                            assignment=checkpoint.assignment, epoch=checkpoint.epoch,
+                            tools_version=checkpoint.tools_version,
+                            prompt_version=checkpoint.prompt_version,
+                            created_at=checkpoint.created_at,
+                        )
+                unknown_side_effects = list(call_ctx.get("unknown_side_effects") or [])
+                if context.extras.get("unsafe_patch") and "unsafe_patch" not in unknown_side_effects:
+                    unknown_side_effects.append("unsafe_patch")
+                self._refresh_task_revision(task)
+                decision = replacement_gate(
+                    enabled=replace_enabled,
+                    exc=exc,
+                    task=task,
+                    checkpoint=checkpoint,
+                    context_enabled=jit_enabled,
+                    unresolved_intents=unresolved,
+                    unknown_side_effects=unknown_side_effects,
+                    baseline_ok=bool(repo_worktree.exists()),
+                    snapshot_ok=snapshot_restorable,
+                    budget_ok=(
+                        cancelled is not None and not cancelled()
+                        and not stopping.is_set() and time.monotonic() <= deadline
+                    ),
+                    deadline_ok=time.monotonic() <= deadline,
+                    authorization_ok=_authorization_ok(),
+                    attempts_used=replacement_controller.attempts,
+                    max_attempts=replacement_controller.max_attempts,
+                )
+                if not decision.allowed:
+                    trace_entry["reason"] = decision.reason
+                    self._record_replacement(replacement_events, replacement_controller,
+                                             allowed=False, reason=decision.reason,
+                                             tool_name=tool_name,
+                                             error=f"{type(exc).__name__}: {exc}")
+                    return None, False
+                proof_block = _prove_export_works() if position != "before_dispatch" else ""
+                if proof_block:
+                    trace_entry["reason"] = proof_block
+                    self._record_replacement(replacement_events, replacement_controller,
+                                             allowed=False, reason=proof_block,
+                                             tool_name=tool_name,
+                                             error=f"{type(exc).__name__}: {exc}")
+                    return None, False
+                retry_tool = bool(call_ctx.get("retryable"))
+                upload_files = call_ctx.get("upload_files") if retry_tool else None
+                try:
+                    # The candidate always takes the next generation (current + 1): a
+                    # rejected attempt never skips a generation number.
+                    rebound = replacement_controller.rebind(
+                        session, decision=decision,
+                        expected_snapshot_sha256=expected,
+                        restore=_restore_checkpoint_snapshot,
+                        upload_files=upload_files,
+                    )
+                except Exception as replace_exc:  # noqa: BLE001 - fail closed with a reason
+                    reason = f"{type(replace_exc).__name__}: {replace_exc}"
+                    trace_entry["reason"] = reason[:300]
+                    self._record_replacement(replacement_events, replacement_controller,
+                                             allowed=False, reason=reason,
+                                             tool_name=tool_name,
+                                             error=f"{type(exc).__name__}: {exc}")
+                    _refresh_replacement_owner()
+                    return None, False
+                _refresh_replacement_owner()
+                trace_entry["allowed"] = True
+                trace_entry["reason"] = decision.reason
+                trace_entry["replacement_generation"] = int(rebound.generation)
+                trace_entry["replacement_sandbox"] = str(rebound.sandbox_id)
+                trace_entry["retry_tool"] = retry_tool
+                self._record_replacement(replacement_events, replacement_controller,
+                                         allowed=True, reason=decision.reason,
+                                         tool_name=tool_name,
+                                         error=f"{type(exc).__name__}: {exc}")
+                mark_timing("sandbox_replaced")
+                return rebound, retry_tool
+
+            def _interrupted_at(name: str, args: dict[str, Any]) -> str:
+                """Locate a confirmed-invalid failure within the tool call (S4 table)."""
+                if name == "write_file" and isinstance(args.get("path"), str):
+                    return "write_confirmed" if args["path"] in upload_bundle else "write_unconfirmed"
+                if name == "read_file":
+                    return "read_only_request"
+                if name == "run_command":
+                    return "command"
+                if name in ("edit_file", "apply_patch", "patch", "delete_file"):
+                    return "write_unconfirmed"
+                return "external"
+
+            def _sandbox_call_ctx(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                """Classify a sandbox tool call for S4 retry safety before it is dispatched."""
+                tool_obj = registry.get_tool(name)
+                capabilities = tool_capabilities(tool_obj)
+                if capabilities.classified and not capabilities.has_side_effects:
+                    return {"retryable": True}
+                # The only idempotent side effect: the complete content of an input file is
+                # written before the file is ever observed by a model. The fresh generation
+                # is restored to the checkpoint snapshot and then receives this exact input.
+                if (name == "write_file" and isinstance(args.get("path"), str)
+                        and isinstance(args.get("content"), str)):
+                    path = args["path"]
+                    if path in upload_bundle:
+                        return {"retryable": True,
+                                "upload_files": {path: args["content"].encode("utf-8")}}
+                return {"retryable": False, "unknown_side_effects": [f"{name}:unknown_result"]}
+
+            def _sandbox_failure(result: ToolResult) -> SandboxInvalid | None:
+                """S4: only an explicit invalid-instance report from a sandbox tool counts."""
+                if result.ok:
+                    return None
+                text = f"{result.message or ''} {result.data or ''}".lower()
+                explicit = (f"{result.code or ''}" == "SANDBOX_UNAVAILABLE"
+                            or "sandbox invalid" in text or "sandboxinstanceinvalid" in text
+                            or (result.code == "INTERNAL_ERROR" and "sandbox" in text
+                                and "invalid" in text))
+                return SandboxInvalid(f"{result.message or ''} {result.data or ''}".strip()) if explicit else None
+
             def execute_tool(name: str, args: dict[str, Any]) -> str:
                 mark_timing("tool_start", kind=tool_kind(name))
                 tool_obj = registry.get_tool(name)
                 capabilities = tool_capabilities(tool_obj)
-                if tool_obj is None or capabilities.requires_sandbox:
-                    # Sandbox tools and unclassified tools conservatively wait until the
-                    # upload has completed; a failure blocks the tool, not the whole loop.
-                    try:
-                        current_handle().ensure_current()
-                    except Exception as exc:  # noqa: BLE001 - reported to the model as a failure
+                if not capabilities.requires_sandbox:
+                    if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
+                        raise RuntimeError("Unsafe patch state; no further tools allowed")
+                    if self.config.executor_review_enabled and (
+                        name == "run_command" or name == "run_check" and args.get("profile") != "python_compile"
+                    ):
+                        return '{"ok":false,"error":"Only syntax checks are available to Worker"}'
+                    raw_result = registry.execute(name, args, context)
+                    mark_timing("tool_done", ok=bool(raw_result.ok))
+                    return serialize_for_model(raw_result)
+                # Sandbox tools and unclassified tools conservatively wait until the
+                # upload has completed; a failure blocks the tool, not the whole loop.
+                before_dispatch = True
+                try:
+                    current_handle().ensure_current()
+                except Exception as exc:  # noqa: BLE001 - reported to the model as a failure
+                    rebound, _retry = _maybe_replace_sandbox(
+                        exc, name, {"retryable": True, "interrupted_at": "before_dispatch"}, None)
+                    if rebound is None:
                         return serialize_for_model(ToolResult.failure(
                             "SANDBOX_UNAVAILABLE",
                             f"sandbox preparation failed: {type(exc).__name__}: {exc}",
                         ))
-                    # Re-check authorization, cancellation and deadline after waiting.
-                    if context.is_cancelled():
-                        return serialize_for_model(ToolResult.failure("CANCELLED", "task was cancelled"))
-                    if context.remaining_seconds() <= 0:
-                        return serialize_for_model(ToolResult.failure("TIMEOUT", "task deadline exceeded"))
-                    if tool_obj is not None:
-                        allowed, reason = check_tool_access(tool_obj, context)
-                        if not allowed:
-                            return serialize_for_model(ToolResult.failure(
-                                "PERMISSION_DENIED", reason or "permission denied"))
+                    handle = rebound
+                    sandbox_id = rebound.sandbox_id
+                # Re-check authorization, cancellation and deadline after waiting.
+                if context.is_cancelled():
+                    return serialize_for_model(ToolResult.failure("CANCELLED", "task was cancelled"))
+                if context.remaining_seconds() <= 0:
+                    return serialize_for_model(ToolResult.failure("TIMEOUT", "task deadline exceeded"))
+                if tool_obj is not None:
+                    allowed, reason = check_tool_access(tool_obj, context)
+                    if not allowed:
+                        return serialize_for_model(ToolResult.failure(
+                            "PERMISSION_DENIED", reason or "permission denied"))
                 if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
                     raise RuntimeError("Unsafe patch state; no further tools allowed")
                 if jit_manager is not None and is_side_effect_tool(name):
@@ -685,7 +1136,42 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     name == "run_command" or name == "run_check" and args.get("profile") != "python_compile"
                 ):
                     return '{"ok":false,"error":"Only syntax checks are available to Worker"}'
+                call_ctx = _sandbox_call_ctx(name, args)
                 raw_result = registry.execute(name, args, context)
+                replaced = False
+                failure = _sandbox_failure(raw_result)
+                if failure is not None:
+                    # S4: only an explicit invalid-instance error from inside a sandbox tool
+                    # counts as confirmed loss; business/permission/transient failures never do.
+                    call_ctx = dict(call_ctx, interrupted_at=_interrupted_at(name, args))
+                    rebuild, retry = _maybe_replace_sandbox(failure, name, call_ctx, raw_result)
+                    if rebuild is not None:
+                        replaced = True
+                        handle = rebuild
+                        sandbox_id = rebuild.sandbox_id
+                        current_handle()
+                        known_hashes.clear()
+                        known_hashes.update({path: hashlib.sha256(raw).hexdigest()
+                                             for path, raw in upload_bundle.items()})
+                        # A new instance has no cached tool state and no delete or
+                        # verification credentials carried over from the old one.
+                        context.cache.clear()
+                        context.extras.pop("deleted_paths", None)
+                        context.extras.pop("verification", None)
+                        context.extras.pop("verification_records", None)
+                        context.extras.pop("sandbox_python", None)
+                        if context.extras.get("unsafe_patch") or context.extras.get("patch_timeout"):
+                            return serialize_for_model(ToolResult.failure(
+                                "SANDBOX_UNAVAILABLE",
+                                "sandbox instance replaced but patch state is uncertain",
+                            ))
+                        if context.is_cancelled() or context.remaining_seconds() <= 0:
+                            return serialize_for_model(ToolResult.failure(
+                                "CANCELLED" if context.is_cancelled() else "TIMEOUT",
+                                "execution stopped after sandbox replacement",
+                            ))
+                        if retry:
+                            raw_result = registry.execute(name, args, context)
                 mark_timing("tool_done", ok=bool(raw_result.ok))
                 if name == "read_file" and getattr(raw_result, "ok", False) and isinstance(args.get("path"), str):
                     state_for_review["inspected"].add(args["path"])
@@ -693,7 +1179,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 if jit_manager is not None:
                     try:
                         parsed_ok = bool(getattr(raw_result, "ok", True))
-                        if is_side_effect_tool(name):
+                        if is_side_effect_tool(name) and not replaced:
+                            # A replaced call is accounted at its original intent; the
+                            # replacement itself never adds a second business mutation.
                             jit_manager.note_mutation(name, ok=parsed_ok)
                         step_id = str(jit_manager.state.current_step.get("id") or "S1")
                         changed: list[str] | None = None
@@ -702,14 +1190,20 @@ class DirectModelExecutor(OpenSandboxExecutor):
                             # Observe the real workspace diff after the side effect so
                             # writes/edits/patches/deletes/commands all invalidate
                             # version-bound observations and dependencies.
-                            current_files = decode_files(export_changes())
-                            hashes = {path: hashlib.sha256(raw).hexdigest()
-                                      for path, raw in current_files.items()}
-                            changed = [path for path, value in hashes.items()
-                                       if known_hashes.get(path) != value]
-                            changed.extend(path for path in known_hashes if path not in hashes)
-                            known_hashes.clear()
-                            known_hashes.update(hashes)
+                            try:
+                                current_files = decode_files(export_changes())
+                            except Exception:
+                                # Observation is best effort: a replaced or stale
+                                # generation must not break the tool result path.
+                                current_files = None
+                            if current_files is not None:
+                                hashes = {path: hashlib.sha256(raw).hexdigest()
+                                          for path, raw in current_files.items()}
+                                changed = [path for path, value in hashes.items()
+                                           if known_hashes.get(path) != value]
+                                changed.extend(path for path in known_hashes if path not in hashes)
+                                known_hashes.clear()
+                                known_hashes.update(hashes)
                         jit_manager.observe_tool_result(
                             name=name, args=args if isinstance(args, dict) else {},
                             result=serialized, step_id=step_id,
@@ -720,14 +1214,59 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         pass
                 return serialized
 
+            def _read_current_files(what: str) -> tuple[str, dict[str, bytes]]:
+                """Read the current sandbox content with fail-closed S4 evidence.
+
+                Export is never retried on a fresh sandbox (old content unknown). Returns
+                ``(error, files)``; on error the caller must not treat the instance as valid.
+                """
+                nonlocal handle, sandbox_id
+                try:
+                    resolved = current_handle()
+                    files = decode_files(resolved.export_changes())
+                except Exception as exc:  # noqa: BLE001 - classified and recorded as evidence
+                    detail = f"{type(exc).__name__}: {exc}"
+                    entry = {"tool": "export_changes", "what": what,
+                             "failure_kind": classify_sandbox_failure(exc).value,
+                             "error": detail[:300], "allowed": False,
+                             "reason": "export_changes_unknown_result"}
+                    _trace_replacement(entry)
+                    self._record_replacement(replacement_events, replacement_controller,
+                                             allowed=False, reason=entry["reason"],
+                                             tool_name="export_changes", error=detail)
+                    if _current_sandbox_invalid(exc) and session.is_ready:
+                        try:
+                            # Confirmed loss: bind the session to a fresh generation (with
+                            # its own cleanup identity) without restoring or retrying.
+                            # Nothing is scheduled here; the caller blocks on the error.
+                            fresh = session.regenerate()
+                            handle = fresh
+                            sandbox_id = fresh.sandbox_id
+                            _refresh_replacement_owner()
+                            entry["replacement_generation"] = int(fresh.generation)
+                            entry["replacement_sandbox"] = str(fresh.sandbox_id)
+                        except Exception as regen_exc:  # noqa: BLE001 - evidence only
+                            entry["regenerate_error"] = f"{type(regen_exc).__name__}: {regen_exc}"[:200]
+                    return detail, {}
+                return "", files
+
+            def _current_sandbox_invalid(exc: BaseException) -> bool:
+                return classify_sandbox_failure(exc).value == "instance_invalid"
+
             def snapshot_in_sandbox() -> str:
-                return snapshot(decode_files(export_changes()))
+                error, files = _read_current_files("snapshot")
+                if error:
+                    raise SandboxInvalid(error)
+                return snapshot(files)
 
             def verify_intent(intent: dict[str, Any]) -> dict[str, Any]:
                 payload = intent.get("payload") if isinstance(intent.get("payload"), dict) else {}
                 tool = str(payload.get("tool") or "")
                 args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
-                files = decode_files(export_changes())
+                error, files = _read_current_files("verify_intent")
+                if error:
+                    # Unreadable state never proves a pending effect was applied.
+                    return {"verifiable": False, "applied": False, "error": error}
                 if tool == "write_file":
                     path = str(args.get("path") or "")
                     expected = str(args.get("content") or "").encode("utf-8")
@@ -744,7 +1283,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 """
                 if self.snapshot_store is None:
                     return ""
-                files = decode_files(export_changes())
+                error, files = _read_current_files("step_commit")
+                if error:
+                    # A committed step must carry the verified snapshot of its content;
+                    # without it the step stays uncommitted for a human to reconcile.
+                    raise SandboxInvalid(error)
                 root = Path(repo_worktree).resolve()
                 for rel, raw in files.items():
                     candidate = (root / rel).resolve()
@@ -763,7 +1306,14 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 meta_stub: dict[str, Any] = {}
                 self._maybe_capture_snapshot(task, repo_worktree, changes, report_stub, meta_stub)
                 snapshot_id = report_stub.get("snapshot_id")
-                return f"workspace_snapshot:{snapshot_id}" if snapshot_id else ""
+                if snapshot_id:
+                    return f"workspace_snapshot:{snapshot_id}"
+                # No file change since the worktree baseline: no snapshot is needed, the
+                # snapshot ref of this step is the workspace content hash itself so the
+                # checkpoint stays restorable (restore of the baseline + verification).
+                if not changes.get("changed_files") and snapshot(self._collect_upload_files(repo_worktree)) == snapshot(files):
+                    return f"workspace_snapshot_sha256:{snapshot(files)}"
+                return ""
 
             def commit_step_snapshot(finalized: dict[str, Any]) -> None:
                 """Persist the committed step's snapshot reference in the checkpoint row."""
@@ -779,7 +1329,21 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 )
 
             def verify_step(request: dict[str, Any]) -> dict[str, Any]:
-                files = decode_files(export_changes())
+                error, files = _read_current_files("verify_step")
+                if error:
+                    state = jit_manager.state
+                    return {
+                        "status": "not_verified", "task_id": task["id"],
+                        "step_id": request.get("step_id"), "scope": request.get("step_id"),
+                        "profile": "", "check_id": "",
+                        "checks": [{"profile": "sandbox_read", "status": "failed",
+                                    "output": f"sandbox unreadable: {error}"}],
+                        "required_checks": [str(x) for x in (state.required_checks or [])],
+                        "case_results": [], "snapshot_sha256": "", "scope_hashes": {},
+                        "instruction_version": state.instruction_version,
+                        "source": "trusted_check_runner",
+                        "reason": "sandbox unreadable; verification not performed",
+                    }
                 current_snapshot = snapshot(files)
                 state = jit_manager.state
                 records: list[dict[str, Any]] = []
@@ -885,7 +1449,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 }
 
             def gate_in_sandbox() -> dict[str, Any]:
-                files = decode_files(export_changes())
+                error, files = _read_current_files("final_gate")
+                if error:
+                    gate = {"ok": False, "status": "unverified", "reason_code": "SANDBOX_UNREADABLE",
+                            "reason": f"sandbox unreadable: {error}"}
+                    context.extras["final_gate"] = gate
+                    return gate
                 current_snapshot = snapshot(files)
                 state = jit_manager.state
                 if managed and not state.finished and not state.suspended and not state.pending_completion:
@@ -986,6 +1555,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     mark_timing("final_download_done")
                 except Exception as exc:  # noqa: BLE001 - recorded as a blocked delivery
                     sandbox_failure = f"{type(exc).__name__}: {exc}"
+                    _record_export_failure(exc, "final_download")
             if sandbox_failure:
                 # Environment-dependent delivery is blocked; model consumption stays recorded.
                 files = dict(upload_bundle)
@@ -1142,6 +1712,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         baseline=state_for_review["baseline"], permissions=self._effective_permissions(task),
                         client=self.client, cancelled=lambda: cancelled() or stopping.is_set(),
                         plan=plan, missing_changes=missing_changes, inspected=state_for_review["inspected"],
+                        case_verifier=self.case_verifier,
                     )
                     mark_timing("review_done")
             if cancelled() or stopping.is_set():
@@ -1206,6 +1777,15 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "sandbox_image": image,
             "sandbox_start": policy,
             "sandbox_prepare_failed": bool(sandbox_failure),
+            "sandbox_replace": {
+                "enabled": replace_enabled,
+                "attempts": int(replacement_controller.attempts),
+                "max_attempts": int(replacement_controller.max_attempts),
+                "replacements": list(replacement_controller.replacements),
+                "events": list(replacement_events),
+                "trace": list(replacement_trace),
+                "generation": int(session.generation),
+            },
             "network_policy": net_policy,
             "rejected_paths": rejected_paths,
             "stdout": stdout,

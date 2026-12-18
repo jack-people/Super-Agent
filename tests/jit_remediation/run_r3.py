@@ -121,6 +121,12 @@ def main():
         "takeover_finalized": (b_take.get("finalized") or {}).get("status"),
         "takeover_state_finished": (b_take.get("state") or {}).get("finished"),
         "takeover_worker": b_take.get("owner"),
+        # S5: every claim grants a strictly higher epoch; B's takeover epoch
+        # must exceed A's, and a second claim must advance it again.
+        "worker_a_epoch": a.get("epoch"),
+        "worker_b_epoch": b_take.get("epoch"),
+        "worker_b_claim_ok": (b_take.get("claim") or {}).get("ok"),
+        "epoch_advanced": bool((b_take.get("epoch") or 0) > (a.get("epoch") or 0)),
     })
 
 

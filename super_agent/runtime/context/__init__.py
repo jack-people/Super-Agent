@@ -7,6 +7,7 @@ message-accumulation path in ``model_worker`` remains the default.
 """
 from .config import ContextSettings
 from .manager import JITContextManager
+from .session_log import SessionLog, SessionLogConflict
 from .models import (
     Checkpoint,
     Dependency,
@@ -23,6 +24,8 @@ __all__ = [
     "InfoObject",
     "JITContextManager",
     "MemoryCandidate",
+    "SessionLog",
+    "SessionLogConflict",
     "TaskState",
     "WorkItem",
 ]

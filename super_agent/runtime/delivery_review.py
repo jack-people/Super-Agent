@@ -93,7 +93,9 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
     required = {"python_compile": "compile", "python_unittest": "test"}
     records = []
     generated = {}
-    if independent:
+    # v2 cases are verified one-by-one by step_verifier below.  Keep the
+    # legacy criterion-level generator only for v1 plans.
+    if independent and not plan.get("cases"):
         for ac in plan["criteria"]:
             if ac["method"] != "test" or cancelled():
                 continue
@@ -145,7 +147,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
 
 
 def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,
-                    client, cancelled, plan, inspected=(), missing_changes=False):
+                    client, cancelled, plan, inspected=(), missing_changes=False,
+                    case_verifier=None):
     model = config.verifier_model.strip() or config.evaluator_model
     result = {"model": model, "approved": False, "status": "unavailable", "plan": plan,
               "reason": "独立验证未完成", "checks": [], "reads": [], "items": [],
@@ -170,6 +173,34 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
     removed = sorted(set(baseline) - set(files))
     gateway = HttpJsonModelGateway(replace(config, evaluator_model=model))
     checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews)
+    if plan.get("cases"):
+        from .step_verifier import verify_step_cases
+        verifier = case_verifier or verify_step_cases
+        final_step = {"id": "FINAL", "case_ids": [case["id"] for case in plan["cases"]],
+                      "artifacts": sorted(files)}
+        case_records = verifier(
+            config, client, gateway, files=files, baseline=baseline, plan=plan,
+            step=final_step, permissions=permissions, cancelled=cancelled,
+        )
+        checks.extend(case_records)
+        # Preserve the acceptance assessor's criterion-oriented interface while
+        # making the underlying evidence one record per approved test case.
+        for criterion in plan.get("criteria") or []:
+            rows = [row for row in case_records if row.get("case_id") in {
+                case["id"] for case in plan.get("cases") or []
+                if case.get("criterion") == criterion["id"]
+            }]
+            if not rows:
+                continue
+            aggregate = {
+                "profile": "functional_" + criterion["id"],
+                "status": "passed" if all(row.get("status") == "passed" for row in rows) else "failed",
+                "output": "逐条复测完成",
+                "cases": {f"case:{criterion['id']}:{index}": {"outcome": row.get("status")}
+                          for index, row in enumerate(rows, 1)},
+                "case_ids": [row.get("case_id") for row in rows],
+            }
+            checks.append(aggregate)
     result["checks"] = checks
     if missing_changes:
         checks.append({"profile": "delivery", "status": "failed", "output": "写入任务没有产生可验收的文件变更"})

@@ -14,7 +14,8 @@ from .checkpoint import CheckpointManager, LeaseConflict
 from .config import ContextSettings
 from .dependencies import DependencyGraph
 from .memory import ContextMemory
-from .models import Dependency, TaskState
+from .models import Checkpoint, Dependency, TaskState
+from .session_log import SessionLog, visible_digest
 from .storage import ContextStore
 from .working_set import Assembly, ContextBudgetError, WorkingSetBuilder, verify_tool_pairing
 
@@ -94,15 +95,59 @@ class JITContextManager:
         self.graph = DependencyGraph(store)
         self.checkpoints = CheckpointManager(store, self.settings, owner=owner)
         self.builder = WorkingSetBuilder(store, self.settings)
+        self.session_log = (
+            SessionLog(store, retention_seconds=self.settings.session_retention_seconds)
+            if self.settings.session_log_enabled else None
+        )
+        self.session_write_failure = ""
+        self.assignment = owner
+        self.epoch = 0
+        self.round = 0
+        self._last_request_correlation = ""
+        self._tools_version = ""
+        self._prompt_version = ""
         self.metrics: list[dict[str, Any]] = []
         self._pending_completion: dict[str, Any] | None = None
         self._base_messages: list[dict[str, Any]] | None = None
         self._raw_input_tokens_total = 0
         self._entry_truncated_tokens_total = 0
 
+    def _session(self, kind: str, payload: dict[str, Any], *, correlation_id: str = "",
+                 sensitive: bool = False, step_id: str = "") -> dict[str, Any] | None:
+        """Append one durable event; fail closed for subsequent side effects."""
+        if self.session_log is None or not self.task_id:
+            return None
+        try:
+            revision = self.store.get_state(self.task_id)
+            entry = self.session_log.append(
+                self.task_id,
+                event_id=f"session:{self.task_id}:{kind}:{correlation_id or self.session_log.last_seq(self.task_id) + 1}",
+                kind=kind, payload=payload, project=self.project,
+                task_revision=revision.revision if revision else 0,
+                assignment=self.assignment, epoch=self.epoch, round=self.round,
+                step_id=step_id or str((revision.current_step if revision else {}).get("id") or ""),
+                correlation_id=correlation_id, sensitive=sensitive,
+            )
+            self.session_write_failure = ""
+            return entry
+        except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a hard stop
+            self.session_write_failure = f"{type(exc).__name__}: {exc}"
+            raise
+
     @property
     def _effective_owner(self) -> str:
         return self.owner or "worker"
+
+    def _session_checkpoint_fields(self) -> dict[str, Any]:
+        if self.session_log is None or not self.task_id:
+            return {}
+        return {
+            "last_seq": self.session_log.last_seq(self.task_id),
+            "assignment": self.assignment,
+            "epoch": self.epoch,
+            "tools_version": self._tools_version,
+            "prompt_version": self._prompt_version,
+        }
 
     # -- lifecycle --------------------------------------------------------
     def start_task(self, *, task_id: str, goal: str, constraints: list[str],
@@ -134,12 +179,73 @@ class JITContextManager:
         self.store.record_event(instruction_event_id, task_id, "instruction",
                                 {"version": 1, "readonly": bool(_READONLY_RE.search(user_prompt)),
                                  "required_checks": trusted_checks})
+        self._session("instruction_received",
+                      {"text": user_prompt[:self.settings.tool_preview_chars],
+                       "author": "user", "required_checks": trusted_checks},
+                      correlation_id=instruction_event_id)
         return self.state
 
     def _lease_until(self) -> str:
         from datetime import datetime, timedelta, timezone
 
         return (datetime.now(timezone.utc) + timedelta(seconds=self.lease_seconds)).isoformat(timespec="milliseconds")
+
+    def claim_execution(self, *, assignment: str = "", expected_epoch: int | None = None) -> dict[str, Any]:
+        """Atomically take the lease and grant a new epoch (S5 takeover step 1)."""
+        result = self.store.claim_lease(
+            self.task_id, self._effective_owner, self._lease_until(),
+            assignment=assignment, expected_epoch=expected_epoch,
+        )
+        if result.get("ok"):
+            self.epoch = int(result["epoch"])
+            self.assignment = str(assignment or self.assignment)
+        return result
+
+    def renew_lease(self, *, assignment: str = "") -> dict[str, Any]:
+        """Conditionally extend the lease while doing long work (S5).
+
+        Fails closed on epoch drift or a lost lease; callers must stop issuing new
+        work when ``ok`` is False. Late model replies can never advance the task
+        through the guarded write paths because those re-check the live lease.
+        """
+        try:
+            result = self.store.renew_lease(
+                self.task_id, self._effective_owner, self._lease_until(),
+                expected_epoch=self.epoch, assignment=assignment,
+            )
+        except Exception as exc:  # noqa: BLE001 - transient store failure fails closed
+            return {"ok": False, "reason": f"store_unavailable: {type(exc).__name__}"}
+        if result.get("ok") and assignment:
+            self.assignment = str(assignment)
+        return result
+
+    def lease_healthy(self) -> bool:
+        lease = self.store.lease_state(self.task_id)
+        owner = str(lease.get("lease_owner") or "")
+        return bool(owner) and owner == self._effective_owner
+
+    def take_over(self, *, assignment: str = "", expected_epoch: int | None = None,
+                  authorize: Callable[[str, Checkpoint], bool] | None = None,
+                  expected_snapshot_sha256: str = "") -> dict[str, Any]:
+        """Ordered S5 takeover: claim ownership, then verify recovery references.
+
+        Order: claim/confirm execution right -> resume checkpoint (authorization &
+        baseline & snapshot & ledger verified by the resume path). A failure leaves
+        no new work started and reports the blocking reason. A paused task is never
+        auto-started by lease expiry alone.
+        """
+        claimed = self.claim_execution(assignment=assignment, expected_epoch=expected_epoch)
+        if not claimed.get("ok"):
+            return {"ok": False, "stage": "claim", **claimed}
+        resumed = self.resume(authorize=authorize,
+                              expected_snapshot_sha256=expected_snapshot_sha256)
+        if resumed.get("status") not in ("resumed", "needs_verification", "no_checkpoint"):
+            return {"ok": False, "stage": "resume", "status": resumed.get("status"),
+                    "reason": resumed.get("reason")}
+        state = self.state
+        if state.suspended or getattr(state, "paused", False):
+            return {"ok": False, "stage": "paused", "reason": "task paused; not auto-started"}
+        return {"ok": True, "epoch": self.epoch, "resume": resumed}
 
     def _with_lease_fields(self, state: TaskState) -> TaskState:
         # Lease columns live in storage; keep the JSON state free of host fields.
@@ -230,12 +336,21 @@ class JITContextManager:
                 f"inbox-malformed:{event_id}", self.task_id, "inbox_malformed",
                 {"event_id": event_id, "reason": reason, "raw_keys": sorted(raw.keys())},
             )
+            self._session("instruction_received",
+                          {"text": serialized[:self.settings.tool_preview_chars], "kind": "malformed",
+                           "reason": reason},
+                          correlation_id=f"inbox-malformed:{event_id}")
             return {"ok": bool(row), "duplicate": row is None, "malformed": True,
                     "reason": reason, "event_id": event_id, "row": row}
         row = self.store.append_instruction(
             self.task_id, event_id, text, author, supersedes,
             kind="structured" if delta else "text", delta=delta or None,
         )
+        if row is not None:
+            self._session("instruction_received",
+                          {"text": text[:self.settings.tool_preview_chars],
+                           "author": author, "delta": delta},
+                          correlation_id=event_id)
         return {"ok": bool(row), "duplicate": row is None, "malformed": False,
                 "event_id": event_id, "row": row, "text": text}
 
@@ -513,6 +628,21 @@ class JITContextManager:
         assembly.metrics["tool_raw_input_tokens"] = self._raw_input_tokens_total
         assembly.metrics["entry_truncated_tokens"] = self._entry_truncated_tokens_total
         self.metrics.append(assembly.metrics)
+        if self.session_log is not None and self.task_id:
+            self._tools_version = hashlib.sha256(
+                json.dumps(tools, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+            self._prompt_version = visible_digest(messages)
+            self._last_request_correlation = (
+                f"{self.task_id}:turn:{turn}:{self.round}:{self._prompt_version[:12]}")
+            tool_names = []
+            for spec in tools:
+                function = spec.get("function") if isinstance(spec, dict) else None
+                if isinstance(function, dict) and function.get("name"):
+                    tool_names.append(str(function["name"]))
+            self._session("model_request", {
+                "turn": int(turn), "tools_version": self._tools_version,
+                "prompt_version": self._prompt_version, "tool_names": tool_names[:100],
+            }, correlation_id=self._last_request_correlation)
         return assembly
 
     def mutate(self, mutator: Callable[[TaskState], None], *, expected_revision: int | None = None) -> dict[str, Any]:
@@ -607,6 +737,10 @@ class JITContextManager:
         note = self.memory.save(self.task_id, info_type="assistant_note", content=text,
                                 content_ref="assistant", source_step=step)
         self.builder.pressure.note(self.task_id, call_id, note["id"], text, step)
+        self._session("assistant_message",
+                      {"visible_text": text[:self.settings.tool_preview_chars],
+                       "info_id": note["id"]},
+                      correlation_id=call_id, step_id=step)
 
     def record_tool(self, *, call_id: str, name: str, args: dict[str, Any], result: str,
                     step_id: str, source_version: str = "") -> dict[str, Any]:
@@ -635,6 +769,12 @@ class JITContextManager:
         # Every tool output is a read observation; only a model declaration creates a business edge.
         self.graph.add(Dependency(self.task_id, step_id, info_id, source_version,
                                   "reads", "soft", "program", "tool output recorded"))
+        self._session("tool_result", {
+            "name": name, "call_id": call_id, "info_id": info_id,
+            "preview": stored["preview"][:self.settings.tool_preview_chars],
+            "content_ref": stored.get("content_ref") or "",
+            "source_version": source_version,
+        }, correlation_id=call_id, step_id=step_id)
         return {"ok": True, "call_id": call_id, "info_id": info_id,
                 "truncated": shortened, "preview": stored["preview"],
                 "first_failure": stored["first_failure"],
@@ -1098,10 +1238,15 @@ class JITContextManager:
                     "reason": "state changed during verification commit", **updated}
         state = self.state
         self.store.replace_workset(self.task_id, completed, [])
+        self._session("step_committed", {
+            "step_id": completed, "revision": updated["revision"],
+            "snapshot_sha256": snapshot_sha256, "snapshot_ref": effective_ref,
+        }, correlation_id=f"step:{completed}:{updated['revision']}", step_id=completed)
         self.checkpoints.save(state, cursor=self._cursor(), snapshot_sha256=snapshot_sha256,
                               snapshot_ref=effective_ref,
                               evidence=[{"step_id": completed, **normalized_evidence}],
-                              budget_ref=state.budget_ref, lease_until=self._lease_until())
+                              budget_ref=state.budget_ref, lease_until=self._lease_until(),
+                              **self._session_checkpoint_fields())
         return {"ok": True, "status": "completed", "step_id": completed,
                 "revision": updated["revision"], "next_step": state.current_step.get("id"),
                 "finished": state.finished, "snapshot_ref": effective_ref,
@@ -1308,7 +1453,7 @@ class JITContextManager:
                 self.state, cursor=self._cursor() if cursor is None else cursor,
                 snapshot_sha256=snapshot_sha256, snapshot_ref=snapshot_ref,
                 pending=pending, evidence=evidence, budget_ref=budget_ref or self.state.budget_ref,
-                lease_until=self._lease_until(),
+                lease_until=self._lease_until(), **self._session_checkpoint_fields(),
             )
         except LeaseConflict as exc:
             return {"ok": False, "error": "LEASE_CONFLICT", "reason": str(exc)}
@@ -1334,6 +1479,24 @@ class JITContextManager:
         return self.checkpoints.resume(self.task_id, authorize=authorize,
                                        expected_snapshot_sha256=expected_snapshot_sha256)
 
+    def shadow_rebuild(self, *, live_messages: list[dict[str, Any]] | None = None,
+                       expected_project: str = "") -> dict[str, Any]:
+        """Read-only projection used to compare persisted and in-memory history."""
+        if self.session_log is None:
+            return {"status": "disabled"}
+        result = self.session_log.rebuild(
+            self.task_id, expected_project=expected_project or self.project)
+        if live_messages is not None and result.get("status") == "rebuilt":
+            result["live_message_digest"] = visible_digest(live_messages)
+            result["matches_live"] = (result["live_message_digest"]
+                                      == result["message_digest"])
+        return result
+
+    def prune_session_log(self, *, before_seq: int) -> int:
+        if self.session_log is None:
+            return 0
+        return self.session_log.prune(self.task_id, before_seq=before_seq)
+
     def submit_candidate(self, *, title: str, content: str, source_version: str,
                          evidence_refs: list[str]) -> dict[str, Any]:
         return self.memory.candidate(self.task_id, title=title, content=content,
@@ -1356,6 +1519,14 @@ class JITContextManager:
     def begin_side_effect(self, *, step_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         """Persist intent before a side effect; report duplicates for dedupe or verification."""
         key = self.side_effect_key(step_id=step_id, tool=tool, args=args)
+        if self.session_write_failure:
+            raise RuntimeError(f"session log write failed: {self.session_write_failure}")
+        serialized_args = json.dumps(args, sort_keys=True, default=str).lower()
+        sensitive = any(word in serialized_args for word in
+                        ("token", "secret", "password", "api_key", "authorization"))
+        self._session("tool_intent", {
+            "intent_key": key, "step_id": step_id, "tool": tool, "args": args,
+        }, correlation_id=key, sensitive=sensitive, step_id=step_id)
         existing = [item for item in self.store.intents(self.task_id)
                     if item.get("intent_key") == key]
         if existing:
@@ -1390,6 +1561,8 @@ class JITContextManager:
         self.store.confirm_intent(self.task_id, intent_key, result)
         self.store.record_event(f"intent-confirmed:{intent_key}", self.task_id,
                                 "intent_confirmed", {"intent_key": intent_key, "result": result})
+        self._session("tool_confirmation", {"intent_key": intent_key, "result": result},
+                      correlation_id=intent_key)
 
     def pending_intents(self) -> list[dict[str, Any]]:
         return [item for item in self.store.intents(self.task_id)

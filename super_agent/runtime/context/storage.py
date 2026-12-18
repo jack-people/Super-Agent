@@ -24,7 +24,11 @@ from .models import (
     compact_json,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+
+class SessionLogConflict(RuntimeError):
+    """A durable session event id was reused with a different payload digest."""
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS ctx_schema_version ("
@@ -73,7 +77,19 @@ _DDL = (
     " snapshot_sha256 TEXT NOT NULL DEFAULT '', snapshot_ref TEXT NOT NULL DEFAULT '',"
     " pending_json TEXT NOT NULL DEFAULT '[]', evidence_json TEXT NOT NULL DEFAULT '[]',"
     " budget_ref TEXT NOT NULL DEFAULT '', next_action TEXT NOT NULL DEFAULT '',"
-    " created_at TEXT NOT NULL)",
+    " last_seq INTEGER NOT NULL DEFAULT 0, assignment TEXT NOT NULL DEFAULT '',"
+    " epoch INTEGER NOT NULL DEFAULT 0, tools_version TEXT NOT NULL DEFAULT '',"
+    " prompt_version TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS ctx_session_entries ("
+    "task_id TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL,"
+    " version INTEGER NOT NULL DEFAULT 2, task_revision INTEGER NOT NULL DEFAULT 0,"
+    " assignment TEXT NOT NULL DEFAULT '', epoch INTEGER NOT NULL DEFAULT 0,"
+    " round INTEGER NOT NULL DEFAULT 0, step_id TEXT NOT NULL DEFAULT '',"
+    " kind TEXT NOT NULL, correlation_id TEXT NOT NULL DEFAULT '',"
+    " project TEXT NOT NULL DEFAULT '', payload_sha256 TEXT NOT NULL DEFAULT '',"
+    " payload_json TEXT NOT NULL DEFAULT '{}', replayable INTEGER NOT NULL DEFAULT 1,"
+    " created_at TEXT NOT NULL, PRIMARY KEY(task_id,seq), UNIQUE(task_id,event_id))",
+    "CREATE INDEX IF NOT EXISTS ctx_session_entries_cursor ON ctx_session_entries(task_id,seq)",
     "CREATE TABLE IF NOT EXISTS ctx_events ("
     "event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '',"
     " payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)",
@@ -140,6 +156,29 @@ def _ensure_columns(db: Any, backend: str) -> None:
             info = [_row_dict(row) for row in rows]
             if info and str(info[0].get("type") or "").upper().startswith("INT") and False:
                 pass
+    except Exception:
+        pass
+    # S3: extend checkpoints with a durable session cursor and execution identity.
+    checkpoint_columns = (
+        ("last_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("assignment", "TEXT NOT NULL DEFAULT ''"),
+        ("epoch", "INTEGER NOT NULL DEFAULT 0"),
+        ("tools_version", "TEXT NOT NULL DEFAULT ''"),
+        ("prompt_version", "TEXT NOT NULL DEFAULT ''"),
+    )
+    try:
+        if backend in ("postgresql", "postgres"):
+            rows = db.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name='ctx_checkpoints'"
+            ).fetchall()
+            existing = {_row_dict(row).get("column_name") for row in rows}
+        else:
+            rows = db.execute("PRAGMA table_info(ctx_checkpoints)").fetchall()
+            existing = {_row_dict(row).get("name") for row in rows}
+        for name, column_type in checkpoint_columns:
+            if existing and name not in existing:
+                db.execute(f"ALTER TABLE ctx_checkpoints ADD COLUMN {name} {column_type}")
     except Exception:
         pass
 
@@ -322,27 +361,76 @@ class ContextStore:
             return bool(getattr(row, "rowcount", 0))
 
     def acquire_lease(self, task_id: str, owner: str, until: str) -> bool:
+        """Backward-compatible lease claim; delegates to :meth:`claim_lease`."""
+        return bool(self.claim_lease(task_id, owner, until).get("ok"))
+
+    def claim_lease(self, task_id: str, owner: str, until: str, *,
+                    assignment: str = "", expected_epoch: int | None = None) -> dict[str, Any]:
+        """Atomically claim the lease and grant a new epoch (S5).
+
+        A claim succeeds only when the current lease is expired/unowned or already
+        belongs to this owner. On success it returns ``{"ok", "epoch", "revision"}``
+        with an incremented, durable epoch; on failure ``{"ok": False, "reason"}``.
+        ``expected_epoch`` lets a same-owner re-claim refuse a stale caller.
+        Every write is a conditional update inside one transaction: no read-once
+        lease check is trusted for the actual mutation.
+        """
         with self.tx() as db:
             row = db.execute(
                 "SELECT revision,state_json,lease_owner,lease_until FROM ctx_task_states WHERE task_id=?",
                 (task_id,),
             ).fetchone()
             if row is None:
-                return False
-            if row["lease_until"] and row["lease_until"] > now() and row["lease_owner"] not in ("", owner):
-                return False
+                return {"ok": False, "reason": "no_state"}
+            current_owner = str(row["lease_owner"] or "")
+            current_until = str(row["lease_until"] or "")
+            if current_until and current_until > now() and current_owner not in ("", owner):
+                return {"ok": False, "reason": "lease_held", "lease_owner": current_owner}
             state = TaskState.from_dict(json.loads(row["state_json"]))
+            epoch = int(getattr(state, "epoch", 0) or 0)
+            if expected_epoch is not None and int(expected_epoch) != epoch:
+                return {"ok": False, "reason": "epoch_mismatch", "epoch": epoch}
+            new_epoch = epoch + 1
             revision = int(row["revision"]) + 1
             payload = state.to_dict()
             payload["revision"] = revision
-            payload["lease_owner"] = owner
-            payload["lease_until"] = until
+            payload["epoch"] = new_epoch
+            payload["assignment"] = str(assignment or "")
             result = db.execute(
                 "UPDATE ctx_task_states SET revision=?,state_json=?,lease_owner=?,lease_until=?,updated_at=? "
-                "WHERE task_id=? AND revision=?",
-                (revision, compact_json(payload), owner, until, now(), task_id, row["revision"]),
+                "WHERE task_id=? AND revision=? AND NOT (lease_until>? AND lease_owner NOT IN ('',?))",
+                (revision, compact_json(payload), owner, until, now(), task_id,
+                 int(row["revision"]), now(), owner),
             )
-            return bool(getattr(result, "rowcount", 0))
+            if not getattr(result, "rowcount", 0):
+                return {"ok": False, "reason": "claim_conflict"}
+            return {"ok": True, "epoch": new_epoch, "revision": revision}
+
+    def renew_lease(self, task_id: str, owner: str, until: str, *, expected_epoch: int,
+                    assignment: str = "") -> dict[str, Any]:
+        """Conditionally extend a live lease; every guard is part of the UPDATE (S5)."""
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT revision,state_json FROM ctx_task_states WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "reason": "no_state"}
+            state = TaskState.from_dict(json.loads(row["state_json"]))
+            epoch = int(getattr(state, "epoch", 0) or 0)
+            if epoch != int(expected_epoch):
+                return {"ok": False, "reason": "epoch_mismatch", "epoch": epoch}
+            revision = int(row["revision"]) + 1
+            payload = state.to_dict()
+            payload["revision"] = revision
+            result = db.execute(
+                "UPDATE ctx_task_states SET revision=?,state_json=?,lease_until=?,updated_at=? "
+                "WHERE task_id=? AND revision=? AND lease_owner=? AND NOT (lease_until>? AND lease_until<=?)",
+                (revision, compact_json(payload), until, now(), task_id,
+                 int(row["revision"]), owner, now(), now()),
+            )
+            if not getattr(result, "rowcount", 0):
+                return {"ok": False, "reason": "lease_lost"}
+            return {"ok": True, "epoch": epoch, "revision": revision}
 
     # -- instructions -----------------------------------------------------
     def append_instruction(self, task_id: str, event_id: str, text: str,
@@ -608,18 +696,24 @@ class ContextStore:
         with self.tx() as db:
             db.execute(
                 "INSERT INTO ctx_checkpoints(task_id,revision,cursor,lease_owner,lease_until,"
-                "snapshot_sha256,snapshot_ref,pending_json,evidence_json,budget_ref,next_action,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET "
+                "snapshot_sha256,snapshot_ref,pending_json,evidence_json,budget_ref,next_action,"
+                "last_seq,assignment,epoch,tools_version,prompt_version,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET "
                 "revision=excluded.revision,cursor=excluded.cursor,lease_owner=excluded.lease_owner,"
                 "lease_until=excluded.lease_until,snapshot_sha256=excluded.snapshot_sha256,"
                 "snapshot_ref=excluded.snapshot_ref,pending_json=excluded.pending_json,"
                 "evidence_json=excluded.evidence_json,budget_ref=excluded.budget_ref,"
-                "next_action=excluded.next_action,created_at=excluded.created_at",
+                "next_action=excluded.next_action,last_seq=excluded.last_seq,"
+                "assignment=excluded.assignment,epoch=excluded.epoch,"
+                "tools_version=excluded.tools_version,prompt_version=excluded.prompt_version,"
+                "created_at=excluded.created_at",
                 (checkpoint.task_id, checkpoint.revision, checkpoint.cursor,
                  checkpoint.lease_owner, checkpoint.lease_until, checkpoint.snapshot_sha256,
                  checkpoint.snapshot_ref, compact_json(checkpoint.pending),
                  compact_json(checkpoint.evidence), checkpoint.budget_ref,
-                 checkpoint.next_action, checkpoint.created_at or now()),
+                 checkpoint.next_action, checkpoint.last_seq, checkpoint.assignment,
+                 checkpoint.epoch, checkpoint.tools_version, checkpoint.prompt_version,
+                 checkpoint.created_at or now()),
             )
 
     def get_checkpoint(self, task_id: str) -> Checkpoint | None:
@@ -713,3 +807,92 @@ class ContextStore:
     def update_candidate_status(self, candidate_id: str, status: str) -> None:
         with self.tx() as db:
             db.execute("UPDATE ctx_candidates SET status=? WHERE candidate_id=?", (status, candidate_id))
+
+    # -- durable session entries (S3) ------------------------------------
+    def append_session_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Allocate a per-task sequence and insert in one transaction.
+
+        Duplicate event ids are idempotent only when the payload digest matches;
+        the task-state row lock makes sequence allocation safe on PostgreSQL,
+        while SQLite's BEGIN IMMEDIATE serializes the whole transaction.
+        """
+        with self.tx() as db:
+            if self.backend in ("postgresql", "postgres"):
+                db.execute(
+                    "SELECT revision FROM ctx_task_states WHERE task_id=? FOR UPDATE",
+                    (entry["task_id"],),
+                )
+            existing = db.execute(
+                "SELECT seq,payload_sha256 FROM ctx_session_entries "
+                "WHERE task_id=? AND event_id=?",
+                (entry["task_id"], entry["event_id"]),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["payload_sha256"]) != str(entry["payload_sha256"]):
+                    raise SessionLogConflict(
+                        f"session event {entry['event_id']} reused with a different digest")
+                return {"seq": int(existing["seq"]), "duplicate": True}
+            row = db.execute(
+                "SELECT COALESCE(MAX(seq),0) AS max_seq FROM ctx_session_entries WHERE task_id=?",
+                (entry["task_id"],),
+            ).fetchone()
+            seq = int(_first(row) or 0) + 1
+            db.execute(
+                "INSERT INTO ctx_session_entries(task_id,seq,event_id,version,task_revision,"
+                "assignment,epoch,round,step_id,kind,correlation_id,project,payload_sha256,"
+                "payload_json,replayable,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (entry["task_id"], seq, entry["event_id"], int(entry.get("version") or 2),
+                 int(entry.get("task_revision") or 0), str(entry.get("assignment") or ""),
+                 int(entry.get("epoch") or 0), int(entry.get("round") or 0),
+                 str(entry.get("step_id") or ""), str(entry["kind"]),
+                 str(entry.get("correlation_id") or ""), str(entry.get("project") or ""),
+                 str(entry["payload_sha256"]), compact_json(entry.get("payload") or {}),
+                 1 if entry.get("replayable", True) else 0, entry.get("created_at") or now()),
+            )
+            return {"seq": seq, "duplicate": False}
+
+    def session_entries(self, task_id: str, *, after_seq: int = 0, limit: int = 0,
+                        expected_project: str = "") -> list[dict[str, Any]]:
+        import json
+
+        sql = "SELECT * FROM ctx_session_entries WHERE task_id=? AND seq>?"
+        params: list[Any] = [task_id, int(after_seq)]
+        if limit > 0:
+            sql += " ORDER BY seq LIMIT ?"
+            params.append(int(limit))
+        else:
+            sql += " ORDER BY seq"
+        with self.tx(write=False) as db:
+            rows = db.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = _row_dict(row)
+            if expected_project and str(item.get("project") or "") != expected_project:
+                raise SessionLogConflict(
+                    f"session entry {item['seq']} belongs to another project")
+            try:
+                item["payload"] = json.loads(item.get("payload_json") or "{}")
+                item["payload_corrupt"] = False
+            except ValueError:
+                item["payload"] = {}
+                item["payload_corrupt"] = True
+            item["replayable"] = bool(item.get("replayable"))
+            out.append(item)
+        return out
+
+    def last_session_seq(self, task_id: str) -> int:
+        with self.tx(write=False) as db:
+            row = db.execute(
+                "SELECT COALESCE(MAX(seq),0) AS last_seq FROM ctx_session_entries WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+        return int(_first(row) or 0)
+
+    def prune_session_entries(self, task_id: str, *, before_seq: int,
+                              older_than: str) -> int:
+        with self.tx() as db:
+            cursor = db.execute(
+                "DELETE FROM ctx_session_entries WHERE task_id=? AND seq<? AND created_at<?",
+                (task_id, int(before_seq), older_than),
+            )
+            return int(getattr(cursor, "rowcount", 0))

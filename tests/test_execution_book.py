@@ -98,6 +98,17 @@ class StubPlanner:
 
 
 class ExecutionBookNormalizationTests(unittest.TestCase):
+    def test_planner_model_cannot_be_reused_after_approval(self):
+        with self.assertRaises(UserError):
+            v2_config(verifier_model="deepseek-v4-pro")
+        with self.assertRaises(UserError):
+            v2_config(executor_model="deepseek-v4-pro", verifier_model="deepseek-flash")
+
+    def test_flash_is_allowed_for_post_approval_paths(self):
+        cfg = v2_config(executor_model="deepseek-flash", verifier_model="deepseek-v4-flash")
+        from super_agent.config import post_approval_model
+        self.assertEqual(post_approval_model(cfg), "deepseek-v4-flash")
+
     def test_proposal_normalizes_ids_topology_digest_and_render(self):
         plan = book.normalize(proposal(), 1, "event-1")
         self.assertEqual(plan["schema_version"], 2)

@@ -49,6 +49,8 @@ class TaskState:
     finished: bool = False
     final_gate: dict[str, Any] = field(default_factory=dict)
     workflow: dict[str, Any] = field(default_factory=dict)
+    epoch: int = 0
+    assignment: str = ""
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -77,6 +79,8 @@ class TaskState:
             "finished": bool(self.finished),
             "final_gate": dict(self.final_gate),
             "workflow": dict(self.workflow),
+            "epoch": int(self.epoch),
+            "assignment": str(self.assignment),
             "updated_at": self.updated_at,
         }
 
@@ -107,6 +111,8 @@ class TaskState:
             finished=bool(payload.get("finished")),
             final_gate=dict(payload.get("final_gate") or {}),
             workflow=dict(payload.get("workflow") or {}),
+            epoch=int(payload.get("epoch") or 0),
+            assignment=str(payload.get("assignment") or ""),
             updated_at=str(payload.get("updated_at") or ""),
         )
 
@@ -262,6 +268,11 @@ class Checkpoint:
     evidence: list[dict[str, Any]] = field(default_factory=list)
     budget_ref: str = ""
     next_action: str = ""
+    last_seq: int = 0
+    assignment: str = ""
+    epoch: int = 0
+    tools_version: str = ""
+    prompt_version: str = ""
     created_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -273,6 +284,9 @@ class Checkpoint:
             "snapshot_ref": self.snapshot_ref,
             "pending": list(self.pending), "evidence": list(self.evidence),
             "budget_ref": self.budget_ref, "next_action": self.next_action,
+            "last_seq": int(self.last_seq), "assignment": self.assignment,
+            "epoch": int(self.epoch), "tools_version": self.tools_version,
+            "prompt_version": self.prompt_version,
             "created_at": self.created_at,
         }
 
@@ -289,6 +303,11 @@ class Checkpoint:
             evidence=json.loads(row.get("evidence_json") or "[]"),
             budget_ref=str(row.get("budget_ref") or ""),
             next_action=str(row.get("next_action") or ""),
+            last_seq=int(row.get("last_seq") or 0),
+            assignment=str(row.get("assignment") or ""),
+            epoch=int(row.get("epoch") or 0),
+            tools_version=str(row.get("tools_version") or ""),
+            prompt_version=str(row.get("prompt_version") or ""),
             created_at=str(row.get("created_at") or ""),
         )
 

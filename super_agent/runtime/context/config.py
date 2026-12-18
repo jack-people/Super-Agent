@@ -29,6 +29,10 @@ class ContextSettings:
     compact_state: bool = True
     # Execution lease duration; short leases allow crash takeover after expiry.
     lease_seconds: float = 7200.0
+    # S3: durable session log writes/shadow rebuild are opt-in; restore stays off.
+    session_log_enabled: bool = False
+    shadow_rebuild_enabled: bool = False
+    session_retention_seconds: float = 86400.0
 
     def effective_target(self) -> int:
         """Input ceiling: the smaller of the target and the provider-safe window."""
@@ -47,6 +51,9 @@ class ContextSettings:
             "context_index_max_tokens": self.index_max_tokens,
             "context_tool_preview_chars": self.tool_preview_chars,
             "context_max_pinned_tokens": self.max_pinned_tokens,
+            "context_session_log_enabled": self.session_log_enabled,
+            "context_shadow_rebuild_enabled": self.shadow_rebuild_enabled,
+            "context_session_retention_seconds": self.session_retention_seconds,
         }
 
 
@@ -67,4 +74,7 @@ def settings_from_config(config: Any) -> ContextSettings:
         provider_window_tokens=int(flag("context_provider_window_tokens", 0)),
         compact_state=bool(flag("context_compact_state", True)),
         lease_seconds=float(flag("context_lease_seconds", 7200.0)),
+        session_log_enabled=bool(flag("context_session_log_enabled", False)),
+        shadow_rebuild_enabled=bool(flag("context_shadow_rebuild_enabled", False)),
+        session_retention_seconds=float(flag("context_session_retention_seconds", 86400.0)),
     )

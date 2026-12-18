@@ -37,6 +37,7 @@ def main():
     )
     out.write_text(json.dumps({
         "pid": os.getpid(), "owner": "worker-a", "revision": manager.state.revision,
+        "epoch": manager.state.epoch, "assignment": manager.state.assignment,
         "checkpoint": checkpoint, "lease_until": manager._lease_until(),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     store.close()
