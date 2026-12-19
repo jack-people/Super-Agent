@@ -15,6 +15,7 @@ import shutil
 import sys
 import threading
 from tempfile import TemporaryDirectory
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -230,8 +231,21 @@ class P1ConcurrencyBase(unittest.TestCase):
     def alive_sandboxes(self):
         return set(s["id"] for s in self.sandbox.created_sandboxes) - set(self.sandbox.deleted_sandboxes)
 
-    def wait(self, event: threading.Event, label: str):
-        self.assertTrue(event.wait(GATE_TIMEOUT), f"timed out waiting for {label}")
+    def wait(self, event: threading.Event, label: str, futures=()):
+        # Surface a worker that failed or finished early instead of waiting out
+        # the full timeout with no diagnostic.
+        deadline = time.monotonic() + GATE_TIMEOUT
+        while time.monotonic() < deadline:
+            if event.wait(0.05):
+                return
+            for future in futures:
+                if future.done():
+                    exc = future.exception()
+                    if exc is not None:
+                        raise AssertionError(
+                            f"worker failed before {label}: {type(exc).__name__}: {exc}") from exc
+                    raise AssertionError(f"worker finished before {label}: result={future.result()!r}")
+        self.fail(f"timed out waiting for {label}")
 
     def assert_no_thread_leak(self):
         # Workers are driven through execute() in a ThreadPoolExecutor; every pool
@@ -272,7 +286,7 @@ class SharedExecutorIsolationTests(P1ConcurrencyBase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 try:
                     f1 = pool.submit(self.app.workers.execute, a1)
-                    self.wait(entered, "ALPHA first model call")
+                    self.wait(entered, f"round {round_no + 1} ALPHA first model call", [f1])
                     # T1 is mid-execution: worktree + sandbox + subscription + pending budget.
                     self.assertEqual(self.task(t1)["status"], "running")
                     self.assertEqual(self.task(t1)["current_assignment_id"], a1["assignment_id"])
@@ -375,7 +389,7 @@ class SharedExecutorIsolationTests(P1ConcurrencyBase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 try:
                     f1 = pool.submit(self.app.workers.execute, a1)
-                    self.wait(entered, "project A first model call")
+                    self.wait(entered, f"round {round_no + 1} project A first model call", [f1])
                     f2 = pool.submit(self.app.workers.execute, a2)
                     f2.result(timeout=GATE_TIMEOUT)
                     self.assertEqual(self.task(t2)["status"], "ready_for_review",
@@ -486,8 +500,8 @@ class ContextLeaseIsolationTests(P1ConcurrencyBase):
                 try:
                     fv = pool.submit(self.app.workers.execute, a_victim)
                     fp = pool.submit(self.app.workers.execute, a_peer)
-                    self.wait(v_entered, f"{victim} first call")
-                    self.wait(p_entered, f"{peer} first call")
+                    self.wait(v_entered, f"round {round_no + 1} {victim} first call", [fv])
+                    self.wait(p_entered, f"round {round_no + 1} {peer} first call", [fp])
                     # Peer heartbeat, lease, manager, subscription and sandbox are healthy.
                     self.assertTrue(self.app.engine.heartbeat(peer_id, a_peer["assignment_id"]))
                     peer_manager = self.executor._jit_managers[peer_key]
@@ -604,7 +618,7 @@ class ContextTakeoverCleanupTests(P1ConcurrencyBase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 try:
                     old_future = pool.submit(self.app.workers.execute, first)
-                    self.wait(old_entered, "old assignment first call")
+                    self.wait(old_entered, f"round {round_no + 1} old assignment first call", [old_future])
                     # Simulate lease expiry after a crash, then restart recovery + new claim
                     # while the old assignment is still alive (takeover explicitly enabled).
                     with self.app.context_store.tx() as db:
@@ -619,7 +633,7 @@ class ContextTakeoverCleanupTests(P1ConcurrencyBase):
                     self.assertEqual(second["attempt"], 2)
                     self.assertNotEqual(second["assignment_id"], old_assignment)
                     new_future = pool.submit(self.app.workers.execute, second)
-                    self.wait(new_entered, "new assignment final call")
+                    self.wait(new_entered, f"round {round_no + 1} new assignment final call", [new_future])
                     new_key = (t, second["assignment_id"])
                     old_key = (t, old_assignment)
                     self.assertIn(new_key, self.executor._jit_managers)
