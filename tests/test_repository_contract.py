@@ -546,6 +546,129 @@ class RepositoryContractMixin:
         self.assertEqual(len(assignments), 1)
         self.assertEqual(assignments[0]["status"], "running")
 
+    def _status_changed(self, task_id):
+        with self.store1.tx(write=False) as db:
+            rows = db.execute(
+                "SELECT payload FROM outbox WHERE topic='ticket.status_changed' AND aggregate_id=?",
+                (task_id,),
+            ).fetchall()
+        return [json.loads(row["payload"])["status"] for row in rows]
+
+    def _assignment_map(self, task_id):
+        return {row["id"]: row for row in self.store1.assignments(task_id)}
+
+    def test_stale_assignment_finish_and_heartbeat_are_rejected(self):
+        created = self.engine.receive(self.event("stale-assignment-contract"))
+        task_id = created["task_id"]
+        first = self.engine.claim("worker-a")
+        self.assertEqual(self.store1.task(task_id)["task"]["current_assignment_id"], first["assignment_id"])
+        self.engine.recover()
+        self.assertEqual(self.store1.task(task_id)["task"]["status"], "queued")
+        self.assertIsNone(self.store1.task(task_id)["task"]["current_assignment_id"])
+        second = self.engine.claim("worker-b")
+        self.assertNotEqual(first["assignment_id"], second["assignment_id"])
+        self.assertEqual(self.store1.task(task_id)["task"]["current_assignment_id"], second["assignment_id"])
+        outbox_before = len(self._status_changed(task_id))
+
+        # A stale assignment cannot finish the task, refresh liveness or emit events.
+        old_before = self._assignment_map(task_id)[first["assignment_id"]]
+        self.assertIsNone(self.engine.finish(
+            task_id, "ready_for_review", result=json.dumps({"summary": "stale"}),
+            assignment_id=first["assignment_id"],
+        ))
+        self.assertFalse(self.engine.heartbeat(task_id, first["assignment_id"],
+                                               output_bytes=99, force_progress=True))
+        self.assertFalse(self.store1.record_progress(first["assignment_id"],
+                                                     output_bytes=99, force_progress=True))
+        task = self.store1.task(task_id)["task"]
+        self.assertEqual(task["status"], "running")
+        self.assertIsNone(task["result"])
+        self.assertEqual(task["current_assignment_id"], second["assignment_id"])
+        assignments = self._assignment_map(task_id)
+        self.assertEqual(assignments[first["assignment_id"]]["status"], "interrupted")
+        self.assertEqual(assignments[second["assignment_id"]]["status"], "running")
+        old_after = assignments[first["assignment_id"]]
+        self.assertEqual(old_after["heartbeat_at"], old_before["heartbeat_at"])
+        self.assertEqual(old_after["progress_at"], old_before["progress_at"])
+        self.assertEqual(old_after["last_output_bytes"], old_before["last_output_bytes"])
+        self.assertEqual(len(self._status_changed(task_id)), outbox_before)
+
+        # The current assignment can still heartbeat and finish exactly once.
+        self.assertIs(self.engine.heartbeat(task_id, second["assignment_id"],
+                                            output_bytes=50, force_progress=True), True)
+        current = self._assignment_map(task_id)[second["assignment_id"]]
+        self.assertEqual(current["last_output_bytes"], 50)
+        self.assertIsNotNone(current["effective_progress_at"])
+        self.assertEqual(self.engine.finish(
+            task_id, "ready_for_review", result=json.dumps({"summary": "B result"}),
+            assignment_id=second["assignment_id"],
+        ), "ready_for_review")
+        task = self.store1.task(task_id)["task"]
+        self.assertEqual(task["status"], "ready_for_review")
+        self.assertIsNone(task["current_assignment_id"])
+        self.assertEqual(self._assignment_map(task_id)[second["assignment_id"]]["status"], "succeeded")
+        self.assertEqual(len(self._status_changed(task_id)), outbox_before + 1)
+        # Duplicate and unknown completions are rejected without side effects.
+        self.assertIsNone(self.engine.finish(
+            task_id, "ready_for_review", result=json.dumps({"summary": "duplicate"}),
+            assignment_id=second["assignment_id"],
+        ))
+        self.assertIsNone(self.engine.finish(
+            task_id, "failed", error="forged", assignment_id="not-an-assignment",
+        ))
+        self.assertEqual(len(self._status_changed(task_id)), outbox_before + 1)
+
+    def test_stale_completion_before_next_claim_and_control_ownership(self):
+        created = self.engine.receive(self.event("stale-before-claim-contract"))
+        task_id = created["task_id"]
+        first = self.engine.claim("worker-a")
+        self.engine.recover()
+        self.assertEqual(self.store1.task(task_id)["task"]["status"], "queued")
+        self.assertIsNone(self.engine.finish(
+            task_id, "ready_for_review", result=json.dumps({"summary": "too late"}),
+            assignment_id=first["assignment_id"],
+        ))
+        self.assertEqual(self.store1.task(task_id)["task"]["status"], "queued")
+        self.assertIsNone(self.store1.task(task_id)["task"]["result"])
+        second = self.engine.claim("worker-b")
+        self.assertEqual(self.engine.finish(
+            task_id, "ready_for_review", result=json.dumps({"summary": "B ok"}),
+            assignment_id=second["assignment_id"],
+        ), "ready_for_review")
+        self.assertEqual(self._status_changed(task_id), ["ready_for_review"])
+
+        # Retry clears ownership; the previous attempt cannot finish attempt 2.
+        failed = self.engine.receive(self.event("retry-ownership-contract"))
+        failed_id = failed["task_id"]
+        attempt1 = self.engine.claim("worker-a")
+        self.assertEqual(self.engine.finish(
+            failed_id, "failed", error="boom", assignment_id=attempt1["assignment_id"],
+        ), "failed")
+        self.assertIsNone(self.store1.task(failed_id)["task"]["current_assignment_id"])
+        self.engine.retry(failed_id)
+        self.assertEqual(self.store1.task(failed_id)["task"]["status"], "queued")
+        attempt2 = self.engine.claim("worker-b")
+        self.assertEqual(attempt2["attempt"], 2)
+        self.assertEqual(self.store1.task(failed_id)["task"]["current_assignment_id"],
+                         attempt2["assignment_id"])
+        self.assertIsNone(self.engine.finish(
+            failed_id, "ready_for_review", result=json.dumps({"summary": "old attempt"}),
+            assignment_id=attempt1["assignment_id"],
+        ))
+        self.assertEqual(self.store1.task(failed_id)["task"]["status"], "running")
+        self.assertEqual(self.engine.finish(
+            failed_id, "ready_for_review", result=json.dumps({"summary": "attempt 2"}),
+            assignment_id=attempt2["assignment_id"],
+        ), "ready_for_review")
+        self.assertEqual(self._status_changed(failed_id), ["failed", "ready_for_review"])
+
+        # Queued cancel clears ownership and leaves nothing claimable.
+        queued = self.engine.receive(self.event("cancel-ownership-contract"))
+        self.engine.cancel(queued["task_id"])
+        self.assertEqual(self.store1.task(queued["task_id"])["task"]["status"], "cancelled")
+        self.assertIsNone(self.store1.task(queued["task_id"])["task"]["current_assignment_id"])
+        self.assertIsNone(self.engine.claim("worker-c"))
+
 
 class SQLiteRepositoryContractTests(RepositoryContractMixin, unittest.TestCase):
     def create_store_pair(self):

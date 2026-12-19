@@ -141,7 +141,9 @@ class Dispatcher:
                 db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task["id"],))
             else:
                 task["attempt"] += 1
-            db.execute("UPDATE tasks SET status='running',attempt=?,updated_at=? WHERE id=?", (task["attempt"], stamp, task["id"]))
+            assignment_id = uuid.uuid4().hex
+            db.execute("UPDATE tasks SET status='running',attempt=?,current_assignment_id=?,updated_at=? WHERE id=?",
+                       (task["attempt"], assignment_id, stamp, task["id"]))
             db.execute("UPDATE tickets SET status='in_progress',updated_at=? WHERE id=?", (stamp, task["id"]))
             ticket = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task["id"],)).fetchone()
             thread_row = db.execute("SELECT * FROM threads WHERE id=?", (ticket["thread_id"],)).fetchone()
@@ -150,7 +152,6 @@ class Dispatcher:
             prev_branch = thread_row["last_branch"] if thread_row and "last_branch" in thread_row.keys() else None
             prev_snapshot_id = thread_row["last_snapshot_id"] if thread_row and "last_snapshot_id" in thread_row.keys() else None
 
-            assignment_id = uuid.uuid4().hex
             worker_id = worker_id or "worker-default"
             db.execute(
                 "INSERT INTO assignments("
@@ -333,7 +334,7 @@ class Dispatcher:
         error_text = f"{prefix}: {reason}"
         with self.store.tx() as db:
             db.execute(
-                "UPDATE tasks SET status='blocked',error=?,updated_at=? WHERE id=? AND status='running'",
+                "UPDATE tasks SET status='blocked',error=?,current_assignment_id=NULL,updated_at=? WHERE id=? AND status='running'",
                 (error_text, stamp, ticket_id),
             )
             db.execute("UPDATE tickets SET status='blocked',updated_at=? WHERE id=?", (stamp, ticket_id))
@@ -352,4 +353,4 @@ class Dispatcher:
             )
 
     def heartbeat(self, task_id, assignment_id, output_bytes=0, force_progress=False):
-        self.store.record_progress(assignment_id, output_bytes=output_bytes, force_progress=force_progress)
+        return self.store.record_progress(assignment_id, output_bytes=output_bytes, force_progress=force_progress)

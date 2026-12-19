@@ -151,15 +151,25 @@ class Engine:
             })
         return task
 
-    def finish(self, task_id, status, result=None, error=None, workspace=None, *, cursor_seq=0, stage=0):
-        out = self.tickets.finish(task_id, status, result, error, workspace, cursor_seq=cursor_seq, stage=stage)
+    def finish(self, task_id, status, result=None, error=None, workspace=None, *, cursor_seq=0, stage=0,
+               assignment_id=None):
+        """Finalize a running attempt.
+
+        ``assignment_id`` binds the write to the assignment that was claimed. A
+        stale, duplicate or rejected completion returns None and must not emit a
+        task.status event or publish a delivery.
+        """
+        out = self.tickets.finish(task_id, status, result, error, workspace, cursor_seq=cursor_seq,
+                                  stage=stage, assignment_id=assignment_id)
+        if not out:
+            return out
         if out == "ready_for_review" and self.delivery:
             self.delivery.publish_ready(task_id)
         thread_id = self._task_thread_id(task_id)
         if thread_id:
             self.event_bus.publish(thread_id, "task.status", {
                 "task_id": task_id,
-                "status": out or status,
+                "status": out,
                 "error": error,
             })
         return out

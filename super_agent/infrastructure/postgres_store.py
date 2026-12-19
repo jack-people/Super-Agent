@@ -131,6 +131,8 @@ class PostgresStore(StoreQueries):
             # Phase 4: bounded recovery — failure category and next eligible time.
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS next_retry_at TEXT",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS failure_category TEXT",
+            # P1: the assignment that currently owns a running/pausing task.
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS current_assignment_id TEXT",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS confidence DOUBLE PRECISION",
             "ALTER TABLE evaluations ADD COLUMN IF NOT EXISTS plan_json TEXT",
             # Phase 6: one assignment may subscribe to several related Threads.
@@ -156,6 +158,8 @@ class PostgresStore(StoreQueries):
                 self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(6, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
             if int(row["version"]) < 7:
                 self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(7, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
+            if int(row["version"]) < 8:
+                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(8, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
             # Just-in-time context tables are additive and idempotent on both backends.
             from ..runtime.context.storage import migrate_context_schema
 

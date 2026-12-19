@@ -36,6 +36,7 @@ class TicketManager:
         stamp = now()
         row = db.execute(
             "UPDATE tasks SET status=CASE WHEN status IN ('queued','paused') THEN 'cancelled' ELSE status END,"
+            "current_assignment_id=CASE WHEN status IN ('queued','paused') THEN NULL ELSE current_assignment_id END,"
             "cancel_requested=1,updated_at=? WHERE id=? AND status IN ('queued','running','paused','pausing') "
             "AND cancel_requested=0 RETURNING status", (stamp, task_id),
         ).fetchone()
@@ -90,7 +91,7 @@ class TicketManager:
                 state = "queued"
             else:
                 raise UserError("未知的任务控制指令。")
-            db.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?", (state, stamp, task_id))
+            db.execute("UPDATE tasks SET status=?,current_assignment_id=NULL,updated_at=? WHERE id=?", (state, stamp, task_id))
             db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, stamp, task_id))
             db.execute("UPDATE threads SET status=?,updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)",
                        ("active" if state == "queued" else state, stamp, task_id))
@@ -109,7 +110,8 @@ class TicketManager:
             if row["repository"] != self.config.repository or row["actor"] not in self.config.allowed_actors:
                 raise UserError("task authorization no longer holds")
             db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task_id,))
-            db.execute("UPDATE tasks SET status='queued',cancel_requested=0,result=NULL,error=NULL,workspace=NULL,updated_at=? WHERE id=?", (now(), task_id))
+            db.execute("UPDATE tasks SET status='queued',cancel_requested=0,result=NULL,error=NULL,workspace=NULL,"
+                       "current_assignment_id=NULL,updated_at=? WHERE id=?", (now(), task_id))
             stamp = now()
             db.execute("UPDATE tickets SET status='queued',updated_at=? WHERE id=?", (stamp, task_id))
             db.execute("UPDATE threads SET status='active',updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)", (stamp, task_id))
@@ -135,7 +137,8 @@ class TicketManager:
                     state, error = "queued", None
                 if row["status"] == "running" or state != "queued":
                     stamp = now()
-                    db.execute("UPDATE tasks SET status=?,error=?,updated_at=? WHERE id=?", (state, error, stamp, row["id"]))
+                    db.execute("UPDATE tasks SET status=?,error=?,current_assignment_id=NULL,updated_at=? WHERE id=?",
+                               (state, error, stamp, row["id"]))
                     db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, stamp, row["id"]))
                     if state == "paused":
                         db.execute("UPDATE threads SET status=?,updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)",
@@ -166,8 +169,20 @@ class TicketManager:
                             ),
                         )
 
+    def _audit_rejected_finish(self, db, task_id, assignment_id, reason, task_status):
+        """Record a redacted audit line for a completion that cannot own the task."""
+        short = str(assignment_id or "unknown")[:12]
+        try:
+            self.store.log(
+                db, task_id,
+                f"Ignored completion from assignment {short} ({reason}); task status remains {task_status}.",
+                "warning",
+            )
+        except Exception:
+            pass
+
     def finish(self, task_id, status, result=None, error=None, workspace=None, *,
-               transaction=None, cursor_seq=0, stage=0):
+               transaction=None, cursor_seq=0, stage=0, assignment_id=None):
         releasing = transaction is not None
         with (nullcontext(transaction) if releasing else self.store.tx()) as db:
             self.store.lock_task(db, task_id)
@@ -175,8 +190,26 @@ class TicketManager:
                 "SELECT t.*,e.decision FROM tasks t JOIN events e ON e.id=t.event_id WHERE t.id=?",
                 (task_id,),
             ).fetchone()
-            if row is None or row["status"] not in (("paused",) if releasing else ("running", "pausing")):
+            allowed_states = ("paused",) if releasing else ("running", "pausing")
+            if row is None or row["status"] not in allowed_states:
+                if row is not None and assignment_id:
+                    self._audit_rejected_finish(db, task_id, assignment_id, "task_not_active", row["status"])
                 return
+            current_assignment = str(row["current_assignment_id"] or "") if "current_assignment_id" in row.keys() else ""
+            if assignment_id:
+                owned = db.execute(
+                    "SELECT id,status FROM assignments WHERE id=? AND ticket_id=?",
+                    (assignment_id, task_id),
+                ).fetchone()
+                if owned is None:
+                    self._audit_rejected_finish(db, task_id, assignment_id, "unknown_assignment", row["status"])
+                    return
+                if current_assignment and current_assignment != assignment_id:
+                    self._audit_rejected_finish(db, task_id, assignment_id, "stale_assignment", row["status"])
+                    return
+                if owned["status"] != "running":
+                    self._audit_rejected_finish(db, task_id, assignment_id, "assignment_not_running", row["status"])
+                    return
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
             elif row["status"] == "pausing":
@@ -199,7 +232,8 @@ class TicketManager:
                 if not proj_ok:
                     status, result, error = "failed", None, f"Project binding check failed: {proj_reason}"
             stamp = now()
-            db.execute("UPDATE tasks SET status=?,result=?,error=?,workspace=?,updated_at=? WHERE id=?", (status, result, error, workspace, stamp, task_id))
+            db.execute("UPDATE tasks SET status=?,result=?,error=?,workspace=?,current_assignment_id=NULL,updated_at=? WHERE id=?",
+                       (status, result, error, workspace, stamp, task_id))
             db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (status, stamp, task_id))
 
             result_obj = {}
@@ -220,8 +254,14 @@ class TicketManager:
             if releasing:
                 db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task_id,))
             prior_state = "paused" if releasing else "running"
-            assignment = db.execute("SELECT id FROM assignments WHERE ticket_id=? AND status=? ORDER BY created_at DESC,id DESC LIMIT 1",
-                                    (task_id, prior_state)).fetchone()
+            if assignment_id:
+                # The caller's assignment was verified above; never re-resolve to
+                # whichever assignment happens to be newest.
+                assignment = {"id": assignment_id}
+            else:
+                assignment = db.execute(
+                    "SELECT id FROM assignments WHERE ticket_id=? AND status=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                    (task_id, prior_state)).fetchone()
             if assignment:
                 assignment_status = "succeeded" if status in ("ready_for_review", "inspection_completed") else status
                 # Phase 4: record verifiable progress distinct from liveness/output.

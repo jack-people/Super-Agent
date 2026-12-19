@@ -95,7 +95,8 @@ class Workers:
                         try:
                             self.execute(task)
                         except Exception as exc:
-                            self.engine.finish(task["id"], "failed", error=f"{type(exc).__name__}: {exc}"[:1000])
+                            self.engine.finish(task["id"], "failed", error=f"{type(exc).__name__}: {exc}"[:1000],
+                                               assignment_id=task.get("assignment_id"))
                 if failed:
                     self.stop.wait(retry_delay)
                     retry_delay = min(5, retry_delay * 2)
@@ -134,8 +135,10 @@ class Workers:
         if "checkpoint_stage" in task:
             directory = directory.with_name("r-" + assignment_id[:8])
             with self.engine.store.tx() as db:
-                db.execute("UPDATE tasks SET workspace=? WHERE id=? AND status IN ('running','pausing')",
-                           (str(directory), task["id"]))
+                db.execute(
+                    "UPDATE tasks SET workspace=? WHERE id=? AND status IN ('running','pausing') "
+                    "AND (current_assignment_id IS NULL OR current_assignment_id=?)",
+                    (str(directory), task["id"], assignment_id))
         inbox_events: list[dict] = []
         consumed_keys: set[tuple] = set()
         flushed_keys: set[tuple] = set()
@@ -188,7 +191,18 @@ class Workers:
             nonlocal hb_ticks
             if assignment_id:
                 hb_ticks += 1
-                self.engine.heartbeat(task["id"], assignment_id, output_bytes=output_bytes, force_progress=force_progress)
+                alive = self.engine.heartbeat(task["id"], assignment_id, output_bytes=output_bytes, force_progress=force_progress)
+                if alive is False:
+                    # The assignment is no longer the current owner (superseded,
+                    # ended or the task left running). Stop this worker before it
+                    # performs more work; finish() also rejects late writes.
+                    lease_lost.set()
+                    try:
+                        with self.engine.store.tx() as db:
+                            self.engine.store.log(
+                                db, task["id"], "Worker heartbeat rejected: assignment is no longer current", "error")
+                    except Exception:
+                        pass
                 # S5: the assignment heartbeat and the JIT execution lease advance
                 # together. A lost lease / drifted epoch stops new work; the
                 # executor's guarded write paths re-check the live lease as well.
@@ -365,5 +379,6 @@ class Workers:
             workspace=result.get("workspace"),
             cursor_seq=max([key[1] for key in consumed_keys] or [task.get("start_seq", 0)]),
             stage=result.get("stage", task.get("checkpoint_stage", 0)),
+            assignment_id=assignment_id,
         )
         mark_timing("finish_done", status=result.get("status"))

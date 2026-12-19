@@ -224,6 +224,9 @@ class Store(StoreQueries):
         self._ensure_column("assignments", "progress_evidence", "TEXT")
         # Phase 4: bounded recovery — failure category and next eligible time.
         self._ensure_column("tasks", "next_retry_at", "TEXT")
+        # P1: the assignment that currently owns a running/pausing task. Late
+        # completions and heartbeats from older assignments are rejected.
+        self._ensure_column("tasks", "current_assignment_id", "TEXT")
         # Phase 6: one assignment may subscribe to several related Threads.
         self._migrate_subscriptions_many_to_many()
         self._ensure_column("tasks", "failure_category", "TEXT")
