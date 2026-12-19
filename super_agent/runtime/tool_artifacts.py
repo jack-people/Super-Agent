@@ -32,8 +32,9 @@ class ToolArtifacts:
         if path.parent != root or path.stat().st_size > 16_000_000:
             raise ValueError
         data = json.loads(path.read_text(encoding="utf-8"))
+        owner = data.get("owner") if isinstance(data.get("owner"), dict) else None
         if (data["ticket_id"] != ticket or data["snapshot_id"] != snapshot_id or data["sha256"] != digest
-                or self.snapshots._compute_manifest_digest(data["files"], data["deleted"]) != digest):
+                or self.snapshots._compute_manifest_digest(data["files"], data["deleted"], owner) != digest):
             raise ValueError
         return data
 
