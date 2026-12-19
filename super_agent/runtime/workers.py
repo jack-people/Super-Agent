@@ -4,7 +4,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from ..application.engine import Engine
+from ..application.engine import Engine, worker_execution
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
 
@@ -132,20 +132,60 @@ class Workers:
 
         directory = self.directory / task["id"] / f"attempt-{task['attempt']}"
         assignment_id = task.get("assignment_id")
+        if not assignment_id:
+            return
+
+        def _task_row():
+            return self.engine.store.task(task["id"])["task"]
+
+        def _owns_task() -> bool:
+            """Re-check that this assignment still owns the task before any work."""
+            row = _task_row()
+            if row["status"] not in ("running", "pausing"):
+                return False
+            if str(row["current_assignment_id"] or "") != str(assignment_id):
+                return False
+            with self.engine.store.tx(write=False) as db:
+                owned = db.execute(
+                    "SELECT status FROM assignments WHERE id=? AND ticket_id=?",
+                    (assignment_id, task["id"]),
+                ).fetchone()
+            return bool(owned and owned["status"] == "running")
+
+        def _audit_stale(reason: str) -> None:
+            short = str(assignment_id or "unknown")[:12]
+            try:
+                with self.engine.store.tx() as db:
+                    self.engine.store.log(
+                        db, task["id"],
+                        f"Ignored completion from assignment {short} ({reason}); execution blocked.",
+                        "warning",
+                    )
+            except Exception:
+                pass
+
+        row = _task_row()
+        if row["cancel_requested"]:
+            # Cancellation is already durable; settle the assignment without
+            # entering the executor so no side effect can start after it.
+            self.engine.finish(task["id"], "cancelled", assignment_id=assignment_id)
+            return
+        if not _owns_task():
+            _audit_stale("stale_assignment")
+            return
+
         if "checkpoint_stage" in task:
             directory = directory.with_name("r-" + assignment_id[:8])
             with self.engine.store.tx() as db:
-                db.execute(
+                cursor = db.execute(
                     "UPDATE tasks SET workspace=? WHERE id=? AND status IN ('running','pausing') "
-                    "AND (current_assignment_id IS NULL OR current_assignment_id=?)",
+                    "AND current_assignment_id=?",
                     (str(directory), task["id"], assignment_id))
+            if not cursor.rowcount:
+                return
         inbox_events: list[dict] = []
         consumed_keys: set[tuple] = set()
         flushed_keys: set[tuple] = set()
-        try:
-            accepts_ack = "ack_inbox" in inspect.signature(self.executor.execute).parameters
-        except (TypeError, ValueError):
-            accepts_ack = False
 
         def event_key(ev: dict) -> tuple:
             return (str(ev.get("thread_id") or ""), int(ev.get("seq") or 0))
@@ -161,7 +201,7 @@ class Workers:
                 pass
 
         def drain_subscription() -> list[dict]:
-            if not assignment_id:
+            if not assignment_id or not _owns_task():
                 return []
             # Peek first; the cursor advances only after durable ingestion (ack).
             try:
@@ -186,6 +226,14 @@ class Workers:
 
         lease_lost = threading.Event()
         hb_ticks = 0
+
+        def _stop_if_not_owner() -> bool:
+            if lease_lost.is_set():
+                return True
+            if not _owns_task():
+                _audit_stale("stale_assignment")
+                return True
+            return False
 
         def heartbeat(output_bytes: int = 0, force_progress: bool = False):
             nonlocal hb_ticks
@@ -229,12 +277,24 @@ class Workers:
                     })
 
         def cancelled():
-            row = self.engine.store.task(task["id"])["task"]
-            return bool(lease_lost.is_set() or row["cancel_requested"] or row["status"] not in ("running", "pausing"))
+            row = _task_row()
+            return bool(
+                lease_lost.is_set()
+                or row["cancel_requested"]
+                or not _owns_task()
+            )
 
         def pausing():
+            if not _owns_task():
+                return False
             with self.engine.store.tx(write=False) as db:
-                return db.execute("SELECT status FROM tasks WHERE id=?", (task["id"],)).fetchone()["status"] == "pausing"
+                row = db.execute(
+                    "SELECT status,current_assignment_id FROM tasks WHERE id=?", (task["id"],)
+                ).fetchone()
+            return bool(
+                row and row["status"] == "pausing"
+                and str(row["current_assignment_id"] or "") == str(assignment_id)
+            )
 
         cancelled.pausing = pausing
 
@@ -267,37 +327,40 @@ class Workers:
                 if isinstance(ev, dict):
                     ack_event(ev)
 
+        callbacks = {
+            "heartbeat": heartbeat,
+            "cancelled": cancelled,
+            "stopping": self.stop,
+            "poll_inbox": poll_inbox,
+            "ack_inbox": ack_inbox,
+        }
+        try:
+            parameters = inspect.signature(self.executor.execute).parameters
+            executor_kwargs = {
+                name: value for name, value in callbacks.items()
+                if name in parameters
+                and parameters[name].kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+                # `**kwargs` wrappers commonly forward straight to the concrete
+                # executor. Add only the universally accepted callbacks; ack is
+                # optional and must not be forwarded to an executor that does
+                # not declare it.
+                for name in ("heartbeat", "cancelled", "stopping", "poll_inbox"):
+                    executor_kwargs.setdefault(name, callbacks[name])
+        except (TypeError, ValueError):
+            parameters = {}
+            executor_kwargs = {}
+        accepts_ack = "ack_inbox" in executor_kwargs
+
         def _invoke_executor(current_task):
-            try:
-                return self.executor.execute(
-                    current_task,
-                    directory,
-                    heartbeat=heartbeat,
-                    cancelled=cancelled,
-                    stopping=self.stop,
-                    poll_inbox=poll_inbox,
-                    ack_inbox=ack_inbox,
-                )
-            except TypeError as exc:
-                message = str(exc)
-                if "ack_inbox" in message and "poll_inbox" not in message:
-                    return self.executor.execute(
-                        current_task,
-                        directory,
-                        heartbeat=heartbeat,
-                        cancelled=cancelled,
-                        stopping=self.stop,
-                        poll_inbox=poll_inbox,
-                    )
-                if "poll_inbox" not in message:
-                    raise
-                return self.executor.execute(
-                    current_task,
-                    directory,
-                    heartbeat=heartbeat,
-                    cancelled=cancelled,
-                    stopping=self.stop,
-                )
+            # Select the callback set once from the signature. A TypeError raised
+            # inside the executor is a real failure and must never replay work.
+            with worker_execution():
+                return self.executor.execute(current_task, directory, **executor_kwargs)
 
         # Drain any follow-up events that arrived between claim() and execute()
         drain_subscription()
@@ -323,6 +386,8 @@ class Workers:
         result = {"status": "failed", "error": "executor produced no result"}
 
         while True:
+            if _stop_if_not_owner():
+                return
             if wave == 0 and pausing():
                 result = {"status": "queued", "result": task.get("result"), "workspace": task.get("workspace")}
                 break
@@ -332,7 +397,7 @@ class Workers:
                 if lease_lost.is_set():
                     return
                 raise
-            if lease_lost.is_set():
+            if _stop_if_not_owner():
                 return
             # Flush any events pulled before workspace existed
             unflushed = [ev for ev in inbox_events if event_key(ev) not in flushed_keys]
@@ -345,6 +410,8 @@ class Workers:
 
             if result.get("status") != "ready_for_review" or cancelled() or self.stop.is_set():
                 break
+            if _stop_if_not_owner():
+                return
 
             drain_subscription()
             unconsumed = [ev for ev in inbox_events if event_key(ev) not in consumed_keys]
@@ -372,6 +439,8 @@ class Workers:
                     f"Consuming {len(unconsumed)} in-flight Thread follow-up event(s) in continuation wave {wave}.",
                 )
 
+        if _stop_if_not_owner():
+            return
         mark_timing('finish_start')
         self.engine.finish(
             task["id"], result.get("status", "failed"),

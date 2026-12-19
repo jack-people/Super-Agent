@@ -255,7 +255,7 @@ class ContextStore:
                                          "workset", "checkpoints", "events", "candidates", "intents")}
         if not Path(path).is_file():
             return imported
-        legacy = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
+        legacy = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
         legacy.row_factory = sqlite3.Row
         try:
             tables = {row[0] for row in legacy.execute(

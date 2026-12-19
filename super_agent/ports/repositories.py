@@ -67,7 +67,8 @@ class Repository(Protocol):
     def heartbeat(self, assignment_id: str) -> None:
         ...
 
-    def record_progress(self, assignment_id: str, output_bytes: int = 0, force_progress: bool = False) -> None:
+    def record_progress(self, assignment_id: str, output_bytes: int = 0, force_progress: bool = False,
+                        task_id: str | None = None) -> bool:
         ...
 
     def stale_assignments(self, cutoff: str) -> list[dict[str, Any]]:

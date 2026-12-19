@@ -37,7 +37,7 @@ def _ledger_ok(path: str) -> dict[str, Any]:
     if not result.get("ok"):
         return result
     try:
-        connection = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=5)
+        connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
         try:
             tables = {row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}

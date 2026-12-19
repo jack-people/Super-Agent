@@ -353,4 +353,6 @@ class Dispatcher:
             )
 
     def heartbeat(self, task_id, assignment_id, output_bytes=0, force_progress=False):
-        return self.store.record_progress(assignment_id, output_bytes=output_bytes, force_progress=force_progress)
+        return self.store.record_progress(
+            assignment_id, output_bytes=output_bytes, force_progress=force_progress, task_id=task_id,
+        )

@@ -1,6 +1,29 @@
 """Compatibility/application facade coordinating Router, TicketManager and Dispatcher."""
 from contextlib import contextmanager
 import threading
+
+_worker_completion = threading.local()
+
+
+@contextmanager
+def worker_execution():
+    """Mark the current thread as running an executor.
+
+    Legacy callers may finalize directly through :class:`Engine`; code executing
+    inside a Worker must bind its completion to the claimed assignment. This
+    thread-local keeps that distinction without changing the public signature.
+    """
+    depth = getattr(_worker_completion, "depth", 0)
+    _worker_completion.depth = depth + 1
+    try:
+        yield
+    finally:
+        _worker_completion.depth = depth
+
+
+def in_worker_execution() -> bool:
+    return getattr(_worker_completion, "depth", 0) > 0
+
 from ..config import Config
 from ..domain.errors import UserError
 from .context_builder import redact_sensitive_text
@@ -157,8 +180,12 @@ class Engine:
 
         ``assignment_id`` binds the write to the assignment that was claimed. A
         stale, duplicate or rejected completion returns None and must not emit a
-        task.status event or publish a delivery.
+        task.status event or publish a delivery. Executor code that calls this
+        compatibility entry point without an assignment is rejected; explicit
+        management/release callers outside a Worker keep the legacy path.
         """
+        if assignment_id is None and in_worker_execution():
+            return None
         out = self.tickets.finish(task_id, status, result, error, workspace, cursor_seq=cursor_seq,
                                   stage=stage, assignment_id=assignment_id)
         if not out:
@@ -167,10 +194,13 @@ class Engine:
             self.delivery.publish_ready(task_id)
         thread_id = self._task_thread_id(task_id)
         if thread_id:
+            # The event must mirror the committed state, not the caller's
+            # superseded status/error (e.g. cancel followed by a late finish).
+            committed = (self.store.task(task_id) or {}).get("task") or {}
             self.event_bus.publish(thread_id, "task.status", {
                 "task_id": task_id,
                 "status": out,
-                "error": error,
+                "error": committed.get("error"),
             })
         return out
 

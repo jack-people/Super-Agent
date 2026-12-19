@@ -91,7 +91,14 @@ class TicketManager:
                 state = "queued"
             else:
                 raise UserError("未知的任务控制指令。")
-            db.execute("UPDATE tasks SET status=?,current_assignment_id=NULL,updated_at=? WHERE id=?", (state, stamp, task_id))
+            # A running assignment keeps ownership through `pausing`: its held
+            # completion must still be attributable, and a late worker with a
+            # cleared owner must not be able to finish the task.
+            owner_expr = "current_assignment_id" if action == "pause" and state == "pausing" else "NULL"
+            db.execute(
+                f"UPDATE tasks SET status=?,current_assignment_id={owner_expr},updated_at=? WHERE id=?",
+                (state, stamp, task_id),
+            )
             db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, stamp, task_id))
             db.execute("UPDATE threads SET status=?,updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)",
                        ("active" if state == "queued" else state, stamp, task_id))
@@ -196,6 +203,9 @@ class TicketManager:
                     self._audit_rejected_finish(db, task_id, assignment_id, "task_not_active", row["status"])
                 return
             current_assignment = str(row["current_assignment_id"] or "") if "current_assignment_id" in row.keys() else ""
+            if assignment_id and not current_assignment:
+                self._audit_rejected_finish(db, task_id, assignment_id, "owner_cleared", row["status"])
+                return
             if assignment_id:
                 owned = db.execute(
                     "SELECT id,status FROM assignments WHERE id=? AND ticket_id=?",

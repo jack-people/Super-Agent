@@ -215,7 +215,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
     def _verifier_gateway(self):
         from dataclasses import replace
         from ..adapters.models import HttpJsonModelGateway
-        model = (getattr(self.config, "verifier_model", "") or "").strip() or self.config.evaluator_model
+        from ..config import post_approval_model
+        model = post_approval_model(self.config)
         return HttpJsonModelGateway(replace(self.config, evaluator_model=model))
 
     def set_budget_path(self, path: Path):
@@ -362,7 +363,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 f"context_resume_blocked[budget_unavailable]: shared budget ledger missing: {ledger}")
         connection = None
         try:
-            connection = sqlite3.connect(f"file:{ledger}?mode=rw", uri=True, timeout=5)
+            connection = sqlite3.connect(ledger.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
             connection.execute("SELECT count(*) FROM charges").fetchone()
         except Exception as exc:
             raise RuntimeError(

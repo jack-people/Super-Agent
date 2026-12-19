@@ -202,8 +202,17 @@ class StoreQueries:
     _CURRENT_OWNER_GUARD = (
         "EXISTS (SELECT 1 FROM tasks t WHERE t.id=assignments.ticket_id "
         "AND t.status IN ('running','pausing') "
-        "AND (t.current_assignment_id IS NULL OR t.current_assignment_id=assignments.id))"
+        "AND t.current_assignment_id=assignments.id)"
     )
+
+    @classmethod
+    def _owner_guard(cls, task_id=None):
+        guard = cls._CURRENT_OWNER_GUARD
+        params = []
+        if task_id is not None:
+            guard += " AND assignments.ticket_id=?"
+            params.append(task_id)
+        return guard, params
 
     def heartbeat(self, assignment_id):
         """Refresh liveness only for the assignment that currently owns its task.
@@ -211,49 +220,53 @@ class StoreQueries:
         A late heartbeat from a superseded assignment matches no row and returns
         False so the worker stops instead of refreshing stale liveness.
         """
+        guard, extra = self._owner_guard()
         with self.tx() as db:
             cursor = db.execute(
-                "UPDATE assignments SET heartbeat_at=? WHERE id=? AND status='running' AND "
-                + self._CURRENT_OWNER_GUARD, (now(), assignment_id))
+                "UPDATE assignments SET heartbeat_at=? WHERE id=? AND status='running' AND " + guard,
+                (now(), assignment_id, *extra),
+            )
             return bool(cursor.rowcount and cursor.rowcount > 0)
 
-    def record_progress(self, assignment_id, output_bytes=0, force_progress=False):
+    def record_progress(self, assignment_id, output_bytes=0, force_progress=False, task_id=None):
         stamp = now()
+        guard, extra = self._owner_guard(task_id)
         with self.tx() as db:
             row = db.execute(
                 "SELECT last_output_bytes, progress_at FROM assignments WHERE id=? AND status='running' AND "
-                + self._CURRENT_OWNER_GUARD,
-                (assignment_id,),
+                + guard,
+                (assignment_id, *extra),
             ).fetchone()
             if not row:
                 return False
             prev_bytes = int(row["last_output_bytes"] or 0)
             new_bytes = max(prev_bytes, int(output_bytes or 0))
+            changed = False
             if force_progress or new_bytes > prev_bytes or not row["progress_at"]:
                 # progress_at tracks *output* progress and remains backward compatible.
                 if force_progress:
                     # Only an acknowledged progress point (command boundary, injected
                     # follow-up, simulation step) advances *effective* progress. Plain
                     # byte growth from a repeated log line must not.
-                    db.execute(
+                    cursor = db.execute(
                         "UPDATE assignments SET heartbeat_at=?, progress_at=?, last_output_bytes=?, "
                         "effective_progress_at=COALESCE(?,effective_progress_at) WHERE id=? AND status='running' AND "
-                        + self._CURRENT_OWNER_GUARD,
-                        (stamp, stamp, new_bytes, stamp, assignment_id),
+                        + guard,
+                        (stamp, stamp, new_bytes, stamp, assignment_id, *extra),
                     )
                 else:
-                    db.execute(
+                    cursor = db.execute(
                         "UPDATE assignments SET heartbeat_at=?, progress_at=?, last_output_bytes=? WHERE id=? AND status='running' AND "
-                        + self._CURRENT_OWNER_GUARD,
-                        (stamp, stamp, new_bytes, assignment_id),
+                        + guard,
+                        (stamp, stamp, new_bytes, assignment_id, *extra),
                     )
             else:
-                db.execute(
-                    "UPDATE assignments SET heartbeat_at=? WHERE id=? AND status='running' AND "
-                    + self._CURRENT_OWNER_GUARD,
-                    (stamp, assignment_id),
+                cursor = db.execute(
+                    "UPDATE assignments SET heartbeat_at=? WHERE id=? AND status='running' AND " + guard,
+                    (stamp, assignment_id, *extra),
                 )
-            return True
+            changed = bool(cursor.rowcount and cursor.rowcount > 0)
+            return changed
 
     def stale_assignments(self, cutoff):
         with self.lock:
