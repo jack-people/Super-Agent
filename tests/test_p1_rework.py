@@ -2,7 +2,9 @@
 
 R1/R2 reproduce stale assignment execution started after reassignment and
 TypeError-based executor replay. The remaining cases pin ownership, pausing,
-cancel-event consistency and temporary-path URI compatibility.
+cancel-event consistency and temporary-path URI compatibility. The signature
+case also covers a `**kwargs` wrapper that forwards to a concrete executor
+without declaring `ack_inbox`.
 """
 from __future__ import annotations
 
