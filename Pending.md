@@ -1,6 +1,13 @@
 # Known limitations
 
-Updated 2026-12-18.
+Updated 2026-12-19.
+
+## P1 single-machine task reliability (2026-12-19; local simulation verified, real-environment and PostgreSQL contracts still open)
+
+- **PostgreSQL shared contract tests were skipped in this round.** `tests/test_repository_contract.py` requires `SUPER_AGENT_TEST_DATABASE_URL` to point at a dedicated `*_test` database; without it `PostgreSQLRepositoryContractTests.setUpClass` skips (22 tests: 21 passed, 1 skipped). The new nullable `tasks.current_assignment_id` column (migration version 8), assignment-ownership guards and conditional heartbeat/progress updates have only been exercised on SQLite. Next: configure an isolated PostgreSQL `*_test` database and run the contract suite to verify conditional updates, transactions and migration. Do not use a production database.
+- **Real-environment verification was not executed and must be reported separately.** P1 concurrency, lease-loss, interruption-recovery, budget and HTTP-flow checks used scripted model doubles, a directory-backed sandbox double and temporary state directories only. Paid models, real OpenSandbox disconnect/replacement injection, real message delivery and real PostgreSQL are out of scope for this round and must not be marked as passed. Running services (main service and Feishu adapter, started 2026-12-17) were not restarted; the pre-existing `/api/status` HTTP 500 issue remains tracked.
+- **Snapshot manifest digest mismatch on delivery export, fixed (2026-12-19).** `ToolArtifacts.manifest` verified snapshot digests without the manifest `owner` block that `WorkspaceSnapshotStore.capture` includes, so review export/delivery recovery for committed results failed with a digest mismatch. The manifest check now passes the optional `owner` dict to `_compute_manifest_digest`, matching `WorkspaceSnapshotStore.restore`; legacy manifests without `owner` keep the old digest computation. Verified by the P1 recovery drill, `test_delivery.py` (6 tests) and the final full suite.
+- **Windows worktree cleanup contention was not reproduced in this round.** The new rename-then-delete check for temporary workspaces passed across 20-round concurrency runs and the final full suite with no WinError 32; historical leftovers were not touched. Continue observing handle release timing under concurrency.
 
 ## S3–S6 combined sync (2026-12-18; code committed to both repositories; real cross-node drill not run)
 
