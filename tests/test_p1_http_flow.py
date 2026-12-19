@@ -251,7 +251,8 @@ class IsolatedHttpFlowTests(unittest.TestCase):
         self.assertEqual(counts.get(t_b), 1)
         self.assertEqual(counts.get(t_c), 2)
         # The state directory is the temporary test directory, never the live service state.
-        self.assertTrue(str(self.app.state_dir).startswith(str(self.root)))
+        # Resolve both sides: Windows temp dirs may use an 8.3 short path.
+        self.assertTrue(Path(self.app.state_dir).resolve().is_relative_to(self.root.resolve()))
         self.assertNotEqual(self.app.state_dir, (Path.cwd() / "log").resolve())
 
 

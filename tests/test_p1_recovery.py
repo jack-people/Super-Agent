@@ -124,7 +124,6 @@ class RecoveryDrillTests(unittest.TestCase):
         control_root = self.root / "control"
         repo = control_root / "repo"
         dm._init_git_repo(repo)
-        dm._commit_file(repo, "app.py", worker.APP_CONTENT)
         app = Application(control_root / "state", worker._config(repo))
         try:
             sandbox = dm.LocalSandboxClient()

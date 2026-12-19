@@ -170,8 +170,9 @@ def _event(root: Path, text: str, external_id: str):
 def _ensure_repo(root: Path) -> Path:
     repo = root / "repo"
     if not repo.exists():
+        # _init_git_repo already commits README.md and app.py (v1); do not
+        # re-commit identical bytes (git commit would fail on LF platforms).
         dm._init_git_repo(repo)
-        dm._commit_file(repo, "app.py", APP_CONTENT)
     return repo
 
 
