@@ -149,7 +149,7 @@ class StrictWorktreeCleanupTests(unittest.TestCase):
     def test_default_temporary_directory_does_not_swallow_cleanup_errors(self):
         calls, factory = self._template_calls()
         with patch.object(p1_test_paths, "TemporaryDirectory", factory), \
-                patch.dict(os.environ, {}, clear=True), \
+                patch.dict(os.environ, {"SA_P1_TEST_TMP_ROOT": ""}), \
                 patch.object(p1_test_paths, "DEFAULT_PATH_LIMIT", 10000):
             tmp = p1_test_paths.short_temporary_directory("sa-p1-r3-default-")
             path = Path(tmp.name)
