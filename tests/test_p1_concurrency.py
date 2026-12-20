@@ -19,7 +19,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_direct_model_executor as dm  # noqa: E402
-from p1_test_paths import short_temporary_directory  # noqa: E402
+from p1_test_paths import cleanup_temporary_directory, short_temporary_directory  # noqa: E402
 
 from super_agent.bootstrap.application import Application  # noqa: E402
 from super_agent.config import Config  # noqa: E402
@@ -152,7 +152,7 @@ class P1ConcurrencyBase(unittest.TestCase):
 
     def setUp(self):
         self._tmp = short_temporary_directory("sa-p1-conc-")
-        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(cleanup_temporary_directory, self._tmp)
         self.root = Path(self._tmp.name)
         self.repo = self.root / "repo"
         dm._init_git_repo(self.repo)

@@ -169,17 +169,17 @@ class Engine:
         return self._publish_finish(task_id, out)
 
     def finish_managed(self, task_id, status, result=None, error=None, workspace=None, *, cursor_seq=0,
-                       stage=0, assignment_id=None, allowed_states=None):
+                       stage=0, allowed_states=None):
         """Trusted management completion (pause release, legacy admin callers).
 
         This interface is deliberately separate from :meth:`finish`: callers
-        must be trusted code, never executor callbacks. Allowed task states can
-        be narrowed by the caller; the default covers the historical management
-        states. It never re-resolves a stale Worker assignment for the caller.
+        must be trusted code, never executor callbacks. It accepts no assignment
+        id, so a management caller cannot settle a task on behalf of an old
+        dispatch. Allowed task states can be narrowed by the caller.
         """
         out = self.tickets.finish_managed(
             task_id, status, result, error, workspace, cursor_seq=cursor_seq, stage=stage,
-            assignment_id=assignment_id, allowed_states=allowed_states,
+            allowed_states=allowed_states,
         )
         return self._publish_finish(task_id, out)
 

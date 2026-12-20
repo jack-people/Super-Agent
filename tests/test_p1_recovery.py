@@ -18,7 +18,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import p1_interrupt_worker as worker  # noqa: E402
-from p1_test_paths import short_temporary_directory  # noqa: E402
+from p1_test_paths import cleanup_temporary_directory, short_temporary_directory  # noqa: E402
 import test_direct_model_executor as dm  # noqa: E402
 
 from super_agent.bootstrap.application import Application  # noqa: E402
@@ -43,7 +43,7 @@ def _env():
 class RecoveryDrillTests(unittest.TestCase):
     def setUp(self):
         tmp = short_temporary_directory("sa-p1-recover-")
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(cleanup_temporary_directory, tmp)
         self.root = Path(tmp.name)
 
     def _spawn(self, root: Path, mode: str):

@@ -5,13 +5,18 @@ worktree ($GIT_DIR too big / Filename too long) even though Python and SQLite
 accept the path. Keep the production default where it is short enough, and
 fall back to a dedicated short root under the project's ignored ``out``
 directory. Set ``SA_P1_TEST_TMP_ROOT`` to force the short root explicitly.
+
+Cleanup is deliberately strict: ``ignore_cleanup_errors`` is never used, and
+callers must go through :func:`cleanup_temporary_directory`, which verifies
+that the directory is really gone after the last attempt.
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import tempfile
+import time
+from tempfile import TemporaryDirectory
 
 DEFAULT_PATH_LIMIT = 80
 
@@ -20,8 +25,33 @@ def short_temporary_directory(prefix: str) -> TemporaryDirectory:
     forced = os.getenv("SA_P1_TEST_TMP_ROOT")
     default_root = Path(tempfile.gettempdir())
     if not forced and len(str(default_root)) <= DEFAULT_PATH_LIMIT:
-        return TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True)
+        return TemporaryDirectory(prefix=prefix)
     root = Path(forced) if forced else Path(__file__).resolve().parents[1] / "out" / "p1-tests"
     root = root.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    return TemporaryDirectory(prefix=prefix, dir=str(root), ignore_cleanup_errors=True)
+    return TemporaryDirectory(prefix=prefix, dir=str(root))
+
+
+def cleanup_temporary_directory(tmp: TemporaryDirectory) -> None:
+    """Remove a test root strictly, with a bounded wait for transient locks.
+
+    A Windows worktree directory can briefly remain locked after git or a
+    subprocess exits. Wait for that release, but surface the first OSError if
+    the lock persists; never hide a failed cleanup.
+    """
+    path = Path(tmp.name)
+    first_error: OSError | None = None
+    for attempt in range(3):
+        try:
+            tmp.cleanup()
+            break
+        except OSError as exc:
+            if first_error is None:
+                first_error = exc
+            if os.name != "nt" or getattr(exc, "winerror", None) != 32 or attempt == 2:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    if path.exists():
+        if first_error is not None:
+            raise RuntimeError(f"temporary root still exists after cleanup: {path}") from first_error
+        raise RuntimeError(f"temporary root still exists after cleanup: {path}")

@@ -207,19 +207,18 @@ class TicketManager:
         )
 
     def finish_managed(self, task_id, status, result=None, error=None, workspace=None, *,
-                       transaction=None, cursor_seq=0, stage=0, assignment_id=None,
-                       allowed_states=None):
+                       transaction=None, cursor_seq=0, stage=0, allowed_states=None):
         """Explicit trusted completion (pause release / administrative callers).
 
-        Callers must be trusted code and may narrow ``allowed_states``. Executor
-        callbacks must use :meth:`finish` with their claimed assignment instead.
+        Callers must be trusted code and may narrow ``allowed_states``. This
+        interface deliberately has no assignment id: executor callbacks must
+        use :meth:`finish` with the claimed assignment instead. A management
+        caller cannot re-label a historical assignment as the current owner.
         """
-        if assignment_id is not None and not self._has_assignment_id(assignment_id):
-            return None
         states = tuple(allowed_states) if allowed_states else ("paused", "pausing", "running")
         return self._finalize(
             task_id, status, result, error, workspace, transaction=transaction,
-            cursor_seq=cursor_seq, stage=stage, assignment_id=assignment_id,
+            cursor_seq=cursor_seq, stage=stage, assignment_id=None,
             trusted=True, allowed_states=states,
         )
 
