@@ -170,9 +170,12 @@ class StrictWorktreeCleanupTests(unittest.TestCase):
         with patch.object(p1_test_paths.time, "sleep", return_value=None) as slept:
             with self.assertRaises(OSError):
                 p1_test_paths.cleanup_temporary_directory(locked)
-        self.assertEqual(locked.calls, len(p1_test_paths.CLEANUP_RETRY_DELAYS) + 1)
-        self.assertEqual(slept.call_count, len(p1_test_paths.CLEANUP_RETRY_DELAYS))
+        expected_calls = len(p1_test_paths.CLEANUP_RETRY_DELAYS) + 1 if os.name == "nt" else 1
+        expected_sleeps = len(p1_test_paths.CLEANUP_RETRY_DELAYS) if os.name == "nt" else 0
+        self.assertEqual(locked.calls, expected_calls)
+        self.assertEqual(slept.call_count, expected_sleeps)
 
+    @unittest.skipUnless(os.name == "nt", "WinError 32 retry is Windows-specific")
     def test_cleanup_retries_transient_winerror32_then_succeeds(self):
         class Flaky:
             name = str(self.root / "sa-p1-r3-flaky")
