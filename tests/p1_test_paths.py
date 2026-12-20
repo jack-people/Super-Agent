@@ -19,6 +19,9 @@ import time
 from tempfile import TemporaryDirectory
 
 DEFAULT_PATH_LIMIT = 80
+# Windows runners can keep a worktree handle briefly after git/subprocess exit.
+# Wait long enough for that transient release, but never hide a persistent lock.
+CLEANUP_RETRY_DELAYS = (0.25, 0.5, 1.0, 2.0, 4.0)
 
 
 def short_temporary_directory(prefix: str) -> TemporaryDirectory:
@@ -41,16 +44,17 @@ def cleanup_temporary_directory(tmp: TemporaryDirectory) -> None:
     """
     path = Path(tmp.name)
     first_error: OSError | None = None
-    for attempt in range(3):
+    for attempt in range(len(CLEANUP_RETRY_DELAYS) + 1):
         try:
             tmp.cleanup()
             break
         except OSError as exc:
             if first_error is None:
                 first_error = exc
-            if os.name != "nt" or getattr(exc, "winerror", None) != 32 or attempt == 2:
+            if (os.name != "nt" or getattr(exc, "winerror", None) != 32
+                    or attempt >= len(CLEANUP_RETRY_DELAYS)):
                 raise
-            time.sleep(0.1 * (attempt + 1))
+            time.sleep(CLEANUP_RETRY_DELAYS[attempt])
     if path.exists():
         if first_error is not None:
             raise RuntimeError(f"temporary root still exists after cleanup: {path}") from first_error

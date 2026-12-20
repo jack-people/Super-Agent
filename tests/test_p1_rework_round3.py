@@ -160,12 +160,38 @@ class StrictWorktreeCleanupTests(unittest.TestCase):
     def test_cleanup_failure_is_not_swallowed(self):
         class Locked:
             name = str(self.root / "sa-p1-r3-locked")
+            calls = 0
 
             def cleanup(self):
-                raise OSError(32, "The process cannot access the file because it is being used")
+                self.calls += 1
+                raise OSError(32, "The process cannot access the file because it is being used", None, 32)
 
-        with self.assertRaises(OSError):
-            p1_test_paths.cleanup_temporary_directory(Locked())
+        locked = Locked()
+        with patch.object(p1_test_paths.time, "sleep", return_value=None) as slept:
+            with self.assertRaises(OSError):
+                p1_test_paths.cleanup_temporary_directory(locked)
+        self.assertEqual(locked.calls, len(p1_test_paths.CLEANUP_RETRY_DELAYS) + 1)
+        self.assertEqual(slept.call_count, len(p1_test_paths.CLEANUP_RETRY_DELAYS))
+
+    def test_cleanup_retries_transient_winerror32_then_succeeds(self):
+        class Flaky:
+            name = str(self.root / "sa-p1-r3-flaky")
+            calls = 0
+
+            def cleanup(self):
+                self.calls += 1
+                path = Path(self.name)
+                path.mkdir(exist_ok=True)
+                if self.calls == 1:
+                    raise OSError(32, "transient lock", None, 32)
+                path.rmdir()
+
+        flaky = Flaky()
+        with patch.object(p1_test_paths.time, "sleep", return_value=None) as slept:
+            p1_test_paths.cleanup_temporary_directory(flaky)
+        self.assertEqual(flaky.calls, 2)
+        self.assertEqual(slept.call_count, 1)
+        self.assertFalse(Path(flaky.name).exists())
 
 
 if __name__ == "__main__":
