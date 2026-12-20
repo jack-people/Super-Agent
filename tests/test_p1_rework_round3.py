@@ -121,7 +121,9 @@ class ManagedCompletionOwnershipTests(unittest.TestCase):
 
 class StrictWorktreeCleanupTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.gettempdir()) / "sa-p1-r3-cleanup"
+        # Match short_temporary_directory(), which resolves the configured root.
+        # Windows CI can expose the temp directory through an 8.3 short name.
+        self.root = (Path(tempfile.gettempdir()) / "sa-p1-r3-cleanup").resolve()
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _template_calls(self):
