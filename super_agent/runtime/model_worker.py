@@ -271,16 +271,20 @@ def run_tool_loop(
     verify_intent: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     on_step_committed: Callable[[dict[str, Any]], None] | None = None,
     prepare_step_commit: Callable[[dict[str, Any]], str] | None = None,
+    initial_messages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Drive model -> tool -> model turns until a final answer, step cap, deadline or cancel.
 
     Returns a dict with keys: status (completed|cancelled|timed_out|max_steps|blocked|error),
     final_text, steps, tool_calls, messages, prompt_tokens, completion_tokens, error.
     """
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
+    if initial_messages:
+        messages = [dict(message) for message in initial_messages]
+    else:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
     steps = 0
     tool_calls_total = 0
     prompt_tokens = 0
@@ -351,6 +355,17 @@ def run_tool_loop(
                 raise
         version_at_request = context_manager.state.instruction_version if context_manager else None
         readonly_at_request = context_manager.state.readonly if context_manager else None
+        if context_manager is not None:
+            try:
+                # Read-only shadow comparison at the actual send boundary. Never changes
+                # the live request, never calls a model, never fails the main path.
+                context_manager.shadow_compare(
+                    messages, tools,
+                    request_id=str(assembly.metrics.get("request_id") or ""),
+                    turn=steps + 1,
+                )
+            except Exception:
+                pass
         try:
             mark_timing("model_request")
             reply = client.complete(messages, tools, budget=budget) if budget else client.complete(messages, tools)
@@ -371,6 +386,11 @@ def run_tool_loop(
                 status, error = "blocked", "output_truncated"
                 break
             messages.append({"role": "user", "content": _TRUNCATED_REPLY_NOTICE})
+            if context_manager is not None:
+                try:
+                    context_manager.record_notice("user", _TRUNCATED_REPLY_NOTICE)
+                except Exception:
+                    pass
             if heartbeat is not None:
                 try:
                     heartbeat(output_bytes=tool_calls_total, force_progress=True)
@@ -411,8 +431,14 @@ def run_tool_loop(
                 }
                 for call in calls
             ]
-        if calls and content and context_manager is not None:
-            context_manager.record_visible_note(calls[0]["id"], content)
+        if context_manager is not None:
+            try:
+                context_manager.record_assistant_reply(
+                    content, calls,
+                    request_id=str(assembly.metrics.get("request_id") or ""),
+                )
+            except Exception:
+                pass
         messages.append(assistant_message)
         if not calls:
             final_text = (content or "").strip()
@@ -476,7 +502,7 @@ def run_tool_loop(
                     try:
                         intent = context_manager.begin_side_effect(
                             step_id=str(context_manager.state.current_step.get("id") or "S1"),
-                            tool=name, args=args,
+                            tool=name, args=args, call_id=call["id"],
                         )
                     except Exception:
                         intent = None
@@ -496,7 +522,7 @@ def run_tool_loop(
                             context_manager.confirm_side_effect(
                                 intent["intent_key"],
                                 {"tool": name, "ok": True, "applied": True, "verified": True,
-                                 "adopted": True},
+                                 "adopted": True}, call_id=call["id"],
                             )
                             result = json.dumps({
                                 "ok": True, "deduplicated": True, "verified_applied": True,
@@ -506,12 +532,12 @@ def run_tool_loop(
                             context_manager.confirm_side_effect(
                                 intent["intent_key"],
                                 {"tool": name, "ok": False, "applied": False,
-                                 "verified": True, "reapplied": True},
+                                 "verified": True, "reapplied": True}, call_id=call["id"],
                             )
                             try:
                                 intent = context_manager.begin_side_effect(
                                     step_id=str(context_manager.state.current_step.get("id") or "S1"),
-                                    tool=name, args=args,
+                                    tool=name, args=args, call_id=call["id"],
                                 )
                             except Exception:
                                 intent = None
@@ -527,6 +553,7 @@ def run_tool_loop(
                             context_manager.confirm_side_effect(
                                 intent["intent_key"],
                                 {"tool": name, "ok": True, "applied": True, "verified": True},
+                                call_id=call["id"],
                             )
                             result = json.dumps({
                                 "ok": True, "deduplicated": True, "verified_applied": True,
@@ -536,11 +563,12 @@ def run_tool_loop(
                             context_manager.confirm_side_effect(
                                 intent["intent_key"],
                                 {"tool": name, "ok": False, "applied": False, "verified": True},
+                                call_id=call["id"],
                             )
                             try:
                                 intent = context_manager.begin_side_effect(
                                     step_id=str(context_manager.state.current_step.get("id") or "S1"),
-                                    tool=name, args=args,
+                                    tool=name, args=args, call_id=call["id"],
                                 )
                             except Exception:
                                 intent = None
@@ -572,38 +600,51 @@ def run_tool_loop(
                                 intent["intent_key"],
                                 {"tool": name, "ok": ok_value, "applied": ok_value,
                                  "step_id": str(context_manager.state.current_step.get("id") or "S1")},
+                                call_id=call["id"],
                             )
                     except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
                         result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
             result = str(result)
-            if context_manager is not None and not skipped:
+            recorded_obs: dict[str, Any] | None = None
+            recorded_step = ""
+            if context_manager is not None:
                 try:
-                    step_id = str(context_manager.state.current_step.get("id") or "S1")
-                    recorded = context_manager.record_tool(
+                    recorded_step = str(context_manager.state.current_step.get("id") or "S1")
+                    recorded_obs = context_manager.record_tool_observation(
                         call_id=call["id"], name=name, args=args if isinstance(args, dict) else {},
-                        result=result, step_id=step_id,
+                        result=result, step_id=recorded_step,
                     )
-                    try:
-                        original = json.loads(result)
-                    except ValueError:
-                        original = {}
-                    envelope = {
-                        "ok": original.get("ok", True) if isinstance(original, dict) else True,
-                        "tool": name, "context_ref": recorded["info_id"],
-                        "preview": recorded["preview"], "truncated": bool(recorded.get("truncated")),
-                    }
-                    if recorded.get("first_failure"):
-                        envelope["first_failure"] = recorded["first_failure"]
-                    if isinstance(original, dict):
-                        for key in ("code", "error", "message"):
-                            if key in original:
-                                envelope[key] = original[key]
-                    result = json.dumps(envelope, ensure_ascii=False)
+                    if not skipped and not recorded_obs.get("duplicate"):
+                        try:
+                            original = json.loads(result)
+                        except ValueError:
+                            original = {}
+                        envelope = {
+                            "ok": original.get("ok", True) if isinstance(original, dict) else True,
+                            "tool": name, "context_ref": recorded_obs["info_id"],
+                            "preview": recorded_obs["preview"],
+                            "truncated": bool(recorded_obs.get("truncated")),
+                        }
+                        if recorded_obs.get("first_failure"):
+                            envelope["first_failure"] = recorded_obs["first_failure"]
+                        if isinstance(original, dict):
+                            for key in ("code", "error", "message"):
+                                if key in original:
+                                    envelope[key] = original[key]
+                        result = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
                 except Exception:
                     # Recording must never change the tool's semantic result.
-                    pass
+                    recorded_obs = None
             if len(result) > _MAX_TOOL_RESULT_CHARS:
                 result = result[:_MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
+            if context_manager is not None and recorded_obs is not None and not recorded_obs.get("duplicate"):
+                try:
+                    context_manager.record_tool_result_event(
+                        call_id=call["id"], name=name, observation=recorded_obs,
+                        message_content=result, step_id=recorded_step,
+                    )
+                except Exception:
+                    pass
             signature.append((name, json.dumps(args, sort_keys=True), result))
             try:
                 outcome = json.loads(result)
@@ -627,6 +668,14 @@ def run_tool_loop(
                 break
         if status in ("cancelled", "timed_out", "blocked"):
             break
+        if context_manager is not None and context_manager.session_log is not None:
+            try:
+                settings = context_manager.settings
+                if bool(getattr(settings, "shadow_rebuild_enabled", False)) or bool(
+                        getattr(settings, "restore_enabled", False)):
+                    context_manager.save_progress_checkpoint()
+            except Exception:
+                pass
         if context_manager is not None and executed_side_effects:
             try:
                 if context_manager.state.instruction_version != version_at_request:
@@ -646,14 +695,18 @@ def run_tool_loop(
                 verification=evidence, snapshot_sha256=str(evidence.get("snapshot_sha256") or ""),
                 snapshot_ref=snapshot_ref,
             )
-            messages.append({
-                "role": "system",
-                "content": "VERIFICATION_RESULT " + json.dumps(
-                    {"step": request.get("step_id"), "status": finalized.get("status"),
-                     "reason": finalized.get("reason"), "ok": bool(finalized.get("ok"))},
-                    ensure_ascii=False,
-                ),
-            })
+            verification_notice = "VERIFICATION_RESULT " + json.dumps(
+                {"step": request.get("step_id"), "status": finalized.get("status"),
+                 "reason": finalized.get("reason"), "ok": bool(finalized.get("ok"))},
+                ensure_ascii=False,
+            )
+            messages.append({"role": "system", "content": verification_notice})
+            if context_manager is not None:
+                try:
+                    context_manager.record_system_notice(
+                        verification_notice, keep_in_history=not bool(finalized.get("ok")))
+                except Exception:
+                    pass
             step_transitions.append({
                 "turn": steps, "request": request, "evidence": evidence, "finalized": finalized,
             })

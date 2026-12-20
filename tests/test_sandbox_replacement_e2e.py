@@ -110,6 +110,16 @@ class ScriptChat(dm.FakeChatClient):
             raise nxt
         if callable(nxt):
             nxt = nxt(messages, len(self.requests) - 1)
+        # A real provider issues a unique tool_call_id per assistant turn. The
+        # shared _reply_tool fixture reuses "call_1" every turn, which the P2
+        # protocol gate (duplicate-ID detection, A03) correctly rejects. Mint
+        # unique ids in this synthetic client so the scripted conversation stays
+        # protocol-valid without weakening any production assertion.
+        if isinstance(nxt, dict) and nxt.get("tool_calls"):
+            turn = len(self.requests) - 1
+            for index, call in enumerate(nxt["tool_calls"]):
+                if isinstance(call, dict) and isinstance(call.get("id"), str):
+                    call["id"] = f"s4_{turn}_{index}_{call['id']}"
         return nxt
 
 

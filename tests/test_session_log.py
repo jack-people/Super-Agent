@@ -129,7 +129,10 @@ class SessionLogTests(unittest.TestCase):
                     {"role": "user", "content": "inspect the file"}]
         assembly = manager.before_request(messages, [], 1)
         self.assertTrue(assembly.messages)
-        manager.record_visible_note("call-1", "I will inspect the file.")
+        manager.record_assistant_reply(
+            "I will inspect the file.",
+            [{"id": "call-1", "name": "read_file", "arguments": '{"path": "a.py"}'}],
+        )
         manager.record_tool(
             call_id="call-1", name="read_file", args={"path": "a.py"},
             result=json.dumps({"ok": True, "sha256": "abc", "content": "v1"}), step_id="S1",

@@ -33,6 +33,13 @@ APP_CONTENT = "def run():\n    return 'v1'\n"
 NEW_CONTENT = "def run():\n    return 'v2'\n"
 
 
+def write_json_atomic(path: Path, payload) -> None:
+    """Write a ready/report signal atomically so a polling parent never reads a half file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 class PersistentSandbox:
     """Directory-backed sandbox double whose roots survive process death."""
 
@@ -110,7 +117,7 @@ class BudgetChat:
     def complete(self, messages, tools=None, *, budget=None):
         reservation = budget.reserve(len(json.dumps(messages).encode("utf-8")), 4096) if budget else None
         if self.ready_path is not None and not self.ready_path.exists():
-            self.ready_path.write_text(json.dumps(self.ready_info), encoding="utf-8")
+            write_json_atomic(self.ready_path, self.ready_info)
             time.sleep(60)
         reply = self.replies.pop(0)
         if callable(reply):
@@ -350,8 +357,8 @@ def mode_budget_reserve_kill(root: Path, args):
     ledger = root / "budget.sqlite"
     budget = WorkerBudget(ledger, "task-budget", BUDGET_CFG)
     reservation = budget.reserve(300, 100)
-    (root / "ready.json").write_text(json.dumps({
-        "reservation": reservation, "snapshot": budget.snapshot()}), encoding="utf-8")
+    write_json_atomic(root / "ready.json", {
+        "reservation": reservation, "snapshot": budget.snapshot()})
     time.sleep(60)
 
 
@@ -449,8 +456,8 @@ def mode_intent_seed_write(root: Path, args):
         files = root / "sandbox-files"
         files.mkdir(parents=True, exist_ok=True)
         (files / "app.py").write_text(NEW_CONTENT, encoding="utf-8")
-        (root / "ready.json").write_text(json.dumps({
-            "intent_key": intent["intent_key"], "task_id": "T-intent"}), encoding="utf-8")
+        write_json_atomic(root / "ready.json", {
+            "intent_key": intent["intent_key"], "task_id": "T-intent"})
     finally:
         store.close()
 

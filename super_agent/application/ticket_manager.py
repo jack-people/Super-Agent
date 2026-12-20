@@ -148,6 +148,24 @@ class TicketManager:
                     state, error = "queued", None
                 if row["status"] == "running" or state != "queued":
                     stamp = now()
+                    if state == "queued" and row["status"] == "running":
+                        # The interrupted assignment's subscription cursor is the
+                        # last event that worker durably consumed. Persist it so
+                        # the next claim can deliver any follow-up emitted while
+                        # that subscription was still active; a fresh
+                        # subscription otherwise starts at the thread tail and
+                        # silently drops the amendment.
+                        cursor_row = db.execute(
+                            "SELECT MAX(s.last_event_seq) AS seq FROM subscriptions s "
+                            "JOIN assignments a ON a.id=s.assignment_id "
+                            "WHERE a.ticket_id=? AND a.status='running'", (row["id"],)
+                        ).fetchone()
+                        cursor_seq = int((cursor_row["seq"] if cursor_row else 0) or 0)
+                        db.execute(
+                            "INSERT INTO task_pauses(ticket_id,outcome,cursor_seq,stage) VALUES(?,?,?,?) "
+                            "ON CONFLICT(ticket_id) DO NOTHING",
+                            (row["id"], "recovery", cursor_seq, 0),
+                        )
                     db.execute("UPDATE tasks SET status=?,error=?,current_assignment_id=NULL,updated_at=? WHERE id=?",
                                (state, error, stamp, row["id"]))
                     db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, stamp, row["id"]))

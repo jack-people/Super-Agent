@@ -72,40 +72,86 @@ def verify_tool_pairing(messages: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def protocol_tail(messages: list[dict[str, Any]], recent_turns: int) -> list[dict[str, Any]]:
-    """Keep the live tool chain intact while dropping older conversation turns."""
+    """Keep the live tool chain intact while dropping older conversation turns.
+
+    Every kept assistant message with tool_calls is followed by exactly one tool
+    message per call id; orphan tool results and incomplete groups are dropped
+    instead of producing an illegal protocol tail.
+    """
     if len(messages) <= 2:
         return list(messages)
     head, body = messages[:2], messages[2:]
-    kept: list[dict[str, Any]] = []
-    assistants = 0
-    for index in range(len(body) - 1, -1, -1):
+    groups: list[dict[str, Any]] = []
+    index = 0
+    while index < len(body):
         message = body[index]
         role = message.get("role")
         if role == "assistant":
+            calls = [c for c in (message.get("tool_calls") or []) if isinstance(c, dict)]
+            call_ids = [str(c.get("id") or "") for c in calls]
+            tool_messages: list[dict[str, Any]] = []
+            cursor = index + 1
+            while cursor < len(body) and body[cursor].get("role") == "tool":
+                tool_messages.append(body[cursor])
+                cursor += 1
+            if calls:
+                by_id: dict[str, dict[str, Any]] = {}
+                duplicate = False
+                for reply in tool_messages:
+                    reply_id = str(reply.get("tool_call_id") or reply.get("call_id") or "")
+                    if reply_id in by_id:
+                        duplicate = True
+                        break
+                    by_id[reply_id] = reply
+                complete = (not duplicate and all(cid and cid in by_id for cid in call_ids)
+                            and all(str(r.get("tool_call_id") or r.get("call_id") or "") in call_ids
+                                    for r in tool_messages))
+                if complete:
+                    ordered = [by_id[cid] for cid in call_ids]
+                    groups.append({"kind": "turn", "assistant": message, "tools": ordered})
+                index = cursor
+                continue
+            # Plain assistant text: any following tool messages are orphaned.
+            groups.append({"kind": "single", "message": message})
+            index = cursor if tool_messages else index + 1
+            continue
+        if role == "tool":
+            # Orphan tool result with no preceding assistant call.
+            index += 1
+            continue
+        groups.append({"kind": "single", "message": message})
+        index += 1
+    kept: list[dict[str, Any]] = []
+    assistants = 0
+    limit = max(1, int(recent_turns))
+    for group in reversed(groups):
+        if group["kind"] == "turn":
+            if assistants >= limit:
+                break
+            kept.append(group)
             assistants += 1
-            kept.append(message)
-            if assistants >= max(1, recent_turns):
+            if assistants >= limit:
                 # Include the user message that prompted this assistant turn when present.
-                for earlier in range(index - 1, -1, -1):
-                    if body[earlier].get("role") == "user":
-                        kept.append(body[earlier])
+                for earlier in reversed(groups[:groups.index(group)]):
+                    if earlier["kind"] == "single" and earlier["message"].get("role") == "user":
+                        kept.append(earlier)
                         break
                 break
-        elif role in ("tool", "system"):
-            # Reference/index blocks are program-owned; keep them during trimming.
-            kept.append(message)
+        else:
+            if assistants < limit:
+                kept.append(group)
     kept.reverse()
-    # Any assistant message with tool_calls must be followed by all of its results.
-    for index, message in enumerate(list(kept)):
-        if message.get("role") != "assistant":
-            continue
-        ids = {call.get("id") for call in message.get("tool_calls") or [] if isinstance(call, dict)}
-        if not ids:
-            continue
-        for reply in body:
-            if reply.get("role") == "tool" and reply.get("tool_call_id") in ids and reply not in kept:
-                kept.append(reply)
-    return [*head, *kept]
+    output: list[dict[str, Any]] = []
+    for group in kept:
+        if group["kind"] == "turn":
+            output.append(group["assistant"])
+            output.extend(group["tools"])
+        else:
+            output.append(group["message"])
+    return [*head, *output]
+
+
+REPLAY_REVIEW = object()
 
 
 class WorkingSetBuilder:
@@ -115,7 +161,7 @@ class WorkingSetBuilder:
         self.pressure = PressureHook(store, settings)
 
     def _pins_for_step(self, state: TaskState, step_id: str,
-                       actions: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                       actions: list[str], *, read_only: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         step_ids = [str(item.get("id")) for item in state.milestones if item.get("id")]
         current_index = step_ids.index(step_id) if step_id in step_ids else len(step_ids)
         workset_ids = {item.info_id for item in self.store.workset(state.task_id, step_id)}
@@ -124,7 +170,8 @@ class WorkingSetBuilder:
         for pin in self.store.pins(state.task_id, status="active"):
             expires = str(pin.get("expires_step") or "")
             if expires and expires in step_ids and step_ids.index(expires) < current_index:
-                self.store.set_pin_status(state.task_id, pin["info_id"], "expired")
+                if not read_only:
+                    self.store.set_pin_status(state.task_id, pin["info_id"], "expired")
                 expired.append(pin)
                 actions.append(f"pin_expired:{pin['info_id']}:{expires}")
                 continue
@@ -132,7 +179,8 @@ class WorkingSetBuilder:
             # workset (explicit release / step cleanup); cross-step pins ignore it.
             if (expires == step_id and str(pin.get("pin_step") or "") == expires
                     and pin["info_id"] not in workset_ids):
-                self.store.set_pin_status(state.task_id, pin["info_id"], "expired")
+                if not read_only:
+                    self.store.set_pin_status(state.task_id, pin["info_id"], "expired")
                 expired.append(pin)
                 actions.append(f"pin_expired:{pin['info_id']}:{expires}")
                 continue
@@ -140,10 +188,12 @@ class WorkingSetBuilder:
         return active, expired
 
     def assemble(self, *, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                 state: TaskState, turn: int, step_id: str, review=None) -> Assembly:
+                 state: TaskState, turn: int, step_id: str, review=None,
+                 read_only: bool = False) -> Assembly:
         import time
 
         started = time.monotonic()
+        replay = review is REPLAY_REVIEW
         target = self.settings.effective_target()
         if review is not None:
             target = int(target / self.pressure.usage_ratio)
@@ -225,7 +275,8 @@ class WorkingSetBuilder:
         degraded: list[str] = []
 
         # Cross-step pins are independent of the step workset and expire inclusively.
-        active_pins, expired_pins = self._pins_for_step(state, step_id, actions)
+        active_pins, expired_pins = self._pins_for_step(state, step_id, actions,
+                                                        read_only=read_only)
         hard_ids = {
             edge.dst for edge in self.store.dependencies(state.task_id)
             if edge.status == "active" and edge.strength == "hard"
@@ -240,7 +291,8 @@ class WorkingSetBuilder:
             if info.status != "valid":
                 # Expiry, authorization and source version changes take priority over pins.
                 actions.append(f"pin_source_invalidated:{pin['info_id']}:{info.status}")
-                self.store.set_pin_status(state.task_id, pin["info_id"], "invalidated")
+                if not read_only:
+                    self.store.set_pin_status(state.task_id, pin["info_id"], "invalidated")
                 continue
             pin_items.append((info, "L2", info.object_id in hard_ids, True))
             pin_seen.add(info.object_id)
@@ -303,10 +355,11 @@ class WorkingSetBuilder:
         pressure_metrics = {}
         if review is not None:
             index_cost = estimate_tokens(_dump(index_entries)) if index_entries else 0
+            ask = (lambda _request: None) if replay else review
             result_messages = self.pressure.prepare(
                 result_messages, state, hard_ids | pin_seen,
                 lambda msgs: size(msgs) + index_cost,
-                review, pressure_metrics,
+                ask, pressure_metrics, replay=replay,
             )
         total = size(result_messages)
         if total > target:
@@ -391,5 +444,14 @@ class WorkingSetBuilder:
             "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
         }
         metrics.update(pressure_metrics)
+        pairing = verify_tool_pairing(result_messages)
+        if not pairing["ok"]:
+            raise ContextBudgetError(
+                "tool protocol is incomplete; refusing to send a broken request",
+                metrics={**base_metrics, "blocked": True, "reason_code": "TOOL_PROTOCOL_BROKEN",
+                         "tool_pairing": pairing, "final_request_tokens": total,
+                         "degradation_actions": [*actions, "tool_protocol_broken"]},
+            )
+        metrics["tool_pairing_ok"] = True
         return Assembly(messages=result_messages, metrics=metrics,
                         loaded=loaded, released=released, degraded=degraded)

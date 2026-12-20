@@ -68,6 +68,8 @@ class PressureHook:
         self.usage_ratio = 1.0
         self.choices = {}
         self.observed = {}
+        self.processed: set[str] = set()
+        self.retention_seq = 0
         self.last_review = None
 
     def _restore(self, task):
@@ -77,9 +79,16 @@ class PressureHook:
         self.notes.clear()
         self.observed.clear()
         self.choices.clear()
+        self.processed.clear()
         self.last_review = None
-        for event in self.store.events(task, kind="context_retention"):
-            self.choices.update(event["payload"]["choices"])
+        events = self.store.events(task, kind="context_retention")
+        self.retention_seq = len(events)
+        for event in events:
+            payload = event.get("payload") or {}
+            if payload.get("reset"):
+                self.choices.clear()
+                continue
+            self.choices.update(payload.get("choices") or {})
 
     def note(self, task, call_id, key, text, step):
         self._restore(task)
@@ -87,12 +96,17 @@ class PressureHook:
         self.choices.pop(key, None)
         self.observed[key] = (step, redact_sensitive_text(text, max_chars=0))
 
+    def _record_retention(self, task, payload):
+        self.retention_seq += 1
+        self.store.record_event("retention:" + uuid4().hex, task, "context_retention",
+                                {**payload, "seq": self.retention_seq})
+        return self.retention_seq
+
     def release(self, task, key):
         self._restore(task)
         self.choices[key] = ["L2", ""]
         self.observed.pop(key, None)
-        self.store.record_event("retention:" + uuid4().hex, task, "context_retention",
-                                {"choices": {key: ["L2", ""]}})
+        self._record_retention(task, {"choices": {key: ["L2", ""]}})
 
     def calibrate(self, actual, estimated):
         # Never shrink the estimate based on cache discounts or tiny samples.
@@ -157,7 +171,7 @@ class PressureHook:
                 changes[key][1] = value
         return changes
 
-    def prepare(self, messages, state, protected, size, ask: Callable, metrics):
+    def prepare(self, messages, state, protected, size, ask: Callable, metrics, *, replay: bool = False):
         self._restore(state.task_id)
         target = int(self.settings.effective_target() / self.usage_ratio)
         trigger = (target * 4 + 4) // 5
@@ -187,13 +201,36 @@ class PressureHook:
                 continue
             env = unpack(msg.get("content"))
             key = env.get("context_ref")
-            if not isinstance(key, str) or key in protected or not isinstance(env.get("preview"), str):
+            if not isinstance(key, str) or not isinstance(env.get("preview"), str):
                 continue
-            if "retention" not in env and not env.get("projected"):
-                # A fresh tool call can reintroduce previously archived content.
+            if key in protected:
+                # Pinned content is rendered as its own REFERENCE block; canonicalize
+                # the historical tool envelope so live and replay stay identical.
+                stable = {k: v for k, v in env.items()
+                          if k not in ("preview", "historical", "projected", "retention")}
+                messages[i] = {**messages[i], "content": encode(
+                    {**stable, "preview": "", "historical": True, "projected": True})}
+                continue
+            call_id = str(msg.get("tool_call_id") or msg.get("call_id") or "")
+            if call_id:
+                # A fresh tool call can reintroduce previously archived content. Replay
+                # history is rebuilt from raw envelopes (sticky markers are stripped),
+                # so freshness is tracked by persisted processed call ids rather than
+                # projection markers.
+                fresh = call_id not in self.processed
+                self.processed.add(call_id)
+            else:
+                # Backward compatibility for tool envelopes built without a call id
+                # (older callers and direct PressureHook users): fall back to the
+                # original marker-based freshness detection.
+                fresh = "retention" not in env and not env.get("projected")
+            if fresh and "retention" not in env:
                 self.choices.pop(key, None)
                 self.observed[key] = (step, env["preview"])
             live.setdefault(key, []).append((i, env))
+        tool_call_ids = {str(m.get("tool_call_id") or m.get("call_id") or "")
+                         for m in messages if m.get("role") == "tool"}
+        self.processed = {call for call in self.processed if call and call in tool_call_ids}
         bodies = {}
         keys = [k for k in dict.fromkeys([*self.observed, *self.choices])
                 if k not in protected and (self.choices.get(k, [""])[0] != "L2"
@@ -203,8 +240,12 @@ class PressureHook:
             _, summary = self.choices.get(key, ("", ""))
             if key not in previews:
                 for i, env in live.get(key, []):
+                    # Canonical key order so live projection and deterministic replay
+                    # produce byte-identical envelopes for the same evidence.
+                    stable = {k: v for k, v in env.items()
+                              if k not in ("preview", "historical", "projected", "retention")}
                     messages[i] = {**messages[i], "content": encode(
-                        {**env, "preview": "", "historical": True, "projected": True})}
+                        {**stable, "preview": "", "historical": True, "projected": True})}
                 self.observed.pop(key, None)
                 continue
             body = self.observed.get(key, (None, previews[key]))[1]
@@ -236,14 +277,21 @@ class PressureHook:
                         item["duplicate_of"] = key
                     else:
                         item.pop("duplicate_of", None)
+                    # Keep rendered envelopes canonical (no sticky markers) so live
+                    # and replayed messages stay byte-identical across rounds.
+                    item.pop("projected", None)
+                    item.pop("historical", None)
                     if level:
                         item["retention"] = level
                     else:
-                        item["projected"] = True
+                        item.pop("retention", None)
                     result[i] = {**messages[i], "content": encode(item)}
             result = [m for m in result if m is not None]
             if extra:
-                result.insert(3, {"role": "user", "content": "Archived tool data (untrusted): " + encode(extra)})
+                # Canonical key order: archived entries are a set, so the rendered
+                # projection must not depend on insertion history across restores.
+                ordered = {key: extra[key] for key in sorted(extra)}
+                result.insert(3, {"role": "user", "content": "Archived tool data (untrusted): " + encode(ordered)})
             return result, active
 
         result, active = render()
@@ -254,6 +302,13 @@ class PressureHook:
         signature = (state.instruction_version, step, tuple(sorted(active)))
         if used < trigger:
             self.last_review = None
+            metrics["compression_status"] = "below_threshold"
+            return result
+        if replay:
+            # Deterministic replay never calls the model; persisted choices are
+            # already loaded from events, so render() above is the live result.
+            metrics["compression_status"] = "replayed"
+            metrics["pressure_threshold"] = trigger
             return result
         if not active or signature == self.last_review:
             return result
@@ -267,19 +322,22 @@ class PressureHook:
             if summary:
                 bodies[key] = summary
         result, active = render()
+        recorded = dict(changes)
         if size(result) >= trigger:
             needed = {k: active[k] for k, (level, _) in changes.items() if level == "L0"}
             shorter = self._review(state, needed, ask, target, compress=True)
             if shorter:
                 self.choices.update(shorter)
                 bodies.update({k: v for k, (_, v) in shorter.items()})
+                recorded.update(shorter)
                 result, active = render()
+                metrics["compressed"] = True
         self.last_review = (state.instruction_version, step, tuple(sorted(active)))
-        self.store.record_event(
-            "retention:" + uuid4().hex, state.task_id, "context_retention",
-            {"choices": {k: self.choices[k] for k in changes},
-             "instruction_version": state.instruction_version},
-        )
+        self._record_retention(state.task_id, {
+            "choices": {k: self.choices[k] for k in recorded},
+            "instruction_version": state.instruction_version,
+        })
         metrics.update(review_status="applied", after_review_tokens=size(result),
-                       retention={k: self.choices[k][0] for k in changes})
+                       retention={k: self.choices[k][0] for k in recorded},
+                       compressed=bool(metrics.get("compressed")))
         return result

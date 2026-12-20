@@ -168,6 +168,7 @@ class Config:
     # S3/S5/S6: durable session log, execution-right takeover and shared-node references.
     context_session_log_enabled: bool = False
     context_shadow_rebuild_enabled: bool = False
+    context_restore_enabled: bool = False
     context_session_retention_seconds: float = 86400.0
     context_takeover_enabled: bool = False
     cross_node_enabled: bool = False
@@ -527,9 +528,14 @@ class Config:
                 or not 0 < lease <= 86400:
             raise UserError("context_lease_seconds must be a number in (0, 86400]")
         for name in ("context_session_log_enabled", "context_shadow_rebuild_enabled",
-                     "context_takeover_enabled", "cross_node_enabled"):
+                     "context_restore_enabled", "context_takeover_enabled", "cross_node_enabled"):
             if type(getattr(self, name)) is not bool:
                 raise UserError(f"{name} must be boolean")
+        if self.context_restore_enabled and not (
+                self.context_management_enabled and self.context_session_log_enabled):
+            raise UserError(
+                "context_restore_enabled requires context_management_enabled and "
+                "context_session_log_enabled")
         retention = self.context_session_retention_seconds
         if type(retention) not in (int, float) or isinstance(retention, bool) or not math.isfinite(retention) \
                 or not 0 < retention <= 30 * 86400:

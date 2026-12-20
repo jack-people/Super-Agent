@@ -7,6 +7,7 @@ control-plane Store (``ContextStore(store)``) or open a dedicated SQLite file
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -24,7 +25,7 @@ from .models import (
     compact_json,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 
 class SessionLogConflict(RuntimeError):
@@ -79,7 +80,18 @@ _DDL = (
     " budget_ref TEXT NOT NULL DEFAULT '', next_action TEXT NOT NULL DEFAULT '',"
     " last_seq INTEGER NOT NULL DEFAULT 0, assignment TEXT NOT NULL DEFAULT '',"
     " epoch INTEGER NOT NULL DEFAULT 0, tools_version TEXT NOT NULL DEFAULT '',"
-    " prompt_version TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+    " prompt_version TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,"
+    " project TEXT NOT NULL DEFAULT '', state_revision INTEGER NOT NULL DEFAULT 0,"
+    " workset_ref TEXT NOT NULL DEFAULT '', base_ref TEXT NOT NULL DEFAULT '',"
+    " tools_ref TEXT NOT NULL DEFAULT '', history_ref TEXT NOT NULL DEFAULT '',"
+    " pressure_json TEXT NOT NULL DEFAULT '{}',"
+    " checkpoint_version INTEGER NOT NULL DEFAULT 4)",
+    "CREATE TABLE IF NOT EXISTS ctx_artifacts ("
+    "artifact_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL DEFAULT '',"
+    " kind TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL DEFAULT '',"
+    " content TEXT NOT NULL DEFAULT '', replayable INTEGER NOT NULL DEFAULT 1,"
+    " created_at TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS ctx_artifacts_task ON ctx_artifacts(task_id,kind)",
     "CREATE TABLE IF NOT EXISTS ctx_session_entries ("
     "task_id TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL,"
     " version INTEGER NOT NULL DEFAULT 2, task_revision INTEGER NOT NULL DEFAULT 0,"
@@ -165,6 +177,14 @@ def _ensure_columns(db: Any, backend: str) -> None:
         ("epoch", "INTEGER NOT NULL DEFAULT 0"),
         ("tools_version", "TEXT NOT NULL DEFAULT ''"),
         ("prompt_version", "TEXT NOT NULL DEFAULT ''"),
+        ("project", "TEXT NOT NULL DEFAULT ''"),
+        ("state_revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("workset_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("base_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("tools_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("history_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("pressure_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("checkpoint_version", "INTEGER NOT NULL DEFAULT 4"),
     )
     try:
         if backend in ("postgresql", "postgres"):
@@ -689,13 +709,14 @@ class ContextStore:
 
     # -- checkpoints ------------------------------------------------------
     def save_checkpoint(self, checkpoint: Checkpoint) -> None:
-        payload = checkpoint.to_dict()
         with self.tx() as db:
             db.execute(
                 "INSERT INTO ctx_checkpoints(task_id,revision,cursor,lease_owner,lease_until,"
                 "snapshot_sha256,snapshot_ref,pending_json,evidence_json,budget_ref,next_action,"
-                "last_seq,assignment,epoch,tools_version,prompt_version,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET "
+                "last_seq,assignment,epoch,tools_version,prompt_version,created_at,"
+                "project,state_revision,workset_ref,base_ref,tools_ref,history_ref,"
+                "pressure_json,checkpoint_version) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET "
                 "revision=excluded.revision,cursor=excluded.cursor,lease_owner=excluded.lease_owner,"
                 "lease_until=excluded.lease_until,snapshot_sha256=excluded.snapshot_sha256,"
                 "snapshot_ref=excluded.snapshot_ref,pending_json=excluded.pending_json,"
@@ -703,14 +724,22 @@ class ContextStore:
                 "next_action=excluded.next_action,last_seq=excluded.last_seq,"
                 "assignment=excluded.assignment,epoch=excluded.epoch,"
                 "tools_version=excluded.tools_version,prompt_version=excluded.prompt_version,"
-                "created_at=excluded.created_at",
+                "created_at=excluded.created_at,project=excluded.project,"
+                "state_revision=excluded.state_revision,workset_ref=excluded.workset_ref,"
+                "base_ref=excluded.base_ref,tools_ref=excluded.tools_ref,"
+                "history_ref=excluded.history_ref,pressure_json=excluded.pressure_json,"
+                "checkpoint_version=excluded.checkpoint_version",
                 (checkpoint.task_id, checkpoint.revision, checkpoint.cursor,
                  checkpoint.lease_owner, checkpoint.lease_until, checkpoint.snapshot_sha256,
                  checkpoint.snapshot_ref, compact_json(checkpoint.pending),
                  compact_json(checkpoint.evidence), checkpoint.budget_ref,
                  checkpoint.next_action, checkpoint.last_seq, checkpoint.assignment,
                  checkpoint.epoch, checkpoint.tools_version, checkpoint.prompt_version,
-                 checkpoint.created_at or now()),
+                 checkpoint.created_at or now(), checkpoint.project,
+                 int(checkpoint.state_revision or 0), checkpoint.workset_ref,
+                 checkpoint.base_ref, checkpoint.tools_ref, checkpoint.history_ref,
+                 checkpoint.pressure_json or "{}",
+                 int(checkpoint.checkpoint_version or 4)),
             )
 
     def get_checkpoint(self, task_id: str) -> Checkpoint | None:
@@ -804,6 +833,53 @@ class ContextStore:
     def update_candidate_status(self, candidate_id: str, status: str) -> None:
         with self.tx() as db:
             db.execute("UPDATE ctx_candidates SET status=? WHERE candidate_id=?", (status, candidate_id))
+
+    # -- content-addressed protocol artifacts (P2) -----------------------
+    def save_artifact(self, task_id: str, *, artifact_id: str, kind: str, content: str,
+                      project: str = "", replayable: bool = True) -> dict[str, Any]:
+        """Store a bounded, task/project-scoped protocol artifact with a verifiable digest."""
+        raw = str(content if content is not None else "")
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        with self.tx() as db:
+            existing = db.execute(
+                "SELECT task_id,project,kind,sha256,replayable FROM ctx_artifacts WHERE artifact_id=?",
+                (artifact_id,),
+            ).fetchone()
+            if existing is not None:
+                row = _row_dict(existing)
+                if (row.get("task_id") != task_id or row.get("project") != project
+                        or row.get("kind") != kind or row.get("sha256") != digest):
+                    raise SessionLogConflict(
+                        f"artifact {artifact_id} reused with different content or scope")
+                return {"artifact_id": artifact_id, "sha256": digest, "duplicate": True,
+                        "replayable": bool(row.get("replayable"))}
+            db.execute(
+                "INSERT INTO ctx_artifacts(artifact_id,task_id,project,kind,sha256,content,"
+                "replayable,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (artifact_id, task_id, project, kind, digest, raw,
+                 1 if replayable else 0, now()),
+            )
+            return {"artifact_id": artifact_id, "sha256": digest, "duplicate": False,
+                    "replayable": bool(replayable)}
+
+    def get_artifact(self, artifact_id: str, *, task_id: str = "",
+                     expected_project: str = "") -> dict[str, Any]:
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM ctx_artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "reason": "artifact_missing"}
+        item = _row_dict(row)
+        if task_id and str(item.get("task_id") or "") != task_id:
+            return {"ok": False, "reason": "artifact_foreign_task"}
+        if expected_project and str(item.get("project") or "") != expected_project:
+            return {"ok": False, "reason": "artifact_foreign_project"}
+        raw = str(item.get("content") or "")
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        if digest != str(item.get("sha256") or ""):
+            return {"ok": False, "reason": "artifact_corrupt"}
+        return {"ok": True, "artifact_id": artifact_id, "kind": item.get("kind") or "",
+                "content": raw, "sha256": digest, "replayable": bool(item.get("replayable")),
+                "project": item.get("project") or "", "task_id": item.get("task_id") or ""}
 
     # -- durable session entries (S3) ------------------------------------
     def append_session_entry(self, entry: dict[str, Any]) -> dict[str, Any]:

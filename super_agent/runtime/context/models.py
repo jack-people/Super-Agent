@@ -255,6 +255,14 @@ class WorkItem:
         }
 
 
+def _load_pressure(raw: Any) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 @dataclass
 class Checkpoint:
     task_id: str
@@ -274,6 +282,15 @@ class Checkpoint:
     tools_version: str = ""
     prompt_version: str = ""
     created_at: str = ""
+    # P2-2: reconstruction boundary metadata (all additive; legacy rows default empty).
+    project: str = ""
+    state_revision: int = 0
+    workset_ref: str = ""
+    base_ref: str = ""
+    tools_ref: str = ""
+    history_ref: str = ""
+    pressure_json: str = "{}"
+    checkpoint_version: int = 4
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -288,10 +305,26 @@ class Checkpoint:
             "epoch": int(self.epoch), "tools_version": self.tools_version,
             "prompt_version": self.prompt_version,
             "created_at": self.created_at,
+            "project": self.project,
+            "state_revision": int(self.state_revision),
+            "workset_ref": self.workset_ref,
+            "base_ref": self.base_ref,
+            "tools_ref": self.tools_ref,
+            "history_ref": self.history_ref,
+            "pressure": _load_pressure(self.pressure_json),
+            "checkpoint_version": int(self.checkpoint_version),
         }
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "Checkpoint":
+        try:
+            pending = json.loads(row.get("pending_json") or "[]")
+        except (TypeError, ValueError):
+            pending = []
+        try:
+            evidence = json.loads(row.get("evidence_json") or "[]")
+        except (TypeError, ValueError):
+            evidence = []
         return cls(
             task_id=str(row["task_id"]), revision=int(row.get("revision") or 0),
             cursor=int(row.get("cursor") or 0),
@@ -299,8 +332,8 @@ class Checkpoint:
             lease_until=str(row.get("lease_until") or ""),
             snapshot_sha256=str(row.get("snapshot_sha256") or ""),
             snapshot_ref=str(row.get("snapshot_ref") or ""),
-            pending=json.loads(row.get("pending_json") or "[]"),
-            evidence=json.loads(row.get("evidence_json") or "[]"),
+            pending=pending if isinstance(pending, list) else [],
+            evidence=evidence if isinstance(evidence, list) else [],
             budget_ref=str(row.get("budget_ref") or ""),
             next_action=str(row.get("next_action") or ""),
             last_seq=int(row.get("last_seq") or 0),
@@ -309,6 +342,14 @@ class Checkpoint:
             tools_version=str(row.get("tools_version") or ""),
             prompt_version=str(row.get("prompt_version") or ""),
             created_at=str(row.get("created_at") or ""),
+            project=str(row.get("project") or ""),
+            state_revision=int(row.get("state_revision") or 0),
+            workset_ref=str(row.get("workset_ref") or ""),
+            base_ref=str(row.get("base_ref") or ""),
+            tools_ref=str(row.get("tools_ref") or ""),
+            history_ref=str(row.get("history_ref") or ""),
+            pressure_json=str(row.get("pressure_json") or "{}"),
+            checkpoint_version=int(row.get("checkpoint_version") or 4),
         )
 
 

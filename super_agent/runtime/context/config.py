@@ -32,6 +32,7 @@ class ContextSettings:
     # S3: durable session log writes/shadow rebuild are opt-in; restore stays off.
     session_log_enabled: bool = False
     shadow_rebuild_enabled: bool = False
+    restore_enabled: bool = False
     session_retention_seconds: float = 86400.0
 
     def effective_target(self) -> int:
@@ -53,6 +54,7 @@ class ContextSettings:
             "context_max_pinned_tokens": self.max_pinned_tokens,
             "context_session_log_enabled": self.session_log_enabled,
             "context_shadow_rebuild_enabled": self.shadow_rebuild_enabled,
+            "context_restore_enabled": self.restore_enabled,
             "context_session_retention_seconds": self.session_retention_seconds,
         }
 
@@ -76,5 +78,6 @@ def settings_from_config(config: Any) -> ContextSettings:
         lease_seconds=float(flag("context_lease_seconds", 7200.0)),
         session_log_enabled=bool(flag("context_session_log_enabled", False)),
         shadow_rebuild_enabled=bool(flag("context_shadow_rebuild_enabled", False)),
+        restore_enabled=bool(flag("context_restore_enabled", False)),
         session_retention_seconds=float(flag("context_session_retention_seconds", 86400.0)),
     )

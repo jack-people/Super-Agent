@@ -265,6 +265,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
         Returns the checkpoint (possibly reconciled from the latest committed step).
         """
         state = jit_manager.state
+        if isinstance(checkpoint, dict):
+            checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
         if checkpoint is None:
             checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
         latest = (state.completed_steps or [{}])[-1] if state.completed_steps else {}
@@ -392,11 +394,23 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 raise RuntimeError(
                     "context_resume_blocked[INTENT_UNVERIFIED]: unconfirmed non-idempotent "
                     f"side effect {tool or 'unknown'} ({key}) cannot be verified on site")
+            call_id = str(payload.get("call_id") or "")
             jit_manager.confirm_side_effect(key, {
                 "tool": tool, "applied": bool(applied), "ok": bool(applied),
                 "verified": True, "resume": "verified_on_site",
-            })
-            verified.append({"intent_key": key, "tool": tool, "applied": bool(applied)})
+            }, call_id=call_id)
+            if call_id:
+                content = json.dumps({
+                    "ok": bool(applied), "deduplicated": True,
+                    "verified_applied": bool(applied), "intent_key": key, "tool": tool,
+                }, ensure_ascii=False)
+                jit_manager.record_verified_intent_result(
+                    call_id=call_id, name=tool, args=args, message_content=content,
+                    step_id=str(payload.get("step_id") or ""))
+            entry = {"intent_key": key, "tool": tool, "applied": bool(applied)}
+            if call_id:
+                entry["call_id"] = call_id
+            verified.append(entry)
         return verified
 
     @staticmethod
@@ -688,6 +702,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
         loop_result: dict[str, Any] | None = None
         loop_error: str | None = None
         jit_completion: dict[str, Any] | None = None
+        restore_report: dict[str, Any] = {
+            "enabled": bool(getattr(self.config, "context_restore_enabled", False)),
+            "status": "not_needed",
+        }
+        restore_initial_messages: list[dict[str, Any]] | None = None
         context = None
         verification = None
         timed_out = False
@@ -809,6 +828,81 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
                 return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
+
+            if (jit_manager is not None
+                    and bool(getattr(self.config, "context_restore_enabled", False))
+                    and resume_plan.get("status") == "resumed"):
+                restored = jit_manager.replay_rebuild(expected_project=jit_manager.project)
+                restore_report = {
+                    "enabled": True,
+                    "status": str(restored.get("status") or ""),
+                    "reason": str(restored.get("reason") or restored.get("restore_block_reason") or ""),
+                    "restore_allowed": bool(restored.get("restore_allowed")),
+                    "checkpoint_seq": restored.get("checkpoint_seq"),
+                    "entries_read": restored.get("entries_read"),
+                    "history_count": restored.get("history_count"),
+                    "unsettled_request": bool(restored.get("unsettled_request")),
+                    "protocol": restored.get("protocol"),
+                    "message_digest": restored.get("message_digest"),
+                    "tools_digest": restored.get("tools_digest"),
+                    "missing_calls": list(restored.get("missing_calls") or []),
+                    "confirmed_calls": list(restored.get("confirmed_calls") or []),
+                }
+                if restored.get("status") == "no_checkpoint":
+                    # No consistent boundary exists yet; pending intents were already
+                    # verified above and the existing P1 fresh-start path continues.
+                    restore_report["status"] = "no_checkpoint"
+                    restore_report["reason"] = "no_checkpoint"
+                    restore_report["fallback"] = "fresh_start_after_verification"
+                    restore_report["restore_allowed"] = False
+                    reset = jit_manager.save_reset_checkpoint()
+                    restore_report["history_reset"] = bool(reset.get("ok"))
+                elif restored.get("status") != "rebuilt" or not restored.get("restore_allowed"):
+                    reason = (str(restored.get("reason") or restored.get("restore_block_reason")
+                                  or restored.get("status") or "unavailable"))
+                    raise RuntimeError(
+                        f"context_resume_blocked[restore_{reason}]: context restore was not "
+                        "authorized; no model request or tool was started")
+                else:
+                    from .context.session_log import compare_requests
+                    tool_check = compare_requests(
+                        restored["messages"], restored["messages"], tools, restored.get("tools") or [])
+                    if not tool_check.get("matches"):
+                        restore_report["status"] = "tool_schema_mismatch"
+                        raise RuntimeError(
+                            "context_resume_blocked[restore_tool_schema_mismatch]: current tool "
+                            "schemas differ from the checkpointed request; no request was sent")
+                    checkpoint_row = jit_manager.store.get_checkpoint(jit_manager.task_id)
+                    pressure: dict[str, Any] = {}
+                    if checkpoint_row is not None:
+                        try:
+                            parsed = json.loads(getattr(checkpoint_row, "pressure_json", "{}") or "{}")
+                            pressure = parsed if isinstance(parsed, dict) else {}
+                        except (TypeError, ValueError):
+                            pressure = {}
+                    jit_manager.seed_pressure(pressure)
+                    restore_initial_messages = [
+                        *restored.get("base_messages", []),
+                        *[{key: message[key] for key in
+                           ("role", "content", "tool_calls", "tool_call_id", "name")
+                           if key in message}
+                          for message in restored.get("history_messages", [])]]
+                    restore_report["status"] = "restored"
+                    restore_report["restore_allowed"] = True
+                    restore_report["base_messages"] = len(restored.get("base_messages") or [])
+                    restore_report["history_messages"] = len(restored.get("history_messages") or [])
+
+            if (jit_manager is not None
+                    and jit_manager.session_log is not None
+                    and restore_report.get("status") != "restored"
+                    and not restore_report.get("history_reset")
+                    and jit_manager.store.get_checkpoint(jit_manager.task_id) is not None):
+                # Fresh attempt (restore off or an unsupported boundary): open a new
+                # visible-history boundary so a previous attempt's history is never
+                # mixed into this attempt's rebuild or shadow comparison.
+                reset = jit_manager.save_reset_checkpoint()
+                restore_report["history_reset"] = bool(reset.get("ok"))
+
 
             def _file_hashes(files: dict[str, bytes]) -> dict[str, str]:
                 return {path: hashlib.sha256(raw).hexdigest() for path, raw in files.items()}
@@ -1502,13 +1596,23 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 if not initial_served["done"]:
                     initial_served["done"] = True
                     fresh.extend(initial_events)
+                incoming: list[dict[str, Any]] = []
                 if poll_inbox is not None:
                     incoming = list(poll_inbox() or [])
                     state_for_review["events"].extend(incoming)
                     if not self.config.executor_review_enabled:
                         fresh.extend(incoming)
                 acked: list[dict[str, Any]] = []
-                for item in fresh:
+                # An in-flight amendment must take effect before the next tool
+                # call even while the review gate holds the round for explicit
+                # re-confirmation. Ingesting is durable and idempotent (event
+                # ids dedupe), so readonly/revoked constraints cannot be
+                # overtaken by an old model reply still in this tool group.
+                pending = list(fresh)
+                if self.config.executor_review_enabled:
+                    # With review off, incoming events are already in `fresh`.
+                    pending.extend(incoming)
+                for item in pending:
                     if jit_manager is not None:
                         jit_manager.ingest_event(item, source="inbox")
                     acked.append(item)
@@ -1545,6 +1649,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         verify_intent=verify_intent if jit_manager is not None else None,
                         on_step_committed=commit_step_snapshot if jit_manager is not None else None,
                         prepare_step_commit=prepare_step_commit if jit_manager is not None else None,
+                        initial_messages=restore_initial_messages,
                     )
                 except (ModelWorkerError, ModelOutputTruncated) as exc:
                     loop_error = str(exc)
@@ -1781,6 +1886,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "budget": usage,
             "context_management": jit_enabled,
             "context": jit_manager.snapshot() if jit_manager else None,
+            "context_shadow_compare": dict(jit_manager.shadow_stats) if jit_manager else None,
+            "context_restore": restore_report,
             "context_metrics": list((loop_result or {}).get("context_metrics") or []),
             "context_tool_pairing": (loop_result or {}).get("tool_pairing"),
             "context_completion": jit_completion,

@@ -5,19 +5,22 @@ from copy import deepcopy
 import hashlib
 import json
 import re
+import uuid
 from typing import Any, Callable
 
 from ...application import execution_book as book
-from ...application.context_builder import estimate_tokens
+from ...application.context_builder import estimate_tokens, redact_sensitive_text
 from ...domain.clock import now
 from .checkpoint import CheckpointManager, LeaseConflict
 from .config import ContextSettings
 from .dependencies import DependencyGraph
 from .memory import ContextMemory
 from .models import Checkpoint, Dependency, TaskState
-from .session_log import SessionLog, visible_digest
-from .storage import ContextStore
-from .working_set import Assembly, ContextBudgetError, WorkingSetBuilder, verify_tool_pairing
+from .session_log import SessionLog, compare_requests, visible_digest, visible_digest_legacy
+from .storage import ContextStore, SessionLogConflict
+from .working_set import (
+    REPLAY_REVIEW, Assembly, ContextBudgetError, WorkingSetBuilder, verify_tool_pairing,
+)
 
 # Generic safety directives only; business vocabulary must arrive as structured deltas.
 _READONLY_RE = re.compile(
@@ -111,9 +114,21 @@ class JITContextManager:
         self._base_messages: list[dict[str, Any]] | None = None
         self._raw_input_tokens_total = 0
         self._entry_truncated_tokens_total = 0
+        self.restore_enabled = bool(getattr(self.settings, "restore_enabled", False))
+        self._base_artifact_id = ""
+        self._tools_artifact_id = ""
+        self._last_request_id = ""
+        self._last_pressure_snapshot: dict[str, Any] = {}
+        self._notice_counter = 0
+        self._recovery_state: dict[str, Any] | None = None
+        self.shadow_stats: dict[str, Any] = {
+            "main_requests": 0, "compared": 0, "matched": 0, "diff": 0,
+            "uncomparable": 0, "errors": 0, "uncomparable_reasons": {},
+            "disabled_reasons": {}, "requests": [],
+        }
 
     def _session(self, kind: str, payload: dict[str, Any], *, correlation_id: str = "",
-                 sensitive: bool = False, step_id: str = "") -> dict[str, Any] | None:
+                 sensitive: bool = False, step_id: str = "", event_id: str = "") -> dict[str, Any] | None:
         """Append one durable event; fail closed for subsequent side effects."""
         if self.session_log is None or not self.task_id:
             return None
@@ -121,7 +136,7 @@ class JITContextManager:
             revision = self.store.get_state(self.task_id)
             entry = self.session_log.append(
                 self.task_id,
-                event_id=f"session:{self.task_id}:{kind}:{correlation_id or self.session_log.last_seq(self.task_id) + 1}",
+                event_id=event_id or f"session:{self.task_id}:{kind}:{correlation_id or self.session_log.last_seq(self.task_id) + 1}",
                 kind=kind, payload=payload, project=self.project,
                 task_revision=revision.revision if revision else 0,
                 assignment=self.assignment, epoch=self.epoch, round=self.round,
@@ -134,20 +149,79 @@ class JITContextManager:
             self.session_write_failure = f"{type(exc).__name__}: {exc}"
             raise
 
+    def _session_safe(self, kind: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any] | None:
+        """Best-effort non-intent journal write: failures are surfaced, not fatal."""
+        try:
+            return self._session(kind, payload, **kwargs)
+        except Exception:  # noqa: BLE001 - recorded in session_write_failure
+            return None
+
     @property
     def _effective_owner(self) -> str:
         return self.owner or "worker"
 
-    def _session_checkpoint_fields(self) -> dict[str, Any]:
+    def _workset_ref(self, state: TaskState) -> str:
+        step_id = str((state.current_step or {}).get("id") or "S1")
+        items: list[dict[str, Any]] = []
+        try:
+            for pin in self.store.pins(self.task_id, status="active"):
+                info = self.store.get_info(str(pin.get("info_id") or ""))
+                if info is not None and info.task_id == self.task_id:
+                    items.append({"info_id": info.object_id, "version": info.source_version,
+                                  "kind": "pin", "level": "L2"})
+            for item in self.store.workset(self.task_id, step_id):
+                info = self.store.get_info(item.info_id)
+                if info is not None and info.task_id == self.task_id:
+                    items.append({"info_id": info.object_id, "version": info.source_version,
+                                  "kind": "workset", "level": item.level})
+            for edge in self.store.dependencies(self.task_id):
+                if edge.status == "active" and edge.strength == "hard":
+                    info = self.store.get_info(edge.dst)
+                    if info is not None and info.task_id == self.task_id:
+                        items.append({"info_id": info.object_id, "version": info.source_version,
+                                      "kind": "hard", "level": "L2"})
+        except Exception:  # noqa: BLE001 - refs are best effort metadata
+            items = []
+        unique = {json.dumps(item, sort_keys=True): item for item in items}
+        ordered = [unique[key] for key in sorted(unique)]
+        return json.dumps(ordered, ensure_ascii=False, sort_keys=True)
+
+    def _session_checkpoint_fields(self, *, history_ref: str = "",
+                                   fresh_boundary: bool = False) -> dict[str, Any]:
         if self.session_log is None or not self.task_id:
             return {}
+        try:
+            state = self.state
+            workset_ref = self._workset_ref(state)
+            state_revision = state.revision
+        except Exception:  # noqa: BLE001
+            workset_ref = ""
+            state_revision = 0
         return {
             "last_seq": self.session_log.last_seq(self.task_id),
             "assignment": self.assignment,
             "epoch": self.epoch,
             "tools_version": self._tools_version,
             "prompt_version": self._prompt_version,
+            "project": self.project,
+            "state_revision": state_revision,
+            "workset_ref": workset_ref,
+            "base_ref": "" if fresh_boundary else self._base_artifact_id,
+            "tools_ref": "" if fresh_boundary else self._tools_artifact_id,
+            "history_ref": history_ref,
+            "pressure_json": json.dumps(self._pressure_snapshot(), ensure_ascii=False, sort_keys=True),
         }
+
+    def _store_history_artifact(self, messages: list[dict[str, Any]]) -> str:
+        if self.session_log is None or not self.task_id:
+            return ""
+        content = json.dumps(messages, ensure_ascii=False, sort_keys=True)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        artifact_id = f"{self.task_id}:checkpoint_history:{digest[:24]}"
+        self.store.save_artifact(self.task_id, artifact_id=artifact_id,
+                                 kind="checkpoint_history", content=content,
+                                 project=self.project, replayable=True)
+        return artifact_id
 
     # -- lifecycle --------------------------------------------------------
     def start_task(self, *, task_id: str, goal: str, constraints: list[str],
@@ -606,6 +680,27 @@ class JITContextManager:
         }
         return messages
 
+    def _pressure_snapshot(self) -> dict[str, Any]:
+        hook = self.builder.pressure
+        return {
+            "observed": {key: [value[0], value[1]] for key, value in hook.observed.items()},
+            "notes": dict(hook.notes),
+            "choices": {key: list(value) for key, value in hook.choices.items()},
+            "processed": sorted(hook.processed),
+            "retention_seq": int(hook.retention_seq),
+            "usage_ratio": float(hook.usage_ratio),
+        }
+
+    def _store_protocol_artifact(self, *, kind: str, content: str, digest: str) -> dict[str, Any]:
+        clean = redact_sensitive_text(content, max_chars=0)
+        replayable = clean == content
+        artifact_id = f"{self.task_id}:{kind}:{hashlib.sha256(clean.encode('utf-8')).hexdigest()[:24]}"
+        saved = self.store.save_artifact(
+            self.task_id, artifact_id=artifact_id, kind=kind, content=clean,
+            project=self.project, replayable=replayable)
+        return {"artifact_id": artifact_id, "sha256": saved["sha256"],
+                "replayable": replayable, "source_sha256": digest}
+
     def before_request(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                        turn: int, *, review=None) -> Assembly:
         applied = self.sync_instructions()
@@ -622,6 +717,33 @@ class JITContextManager:
                           and messages[1].get("content", "").startswith("WORKING STATE ")) else 2
             messages = [*self._base_messages, *messages[start:]]
         step_id = str(state.current_step.get("id") or "S1")
+        request_id = f"{self.task_id}:req:{uuid.uuid4().hex[:16]}"
+        if self.session_log is not None and self.task_id:
+            self._tools_version = hashlib.sha256(
+                json.dumps(tools, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+            base_json = json.dumps(self._base_messages, ensure_ascii=False)
+            tools_json = json.dumps(tools, ensure_ascii=False, sort_keys=True, default=str)
+            base_art = self._store_protocol_artifact(
+                kind="request_base", content=base_json,
+                digest=hashlib.sha256(base_json.encode("utf-8")).hexdigest())
+            tools_art = self._store_protocol_artifact(
+                kind="tool_schema", content=tools_json,
+                digest=hashlib.sha256(tools_json.encode("utf-8")).hexdigest())
+            self._base_artifact_id = base_art["artifact_id"]
+            self._tools_artifact_id = tools_art["artifact_id"]
+            self._last_pressure_snapshot = self._pressure_snapshot()
+            self._session_safe("request_meta", {
+                "request_id": request_id, "turn": int(turn), "round": self.round,
+                "step_id": step_id, "task_revision": state.revision,
+                "instruction_version": state.instruction_version,
+                "tools_version": self._tools_version,
+                "base_ref": base_art["artifact_id"], "base_sha256": base_art["sha256"],
+                "base_replayable": base_art["replayable"],
+                "tools_ref": tools_art["artifact_id"], "tools_sha256": tools_art["sha256"],
+                "tools_replayable": tools_art["replayable"],
+                "pressure": self._last_pressure_snapshot,
+                "applied_instructions": applied,
+            }, correlation_id=request_id, event_id=f"{request_id}:meta")
         assembly = self.builder.assemble(messages=messages, tools=tools, state=state,
                                          turn=turn, step_id=step_id, review=review)
         assembly.metrics["applied_instructions"] = applied
@@ -629,22 +751,23 @@ class JITContextManager:
         assembly.metrics["suspended"] = state.suspended
         assembly.metrics["tool_raw_input_tokens"] = self._raw_input_tokens_total
         assembly.metrics["entry_truncated_tokens"] = self._entry_truncated_tokens_total
+        assembly.metrics["request_id"] = request_id
         self.metrics.append(assembly.metrics)
         if self.session_log is not None and self.task_id:
-            self._tools_version = hashlib.sha256(
-                json.dumps(tools, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
-            self._prompt_version = visible_digest(messages)
-            self._last_request_correlation = (
-                f"{self.task_id}:turn:{turn}:{self.round}:{self._prompt_version[:12]}")
+            self._prompt_version = visible_digest(assembly.messages)
+            self._last_request_id = request_id
             tool_names = []
             for spec in tools:
                 function = spec.get("function") if isinstance(spec, dict) else None
                 if isinstance(function, dict) and function.get("name"):
                     tool_names.append(str(function["name"]))
-            self._session("model_request", {
-                "turn": int(turn), "tools_version": self._tools_version,
+            self._session_safe("model_request", {
+                "request_id": request_id, "turn": int(turn),
+                "tools_version": self._tools_version,
                 "prompt_version": self._prompt_version, "tool_names": tool_names[:100],
-            }, correlation_id=self._last_request_correlation)
+                "request_meta": {"base_ref": self._base_artifact_id,
+                                 "tools_ref": self._tools_artifact_id},
+            }, correlation_id=request_id, event_id=f"{request_id}:model_request")
         return assembly
 
     def mutate(self, mutator: Callable[[TaskState], None], *, expected_revision: int | None = None) -> dict[str, Any]:
@@ -734,20 +857,89 @@ class JITContextManager:
                                              old_version=old_version, new_version=new_version)
 
     def record_visible_note(self, call_id: str, text: str) -> None:
-        """Only public assistant text, never reasoning_content or protocol fields."""
+        """Legacy visible note (kept for older callers); never reasoning_content."""
         step = self.state.current_step.get("id", "S1")
         note = self.memory.save(self.task_id, info_type="assistant_note", content=text,
                                 content_ref="assistant", source_step=step)
         self.builder.pressure.note(self.task_id, call_id, note["id"], text, step)
-        self._session("assistant_message",
-                      {"visible_text": text[:self.settings.tool_preview_chars],
-                       "info_id": note["id"]},
-                      correlation_id=call_id, step_id=step)
+        self._session_safe("assistant_message",
+                           {"visible_text": text, "content": text, "info_id": note["id"],
+                            "tool_calls": []},
+                           correlation_id=call_id, step_id=step)
 
-    def record_tool(self, *, call_id: str, name: str, args: dict[str, Any], result: str,
-                    step_id: str, source_version: str = "") -> dict[str, Any]:
-        """Record objective facts; large output is externalized before reaching the model."""
-        if not self.store.record_event(f"tool:{call_id}", self.task_id, "tool_result",
+    def record_assistant_reply(self, content: str, calls: list[dict[str, Any]] | None = None,
+                               *, step_id: str = "", request_id: str = "") -> dict[str, Any] | None:
+        """Record one complete assistant message group exactly once per model reply."""
+        step = step_id or str(self.state.current_step.get("id") or "S1")
+        normalized: list[dict[str, Any]] = []
+        for call in calls or []:
+            if not isinstance(call, dict):
+                continue
+            arguments = call.get("arguments")
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments if arguments is not None else {},
+                                       ensure_ascii=False, sort_keys=True)
+            normalized.append({"id": str(call.get("id") or ""),
+                               "name": str(call.get("name") or ""),
+                               "arguments": arguments})
+        if content and normalized:
+            try:
+                note = self.memory.save(self.task_id, info_type="assistant_note", content=content,
+                                        content_ref="assistant", source_step=step)
+                self.builder.pressure.note(self.task_id, normalized[0]["id"], note["id"],
+                                           content, step)
+            except Exception:  # noqa: BLE001 - note bookkeeping must not change the reply
+                pass
+        rid = request_id or self._last_request_id or f"reply:{uuid.uuid4().hex[:16]}"
+        return self._session_safe(
+            "assistant_message",
+            {"visible_text": content, "content": content, "tool_calls": normalized},
+            correlation_id=rid, step_id=step, event_id=f"{rid}:assistant")
+
+    def record_notice(self, role: str, content: str, *, step_id: str = "") -> dict[str, Any] | None:
+        """Record a program-owned conversation notice that stays in the live history."""
+        step = step_id or str(self.state.current_step.get("id") or "S1")
+        self._notice_counter += 1
+        base = self._last_request_id or f"notice:{uuid.uuid4().hex[:12]}"
+        return self._session_safe(
+            "conversation_notice", {"role": role, "content": content},
+            correlation_id=base, step_id=step, event_id=f"{base}:notice:{self._notice_counter}")
+
+    def record_verified_intent_result(self, *, call_id: str, name: str, args: dict[str, Any],
+                                      message_content: str, step_id: str = "") -> None:
+        """Record a program-verified result for an intent recovered after a crash."""
+        if not call_id or self.session_log is None:
+            return
+        step = step_id or str(self.state.current_step.get("id") or "S1")
+        try:
+            observation = self.record_tool_observation(
+                call_id=call_id, name=name, args=args, result=message_content, step_id=step)
+            if observation.get("duplicate"):
+                return
+            self.record_tool_result_event(
+                call_id=call_id, name=name, observation=observation,
+                message_content=message_content, step_id=step)
+        except Exception:  # noqa: BLE001 - recovery evidence is best effort
+            pass
+
+    def record_system_notice(self, content: str, *, keep_in_history: bool = True,
+                             step_id: str = "") -> dict[str, Any] | None:
+        if keep_in_history:
+            return self.record_notice("system", content, step_id=step_id)
+        step = step_id or str(self.state.current_step.get("id") or "S1")
+        self._notice_counter += 1
+        base = self._last_request_id or f"notice:{uuid.uuid4().hex[:12]}"
+        return self._session_safe(
+            "system_notice", {"role": "system", "content": content},
+            correlation_id=base, step_id=step,
+            event_id=f"{base}:system_notice:{self._notice_counter}")
+
+    def record_tool_observation(self, *, call_id: str, name: str, args: dict[str, Any],
+                                result: str, step_id: str, source_version: str = "") -> dict[str, Any]:
+        """Persist objective facts; large output is externalized before reaching the model."""
+        # Dedupe is scoped to the current execution epoch: a fresh attempt after a crash
+        # may legitimately reuse the same model-generated call id in its new history.
+        if not self.store.record_event(f"tool:{self.epoch}:{call_id}", self.task_id, "tool_result",
                                        {"name": name, "step_id": step_id}):
             return {"ok": True, "call_id": call_id, "duplicate": True}
         raw_tokens = estimate_tokens(result)
@@ -771,16 +963,37 @@ class JITContextManager:
         # Every tool output is a read observation; only a model declaration creates a business edge.
         self.graph.add(Dependency(self.task_id, step_id, info_id, source_version,
                                   "reads", "soft", "program", "tool output recorded"))
-        self._session("tool_result", {
-            "name": name, "call_id": call_id, "info_id": info_id,
-            "preview": stored["preview"][:self.settings.tool_preview_chars],
-            "content_ref": stored.get("content_ref") or "",
-            "source_version": source_version,
-        }, correlation_id=call_id, step_id=step_id)
         return {"ok": True, "call_id": call_id, "info_id": info_id,
                 "truncated": shortened, "preview": stored["preview"],
-                "first_failure": stored["first_failure"],
-                "raw_tokens": raw_tokens}
+                "first_failure": stored["first_failure"], "raw_tokens": raw_tokens,
+                "content_ref": stored.get("content_ref") or "",
+                "source_version": source_version}
+
+    def record_tool_result_event(self, *, call_id: str, name: str, observation: dict[str, Any],
+                                 message_content: str, step_id: str) -> None:
+        self._session("tool_result", {
+            "name": name, "call_id": call_id, "info_id": observation.get("info_id", ""),
+            "preview": str(observation.get("preview") or "")[:self.settings.tool_preview_chars],
+            "content_ref": observation.get("content_ref", ""),
+            "source_version": observation.get("source_version", ""),
+            "message_content": message_content,
+        }, correlation_id=call_id, step_id=step_id,
+            event_id=f"session:{self.task_id}:tool_result:{self.epoch}:{call_id}")
+
+    def record_tool(self, *, call_id: str, name: str, args: dict[str, Any], result: str,
+                    step_id: str, source_version: str = "",
+                    message_content: str | None = None) -> dict[str, Any]:
+        observation = self.record_tool_observation(
+            call_id=call_id, name=name, args=args, result=result,
+            step_id=step_id, source_version=source_version)
+        if observation.get("duplicate"):
+            return observation
+        self.record_tool_result_event(
+            call_id=call_id, name=name, observation=observation,
+            message_content=result if message_content is None else message_content,
+            step_id=step_id)
+        return {key: observation[key] for key in
+                ("ok", "call_id", "info_id", "truncated", "preview", "first_failure", "raw_tokens")}
 
     def note_mutation(self, tool: str, ok: bool = True) -> dict[str, Any]:
         """Record that a side-effect tool actually ran (used for readonly exemption and audit)."""
@@ -1244,11 +1457,13 @@ class JITContextManager:
             "step_id": completed, "revision": updated["revision"],
             "snapshot_sha256": snapshot_sha256, "snapshot_ref": effective_ref,
         }, correlation_id=f"step:{completed}:{updated['revision']}", step_id=completed)
+        history_ref = (self._store_history_artifact([])
+                       if self.session_log is not None and self.task_id else "")
         self.checkpoints.save(state, cursor=self._cursor(), snapshot_sha256=snapshot_sha256,
                               snapshot_ref=effective_ref,
                               evidence=[{"step_id": completed, **normalized_evidence}],
                               budget_ref=state.budget_ref, lease_until=self._lease_until(),
-                              **self._session_checkpoint_fields())
+                              **self._session_checkpoint_fields(history_ref=history_ref))
         return {"ok": True, "status": "completed", "step_id": completed,
                 "revision": updated["revision"], "next_step": state.current_step.get("id"),
                 "finished": state.finished, "snapshot_ref": effective_ref,
@@ -1449,17 +1664,65 @@ class JITContextManager:
 
     def save_checkpoint(self, *, snapshot_sha256: str, snapshot_ref: str,
                         cursor: int | None = None, pending: list[dict[str, Any]] | None = None,
-                        evidence: list[dict[str, Any]] | None = None, budget_ref: str = "") -> dict[str, Any]:
+                        evidence: list[dict[str, Any]] | None = None, budget_ref: str = "",
+                        history: list[dict[str, Any]] | None = None,
+                        fresh_boundary: bool = False) -> dict[str, Any]:
+        history_ref = ""
+        if self.session_log is not None and self.task_id:
+            if history is None:
+                previous = self.store.get_checkpoint(self.task_id)
+                history_ref = previous.history_ref if previous is not None else ""
+                if not history_ref:
+                    history_ref = self._store_history_artifact([])
+            else:
+                history_ref = self._store_history_artifact(history)
         try:
             checkpoint = self.checkpoints.save(
                 self.state, cursor=self._cursor() if cursor is None else cursor,
                 snapshot_sha256=snapshot_sha256, snapshot_ref=snapshot_ref,
                 pending=pending, evidence=evidence, budget_ref=budget_ref or self.state.budget_ref,
-                lease_until=self._lease_until(), **self._session_checkpoint_fields(),
+                lease_until=self._lease_until(),
+                **self._session_checkpoint_fields(history_ref=history_ref,
+                                                  fresh_boundary=fresh_boundary),
             )
         except LeaseConflict as exc:
             return {"ok": False, "error": "LEASE_CONFLICT", "reason": str(exc)}
         return {"ok": True, "checkpoint": checkpoint.to_dict()}
+
+    def save_progress_checkpoint(self) -> dict[str, Any]:
+        """Persist a consistent boundary after a completed tool group (shadow/restore only)."""
+        if self.session_log is None or not self.task_id:
+            return {"ok": False, "skipped": "session_log_disabled"}
+        previous = self.store.get_checkpoint(self.task_id)
+        previous_seq = int(previous.last_seq) if previous is not None and previous.last_seq else 0
+        history: list[dict[str, Any]] = []
+        if previous is not None and previous.history_ref:
+            loaded = self.store.get_artifact(previous.history_ref, task_id=self.task_id,
+                                             expected_project=self.project)
+            if not loaded.get("ok"):
+                return {"ok": False, "error": "history_artifact_unavailable",
+                        "reason": loaded.get("reason")}
+            try:
+                parsed = json.loads(loaded["content"])
+            except ValueError:
+                return {"ok": False, "error": "history_artifact_corrupt"}
+            if not isinstance(parsed, list):
+                return {"ok": False, "error": "history_artifact_corrupt"}
+            history = parsed
+        projected = self.session_log.history_since(
+            self.task_id, after_seq=previous_seq, expected_project=self.project)
+        if projected.get("status") != "ok":
+            return {"ok": False, "error": projected.get("reason") or projected.get("status")}
+        history = [*history, *projected["messages"]]
+        return self.save_checkpoint(
+            snapshot_sha256=str(previous.snapshot_sha256) if previous is not None else "",
+            snapshot_ref=str(previous.snapshot_ref) if previous is not None else "",
+            evidence=list(previous.evidence) if previous is not None else [],
+            pending=list(previous.pending) if previous is not None else [],
+            budget_ref=(str(previous.budget_ref) if previous is not None and previous.budget_ref
+                        else self.state.budget_ref),
+            history=history,
+        )
 
     def plan_read(self, section: str, ids: list[str] | None = None, cursor: int = 0,
                   limit: int = 5) -> dict[str, Any]:
@@ -1494,6 +1757,338 @@ class JITContextManager:
                                       == result["message_digest"])
         return result
 
+    def seed_pressure(self, snapshot: dict[str, Any]) -> None:
+        """Seed the pressure hook from a persisted snapshot (replay only; no model calls)."""
+        hook = self.builder.pressure
+        hook.task = self.task_id
+        observed: dict[str, Any] = {}
+        for key, value in (snapshot.get("observed") or {}).items():
+            if isinstance(value, (list, tuple)) and len(value) == 2:
+                observed[str(key)] = (value[0], str(value[1]))
+        hook.observed = observed
+        hook.notes = {str(k): str(v) for k, v in (snapshot.get("notes") or {}).items()}
+        try:
+            hook.usage_ratio = float(snapshot.get("usage_ratio") or 1.0)
+        except (TypeError, ValueError):
+            hook.usage_ratio = 1.0
+        choices: dict[str, list[Any]] = {}
+        for key, value in (snapshot.get("choices") or {}).items():
+            if isinstance(value, (list, tuple)) and len(value) >= 2:
+                choices[str(key)] = [value[0], value[1]]
+        hook.choices = choices
+        hook.processed = {str(call) for call in (snapshot.get("processed") or []) if call}
+        hook.retention_seq = int(snapshot.get("retention_seq") or 0)
+
+    def _load_protocol_artifact(self, ref: str, kind: str, project: str) -> dict[str, Any]:
+        if not ref:
+            return {"ok": False, "reason": "missing"}
+        loaded = self.store.get_artifact(ref, task_id=self.task_id, expected_project=project)
+        if not loaded.get("ok"):
+            reason = str(loaded.get("reason") or "artifact_missing")
+            if reason == "artifact_foreign_project":
+                reason = "project_mismatch"
+            return {"ok": False, "reason": reason}
+        if str(loaded.get("kind") or "") != kind:
+            return {"ok": False, "reason": "artifact_corrupt"}
+        if not loaded.get("replayable"):
+            return {"ok": False, "reason": "sensitive_payload_not_replayable"}
+        try:
+            value = json.loads(loaded["content"])
+        except ValueError:
+            return {"ok": False, "reason": "artifact_corrupt"}
+        return {"ok": True, "value": value, "sha256": loaded.get("sha256")}
+
+    def _restore_gate(self, checkpoint: Checkpoint, rebuilt: dict[str, Any],
+                      result: dict[str, Any], authorize: Callable[[str, Any], bool] | None
+                      ) -> tuple[bool, str]:
+        if not self.restore_enabled:
+            return False, "restore_disabled"
+        if not (result.get("protocol") or {}).get("ok"):
+            return False, "protocol_broken"
+        if rebuilt.get("unsettled_request"):
+            return False, "unsettled_request"
+        if result.get("request_match") is False:
+            return False, "request_mismatch"
+        pending = [item for item in (checkpoint.pending or [])
+                   if str(item.get("status") or "") != "confirmed"]
+        if pending:
+            return False, "checkpoint_pending"
+        if authorize is not None:
+            if not authorize(self.task_id, checkpoint):
+                return False, "unauthorized"
+        else:
+            lease = self.store.lease_state(self.task_id)
+            owner = str(lease.get("lease_owner") or "")
+            if owner and owner != self._effective_owner and str(lease.get("lease_until") or "") > now():
+                return False, "lease_held"
+        return True, ""
+
+    def replay_rebuild(self, *, live_messages: list[dict[str, Any]] | None = None,
+                       live_tools: list[dict[str, Any]] | None = None,
+                       expected_project: str = "", pressure_snapshot: dict[str, Any] | None = None,
+                       request_id: str = "", turn: int = 0,
+                       authorize: Callable[[str, Any], bool] | None = None) -> dict[str, Any]:
+        """Deterministically reconstruct the next request from the newest checkpoint.
+
+        Reads persisted state, scoped artifacts and events only: never calls a model,
+        never executes tools, never writes budget and never advances the instruction cursor.
+        """
+        if self.session_log is None:
+            return {"status": "disabled", "reason": "session_log_disabled",
+                    "restore_allowed": False, "request_match": False,
+                    "protocol": {"ok": False, "reason": "session_log_disabled"}}
+        project = expected_project or self.project
+        if self.project and project and project != self.project:
+            return {"status": "unauthorized", "reason": "project_mismatch",
+                    "restore_allowed": False, "request_match": False,
+                    "protocol": {"ok": False, "reason": "project_mismatch"}}
+        checkpoint = self.store.get_checkpoint(self.task_id)
+        if checkpoint is None:
+            return {"status": "no_checkpoint", "reason": "no_checkpoint",
+                    "restore_allowed": False, "request_match": False,
+                    "protocol": {"ok": False, "reason": "no_checkpoint"}}
+        if (int(getattr(checkpoint, "checkpoint_version", 0) or 0) >= 4
+                and not checkpoint.base_ref and not checkpoint.tools_ref):
+            # Explicit fresh-start boundary saved after a no-checkpoint fallback: it
+            # carries no protocol base yet, so nothing is restorable from it.
+            return {"status": "no_checkpoint", "reason": "reset_checkpoint",
+                    "restore_allowed": False, "request_match": False,
+                    "protocol": {"ok": False, "reason": "reset_checkpoint"},
+                    "checkpoint_seq": int(checkpoint.last_seq or 0)}
+        if checkpoint.project and project and checkpoint.project != project:
+            return {"status": "unauthorized", "reason": "project_mismatch",
+                    "restore_allowed": False, "request_match": False,
+                    "protocol": {"ok": False, "reason": "project_mismatch"}}
+        rebuilt = self.session_log.rebuild(self.task_id, expected_project=project)
+        if rebuilt.get("status") != "rebuilt":
+            reason = str(rebuilt.get("reason") or rebuilt.get("status") or "unrebuilt")
+            return {**rebuilt, "restore_allowed": False, "request_match": False,
+                    "request_status": str(rebuilt.get("status") or ""),
+                    "protocol": rebuilt.get("protocol") or {"ok": False, "reason": reason},
+                    "restore_block_reason": "protocol_broken"}
+        protocol = rebuilt.get("protocol") or {"ok": True}
+        base = self._load_protocol_artifact(str(checkpoint.base_ref or ""), "request_base", project)
+        tools = self._load_protocol_artifact(str(checkpoint.tools_ref or ""), "tool_schema", project)
+        for label, item in (("base", base), ("tools", tools)):
+            if not item["ok"]:
+                reason = f"checkpoint_{label}_{item['reason']}"
+                return {"status": "needs_verification", "reason": reason,
+                        "restore_allowed": False, "request_match": False,
+                        "restore_block_reason": reason, "protocol": protocol,
+                        "entries_read": int(rebuilt.get("entries_read") or 0),
+                        "checkpoint_seq": int(checkpoint.last_seq)}
+        base_messages = base["value"]
+        tool_specs = tools["value"]
+        if (not isinstance(base_messages, list) or not isinstance(tool_specs, list)
+                or not all(isinstance(item, dict) for item in base_messages)):
+            return {"status": "needs_verification", "reason": "checkpoint_protocol_artifact_corrupt",
+                    "restore_allowed": False, "request_match": False,
+                    "restore_block_reason": "checkpoint_protocol_artifact_corrupt",
+                    "protocol": protocol, "entries_read": int(rebuilt.get("entries_read") or 0),
+                    "checkpoint_seq": int(checkpoint.last_seq)}
+        state = self.store.get_state(self.task_id)
+        if state is None:
+            return {"status": "needs_verification", "reason": "missing_state",
+                    "restore_allowed": False, "request_match": False,
+                    "restore_block_reason": "missing_state", "protocol": protocol,
+                    "entries_read": int(rebuilt.get("entries_read") or 0),
+                    "checkpoint_seq": int(checkpoint.last_seq)}
+        replay = JITContextManager(
+            self.store, self.settings, task_id=self.task_id,
+            project=self.project or project, owner=self.owner,
+            lease_seconds=self.lease_seconds,
+        )
+        snapshot: dict[str, Any] = {}
+        if pressure_snapshot is not None:
+            snapshot = pressure_snapshot
+        else:
+            try:
+                parsed = json.loads(getattr(checkpoint, "pressure_json", "{}") or "{}")
+                snapshot = parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                snapshot = {}
+        replay.seed_pressure(snapshot)
+        scoped = "retention_seq" in snapshot
+        base_seq = int(snapshot.get("retention_seq") or 0)
+        try:
+            for event in self.store.events(self.task_id, kind="context_retention"):
+                payload = event.get("payload") or {}
+                if scoped and int(payload.get("seq") or 0) <= base_seq:
+                    # Already folded into the seeded snapshot; re-applying older events
+                    # would resurrect choices that a fresh tool call had cleared.
+                    continue
+                if payload.get("reset"):
+                    replay.builder.pressure.choices.clear()
+                    continue
+                choices = payload.get("choices") or {}
+                if isinstance(choices, dict):
+                    replay.builder.pressure.choices.update(
+                        {str(k): [v[0], v[1]] for k, v in choices.items()
+                         if isinstance(v, (list, tuple)) and len(v) >= 2})
+        except Exception:  # noqa: BLE001 - retention replay is best effort metadata
+            pass
+        step_id = str((state.current_step or {}).get("id") or "S1")
+        model_messages = [
+            {key: message[key] for key in ("role", "content", "tool_calls", "tool_call_id", "name")
+             if key in message}
+            for message in rebuilt["messages"]
+        ]
+        input_messages = [*base_messages, *model_messages]
+        try:
+            assembly = replay.builder.assemble(
+                messages=input_messages, tools=tool_specs, state=state,
+                turn=turn or int(self.round or 0) + 1, step_id=step_id,
+                review=REPLAY_REVIEW, read_only=True,
+            )
+        except ContextBudgetError as exc:
+            return {"status": "blocked", "reason": "context_budget",
+                    "reason_code": str((exc.metrics or {}).get("reason_code") or ""),
+                    "restore_allowed": False, "request_match": False,
+                    "restore_block_reason": "context_budget", "protocol": protocol,
+                    "entries_read": int(rebuilt.get("entries_read") or 0),
+                    "checkpoint_seq": int(checkpoint.last_seq),
+                    "metrics": dict(exc.metrics or {})}
+        result: dict[str, Any] = {
+            "status": "rebuilt",
+            "messages": assembly.messages,
+            "tools": tool_specs,
+            "history_messages": rebuilt["messages"],
+            "base_messages": base_messages,
+            "protocol": protocol,
+            "entries_read": int(rebuilt.get("entries_read") or 0),
+            "history_count": int(rebuilt.get("history_count") or 0),
+            "last_seq": int(rebuilt.get("last_seq") or checkpoint.last_seq),
+            "checkpoint_seq": int(checkpoint.last_seq),
+            "instruction_cursor": int(rebuilt.get("instruction_cursor") or checkpoint.cursor),
+            "unsettled_request": bool(rebuilt.get("unsettled_request")),
+            "confirmed_calls": list(rebuilt.get("confirmed_calls") or []),
+            "message_digest": visible_digest(assembly.messages),
+            "legacy_digest": visible_digest_legacy(assembly.messages),
+            "tools_digest": hashlib.sha256(json.dumps(
+                tool_specs, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest(),
+            "checkpoint": {
+                "revision": int(checkpoint.revision), "last_seq": int(checkpoint.last_seq),
+                "project": checkpoint.project, "state_revision": int(checkpoint.state_revision),
+                "workset_ref": checkpoint.workset_ref, "base_ref": checkpoint.base_ref,
+                "tools_ref": checkpoint.tools_ref, "history_ref": checkpoint.history_ref,
+                "assignment": checkpoint.assignment, "epoch": int(checkpoint.epoch),
+                "tools_version": checkpoint.tools_version,
+                "prompt_version": checkpoint.prompt_version,
+            },
+            "request_id": request_id,
+            "comparison_version": "v3",
+            "assembly_metrics": dict(assembly.metrics),
+        }
+        comparison = None
+        if live_messages is not None:
+            comparison = compare_requests(live_messages, assembly.messages, live_tools, tool_specs)
+            result["comparison"] = comparison
+            result["request_match"] = bool(comparison["matches"])
+            result["request_status"] = "matched" if comparison["matches"] else "diff"
+        else:
+            result["request_match"] = None
+            result["request_status"] = "reconstructed"
+        allowed, reason = self._restore_gate(checkpoint, rebuilt, result, authorize)
+        result["restore_allowed"] = allowed
+        result["restore_block_reason"] = reason
+        return result
+
+    def shadow_compare(self, live_messages: list[dict[str, Any]],
+                       live_tools: list[dict[str, Any]], *, request_id: str = "",
+                       turn: int = 0) -> dict[str, Any]:
+        """Automatic read-only comparison at the actual send boundary (never changes the request)."""
+        stats = self.shadow_stats
+        stats["main_requests"] = int(stats.get("main_requests") or 0) + 1
+        if not bool(getattr(self.settings, "shadow_rebuild_enabled", False)):
+            reasons = stats.setdefault("disabled_reasons", {})
+            reasons["shadow_disabled"] = int(reasons.get("shadow_disabled") or 0) + 1
+            return {"status": "disabled", "reason": "shadow_rebuild_disabled"}
+        if self.session_log is None:
+            reasons = stats.setdefault("disabled_reasons", {})
+            reasons["session_log_disabled"] = int(reasons.get("session_log_disabled") or 0) + 1
+            return {"status": "disabled", "reason": "session_log_disabled"}
+        checkpoint = self.store.get_checkpoint(self.task_id)
+        if checkpoint is None or not int(checkpoint.last_seq or 0):
+            stats["skipped_no_checkpoint"] = int(stats.get("skipped_no_checkpoint") or 0) + 1
+            entry = {"request_id": request_id, "status": "skipped", "reason": "no_checkpoint"}
+            self._remember_shadow(stats, entry)
+            return entry
+        stats["comparable"] = int(stats.get("comparable") or 0) + 1
+        stats["compared"] = int(stats.get("compared") or 0) + 1
+        try:
+            result = self.replay_rebuild(
+                live_messages=live_messages, live_tools=live_tools,
+                expected_project=self.project, request_id=request_id,
+                pressure_snapshot=self._last_pressure_snapshot, turn=turn)
+        except Exception as exc:  # noqa: BLE001 - shadow failures never affect the main path
+            stats["errors"] = int(stats.get("errors") or 0) + 1
+            entry = {"request_id": request_id, "status": "error",
+                     "reason": type(exc).__name__}
+            self._remember_shadow(stats, entry)
+            self._record_shadow_event(entry)
+            return entry
+        if result.get("status") == "rebuilt":
+            comparison = result.get("comparison") or {}
+            if result.get("request_match"):
+                stats["matched"] = int(stats.get("matched") or 0) + 1
+                status = "matched"
+            else:
+                stats["diff"] = int(stats.get("diff") or 0) + 1
+                status = "diff"
+            entry = {"request_id": request_id, "status": status,
+                     "differences": list(comparison.get("differences") or [])[:12],
+                     "message_count": comparison.get("message_count"),
+                     "entries_read": result.get("entries_read"),
+                     "checkpoint_seq": result.get("checkpoint_seq")}
+        else:
+            stats["uncomparable"] = int(stats.get("uncomparable") or 0) + 1
+            reason = str(result.get("reason") or result.get("status") or "uncomparable")
+            reasons = stats.setdefault("uncomparable_reasons", {})
+            reasons[reason] = int(reasons.get(reason) or 0) + 1
+            entry = {"request_id": request_id, "status": "uncomparable", "reason": reason,
+                     "checkpoint_seq": result.get("checkpoint_seq")}
+        self._remember_shadow(stats, entry)
+        self._record_shadow_event(entry)
+        return entry
+
+    @staticmethod
+    def _remember_shadow(stats: dict[str, Any], entry: dict[str, Any]) -> None:
+        requests = stats.setdefault("requests", [])
+        requests.append(entry)
+        if len(requests) > 200:
+            del requests[:-200]
+
+    def _record_shadow_event(self, entry: dict[str, Any]) -> None:
+        if self.session_log is None:
+            return
+        request_id = str(entry.get("request_id") or "")
+        self._session_safe(
+            "shadow_compare",
+            {"request_id": request_id, "status": entry.get("status", ""),
+             "reason": entry.get("reason", ""),
+             "difference_count": len(entry.get("differences") or []),
+             "message_count": entry.get("message_count"),
+             "entries_read": entry.get("entries_read"),
+             "checkpoint_seq": entry.get("checkpoint_seq")},
+            correlation_id=request_id, event_id=f"{request_id}:shadow_compare",
+        )
+
+    def save_reset_checkpoint(self) -> dict[str, Any]:
+        """Start a new visible-history boundary (fresh-start fallback after crash)."""
+        if self.session_log is None or not self.task_id:
+            return {"ok": False, "skipped": "session_log_disabled"}
+        hook = self.builder.pressure
+        hook._restore(self.task_id)
+        hook.choices.clear()
+        hook.observed.clear()
+        hook.processed.clear()
+        hook.notes.clear()
+        hook.last_review = None
+        hook._record_retention(self.task_id, {"choices": {}, "reset": True})
+        return self.save_checkpoint(
+            snapshot_sha256="", snapshot_ref="", evidence=[], pending=[],
+            budget_ref=self.state.budget_ref, history=[], fresh_boundary=True)
+
     def prune_session_log(self, *, before_seq: int) -> int:
         if self.session_log is None:
             return 0
@@ -1518,7 +2113,8 @@ class JITContextManager:
         state = self.state
         return f"{self.task_id}|{step_id}|{tool}|{digest}|i{state.instruction_version}"
 
-    def begin_side_effect(self, *, step_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    def begin_side_effect(self, *, step_id: str, tool: str, args: dict[str, Any],
+                          call_id: str = "") -> dict[str, Any]:
         """Persist intent before a side effect; report duplicates for dedupe or verification."""
         key = self.side_effect_key(step_id=step_id, tool=tool, args=args)
         if self.session_write_failure:
@@ -1528,7 +2124,9 @@ class JITContextManager:
                         ("token", "secret", "password", "api_key", "authorization"))
         self._session("tool_intent", {
             "intent_key": key, "step_id": step_id, "tool": tool, "args": args,
-        }, correlation_id=key, sensitive=sensitive, step_id=step_id)
+            "call_id": call_id,
+        }, correlation_id=key, sensitive=sensitive, step_id=step_id,
+            event_id=(f"session:{self.task_id}:tool_intent:{key}:{call_id}" if call_id else ""))
         existing = [item for item in self.store.intents(self.task_id)
                     if item.get("intent_key") == key]
         if existing:
@@ -1547,7 +2145,7 @@ class JITContextManager:
             return {"ok": True, "intent_key": key, "duplicate": False,
                     "retry": True, "status": "retry"}
         payload = {
-            "step_id": step_id, "tool": tool, "args": args,
+            "step_id": step_id, "tool": tool, "args": args, "call_id": call_id,
             "owner": self._effective_owner,
             "args_sha256": hashlib.sha256(json.dumps(
                 args, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest(),
@@ -1559,12 +2157,19 @@ class JITContextManager:
         return {"ok": True, "intent_key": key, "duplicate": not created,
                 "status": "pending", "result": {}}
 
-    def confirm_side_effect(self, intent_key: str, result: dict[str, Any]) -> None:
+    def confirm_side_effect(self, intent_key: str, result: dict[str, Any],
+                            *, call_id: str = "") -> None:
         self.store.confirm_intent(self.task_id, intent_key, result)
         self.store.record_event(f"intent-confirmed:{intent_key}", self.task_id,
                                 "intent_confirmed", {"intent_key": intent_key, "result": result})
-        self._session("tool_confirmation", {"intent_key": intent_key, "result": result},
-                      correlation_id=intent_key)
+        digest = hashlib.sha256(json.dumps(
+            result, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:12]
+        self._session("tool_confirmation",
+                      {"intent_key": intent_key, "call_id": call_id, "result": result},
+                      correlation_id=call_id or intent_key,
+                      event_id=(f"session:{self.task_id}:tool_confirmation:"
+                                f"{intent_key}:{call_id}:{digest}"))
 
     def pending_intents(self) -> list[dict[str, Any]]:
         return [item for item in self.store.intents(self.task_id)

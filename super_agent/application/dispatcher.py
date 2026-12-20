@@ -93,9 +93,16 @@ class Dispatcher:
                 return None
             task = dict(row)
             stamp = now()
-            checkpoint = db.execute("SELECT * FROM task_pauses WHERE ticket_id=? AND outcome='queued'",
-                                    (task["id"],)).fetchone()
-            if task["repository"] != self.config.repository or task["actor"] not in self.config.allowed_actors or (not checkpoint and task["attempt"] >= self.config.max_attempts):
+            checkpoint = db.execute(
+                "SELECT * FROM task_pauses WHERE ticket_id=? AND outcome IN ('queued','recovery')",
+                (task["id"],)).fetchone()
+            # A recovery cursor carries unread follow-up events but is not a
+            # paused continuation: the new attempt still consumes an attempt.
+            recovery_cursor = checkpoint is not None and checkpoint["outcome"] == "recovery"
+            if (task["repository"] != self.config.repository
+                    or task["actor"] not in self.config.allowed_actors
+                    or ((not checkpoint or recovery_cursor)
+                        and task["attempt"] >= self.config.max_attempts)):
                 db.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", ("authorization or attempt limit prevents execution", stamp, task["id"]))
                 db.execute("UPDATE tickets SET status='failed',updated_at=? WHERE id=?", (stamp, task["id"]))
                 db.execute("UPDATE threads SET status='failed',updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)", (stamp, task["id"]))
@@ -136,11 +143,12 @@ class Dispatcher:
                            (uuid.uuid4().hex, "ticket.status_changed", task["id"], json.dumps({"ticket_id": task["id"], "status": "failed", "reason": proj_reason}), "pending", stamp))
                 return None
 
-            if checkpoint:
+            if checkpoint and not recovery_cursor:
                 task["checkpoint_stage"] = checkpoint["stage"]
-                db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task["id"],))
             else:
                 task["attempt"] += 1
+            if checkpoint:
+                db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task["id"],))
             assignment_id = uuid.uuid4().hex
             db.execute("UPDATE tasks SET status='running',attempt=?,current_assignment_id=?,updated_at=? WHERE id=?",
                        (task["attempt"], assignment_id, stamp, task["id"]))
