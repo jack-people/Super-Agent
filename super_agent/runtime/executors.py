@@ -35,6 +35,31 @@ from .workspace_binding import (
 from .workspace_snapshot import WorkspaceSnapshotIncomplete, WorkspaceSnapshotStore
 
 
+class WorktreePathError(UserError):
+    """A Git worktree path cannot be used safely on this platform."""
+
+
+# Windows git still relies on MAX_PATH for worktree metadata even when Python
+# accepts extended paths. Leave headroom for `.git/worktrees/<id>` and branch
+# names; POSIX uses a much larger ceiling.
+_WORKTREE_PATH_LIMIT = 240 if os.name == "nt" else 3000
+
+
+def ensure_worktree_paths(*paths: Path | str | None) -> None:
+    """Fail with an actionable diagnostic before git sees an unusable path."""
+    for raw in paths:
+        if raw is None:
+            continue
+        value = str(raw)
+        if len(value) > _WORKTREE_PATH_LIMIT:
+            raise WorktreePathError(
+                "Git worktree path is too long "
+                f"({len(value)} characters, limit {_WORKTREE_PATH_LIMIT}); "
+                "choose a shorter, dedicated workspace root (for example <project>/out) "
+                "and retry. No worktree was created."
+            )
+
+
 # Session-level failures that are safe to retry once without --resume. Anything
 # else (tool side effects, timeouts, budget exhaustion, cancellation) must not be
 # blindly replayed; see Phase D T19.
@@ -693,6 +718,10 @@ class ConfiguredProcessExecutor:
         binding = self._binding(task)
         bound = binding is not None
         source_repo = self._repo_for(task)
+        # Detect unusable paths before git writes anything. Raw git errors such
+        # as "$GIT_DIR too big" or "Filename too long" do not tell the operator
+        # which configured root to shorten.
+        ensure_worktree_paths(source_repo, repo_worktree)
         if bound:
             resolved_workspace = ensure_no_reparse_components(workspace)
             ensure_no_reparse_components(repo_worktree)

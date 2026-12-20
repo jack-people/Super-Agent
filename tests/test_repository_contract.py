@@ -59,7 +59,7 @@ class RepositoryContractMixin:
         from super_agent.domain.errors import UserError
         one = self.engine.receive(dict(self.event("first"), thread_key="web:sidebar"))
         self.engine.claim()
-        self.engine.finish(one["task_id"], "blocked", result=json.dumps({"snapshot_id": "s1"}))
+        self.engine.finish_managed(one["task_id"], "blocked", result=json.dumps({"snapshot_id": "s1"}))
         # Stage A/C require an explicit target for a resume; a bare "继续" is
         # only a local clarification and must not silently reopen prior work.
         link = self.engine.receive(dict(self.event("link"), thread_key="web:sidebar",
@@ -72,7 +72,7 @@ class RepositoryContractMixin:
             self.store1.delete_sidebar_item("work", one["work_id"])
         self.assertEqual(len(self.store2.tasks(sidebar=True)), 2)
         self.engine.claim()
-        self.engine.finish(two["task_id"], "blocked")
+        self.engine.finish_managed(two["task_id"], "blocked")
         self.store1.delete_sidebar_item("task", two["task_id"])
         self.assertEqual([t["id"] for t in self.store2.tasks(sidebar=True)], [one["task_id"]])
         self.store1.delete_sidebar_item("work", one["work_id"])
@@ -84,7 +84,7 @@ class RepositoryContractMixin:
     def test_sidebar_conversation_spans_goals_and_hides_only_its_rounds(self):
         first = self.engine.receive(dict(self.event("a"), thread_key="web:one"))
         self.engine.claim()
-        self.engine.finish(first["task_id"], "blocked")
+        self.engine.finish_managed(first["task_id"], "blocked")
         second = self.engine.receive(dict(self.event("b"), thread_key="web:one", text="从头开发独立任务"))
         self.assertNotEqual(first["work_id"], second["work_id"])
         tid = first["thread_id"]
@@ -93,7 +93,7 @@ class RepositoryContractMixin:
         with self.assertRaises(UserError):
             self.store1.delete_sidebar_item("conversation", tid)
         self.engine.claim()
-        self.engine.finish(second["task_id"], "blocked")
+        self.engine.finish_managed(second["task_id"], "blocked")
         other = self.engine.receive(dict(self.event("c"), thread_key="web:other"))
         self.assertEqual(self.store1.delete_sidebar_item("conversation", tid)["count"], 2)
         self.assertEqual([r["id"] for r in self.store2.tasks(sidebar=True)], [other["task_id"]])
@@ -120,14 +120,14 @@ class RepositoryContractMixin:
 
         first = send("start", "开发象棋游戏")
         self.engine.claim()
-        self.engine.finish(first["task_id"], "blocked", result=json.dumps({"snapshot_id": "s1"}))
+        self.engine.finish_managed(first["task_id"], "blocked", result=json.dumps({"snapshot_id": "s1"}))
         link = send("bind", "确认关联任务 " + first["task_id"] + " 别名 棋盘")
         self.assertEqual(link["work_id"], first["task_id"])
         second = send("second", "继续棋盘")
         self.assertEqual(second["decision"], "reopened")
         self.assertEqual(second["work_id"], first["task_id"])
         self.assertEqual(self.engine.claim()["previous_snapshot_id"], "s1")
-        self.engine.finish(second["task_id"], "blocked", result=json.dumps({"snapshot_id": "s2"}))
+        self.engine.finish_managed(second["task_id"], "blocked", result=json.dumps({"snapshot_id": "s2"}))
         third = send("third", "先告诉我象棋进度，再继续开发")
         self.assertEqual(third["decision"], "reopened")
         self.assertIn(second["task_id"], third["final_answer"])
@@ -205,7 +205,7 @@ class RepositoryContractMixin:
             other.control(task, "resume")
         saved = json.dumps({"snapshot_id": "sample", "changed_files": ["board.js"],
                             "artifact": "test/report.json", "summary": "saved"})
-        self.assertEqual(other.finish(task, "ready_for_review", saved, workspace="test"), "paused")
+        self.assertEqual(other.finish_managed(task, "ready_for_review", saved, workspace="test"), "paused")
         self.assertIsNone(other.claim())
         self.assertEqual(self.store1.task(task)["assignments"][0]["status"], "paused")
         self.assertEqual(self.store1.poll_assignment_events(claimed["assignment_id"]), [])
@@ -252,14 +252,14 @@ class RepositoryContractMixin:
         task = self.engine.receive(self.event("item"))["task_id"]
         self.engine.claim()
         self.engine.control(task, "pause")
-        self.engine.finish(task, "queued", stage=1)
+        self.engine.finish_managed(task, "queued", stage=1)
         self.engine.control(task, "resume")
         resumed = self.engine.claim()
         self.assertEqual(resumed["attempt"], 1)
         self.assertEqual(resumed["checkpoint_stage"], 1)
         self.engine.control(task, "pause")
         self.engine.cancel(task)
-        self.engine.finish(task, "ready_for_review")
+        self.engine.finish_managed(task, "ready_for_review")
         self.assertEqual(self.store1.task(task)["task"]["status"], "cancelled")
         with self.assertRaises(UserError):
             self.engine.control(task, "resume")
@@ -421,7 +421,7 @@ class RepositoryContractMixin:
                         elif case == "cancelled":
                             db.execute("UPDATE tasks SET cancel_requested=1 WHERE id=?", (first["task_id"],))
                     if case == "finished":
-                        engine.finish(first["task_id"], "ready_for_review")
+                        engine.finish_managed(first["task_id"], "ready_for_review")
                 engine.receive(dict(self.event(f"invalid-{index}-followup"), thread_key=key, kind="comment"))
                 self.assertEqual(model.call_count, 2)
                 with self.store1.tx() as db:
@@ -464,7 +464,7 @@ class RepositoryContractMixin:
                     try:
                         self.assertTrue(ready.wait(timeout=5))
                         if finish:
-                            Engine(self.store2, self.config).finish(first["task_id"], "ready_for_review")
+                            Engine(self.store2, self.config).finish_managed(first["task_id"], "ready_for_review")
                         else:
                             with self.store2.tx() as db:
                                 db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (claimed["assignment_id"],))

@@ -14,12 +14,12 @@ from pathlib import Path
 import shutil
 import sys
 import threading
-from tempfile import TemporaryDirectory
 import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_direct_model_executor as dm  # noqa: E402
+from p1_test_paths import short_temporary_directory  # noqa: E402
 
 from super_agent.bootstrap.application import Application  # noqa: E402
 from super_agent.config import Config  # noqa: E402
@@ -151,7 +151,7 @@ class P1ConcurrencyBase(unittest.TestCase):
     EXTRA_CONFIG: dict = {}
 
     def setUp(self):
-        self._tmp = TemporaryDirectory(prefix="sa-p1-conc-", ignore_cleanup_errors=True)
+        self._tmp = short_temporary_directory("sa-p1-conc-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.repo = self.root / "repo"

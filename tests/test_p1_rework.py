@@ -305,12 +305,13 @@ class ReworkConsistencyTests(unittest.TestCase):
         self.assertIsNone(task["error"])
         self.assertEqual(task["current_assignment_id"], None)
 
-    # Explicit trusted management keeps the legacy completion path.
-    def test_trusted_finish_without_assignment_id_still_works(self):
+    # Explicit trusted management keeps the legacy completion path; ordinary
+    # Worker completion must use finish() with a claimed assignment id.
+    def test_trusted_managed_finish_without_assignment_id_still_works(self):
         task_id, _thread_id = self._receive("trusted")
         claimed = self.engine.claim("worker-a")
-        out = self.engine.finish(task_id, "ready_for_review",
-                                 result=json.dumps({"summary": "trusted"}))
+        out = self.engine.finish_managed(task_id, "ready_for_review",
+                                         result=json.dumps({"summary": "trusted"}))
         self.assertEqual(out, "ready_for_review")
         self.assertEqual(self.store.task(task_id)["task"]["status"], "ready_for_review")
         self.assertEqual(self.store.assignments(task_id)[0]["id"], claimed["assignment_id"])

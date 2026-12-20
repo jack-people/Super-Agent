@@ -458,7 +458,7 @@ class V04UpgradeTests(unittest.TestCase):
                 # re-entering the Router model. A later unsubscribed event must
                 # still receive that history through the normal Slow Path.
                 self.assertEqual(len(seen_router_inputs), 2)
-                app.engine.finish(claimed_b["id"], "ready_for_review")
+                app.engine.finish_managed(claimed_b["id"], "ready_for_review")
                 app.engine.receive(self.event(
                     external_id="long-evt-final",
                     thread_key="case:new-export",

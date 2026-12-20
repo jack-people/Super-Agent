@@ -133,7 +133,7 @@ class AuthorizationChainTests(unittest.TestCase):
             "worktree": str(tree_a), "branch": branch_a,
             "snapshot_id": snap_a["snapshot_id"], "snapshot_sha256": snap_a["sha256"],
         }
-        self.assertEqual(app.engine.finish(task_a["id"], "blocked", result=json.dumps(result_a)), "blocked")
+        self.assertEqual(app.engine.finish_managed(task_a["id"], "blocked", result=json.dumps(result_a)), "blocked")
         # Simulate loss of A's local worktree: only the shared snapshot survives.
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(tree_a)],
                        check=True, capture_output=True)
@@ -196,7 +196,7 @@ class AuthorizationChainTests(unittest.TestCase):
             "worktree": str(tree_b), "branch": branch_b,
             "snapshot_id": snap_b["snapshot_id"], "snapshot_sha256": snap_b["sha256"],
         }
-        app.engine.finish(task_b["id"], "blocked", result=json.dumps(result_b))
+        app.engine.finish_managed(task_b["id"], "blocked", result=json.dumps(result_b))
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(tree_b)],
                        check=True, capture_output=True)
         with app.store.tx() as db:
@@ -233,7 +233,7 @@ class AuthorizationChainTests(unittest.TestCase):
         )
         other_task = app.engine.claim(worker_id="w-other")
         self.assertEqual(other_task["id"], other_created["task_id"])
-        app.engine.finish(other_task["id"], "blocked", result=json.dumps(
+        app.engine.finish_managed(other_task["id"], "blocked", result=json.dumps(
             {"snapshot_id": "snap-other", "snapshot_sha256": "e" * 64, "changed_files": ["x.txt"]}))
 
         def fresh_source(tag: str) -> dict:
@@ -243,7 +243,7 @@ class AuthorizationChainTests(unittest.TestCase):
             self.assertEqual(created["decision"], "accepted", created)
             task = app.engine.claim(worker_id="w-src")
             self.assertEqual(task["id"], created["task_id"])
-            app.engine.finish(task["id"], "blocked", result=json.dumps(
+            app.engine.finish_managed(task["id"], "blocked", result=json.dumps(
                 {"snapshot_id": f"snap-{tag}", "snapshot_sha256": "d" * 64, "changed_files": ["x.txt"]}))
             return task
 
@@ -341,7 +341,7 @@ class AuthorizationChainTests(unittest.TestCase):
         created = app.engine.receive(self._event("dlv-a", "开发交付A", project["id"], "web:dlv"))
         self.assertEqual(created["decision"], "accepted")
         task_a = app.engine.claim(worker_id="w1")
-        self.assertEqual(app.engine.finish(task_a["id"], "blocked", result=json.dumps(
+        self.assertEqual(app.engine.finish_managed(task_a["id"], "blocked", result=json.dumps(
             {"snapshot_id": "snap-d1", "snapshot_sha256": "c" * 64, "changed_files": ["x.txt"]})), "blocked")
         reopened = app.engine.receive(self._event("dlv-b", "继续 开发交付A", project["id"], "web:dlv"))
         self.assertEqual(reopened["decision"], "reopened")

@@ -550,7 +550,8 @@ def run_b(args) -> int:
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 try:
-                    app.engine.finish(claimed["id"], "failed", error=error[:1000])
+                    app.engine.finish(claimed["id"], "failed", error=error[:1000],
+                                      assignment_id=claimed.get("assignment_id"))
                 except Exception:
                     pass
             result["dispatch_counts"] = dict(counter.counts)

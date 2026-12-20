@@ -132,7 +132,7 @@ class FeishuTests(unittest.TestCase):
                 accepted = app.engine.receive(followup)
                 self.assertEqual(accepted["thread_id"], first["thread_id"])
                 claimed = app.engine.claim()
-                app.engine.finish(claimed["id"], "ready_for_review", result=json.dumps({"summary": "CSV fixed"}))
+                app.engine.finish_managed(claimed["id"], "ready_for_review", result=json.dumps({"summary": "CSV fixed"}))
                 app.outbox.dispatch_once()
                 self.assertEqual(len(replies), 2)
                 self.assertEqual(replies[1][0], "om_first")

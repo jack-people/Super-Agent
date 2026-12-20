@@ -147,7 +147,7 @@ class ApplicationTests(TemporaryApplicationCase):
         task_id = self.app.engine.receive(self.event())["task_id"]
         self.app.engine.claim()
         self.app.engine.cancel(task_id)
-        self.app.engine.finish(task_id, "ready_for_review", result="must not be delivered")
+        self.app.engine.finish_managed(task_id, "ready_for_review", result="must not be delivered")
         task = self.task(task_id)
         self.assertEqual(task["status"], "cancelled")
         self.assertIsNone(task["result"])
@@ -159,7 +159,7 @@ class ApplicationTests(TemporaryApplicationCase):
         for attempt in range(1, 4):
             claimed = self.app.engine.claim()
             self.assertEqual(claimed["attempt"], attempt)
-            self.app.engine.finish(task_id, "failed", result="old result", error="test failure", workspace="old workspace")
+            self.app.engine.finish_managed(task_id, "failed", result="old result", error="test failure", workspace="old workspace")
             if attempt < 3:
                 self.app.engine.retry(task_id)
                 queued = self.task(task_id)
@@ -175,7 +175,7 @@ class ApplicationTests(TemporaryApplicationCase):
     def test_retry_revalidates_authorization(self):
         task_id = self.app.engine.receive(self.event())["task_id"]
         self.app.engine.claim()
-        self.app.engine.finish(task_id, "failed", error="test failure")
+        self.app.engine.finish_managed(task_id, "failed", error="test failure")
         self.restart(Config(step_delay=0, allowed_actors=("replacement-user",)))
         with self.assertRaisesRegex(UserError, "authorization no longer holds"):
             self.app.engine.retry(task_id)

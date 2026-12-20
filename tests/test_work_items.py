@@ -34,7 +34,7 @@ class WorkItemTests(unittest.TestCase):
 
     def finish(self, status="blocked"):
         task = self.engine.claim()
-        self.engine.finish(task["id"], status, result=json.dumps({"snapshot_id": "sample"}))
+        self.engine.finish_managed(task["id"], status, result=json.dumps({"snapshot_id": "sample"}))
 
     def test_questions_never_reach_subscription(self):
         first = self.send("开发象棋游戏")
@@ -89,7 +89,7 @@ class WorkItemTests(unittest.TestCase):
     def test_explicit_restart_reuses_goal_without_stale_artifacts(self):
         first = self.send("开发象棋")
         task = self.engine.claim()
-        self.engine.finish(task["id"], "blocked", result=json.dumps({"changed_files": []}))
+        self.engine.finish_managed(task["id"], "blocked", result=json.dumps({"changed_files": []}))
         denied = self.send("继续象棋", "b")
         self.assertEqual(denied["decision"], "clarify")
         self.assertIn("按原需求重新开始", denied["clarification_prompt"])

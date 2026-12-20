@@ -84,9 +84,13 @@ class TicketManager:
                 if not hold and task["attempt"] >= self.config.max_attempts:
                     raise UserError("执行次数已达上限，请确认后重新发起任务。")
                 if hold and hold["outcome"] != "queued":
-                    # Resume finalization from the persisted result, without invoking an executor.
-                    released = self.finish(task_id, hold["outcome"], task["result"], task["error"],
-                                           task["workspace"], transaction=db)
+                    # Resume finalization from the persisted result, without invoking an
+                    # executor. This is a trusted management release, not a Worker
+                    # completion: only a paused task may be released this way.
+                    released = self.finish_managed(
+                        task_id, hold["outcome"], task["result"], task["error"],
+                        task["workspace"], transaction=db, allowed_states=("paused",),
+                    )
                     return {"ok": True, "status": released}
                 state = "queued"
             else:
@@ -188,8 +192,40 @@ class TicketManager:
         except Exception:
             pass
 
+    @staticmethod
+    def _has_assignment_id(assignment_id) -> bool:
+        return assignment_id is not None and bool(str(assignment_id).strip())
+
     def finish(self, task_id, status, result=None, error=None, workspace=None, *,
-               transaction=None, cursor_seq=0, stage=0, assignment_id=None):
+               cursor_seq=0, stage=0, assignment_id=None):
+        """Ordinary Worker completion, bound to the id returned by claim()."""
+        if not self._has_assignment_id(assignment_id):
+            return None
+        return self._finalize(
+            task_id, status, result, error, workspace, cursor_seq=cursor_seq, stage=stage,
+            assignment_id=str(assignment_id).strip(), trusted=False,
+        )
+
+    def finish_managed(self, task_id, status, result=None, error=None, workspace=None, *,
+                       transaction=None, cursor_seq=0, stage=0, assignment_id=None,
+                       allowed_states=None):
+        """Explicit trusted completion (pause release / administrative callers).
+
+        Callers must be trusted code and may narrow ``allowed_states``. Executor
+        callbacks must use :meth:`finish` with their claimed assignment instead.
+        """
+        if assignment_id is not None and not self._has_assignment_id(assignment_id):
+            return None
+        states = tuple(allowed_states) if allowed_states else ("paused", "pausing", "running")
+        return self._finalize(
+            task_id, status, result, error, workspace, transaction=transaction,
+            cursor_seq=cursor_seq, stage=stage, assignment_id=assignment_id,
+            trusted=True, allowed_states=states,
+        )
+
+    def _finalize(self, task_id, status, result=None, error=None, workspace=None, *,
+                  transaction=None, cursor_seq=0, stage=0, assignment_id=None,
+                  trusted=False, allowed_states=None):
         releasing = transaction is not None
         with (nullcontext(transaction) if releasing else self.store.tx()) as db:
             self.store.lock_task(db, task_id)
@@ -197,15 +233,15 @@ class TicketManager:
                 "SELECT t.*,e.decision FROM tasks t JOIN events e ON e.id=t.event_id WHERE t.id=?",
                 (task_id,),
             ).fetchone()
-            allowed_states = ("paused",) if releasing else ("running", "pausing")
-            if row is None or row["status"] not in allowed_states:
+            states = tuple(allowed_states) if allowed_states else (
+                ("paused",) if releasing else ("running", "pausing")
+            )
+            if row is None or row["status"] not in states:
                 if row is not None and assignment_id:
                     self._audit_rejected_finish(db, task_id, assignment_id, "task_not_active", row["status"])
                 return
             current_assignment = str(row["current_assignment_id"] or "") if "current_assignment_id" in row.keys() else ""
-            if assignment_id and not current_assignment:
-                self._audit_rejected_finish(db, task_id, assignment_id, "owner_cleared", row["status"])
-                return
+            owned = None
             if assignment_id:
                 owned = db.execute(
                     "SELECT id,status FROM assignments WHERE id=? AND ticket_id=?",
@@ -214,8 +250,14 @@ class TicketManager:
                 if owned is None:
                     self._audit_rejected_finish(db, task_id, assignment_id, "unknown_assignment", row["status"])
                     return
-                if current_assignment and current_assignment != assignment_id:
-                    self._audit_rejected_finish(db, task_id, assignment_id, "stale_assignment", row["status"])
+            if not trusted:
+                # Every active dispatch must be settled by its own claimed id.
+                # The check runs under lock_task, in the same transaction that
+                # writes the terminal state; no caller-supplied flag, thread
+                # marker or exception text can substitute for this identity.
+                if not current_assignment or current_assignment != assignment_id:
+                    reason = "owner_cleared" if not current_assignment else "stale_assignment"
+                    self._audit_rejected_finish(db, task_id, assignment_id, reason, row["status"])
                     return
                 if owned["status"] != "running":
                     self._audit_rejected_finish(db, task_id, assignment_id, "assignment_not_running", row["status"])

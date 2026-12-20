@@ -218,7 +218,7 @@ class ToolPlanningTests(unittest.TestCase):
         blocked = self.send(call("delegate", mode="create"), text="开发扩展", kind="comment")
         self.assertNotEqual(blocked["work_id"], self.tid)
         self.engine.claim()
-        self.engine.finish(blocked["task_id"], "blocked", result=json.dumps({"block_reason": "no_file_changes"}))
+        self.engine.finish_managed(blocked["task_id"], "blocked", result=json.dumps({"block_reason": "no_file_changes"}))
         result = self.send(call("tasks"), call("files", id=self.tid), call("delegate", mode="resume"),
                            kind="comment", external_id="next", text="开发扩展界面")
         self.assertIn("previous_artifact", self.prompts[-1]["observations"][0]["result"])

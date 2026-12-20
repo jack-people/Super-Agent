@@ -2,28 +2,6 @@
 from contextlib import contextmanager
 import threading
 
-_worker_completion = threading.local()
-
-
-@contextmanager
-def worker_execution():
-    """Mark the current thread as running an executor.
-
-    Legacy callers may finalize directly through :class:`Engine`; code executing
-    inside a Worker must bind its completion to the claimed assignment. This
-    thread-local keeps that distinction without changing the public signature.
-    """
-    depth = getattr(_worker_completion, "depth", 0)
-    _worker_completion.depth = depth + 1
-    try:
-        yield
-    finally:
-        _worker_completion.depth = depth
-
-
-def in_worker_execution() -> bool:
-    return getattr(_worker_completion, "depth", 0) > 0
-
 from ..config import Config
 from ..domain.errors import UserError
 from .context_builder import redact_sensitive_text
@@ -176,18 +154,36 @@ class Engine:
 
     def finish(self, task_id, status, result=None, error=None, workspace=None, *, cursor_seq=0, stage=0,
                assignment_id=None):
-        """Finalize a running attempt.
+        """Finalize a Worker attempt; require the identity obtained at claim time.
 
-        ``assignment_id`` binds the write to the assignment that was claimed. A
-        stale, duplicate or rejected completion returns None and must not emit a
-        task.status event or publish a delivery. Executor code that calls this
-        compatibility entry point without an assignment is rejected; explicit
-        management/release callers outside a Worker keep the legacy path.
+        This is the ordinary Worker completion interface. Every call must carry
+        a non-blank ``assignment_id``, which is verified inside the task-locked
+        completion transaction. Stale, duplicate or rejected completions return
+        None and emit no task.status event or delivery. Trusted management and
+        paused-result release must use :meth:`finish_managed` explicitly.
         """
-        if assignment_id is None and in_worker_execution():
+        if assignment_id is None or not str(assignment_id).strip():
             return None
         out = self.tickets.finish(task_id, status, result, error, workspace, cursor_seq=cursor_seq,
-                                  stage=stage, assignment_id=assignment_id)
+                                  stage=stage, assignment_id=str(assignment_id).strip())
+        return self._publish_finish(task_id, out)
+
+    def finish_managed(self, task_id, status, result=None, error=None, workspace=None, *, cursor_seq=0,
+                       stage=0, assignment_id=None, allowed_states=None):
+        """Trusted management completion (pause release, legacy admin callers).
+
+        This interface is deliberately separate from :meth:`finish`: callers
+        must be trusted code, never executor callbacks. Allowed task states can
+        be narrowed by the caller; the default covers the historical management
+        states. It never re-resolves a stale Worker assignment for the caller.
+        """
+        out = self.tickets.finish_managed(
+            task_id, status, result, error, workspace, cursor_seq=cursor_seq, stage=stage,
+            assignment_id=assignment_id, allowed_states=allowed_states,
+        )
+        return self._publish_finish(task_id, out)
+
+    def _publish_finish(self, task_id, out):
         if not out:
             return out
         if out == "ready_for_review" and self.delivery:

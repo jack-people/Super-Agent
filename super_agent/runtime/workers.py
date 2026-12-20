@@ -4,7 +4,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from ..application.engine import Engine, worker_execution
+from ..application.engine import Engine
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
 
@@ -359,8 +359,9 @@ class Workers:
         def _invoke_executor(current_task):
             # Select the callback set once from the signature. A TypeError raised
             # inside the executor is a real failure and must never replay work.
-            with worker_execution():
-                return self.executor.execute(current_task, directory, **executor_kwargs)
+            # Completion trust comes from the assignment id verified in the
+            # transaction, never from the thread that happens to call finish().
+            return self.executor.execute(current_task, directory, **executor_kwargs)
 
         # Drain any follow-up events that arrived between claim() and execute()
         drain_subscription()

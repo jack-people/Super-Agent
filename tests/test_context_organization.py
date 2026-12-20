@@ -234,7 +234,7 @@ class ContextOrganizationTests(unittest.TestCase):
                 })
                 # Simulate prior ticket completed
                 claimed1 = app.engine.claim(worker_id="w1")
-                app.engine.finish(claimed1["id"], "ready_for_review", result=json.dumps({"summary": "Attempted chunk fix"}))
+                app.engine.finish_managed(claimed1["id"], "ready_for_review", result=json.dumps({"summary": "Attempted chunk fix"}))
 
                 for idx in range(2, 5):
                     app.engine.receive({

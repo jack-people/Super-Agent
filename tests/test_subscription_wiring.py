@@ -94,7 +94,7 @@ class SubscriptionStoreTests(unittest.TestCase):
     def test_stale_subscriptions_are_expired(self):
         first = self.send("开发象棋", "a")
         aid = self.engine.claim()["assignment_id"]
-        self.engine.finish(first["task_id"], "ready_for_review", result=json.dumps({"summary": "done"}))
+        self.engine.finish_managed(first["task_id"], "ready_for_review", result=json.dumps({"summary": "done"}))
         with self.store.tx() as db:
             # Simulate a crash between "assignment finished" and "subscription closed".
             db.execute("UPDATE subscriptions SET status='active' WHERE assignment_id=?", (aid,))

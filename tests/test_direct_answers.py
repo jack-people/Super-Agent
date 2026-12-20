@@ -172,7 +172,7 @@ class DirectAnswerTests(unittest.TestCase):
                 self.assertEqual(app.store.poll_assignment_events(claimed["assignment_id"]), [])
                 other_chat = app.engine.receive(dict(check, external_id="om_other", thread_key="feishu:oc_other:om_other"))
                 self.assertNotIn(created["task_id"], other_chat["final_answer"])
-                app.engine.finish(created["task_id"], "ready_for_review", result=json.dumps({"changed_files": []}))
+                app.engine.finish_managed(created["task_id"], "ready_for_review", result=json.dumps({"changed_files": []}))
                 updated = app.engine.receive(dict(check, external_id="om_updated"))
                 self.assertIn("未产生文件变更", updated["final_answer"])
                 self.assertNotIn("待验收", updated["final_answer"])
@@ -209,7 +209,7 @@ class DirectAnswerTests(unittest.TestCase):
                 claimed = app.engine.claim()
                 self.assertIn("执行中", send("om_running", "当前进度")["final_answer"])
                 self.assertEqual(app.store.poll_assignment_events(claimed["assignment_id"]), [])
-                app.engine.finish(new["task_id"], "blocked", result=json.dumps({"changed_files": []}))
+                app.engine.finish_managed(new["task_id"], "blocked", result=json.dumps({"changed_files": []}))
                 self.assertIn("已阻断", send("om_blocked", "当前进度")["final_answer"])
                 self.assertEqual(send("om_empty", "继续上次的象棋")["decision"], "clarify")
                 self.assertEqual(send("om_missing", "继续上次的象棋", "om_missing")["decision"], "clarify")
@@ -222,12 +222,12 @@ class DirectAnswerTests(unittest.TestCase):
                 claimed = app.engine.claim()
                 self.assertNotIn("workspace.write", claimed["mandate"]["permissions"])
                 self.assertEqual(claimed["text"], "检查象棋源码")
-                app.engine.finish(claimed["id"], "ready_for_review")
+                app.engine.finish_managed(claimed["id"], "ready_for_review")
                 self.assertEqual(app.store.task(claimed["id"])["task"]["status"], "inspection_completed")
 
                 next_work = send("om_next", "实现象棋棋盘", "om_target")
                 app.engine.claim()
-                app.engine.finish(next_work["task_id"], "ready_for_review", result=json.dumps({
+                app.engine.finish_managed(next_work["task_id"], "ready_for_review", result=json.dumps({
                     "changed_files": ["index.html"], "worktree": tmp,
                 }))
                 # Stage C requires an explicit amendment to revise a delivered task.

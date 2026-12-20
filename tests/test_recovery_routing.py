@@ -307,11 +307,11 @@ class StageCRecoveryTests(unittest.TestCase):
         app, _, proj = self._app(root)
         t1 = app.engine.receive(self._ev("t12-1", "开发导出模块", proj["id"]))
         c1 = app.engine.claim()
-        app.engine.finish(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "snap-good-1"}))
+        app.engine.finish_managed(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "snap-good-1"}))
 
         t2 = app.engine.receive(self._ev("t12-2", "开发导出并优化", proj["id"]))
         c2 = app.engine.claim()
-        app.engine.finish(c2["id"], "blocked", result=json.dumps({"block_reason": "no_file_changes"}))
+        app.engine.finish_managed(c2["id"], "blocked", result=json.dumps({"block_reason": "no_file_changes"}))
 
         res = app.engine.receive(self._ev("t12-3", "继续", proj["id"]))
         self.assertEqual(res["decision"], "clarify")
@@ -323,7 +323,7 @@ class StageCRecoveryTests(unittest.TestCase):
         app, _, proj = self._app(root)
         t1 = app.engine.receive(self._ev("t13-1", "开发报表", proj["id"], thread_key="web:orig"))
         c1 = app.engine.claim()
-        app.engine.finish(c1["id"], "blocked", result=json.dumps({"snapshot_id": "snap-1"}))
+        app.engine.finish_managed(c1["id"], "blocked", result=json.dumps({"snapshot_id": "snap-1"}))
 
         # New thread without explicit ID: asks confirmation and returns choice_id.
         ask = app.engine.receive(self._ev("t13-2", "继续", proj["id"], thread_key="web:new-tab"))
@@ -341,11 +341,11 @@ class StageCRecoveryTests(unittest.TestCase):
         app, _, proj = self._app(root)
         t1 = app.engine.receive(self._ev("t14-1", "开发任务一", proj["id"], thread_key="web:tab1"))
         c1 = app.engine.claim()
-        app.engine.finish(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "s1"}))
+        app.engine.finish_managed(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "s1"}))
 
         t2 = app.engine.receive(self._ev("t14-2", "开发任务二", proj["id"], thread_key="web:tab2"))
         c2 = app.engine.claim()
-        app.engine.finish(c2["id"], "ready_for_review", result=json.dumps({"snapshot_id": "s2"}))
+        app.engine.finish_managed(c2["id"], "ready_for_review", result=json.dumps({"snapshot_id": "s2"}))
 
         # Multiple candidates in project -> never auto-pick latest.
         multi = app.engine.receive(self._ev("t14-3", "继续", proj["id"], thread_key="web:tab3"))
@@ -423,7 +423,7 @@ class StageCRecoveryTests(unittest.TestCase):
         accepted = app.engine.receive(self._ev("t16-2", confirm, proj["id"], thread_key="web:t16"))
         tid = accepted["task_id"]
         c1 = app.engine.claim()
-        app.engine.finish(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "snap-16"}))
+        app.engine.finish_managed(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "snap-16"}))
 
         captured = []
 
@@ -445,7 +445,7 @@ class StageCRecoveryTests(unittest.TestCase):
         app, _, proj = self._app(root)
         t1 = app.engine.receive(self._ev("t17-1", "开发A", proj["id"], thread_key="web:o1"))
         c1 = app.engine.claim()
-        app.engine.finish(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "s1"}))
+        app.engine.finish_managed(c1["id"], "ready_for_review", result=json.dumps({"snapshot_id": "s1"}))
 
         ask = app.engine.receive(self._ev("t17-2", "继续", proj["id"], thread_key="web:n1"))
         cid = ask["recovery"]["candidates"][0]["choice_id"]

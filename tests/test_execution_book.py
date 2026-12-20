@@ -375,7 +375,7 @@ class RouterPriorityTests(unittest.TestCase):
 
     def test_closed_subscription_supplement_is_not_broadcast(self):
         approved, claimed = self.confirm_and_claim("web:closed")
-        self.engine.finish(approved["task_id"], "ready_for_review",
+        self.engine.finish_managed(approved["task_id"], "ready_for_review",
                            result=json.dumps({"summary": "done"}))
         calls_before = len(self.planner.calls)
         follow = self.send("补充：再增加一个导出格式", "web:closed")

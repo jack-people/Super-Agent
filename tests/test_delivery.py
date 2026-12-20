@@ -66,7 +66,7 @@ class DeliveryTests(unittest.TestCase):
         with self.app.store.tx() as db:
             db.execute("UPDATE tasks SET status='running' WHERE id=?", (ticket,))
         result = json.dumps(dict(snapshot_id="snap-one", snapshot_sha256=digest))
-        self.app.engine.finish(ticket, "ready_for_review", result=result)
+        self.app.engine.finish_managed(ticket, "ready_for_review", result=result)
         packages = list((self.root / "out").glob("*/v001-*/delivery.zip"))
         self.assertEqual(len(packages), 1)
         path = packages[0].parent

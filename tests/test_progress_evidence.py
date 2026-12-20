@@ -139,7 +139,7 @@ class VerifiableProgressStoreTests(unittest.TestCase):
                 created = app.engine.receive(self._event("pe-fin-1"))
                 ticket_id = created["task_id"]
                 app.engine.claim(worker_id="w-fin")
-                app.engine.finish(ticket_id, "ready_for_review", result=json.dumps({
+                app.engine.finish_managed(ticket_id, "ready_for_review", result=json.dumps({
                     "changed_files": ["mod.py"], "summary": "fixed exporter", "mode": "opensandbox",
                 }, ensure_ascii=False))
                 with app.store.tx(write=False) as db:
