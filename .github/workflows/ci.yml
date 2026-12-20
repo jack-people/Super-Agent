@@ -90,9 +90,10 @@ jobs:
         if: needs.checks.outputs.full == 'true'
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           python -B -m unittest discover -s tests 2>&1 | tee unittest.log
           status=${PIPESTATUS[0]}
+          set -e
           if [ "$status" -ne 0 ]; then
             echo "::group::Failure summary"
             tail -n 80 unittest.log
