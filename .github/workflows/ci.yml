@@ -97,7 +97,11 @@ jobs:
             echo "::group::Failure summary"
             tail -n 80 unittest.log
             echo "::endgroup::"
-            grep -E '^(FAIL|ERROR):|FAILED \(|^Ran [0-9]+ tests|^OK' unittest.log | head -n 40 | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E '^(FAIL|ERROR):|FAILED \(|^Ran [0-9]+ tests|^OK' unittest.log | head -n 40 > failure-summary.txt || true
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat failure-summary.txt >> "$GITHUB_STEP_SUMMARY"; fi
+            echo "::error::TEST_FAILURE_SUMMARY_START"
+            while IFS= read -r line; do echo "::error::$line"; done < failure-summary.txt
+            echo "::error::TEST_FAILURE_SUMMARY_END"
             exit "$status"
           fi
       - name: Dashboard regression suite
