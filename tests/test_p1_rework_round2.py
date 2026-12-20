@@ -202,9 +202,11 @@ class GitPathCompatibilityTests(unittest.TestCase):
     """Long worktree paths fail with an actionable diagnostic, not a raw git error."""
 
     def test_long_worktree_path_is_rejected_before_git(self):
-        from super_agent.runtime.executors import WorktreePathError, ensure_worktree_paths
+        from super_agent.runtime.executors import (
+            WORKTREE_PATH_LIMIT, WorktreePathError, ensure_worktree_paths,
+        )
 
-        long_root = Path("C:/workspace") / Path("/".join(f"segment_{i:02d}" for i in range(24)))
+        long_root = Path("workspace") / ("x" * (WORKTREE_PATH_LIMIT + 100))
         with self.assertRaises(WorktreePathError) as ctx:
             ensure_worktree_paths(long_root / "repo", long_root / "worktree")
         message = str(ctx.exception)
@@ -221,9 +223,11 @@ class GitPathCompatibilityTests(unittest.TestCase):
     def test_preflight_runs_before_git_worktree_add(self):
         from unittest.mock import patch
 
-        from super_agent.runtime.executors import ConfiguredProcessExecutor, WorktreePathError
+        from super_agent.runtime.executors import (
+            WORKTREE_PATH_LIMIT, ConfiguredProcessExecutor, WorktreePathError,
+        )
 
-        long_root = Path("C:/workspace") / Path("/".join(f"segment_{i:02d}" for i in range(24)))
+        long_root = Path("workspace") / ("x" * (WORKTREE_PATH_LIMIT + 100))
         executor = ConfiguredProcessExecutor.__new__(ConfiguredProcessExecutor)
         executor.git = "git"
         with patch.object(executor, "_binding", return_value=None), \

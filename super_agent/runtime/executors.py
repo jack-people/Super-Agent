@@ -42,7 +42,7 @@ class WorktreePathError(UserError):
 # Windows git still relies on MAX_PATH for worktree metadata even when Python
 # accepts extended paths. Leave headroom for `.git/worktrees/<id>` and branch
 # names; POSIX uses a much larger ceiling.
-_WORKTREE_PATH_LIMIT = 240 if os.name == "nt" else 3000
+WORKTREE_PATH_LIMIT = 240 if os.name == "nt" else 3000
 
 
 def ensure_worktree_paths(*paths: Path | str | None) -> None:
@@ -51,10 +51,10 @@ def ensure_worktree_paths(*paths: Path | str | None) -> None:
         if raw is None:
             continue
         value = str(raw)
-        if len(value) > _WORKTREE_PATH_LIMIT:
+        if len(value) > WORKTREE_PATH_LIMIT:
             raise WorktreePathError(
                 "Git worktree path is too long "
-                f"({len(value)} characters, limit {_WORKTREE_PATH_LIMIT}); "
+                f"({len(value)} characters, limit {WORKTREE_PATH_LIMIT}); "
                 "choose a shorter, dedicated workspace root (for example <project>/out) "
                 "and retry. No worktree was created."
             )
