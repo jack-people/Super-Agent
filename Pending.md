@@ -1,6 +1,13 @@
 # Known limitations
 
-Updated 2026-12-19.
+Updated 2026-12-21.
+
+## P2 independent-review round 1 rework (2026-12-21; executor verification complete, independent acceptance pending)
+
+- **LF restore mismatch resolved.** The first divergence was in round 35 compaction review ordering: two equal-length observations inherited different insertion order in live and restored states. The review batch key is now deterministic across serialization. LF and CRLF are both parameterized with control/restore comparisons on the same input; restored rounds 35–50 match the uninterrupted control digest-by-digest. Input format was not pinned and assertions were not weakened.
+- **Oversized tool groups now fail closed.** The session log no longer silently trims protocol lists at 200 items. New entries carry a completeness marker; legacy 200-call groups without the marker are conservatively rejected. Boundary tests cover 199, 200 and 201 calls, missing results, duplicates, sensitive payloads, restart behavior and persistence-only shadow rebuild.
+- **Continuous acceptance chain and cost scope added.** One test now covers HTTP submission, compaction, user supplement, process interruption after round 34, restore and final delivery. Cost reporting separates the 16 restored rounds from the full 50-round task and excludes tool schemas, review payloads, output reservation and persisted bytes from `request_bytes`.
+- **Verification.** P2 suite 58/58, LF/CRLF long-task 2/2, metrics 4×3 samples, dashboard and startup-script checks passed. Full-suite, dual-repository and CI results are recorded in the release check. Paid models, production services, real PostgreSQL and cross-node drills remain out of scope.
 
 ## P1 single-machine task reliability (2026-12-19; local simulation verified, real-environment and PostgreSQL contracts still open)
 

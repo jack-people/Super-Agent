@@ -91,8 +91,9 @@ def crash_at_round_35(root: Path, flags: dict) -> dict:
 def collect(variant: str, flags: dict, sample: int) -> dict:
     root = RAW / f"{variant}-{sample}-{time.time_ns()}"
     root.mkdir(parents=True, exist_ok=True)
+    pre_restore = None
     if flags["restore"]:
-        crash_at_round_35(root, flags)
+        pre_restore = crash_at_round_35(root, flags)
         report = run_mode(root, "restart", flags)
     else:
         report = run_mode(root, "control", flags)
@@ -104,6 +105,32 @@ def collect(variant: str, flags: dict, sample: int) -> dict:
     sample_data["budget_tokens"] = (report.get("budget") or {}).get("task_tokens")
     sample_data["shadow"] = report.get("shadow")
     sample_data["restore"] = report.get("restore")
+    sample_data["cost_scope"] = report.get("cost_scope")
+    # Cost phases: the restore report covers only the post-restore rounds (35-50).
+    # Keep the pre-restore checkpoint counters so the full 50-round cost can be
+    # reconstructed by summation without treating 16 rounds as the whole task.
+    sample_data["cost_phases"] = {
+        "post_restore": {
+            "main_requests": report.get("main_requests"),
+            "review_calls": report.get("review_calls"),
+            "review_tokens": report.get("review_tokens"),
+            "request_bytes_total": report.get("request_bytes_total"),
+        },
+        "pre_restore": ({
+            "main_requests": pre_restore.get("main_requests"),
+            "review_calls": pre_restore.get("review_calls"),
+        } if pre_restore is not None else None),
+        "full_task": (
+            {
+                "main_requests": (pre_restore.get("main_requests") or 0)
+                + (report.get("main_requests") or 0),
+                "review_calls": (pre_restore.get("review_calls") or 0)
+                + (report.get("review_calls") or 0),
+            } if pre_restore is not None else {
+                "main_requests": report.get("main_requests"),
+                "review_calls": report.get("review_calls"),
+            }),
+    }
     return sample_data
 
 

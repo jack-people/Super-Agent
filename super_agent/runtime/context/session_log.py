@@ -38,6 +38,14 @@ _METADATA_KINDS = frozenset({
     "step_committed",
 })
 _MISSING = object()
+# Historical ``_sanitize`` hard-capped every list at 200 items.  That cap was
+# applied before protocol validation, so a 201-call tool group used to be stored
+# as 200 calls + 200 results and replayed as a complete protocol.  New entries
+# are never trimmed; instead they carry an explicit completeness marker.  Records
+# written before the marker that still show the 200-item signature are rejected
+# conservatively (see ``_project``).
+_LEGACY_LIST_CAP = 200
+_COMPLETE_MARKER = "protocol_complete"
 _COMPARE_IGNORED = ("reasoning_content",)
 _NORMALIZATION = (
     "ignore reasoning_content (private reasoning is never persisted)",
@@ -229,7 +237,11 @@ class SessionLog:
                         result[name_text] = clean(item, name_text)
                 return result
             if isinstance(value, list):
-                return [clean(item, key) for item in value[:200]]
+                # Never trim protocol data before validation.  Oversized groups
+                # are either stored whole in a verifiable artifact (replayable)
+                # or explicitly flagged as truncated (non-replayable).  The old
+                # value[:200] silently produced complete-looking broken protos.
+                return [clean(item, key) for item in value]
             if isinstance(value, str):
                 redacted = redact_sensitive_text(value, max_chars=0)
                 if redacted != value:
@@ -272,6 +284,12 @@ class SessionLog:
                     return [bound(v) for v in value[:50]]
                 return value
             stored_payload = bound(safe)
+        # Version stamp: entries written by this code preserve protocol lists
+        # whole.  Older rows (version < 3) may have been silently truncated at
+        # _LEGACY_LIST_CAP, so ``_project`` treats their 200-item groups as
+        # unverifiable instead of accepting them as a complete protocol.
+        stored_payload = dict(stored_payload)
+        stored_payload["_protocol_v"] = 3
         if not event_id:
             event_id = f"session:{task_id}:{kind}:{correlation_id or self.store.last_session_seq(task_id) + 1}"
         return self.store.append_session_entry({
@@ -398,6 +416,17 @@ class SessionLog:
                 raw_calls = payload.get("tool_calls")
                 calls: list[dict[str, Any]] = []
                 if isinstance(raw_calls, list) and raw_calls:
+                    # Conservative compatibility for pre-marker records: the old
+                    # sanitizer capped lists at exactly 200, so a legacy 200-call
+                    # assistant group may be a truncated 201+ group that only
+                    # looked complete.  Reject it rather than replay a prefix as
+                    # a valid protocol.  New entries carry ``_protocol_v >= 3``.
+                    stored = entry.get("payload")
+                    marker = int(stored.get("_protocol_v", 0)) if isinstance(stored, dict) else 0
+                    if marker < 3 and len(raw_calls) == _LEGACY_LIST_CAP:
+                        return self._failed("legacy_truncation_suspected",
+                                            entry_seq=entry["seq"],
+                                            call_count=len(raw_calls))
                     for call in raw_calls:
                         if not isinstance(call, dict):
                             return self._failed("invalid_tool_call", entry_seq=entry["seq"],

@@ -418,5 +418,192 @@ class P2SessionLogTests(unittest.TestCase):
         self.assertNotIn("private chain", "\n".join(dumped))
 
 
+class ToolGroupBoundaryTests(unittest.TestCase):
+    """A03/A05: 199/200/201 tool-call groups never truncate into a valid protocol."""
+
+    def setUp(self):
+        tmp = short_temporary_directory("sa-p2-bound-")
+        self.addCleanup(cleanup_temporary_directory, tmp)
+        self.root = Path(tmp.name)
+
+    def _manager(self, task_id="TB", **overrides):
+        settings = ContextSettings(**{"session_log_enabled": True,
+                                      "shadow_rebuild_enabled": True, **overrides})
+        store = ContextStore.sqlite(self.root / f"ctx-{task_id}.sqlite")
+        self.addCleanup(store.close)
+        manager = JITContextManager(store, settings, task_id=task_id, project="repo", owner="wb")
+        manager.start_task(
+            task_id=task_id, goal="tool group boundaries", constraints=[],
+            acceptance=["rebuild rejects truncated groups"], user_prompt="inspect",
+            instruction_event_id=f"e-{task_id}",
+            first_step={"id": "S1", "objective": "inspect", "requires": [], "checks": []},
+        )
+        return manager, store
+
+    def _base(self):
+        return [{"role": "system", "content": "rules"}, {"role": "user", "content": "inspect"}]
+
+    def _tools(self):
+        return [{"type": "function", "function": {
+            "name": "read_file", "parameters": {"type": "object", "properties": {}}}}]
+
+    def _group(self, manager, n, *, last_name="write_file", result_count=None):
+        """Record one assistant group plus result_count tool results.
+
+        An empty checkpoint is saved first so shadow/replay rebuild has a cursor.
+        """
+        manager.before_request(self._base(), self._tools(), 1)
+        manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")
+        calls = [dict(id=f"call{i}", name="read_file", arguments="{}") for i in range(n)]
+        calls[-1]["name"] = last_name
+        manager.record_assistant_reply("", calls)
+        results = n if result_count is None else result_count
+        for call in calls[:results]:
+            manager.session_log.append(
+                manager.task_id, project="repo", kind="tool_result",
+                event_id=f"res-{call['id']}", correlation_id=call["id"],
+                payload={"call_id": call["id"], "message_content": "ok"},
+            )
+        return calls
+
+    def _assistant_call_count(self, projected):
+        return [len(m.get("tool_calls", [])) for m in projected.get("messages", [])
+                if m["role"] == "assistant"]
+
+    def test_complete_groups_199_200_201_are_not_trimmed(self):
+        for n in (199, 200, 201):
+            with self.subTest(n=n):
+                manager, _ = self._manager(f"T-complete-{n}")
+                self._group(manager, n, last_name="read_file", result_count=n)
+                projected = manager.session_log.history_since(
+                    manager.task_id, after_seq=0, expected_project="repo")
+                self.assertEqual(projected["status"], "ok", projected)
+                self.assertEqual(self._assistant_call_count(projected), [n])
+                checkpoint = manager.save_progress_checkpoint()
+                self.assertTrue(checkpoint.get("ok"), checkpoint)
+                rebuilt = manager.shadow_rebuild()
+                self.assertEqual(rebuilt["status"], "rebuilt", rebuilt)
+                self.assertTrue(rebuilt["protocol"]["ok"])
+                self.assertEqual(rebuilt["protocol"]["paired_calls"], n)
+
+    def test_last_result_missing_for_199_200_201_is_rejected(self):
+        for n in (199, 200, 201):
+            with self.subTest(n=n):
+                manager, _ = self._manager(f"T-missing-{n}")
+                self._group(manager, n, result_count=n - 1)
+                projected = manager.session_log.history_since(
+                    manager.task_id, after_seq=0, expected_project="repo")
+                self.assertEqual(projected["status"], "needs_verification")
+                self.assertEqual(projected["reason"], "missing_tool_result")
+                self.assertEqual(self._assistant_call_count(projected), [n])
+                self.assertFalse(manager.save_progress_checkpoint().get("ok"))
+                rebuilt = manager.shadow_rebuild()
+                self.assertEqual(rebuilt["status"], "needs_verification")
+                self.assertFalse(rebuilt["protocol"]["ok"])
+
+    def test_duplicate_and_sensitive_group_results_fail_closed(self):
+        manager, store = self._manager("T-dup")
+        calls = self._group(manager, 201, last_name="read_file", result_count=201)
+        # Duplicate result for a call already answered.
+        manager.session_log.append(
+            "T-dup", project="repo", kind="tool_result", event_id="dup-201",
+            correlation_id="call0", payload={"call_id": "call0", "message_content": "ok"})
+        self.assertEqual(manager.shadow_rebuild()["reason"], "duplicate_tool_result")
+        with store.tx() as db:
+            db.execute("DELETE FROM ctx_session_entries WHERE event_id='dup-201'")
+
+        manager2, store2 = self._manager("T-sensitive")
+        manager2.before_request(self._base(), self._tools(), 1)
+        manager2.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")
+        sensitive_calls = [dict(id=f"sc{i}", name="read_file", arguments="{}")
+                           for i in range(201)]
+        manager2.session_log.append(
+            "T-sensitive", project="repo", kind="assistant_message",
+            event_id="sensitive-assistant", correlation_id="sensitive-turn",
+            payload={"visible_text": "", "tool_calls": [
+                {"id": call["id"], "name": "read_file", "arguments": "{}"}
+                for call in sensitive_calls]},
+            sensitive=True,
+        )
+        sensitive_entry = [e for e in manager2.session_log.entries("T-sensitive")
+                           if e["event_id"] == "sensitive-assistant"][0]
+        self.assertFalse(sensitive_entry["replayable"])
+        rebuilt = manager2.shadow_rebuild()
+        self.assertNotEqual(rebuilt.get("status"), "rebuilt")
+        self.assertFalse((rebuilt.get("protocol") or {}).get("ok"))
+
+    def test_persistence_only_replay_ignores_in_memory_snapshot(self):
+        """A fresh manager reconstructs the request from checkpoint data alone.
+
+        ``shadow_compare`` passes the in-memory ``_last_pressure_snapshot``; this
+        test deliberately uses no in-memory snapshot and a different owner, so a
+        match proves the persisted pressure/history/tool refs are sufficient.
+        """
+        manager, store = self._manager("T-persist", shadow_rebuild_enabled=True,
+                                       restore_enabled=True)
+        tools = self._tools()
+        messages = list(manager.before_request(self._base(), tools, 1).messages)
+        # Two complete tool groups after a checkpoint; first group outer, second
+        # inner so the projection has a non-empty history and retention state.
+        for turn, call_id in ((2, "p1"), (3, "p2")):
+            asm = manager.before_request(messages, tools, turn)
+            messages = list(asm.messages)
+            manager.record_assistant_reply(
+                "", [{"id": call_id, "name": "read_file", "arguments": "{}"}],
+                request_id=str(asm.metrics["request_id"]))
+            result = json.dumps({"ok": True, "content": f"v{turn}"})
+            messages.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "type": "function",
+                 "function": {"name": "read_file", "arguments": "{}"}}]})
+            manager.record_tool(call_id=call_id, name="read_file", args={},
+                                result=result, step_id="S1")
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
+        cp = manager.save_progress_checkpoint()
+        self.assertTrue(cp.get("ok"), cp)
+        live = manager.before_request(messages, tools, 4).messages
+
+        # Fresh manager with no in-memory pressure snapshot.  Same owner keeps the
+        # lease gate neutral so the assertion isolates persistence-only rebuild.
+        independent = JITContextManager(
+            store, ContextSettings(session_log_enabled=True, shadow_rebuild_enabled=True,
+                                   restore_enabled=True),
+            task_id="T-persist", project="repo", owner="wb")
+        result = independent.replay_rebuild(
+            live_messages=live, live_tools=tools, expected_project="repo")
+        self.assertEqual(result["status"], "rebuilt", result)
+        self.assertTrue(result["protocol"]["ok"])
+        self.assertTrue(result["request_match"], result.get("comparison"))
+        # The last before_request is an unsettled request with no recorded reply,
+        # so restore is correctly blocked for that reason alone.  The persistence
+        # projection itself is complete and matches the live request byte-for-byte.
+        self.assertFalse(result["restore_allowed"])
+        self.assertEqual(result["restore_block_reason"], "unsettled_request")
+        self.assertGreater(result["history_count"], 0)
+
+    def test_legacy_200_call_group_without_marker_is_rejected(self):
+        """Conservative strategy for records written before the completeness marker."""
+        manager, store = self._manager("T-legacy")
+        self._group(manager, 200, last_name="read_file", result_count=200)
+        # Simulate a pre-marker record whose list was capped at exactly 200.
+        with store.tx() as db:
+            db.execute("UPDATE ctx_session_entries SET payload_json=json_remove(payload_json,'$._protocol_v') "
+                       "WHERE kind='assistant_message'")
+        rebuilt = manager.shadow_rebuild()
+        self.assertEqual(rebuilt["status"], "needs_verification")
+        self.assertEqual(rebuilt["reason"], "legacy_truncation_suspected")
+
+    def test_oversized_group_cannot_become_recovery_checkpoint_after_restart(self):
+        manager, store = self._manager("T-restart-boundary")
+        self._group(manager, 201, last_name="write_file", result_count=200)
+        self.assertFalse(manager.save_progress_checkpoint().get("ok"))
+        # A fresh manager over the same store sees the same incomplete protocol.
+        replay = JITContextManager(
+            store, ContextSettings(session_log_enabled=True, shadow_rebuild_enabled=True),
+            task_id="T-restart-boundary", project="repo", owner="wb")
+        rebuilt = replay.replay_rebuild()
+        self.assertFalse(rebuilt["restore_allowed"])
+        self.assertFalse(rebuilt["protocol"]["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

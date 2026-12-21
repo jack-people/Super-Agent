@@ -134,8 +134,16 @@ class PressureHook:
             return [system, {"role": "user", "content": encode({"task": task, "items": batch})}]
 
         # Never send an oversized housekeeping request. Unseen items stay untouched.
+        # Tie-break equal-length items by their stable information id. Python's
+        # sort is stable, so with only -len() as key the batch order inherits the
+        # dict insertion order. Live state is in tool-arrival order while replay
+        # seeds choices/observed from a sort_keys=True json snapshot (alphabetical);
+        # two equal-length observations then swap positions and the model's
+        # position-based L0/L1/L2 classification diverges. An explicit secondary
+        # key makes the review payload byte-identical across live and restore.
         remaining = target - estimate_tokens(encode(request()))
-        for key, text in sorted(items.items(), key=lambda pair: -len(pair[1])):
+        for key, text in sorted(items.items(),
+                                key=lambda pair: (-len(pair[1]), str(pair[0]))):
             cost = estimate_tokens(encode({key: text}))
             if cost <= remaining:
                 batch[key] = text

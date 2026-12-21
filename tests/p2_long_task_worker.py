@@ -71,16 +71,30 @@ def long_config(repo: Path, *, restore: bool = False, management: bool = True,
     )
 
 
-def ensure_repo(root: Path) -> Path:
+def fixture_bytes(line_ending: str = "crlf") -> bytes:
+    """Fixture bytes for the chosen line ending, independent of host OS.
+
+    Both LF and CRLF are first-class scenarios.  Each scenario compares its own
+    control and restored runs against the same input; the two scenarios are not
+    required to produce equal digests between themselves.
+    """
+    text = data_content()
+    if line_ending == "crlf":
+        text = text.replace("\n", "\r\n")
+    elif line_ending != "lf":
+        raise ValueError(f"unsupported line ending: {line_ending}")
+    return text.encode("utf-8")
+
+
+def ensure_repo(root: Path, *, line_ending: str = "crlf") -> Path:
     repo = root / "repo"
     if not (repo / ".git").exists():
         dm._init_git_repo(repo)
-        # The restored run must reproduce each control request byte-for-byte, but
-        # write_text() emits CRLF on Windows and LF on Linux.  That changes the
-        # fixture's blob hash, review hashes and generated info ids, so a Linux
-        # replay no longer matches the control digest.  Pin the fixture to CRLF
-        # bytes on every platform so the request digests are OS-independent.
-        (repo / "data.txt").write_bytes(data_content().replace("\n", "\r\n").encode("utf-8"))
+        # Pin the fixture to explicit bytes on every platform so the request
+        # digests are OS-independent.  The line ending is a test parameter, not
+        # a workaround: LF and CRLF are both exercised and each must replay
+        # byte-for-byte across a crash/restore within its own scenario.
+        (repo / "data.txt").write_bytes(fixture_bytes(line_ending))
         subprocess.run(["git", "-C", str(repo), "add", "data.txt"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-m", "add data"], check=True,
                        capture_output=True)
@@ -89,8 +103,8 @@ def ensure_repo(root: Path) -> Path:
 
 def open_app(root: Path, *, restore: bool = False, management: bool = True,
              log: bool = True, shadow: bool = True, target: int = TARGET_TOKENS,
-             preview: int = PREVIEW_CHARS):
-    repo = ensure_repo(root)
+             preview: int = PREVIEW_CHARS, line_ending: str = "crlf"):
+    repo = ensure_repo(root, line_ending=line_ending)
     config = long_config(repo, restore=restore, management=management, log=log,
                          shadow=shadow, target=target, preview=preview)
     app = Application(root / "state", config)
@@ -300,6 +314,21 @@ def _summary_metrics(report: dict, chat: LongScriptChat, app, task_id: str) -> d
         "main_completion_tokens": chat.main_completion_tokens,
         "request_bytes_total": sum(chat.request_bytes),
         "request_bytes_peak": max(chat.request_bytes or [0]),
+        # Cost scope: request_bytes counts ONLY len(json.dumps(messages).encode())
+        # for main requests.  It excludes tool schemas, review/compaction payloads
+        # (those never enter request_bytes), and output token reservation.  The
+        # review exchange is counted separately as review_tokens; the reservation
+        # is a budget concept, not message bytes.  Do not sum these into one number.
+        "cost_scope": {
+            "request_bytes": "main request messages only: len(json.dumps(messages).encode('utf-8'))",
+            "excluded_from_request_bytes": [
+                "tool schemas", "review/compaction request+response payloads",
+                "output token reservation", "persisted session/artifact bytes",
+            ],
+            "review_tokens": "scripted review request+completion tokens, reported separately",
+            "budget_tokens": "configured hard limit / reservation, not message bytes",
+            "estimate": "project character estimator, not vendor tokenizer",
+        },
         "compressed_turns": compressed,
         "review_applied_turns": review_applied,
         "peak_final_request_tokens": peak_request,
@@ -438,6 +467,7 @@ def _open_for_args(root: Path, args) -> tuple:
         shadow=bool(getattr(args, "shadow", 1)),
         target=int(getattr(args, "target", TARGET_TOKENS)),
         preview=int(getattr(args, "preview", PREVIEW_CHARS)),
+        line_ending=str(getattr(args, "line_ending", "crlf")),
     )
 
 
@@ -542,6 +572,7 @@ def main():
     parser.add_argument("--target", type=int, default=TARGET_TOKENS)
     parser.add_argument("--preview", type=int, default=PREVIEW_CHARS)
     parser.add_argument("--bad-review", type=int, default=0)
+    parser.add_argument("--line-ending", choices=("crlf", "lf"), default="crlf")
     args = parser.parse_args()
     args.root.mkdir(parents=True, exist_ok=True)
     globals()[f"mode_{args.mode}"](args.root, args)

@@ -44,16 +44,18 @@ class LongTaskDrillTests(unittest.TestCase):
         self.addCleanup(cleanup_temporary_directory, tmp)
         self.root = Path(tmp.name)
 
-    def _spawn(self, root: Path, mode: str, restore: int):
+    def _spawn(self, root: Path, mode: str, restore: int, line_ending: str = "crlf"):
         return subprocess.Popen(
             [sys.executable, "-B", str(WORKER), "--root", str(root), "--mode", mode,
-             "--breakpoint", "long_round_35", "--restore", str(restore)],
+             "--breakpoint", "long_round_35", "--restore", str(restore),
+             "--line-ending", line_ending],
             cwd=str(HERE.parent), env=_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
         )
 
-    def _run_mode(self, root: Path, mode: str, restore: int, timeout: float = 180.0) -> dict:
-        proc = self._spawn(root, mode, restore)
+    def _run_mode(self, root: Path, mode: str, restore: int, timeout: float = 180.0,
+                  line_ending: str = "crlf") -> dict:
+        proc = self._spawn(root, mode, restore, line_ending)
         try:
             out, err = proc.communicate(timeout=timeout)
         finally:
@@ -63,9 +65,9 @@ class LongTaskDrillTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"{mode} failed: {err[-2000:]}\n{out[-1000:]}")
         return json.loads((root / "report.json").read_text(encoding="utf-8"))
 
-    def _crash_at_round_35(self, root: Path, restore: int) -> dict:
+    def _crash_at_round_35(self, root: Path, restore: int, line_ending: str = "crlf") -> dict:
         ready = root / "ready.json"
-        proc = self._spawn(root, "crash", restore)
+        proc = self._spawn(root, "crash", restore, line_ending)
         try:
             deadline = 120.0
             waited = 0.0
@@ -88,8 +90,14 @@ class LongTaskDrillTests(unittest.TestCase):
                 if stream is not None:
                     stream.close()
 
-    def test_a06_a11_long_task_control_and_round_35_restore(self):
-        control = self._run_mode(self.root / "control", "control", 0)
+    def _assert_scenario(self, root: Path, line_ending: str) -> None:
+        """One self-contained scenario: control vs crash/restore on the same input.
+
+        LF and CRLF are both first-class scenarios.  Each compares its own
+        control and restored runs byte-for-byte; the two scenarios are not
+        required to agree with each other.
+        """
+        control = self._run_mode(root / "control", "control", 0, line_ending=line_ending)
         # --- control: 50 deterministic rounds, compression, retrieval and pin ---
         self.assertEqual(control["task_status"], "ready_for_review", control.get("execute_error"))
         self.assertEqual(control["main_requests"], 50)
@@ -120,10 +128,10 @@ class LongTaskDrillTests(unittest.TestCase):
         self.assertEqual(len(control["request_digests"]), 50)
 
         # --- interrupted at the checkpoint after round 34; clean process restores ---
-        run = self.root / "restore"
-        info = self._crash_at_round_35(run, 1)
+        run = root / "restore"
+        info = self._crash_at_round_35(run, 1, line_ending)
         self.assertEqual(info["main_requests"], 34)
-        restored = self._run_mode(run, "restart", 1)
+        restored = self._run_mode(run, "restart", 1, line_ending=line_ending)
         self.assertEqual(restored["task_status"], "ready_for_review",
                          restored.get("execute_error") or restored.get("task_error"))
         restore = restored["restore"]
@@ -155,9 +163,9 @@ class LongTaskDrillTests(unittest.TestCase):
                          control["request_digests"][34:])
 
         # --- restore switch off: explicit fresh boundary, no stale history ---
-        run_off = self.root / "restore_off"
-        self._crash_at_round_35(run_off, 0)
-        fresh = self._run_mode(run_off, "restart", 0)
+        run_off = root / "restore_off"
+        self._crash_at_round_35(run_off, 0, line_ending)
+        fresh = self._run_mode(run_off, "restart", 0, line_ending=line_ending)
         self.assertEqual(fresh["task_status"], "ready_for_review",
                          fresh.get("execute_error") or fresh.get("task_error"))
         self.assertFalse(fresh["restore"]["enabled"])
@@ -172,6 +180,12 @@ class LongTaskDrillTests(unittest.TestCase):
         self.assertEqual(fresh["instruction_cursor"], control["instruction_cursor"])
         self.assertEqual(fresh["budget"]["unconfirmed_requests"], 0)
         self.assertGreater(fresh["budget"]["task_tokens"], control["budget"]["task_tokens"])
+
+    def test_a06_a11_long_task_control_and_round_35_restore_crlf(self):
+        self._assert_scenario(self.root / "crlf", "crlf")
+
+    def test_a06_a11_long_task_control_and_round_35_restore_lf(self):
+        self._assert_scenario(self.root / "lf", "lf")
 
 
 class CrossStepPinTests(unittest.TestCase):
