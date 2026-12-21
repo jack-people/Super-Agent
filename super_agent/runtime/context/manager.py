@@ -16,7 +16,10 @@ from .config import ContextSettings
 from .dependencies import DependencyGraph
 from .memory import ContextMemory
 from .models import Checkpoint, Dependency, TaskState
-from .session_log import SessionLog, compare_requests, visible_digest, visible_digest_legacy
+from .session_log import (
+    SessionLog, compare_requests, visible_digest, visible_digest_legacy,
+    decode_checkpoint_history, encode_checkpoint_history, history_provenance,
+)
 from .storage import ContextStore, SessionLogConflict
 from .working_set import (
     REPLAY_REVIEW, Assembly, ContextBudgetError, WorkingSetBuilder, verify_tool_pairing,
@@ -215,9 +218,9 @@ class JITContextManager:
     def _store_history_artifact(self, messages: list[dict[str, Any]]) -> str:
         if self.session_log is None or not self.task_id:
             return ""
-        content = json.dumps(messages, ensure_ascii=False, sort_keys=True)
+        content = encode_checkpoint_history(messages)
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        artifact_id = f"{self.task_id}:checkpoint_history:{digest[:24]}"
+        artifact_id = f"{self.task_id}:checkpoint_history_v2:{digest[:24]}"
         self.store.save_artifact(self.task_id, artifact_id=artifact_id,
                                  kind="checkpoint_history", content=content,
                                  project=self.project, replayable=True)
@@ -1469,8 +1472,9 @@ class JITContextManager:
             "step_id": completed, "revision": updated["revision"],
             "snapshot_sha256": snapshot_sha256, "snapshot_ref": effective_ref,
         }, correlation_id=f"step:{completed}:{updated['revision']}", step_id=completed)
-        history_ref = (self._store_history_artifact([])
-                       if self.session_log is not None and self.task_id else "")
+        history_ref = ""
+        if self.session_log is not None and self.task_id:
+            history_ref = self._store_history_artifact([])
         self.checkpoints.save(state, cursor=self._cursor(), snapshot_sha256=snapshot_sha256,
                               snapshot_ref=effective_ref,
                               evidence=[{"step_id": completed, **normalized_evidence}],
@@ -1682,6 +1686,8 @@ class JITContextManager:
         history_ref = ""
         if self.session_log is not None and self.task_id:
             if history is None:
+                # Reuse the existing artifact verbatim: re-encoding an old
+                # history would launder unknown provenance into a v2 artifact.
                 previous = self.store.get_checkpoint(self.task_id)
                 history_ref = previous.history_ref if previous is not None else ""
                 if not history_ref:
@@ -1714,13 +1720,14 @@ class JITContextManager:
             if not loaded.get("ok"):
                 return {"ok": False, "error": "history_artifact_unavailable",
                         "reason": loaded.get("reason")}
-            try:
-                parsed = json.loads(loaded["content"])
-            except ValueError:
-                return {"ok": False, "error": "history_artifact_corrupt"}
-            if not isinstance(parsed, list):
-                return {"ok": False, "error": "history_artifact_corrupt"}
-            history = parsed
+            history, history_error, _ = decode_checkpoint_history(
+                loaded["content"],
+                provenance=history_provenance(previous.history_ref))
+            if history_error:
+                # A legacy truncated history cannot be laundered into a new
+                # checkpoint by re-saving it with the current code version.
+                return {"ok": False, "error": history_error,
+                        "reason": "checkpoint_history_integrity"}
         projected = self.session_log.history_since(
             self.task_id, after_seq=previous_seq, expected_project=self.project)
         if projected.get("status") != "ok":
@@ -1973,6 +1980,7 @@ class JITContextManager:
             "protocol": protocol,
             "entries_read": int(rebuilt.get("entries_read") or 0),
             "history_count": int(rebuilt.get("history_count") or 0),
+            "history_provenance": str(rebuilt.get("history_provenance") or ""),
             "last_seq": int(rebuilt.get("last_seq") or checkpoint.last_seq),
             "checkpoint_seq": int(checkpoint.last_seq),
             "instruction_cursor": int(rebuilt.get("instruction_cursor") or checkpoint.cursor),

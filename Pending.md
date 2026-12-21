@@ -2,6 +2,14 @@
 
 Updated 2026-12-21.
 
+## P2 rework round 2: legacy truncated checkpoints rejected (2026-12-21; executor verification complete, independent acceptance pending)
+
+- **Root cause.** Checkpoints persisted by old build `dd474cf` could hold a truncated tool group (201 calls, 200 results after the old 200-item cap). Restored as initial history, the group bypassed the per-event completeness marker because no events were replayed after the checkpoint, and the truncated group projected onto itself, so restore was incorrectly allowed.
+- **Fix.** Checkpoint history provenance is now carried by the artifact reference prefix and verified on every path that trusts persisted history: history projection, rebuild, continued checkpoint saves and log pruning. Bare-list history of unknown provenance containing a group with exactly 200 tool calls (the legacy truncation signature) is conservatively rejected with `legacy_truncation_suspected` and `restore_allowed=False`; writing a new-format marker onto legacy history to whitewash it is not possible. New-format, fully paired 200-call groups still restore normally, and history content stays a bare list so existing readers and tamper drills keep working. No real history database was rewritten; controlled restore remains off by default.
+- **Coverage.** An offline legacy-format fixture (reproducible without the old build) covers the three scenarios: old events still present, events already pruned, and a second restart from the persisted checkpoint, plus continued-save and prune gates. The legitimate new-format 200-call group restores across processes; 199/201 boundaries do not regress.
+- **Cost instrumentation.** The regular metrics collection now also records pre-interruption tokens (`review_tokens`, `main_prompt_tokens`, `main_completion_tokens`) and main-request bytes (`request_bytes_total`) in `cost_phases.pre_restore` and the `full_task` totals.
+- **Verification.** P2 suite 65/65, full suite 802 tests OK (8 skipped), targeted session-log suites 55 tests, and the before/after reproduction all pass locally. Dual-repository secret precheck, pushes and CI results are recorded in the round-2 report; independent Codex re-review is pending. P3 was not started, no production service was restarted and no real history database was modified.
+
 ## P2 independent-review round 1 rework (2026-12-21; executor verification complete, independent acceptance pending)
 
 - **LF restore mismatch resolved.** The first divergence was in round 35 compaction review ordering: two equal-length observations inherited different insertion order in live and restored states. The review batch key is now deterministic across serialization. LF and CRLF are both parameterized with control/restore comparisons on the same input; restored rounds 35–50 match the uninterrupted control digest-by-digest. Input format was not pinned and assertions were not weakened.
