@@ -75,7 +75,12 @@ def ensure_repo(root: Path) -> Path:
     repo = root / "repo"
     if not (repo / ".git").exists():
         dm._init_git_repo(repo)
-        (repo / "data.txt").write_text(data_content(), encoding="utf-8")
+        # The restored run must reproduce each control request byte-for-byte, but
+        # write_text() emits CRLF on Windows and LF on Linux.  That changes the
+        # fixture's blob hash, review hashes and generated info ids, so a Linux
+        # replay no longer matches the control digest.  Pin the fixture to CRLF
+        # bytes on every platform so the request digests are OS-independent.
+        (repo / "data.txt").write_bytes(data_content().replace("\n", "\r\n").encode("utf-8"))
         subprocess.run(["git", "-C", str(repo), "add", "data.txt"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-m", "add data"], check=True,
                        capture_output=True)
