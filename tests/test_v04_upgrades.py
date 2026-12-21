@@ -339,6 +339,42 @@ class V04UpgradeTests(unittest.TestCase):
     # Phase 2: Global Project Memory + Thread Rolling Summary + API
     # ------------------------------------------------------------------
 
+    def test_project_memory_handoff_scope_expiry_and_invalidation(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from super_agent.application.memory import MemoryService
+
+        with TemporaryDirectory() as root:
+            store = Mock()
+            store.list_memory_entries.return_value = []
+            service = MemoryService(store, SimpleNamespace(repository="demo"), Path(root))
+            service._lookup = Mock(return_value={"memories": []})
+            args = dict(repository="demo", query_text="query", actor="one", project_id="project",
+                        exclude_thread_id="thread")
+            for change in ({"actor": "two"}, {"project_id": "other"}, {"query_text": "different"},
+                           {"repository": "other"}, {"exclude_thread_id": "other"}):
+                service.recall(**args, route_event_id="event")
+                service._lookup.reset_mock()
+                service.recall(**{**args, **change}, claim_event_id="event")
+                service._lookup.assert_called_once()
+            with patch("super_agent.application.memory.monotonic", return_value=10):
+                service.recall(**args, route_event_id="expired")
+            with patch("super_agent.application.memory.monotonic", return_value=41):
+                service._lookup.reset_mock()
+                service.recall(**args, claim_event_id="expired")
+                service._lookup.assert_called_once()
+            service.recall(**args, route_event_id="invalid")
+            service.sync_markdown_file()
+            service._lookup.reset_mock()
+            service.recall(**args, claim_event_id="invalid")
+            service._lookup.assert_called_once()
+            service.recall(**args, route_event_id="once")
+            service._lookup.reset_mock()
+            service.recall(**args, claim_event_id="once")
+            service._lookup.assert_not_called()
+            service.recall(**args, claim_event_id="once")
+            service._lookup.assert_called_once()
+
     def test_project_memory_schema_v4_fts_recall_rolling_summary_and_api(self):
         with TemporaryDirectory(prefix="sa-v04-mem-") as tmp:
             root = Path(tmp)
@@ -440,8 +476,10 @@ class V04UpgradeTests(unittest.TestCase):
                     transaction_states.append(app.store.db.in_transaction)
                     return recall(*args, **kwargs)
 
-                with patch.object(memory, "recall", side_effect=observe_recall):
+                with patch.object(memory, "recall", side_effect=observe_recall), \
+                        patch.object(memory, "_lookup", wraps=memory._lookup) as lookup:
                     claimed_b = app.engine.claim(worker_id="w-mem")
+                    lookup.assert_not_called()
                 self.assertEqual(transaction_states, [False])
                 self.assertIsNotNone(claimed_b["project_memory"])
 

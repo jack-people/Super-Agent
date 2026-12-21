@@ -171,7 +171,9 @@ class Dispatcher:
             )
             db.execute("INSERT INTO assignment_attempts(id,assignment_id,attempt_no,started_at,status) VALUES(?,?,?,?,?)",
                        (uuid.uuid4().hex, assignment_id, task["attempt"], stamp, "running"))
-            latest_event = db.execute("SELECT COALESCE(MAX(seq),0) AS seq FROM thread_events WHERE thread_id=?", (ticket["thread_id"],)).fetchone()["seq"]
+            events = db.execute("SELECT COALESCE(MAX(seq),0) AS seq, COUNT(*) AS event_count "
+                                "FROM thread_events WHERE thread_id=?", (ticket["thread_id"],)).fetchone()
+            latest_event = events["seq"]
             db.execute("INSERT INTO subscriptions(id,thread_id,assignment_id,event_filter,status,last_event_seq,created_at) VALUES(?,?,?,?,?,?,?)",
                        (uuid.uuid4().hex, ticket["thread_id"], assignment_id, "*", "active", latest_event, stamp))
 
@@ -321,6 +323,8 @@ class Dispatcher:
                 task["project_memory"] = self.memory.recall(
                     task["repository"], task["text"], exclude_thread_id=task["thread_id"],
                     project_id=task.get("project_id"),
+                    actor=task.get("actor"), claim_event_id=task.get("event_id"),
+                    new_thread=events["event_count"] == 1,
                 )
             except TypeError:
                 # Stores/services predating project-scoped recall.

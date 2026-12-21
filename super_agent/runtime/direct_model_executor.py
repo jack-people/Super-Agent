@@ -1796,7 +1796,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             return violation
 
         totals = state_for_review["totals"]
-        for field in ("steps", "tool_calls", "prompt_tokens", "completion_tokens"):
+        for field in ("steps", "tool_calls", "prompt_tokens", "completion_tokens", "pending_reviews"):
             totals[field] = totals.get(field, 0) + int((loop_result or {}).get(field, 0))
         review = None
         missing_changes = completion_error == "模型已运行，但本轮没有产生可验收的文件变更。"

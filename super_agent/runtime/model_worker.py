@@ -10,6 +10,8 @@ Zero third-party dependencies; uses urllib like the other model gateways.
 from __future__ import annotations
 
 import json
+from concurrent.futures import Future
+from threading import Thread
 import os
 from ..domain.errors import UserError
 from .startup_timing import mark_timing, tool_kind
@@ -141,7 +143,7 @@ class OpenAICompatibleChatClient:
         }
 
     def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
-                 *, budget: WorkerBudget | None = None) -> dict[str, Any]:
+                 *, budget: WorkerBudget | None = None, retry: bool = True) -> dict[str, Any]:
         if not self.endpoint:
             raise ModelWorkerError("worker model endpoint is not configured")
         if not self.model:
@@ -187,14 +189,14 @@ class OpenAICompatibleChatClient:
                     err_body = ""
                 finally:
                     exc.close()
-                if exc.code in _TRANSIENT_HTTP_CODES and attempt < 2:
+                if retry and exc.code in _TRANSIENT_HTTP_CODES and attempt < 2:
                     last_error = ModelWorkerError(f"worker model HTTP {exc.code}: {err_body}")
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise ModelWorkerError(f"worker model HTTP {exc.code}: {err_body}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = ModelWorkerError(f"worker model transport error: {type(exc).__name__}: {exc}")
-                if attempt < 2:
+                if retry and attempt < 2:
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise last_error from exc
@@ -294,23 +296,34 @@ def run_tool_loop(
     error: str | None = None
     step_transitions: list[dict[str, Any]] = []
 
+    reviews = []
+
     def review_context(request):
-        nonlocal steps, prompt_tokens, completion_tokens
+        nonlocal steps
         # Leave one turn for the task. No tools, no side effects and no private
         # thinking transcript in the compaction request or its persisted result.
         if steps + 1 >= max_steps or time.monotonic() > deadline or (cancelled and cancelled()):
             return None
+        future = Future()
+
+        def run():
+            try:
+                options = {"budget": budget} if budget else {}
+                if type(client) is OpenAICompatibleChatClient:
+                    options["retry"] = False
+                answer = client.complete(request, [], **options)
+                future.set_result(answer if isinstance(answer, dict) else {})
+            except Exception:
+                # Optional work must never block the task or mutate its state.
+                future.set_result({})
+
         try:
-            answer = client.complete(request, [], budget=budget) if budget else client.complete(request, [])
-        except ModelWorkerError:
-            # Compaction is optional; the uncompacted working set is still usable.
+            Thread(target=run, name="context-review", daemon=True).start()
+        except RuntimeError:
             return None
-        steps += 1
-        prompt_tokens += answer.get("prompt_tokens", 0)
-        completion_tokens += answer.get("completion_tokens", 0)
-        if answer.get("tool_calls"):
-            return None
-        return answer.get("content")
+        steps += 1  # Reserve the call immediately, even if it outlives this loop.
+        reviews.append(future)
+        return future
 
     previous = None
     repeats = failures = truncated = 0
@@ -340,9 +353,9 @@ def run_tool_loop(
                 assembly = context_manager.before_request(messages, tools, steps + 1, review=review_context)
                 messages = assembly.messages
                 assembly.metrics["review_calls"] = steps - prior
-                if steps != prior:
-                    # Re-poll user instructions, cancellation and deadline before working.
-                    continue
+                if steps != prior and (time.monotonic() > deadline or (cancelled and cancelled())):
+                    status = "timed_out" if time.monotonic() > deadline else "cancelled"
+                    break
             except BudgetExceeded as exc:
                 status, error = "blocked", str(exc)
                 break
@@ -746,7 +759,12 @@ def run_tool_loop(
                 heartbeat()
         if steps >= max_steps:
             status = "max_steps"
+    completed_reviews = [job.result() for job in reviews if job.done()]
+    for answer in completed_reviews:
+        prompt_tokens += answer.get("prompt_tokens", 0)
+        completion_tokens += answer.get("completion_tokens", 0)
     return {
+        "pending_reviews": len(reviews) - len(completed_reviews),
         "status": status,
         "final_text": final_text,
         "steps": steps,

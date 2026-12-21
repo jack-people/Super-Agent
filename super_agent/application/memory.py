@@ -9,6 +9,9 @@ Design:
 from __future__ import annotations
 
 from pathlib import Path
+from copy import deepcopy
+from threading import Lock
+from time import monotonic
 import re
 from typing import Any
 
@@ -30,6 +33,9 @@ class MemoryService:
         self.config = config
         self.state_dir = Path(state_dir)
         self.context_store = context_store
+        self._handoffs = {}
+        self._handoff_lock = Lock()
+        self._generation = 0
 
     @property
     def state_memory_file(self) -> Path:
@@ -76,6 +82,9 @@ class MemoryService:
         return redact_sensitive_text(combined, max_chars=max_chars)
 
     def sync_markdown_file(self, project_id: str | None = None) -> Path:
+        with self._handoff_lock:
+            self._generation += 1
+            self._handoffs.clear()
         entries = self.store.list_memory_entries(
             repository=self.config.repository,
             status="approved",
@@ -277,13 +286,42 @@ class MemoryService:
         limit: int | None = None,
         actor: str | None = None,
         project_id: str | None = None,
+        route_event_id: str | None = None,
+        claim_event_id: str | None = None,
+        new_thread: bool = False,
     ) -> dict[str, Any] | None:
         if not getattr(self.config, "memory_enabled", True):
             return None
         max_items = int(limit if limit is not None else getattr(self.config, "memory_max_items", 3))
         if max_items <= 0:
             return None
-        isolated = getattr(self.config, "workspace_mode", "isolated") == "isolated"
+        # A one-shot handoff, never a shared query cache. New threads did not
+        # exist at evaluation time, so there was no thread to exclude yet.
+        scope = (repository, actor, project_id or None, query_text, max_items)
+        with self._handoff_lock:
+            generation = self._generation
+            saved = self._handoffs.pop(claim_event_id, None) if claim_event_id else None
+        if saved:
+            expiry, original, thread, value = saved
+            if (expiry > monotonic() and original == scope and
+                    (thread == exclude_thread_id or (thread is None and new_thread))):
+                return value
+        result = self._lookup(repository, query_text, exclude_thread_id, max_items, actor, project_id)
+        if route_event_id:
+            snapshot = deepcopy(result)
+            with self._handoff_lock:
+                if generation == self._generation:
+                    now = monotonic()
+                    self._handoffs.pop(route_event_id, None)
+                    while self._handoffs:
+                        oldest = next(iter(self._handoffs))
+                        if len(self._handoffs) < 128 and self._handoffs[oldest][0] > now:
+                            break
+                        del self._handoffs[oldest]
+                    self._handoffs[route_event_id] = (now + 30, scope, exclude_thread_id, snapshot)
+        return result
+
+    def _lookup(self, repository, query_text, exclude_thread_id, max_items, actor, project_id):
         # A bound recall is filtered to that project (unowned legacy rows excluded).
         # Unbound recall keeps repository-scoped DB memory but never reads the global
         # workspace Markdown file (handled in read_markdown_memory).

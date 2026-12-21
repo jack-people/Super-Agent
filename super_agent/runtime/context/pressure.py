@@ -5,7 +5,9 @@ Only references to durable, task-owned records are eligible for removal.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+from concurrent.futures import Future
 from typing import Callable
 from uuid import uuid4
 
@@ -70,12 +72,16 @@ class PressureHook:
         self.observed = {}
         self.processed: set[str] = set()
         self.retention_seq = 0
+        self.pending = None
+        self.ready = None
         self.last_review = None
 
     def _restore(self, task):
         if self.task == task:
             return
         self.task = task
+        self.pending = None
+        self.ready = None
         self.notes.clear()
         self.observed.clear()
         self.choices.clear()
@@ -151,6 +157,33 @@ class PressureHook:
         if not batch or estimate_tokens(encode(request())) > target:
             return None
         raw = ask(request())
+        if isinstance(raw, Future):
+            # Even very fast replies take effect at the next request boundary.
+            self.pending = (raw, self._scope(state), batch, compress)
+            return None
+        return self._parse(raw, batch, compress)
+
+    @staticmethod
+    def _scope(state):
+        return (state.task_id, state.instruction_version, state.current_step.get("id"))
+
+    @staticmethod
+    def _content(future):
+        answer = future.result()
+        return None if answer.get("tool_calls") else answer.get("content")
+
+    def ready_review(self):
+        """Checkpoint only validated changes, never the raw reply or the future."""
+        if self.pending and self.pending[0].done():
+            future, scope, batch, compressed = self.pending
+            changes = self._parse(self._content(future), batch, compressed)
+            self.ready = {"scope": list(scope), "compressed": compressed, "changes": changes,
+                          "sources": {k: hashlib.sha256(v.encode()).hexdigest() for k, v in batch.items()}}
+            self.pending = None
+        return self.ready
+
+    @staticmethod
+    def _parse(raw, batch, compress):
         if isinstance(raw, str) and raw.strip().startswith("```json") and raw.strip().endswith("```"):
             raw = raw.strip()[7:-3].strip()
         reply = unpack(raw)
@@ -180,6 +213,27 @@ class PressureHook:
         return changes
 
     def prepare(self, messages, state, protected, size, ask: Callable, metrics, *, replay: bool = False):
+        result = self._prepare(messages, state, protected, size, ask, metrics, replay=replay)
+        # A slow reviewer cannot be required to fit the current request. Trim
+        # only reloadable previews, never tool pairs, pins or hard dependencies.
+        target = int(self.settings.effective_target() / self.usage_ratio)
+        if size(result) > target:
+            for i, msg in enumerate(result):
+                if msg.get("role") != "tool":
+                    continue
+                env = unpack(msg.get("content"))
+                key = env.get("context_ref")
+                if not isinstance(key, str) or key in protected or not env.get("preview"):
+                    continue
+                if key not in self.observed:
+                    continue
+                result[i] = {**msg, "content": encode({**env, "preview": ""})}
+                metrics["deferred_previews"] = metrics.get("deferred_previews", 0) + 1
+                if size(result) <= target:
+                    break
+        return result
+
+    def _prepare(self, messages, state, protected, size, ask, metrics, *, replay):
         self._restore(state.task_id)
         target = int(self.settings.effective_target() / self.usage_ratio)
         trigger = (target * 4 + 4) // 5
@@ -308,7 +362,7 @@ class PressureHook:
                        after_dedup_tokens=used,
                        duplicate_results=sum(len(v) - 1 for v in live.values()))
         signature = (state.instruction_version, step, tuple(sorted(active)))
-        if used < trigger:
+        if used < trigger and not self.pending and not self.ready:
             self.last_review = None
             metrics["compression_status"] = "below_threshold"
             return result
@@ -318,12 +372,27 @@ class PressureHook:
             metrics["compression_status"] = "replayed"
             metrics["pressure_threshold"] = trigger
             return result
-        if not active or signature == self.last_review:
+        compressed = False
+        ready = self.ready_review()
+        if self.pending:
+            metrics["review_status"] = "pending"
             return result
-        self.last_review = signature
-        changes = self._review(state, active, ask, target)
+        if ready:
+            self.ready = None
+            if ready["scope"] != list(self._scope(state)) or any(
+                    k in protected or k not in active or hashlib.sha256(active[k].encode()).hexdigest() != digest
+                    for k, digest in ready["sources"].items()):
+                self.last_review = None
+                metrics["review_status"] = "stale"
+                return result
+            changes, compressed = ready["changes"], ready["compressed"]
+        elif not active or signature == self.last_review:
+            return result
+        else:
+            self.last_review = signature
+            changes = self._review(state, active, ask, target)
         if not changes:
-            metrics["review_status"] = "unchanged"
+            metrics["review_status"] = "pending" if self.pending else "unchanged"
             return result
         self.choices.update(changes)
         for key, (_, summary) in changes.items():
@@ -331,7 +400,9 @@ class PressureHook:
                 bodies[key] = summary
         result, active = render()
         recorded = dict(changes)
-        if size(result) >= trigger:
+        if compressed:
+            metrics["compressed"] = True
+        elif size(result) >= trigger:
             needed = {k: active[k] for k, (level, _) in changes.items() if level == "L0"}
             shorter = self._review(state, needed, ask, target, compress=True)
             if shorter:

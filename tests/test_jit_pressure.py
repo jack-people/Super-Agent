@@ -2,6 +2,8 @@
 import json
 import time
 import unittest
+from concurrent.futures import Future
+from threading import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -44,20 +46,78 @@ class PressureTests(unittest.TestCase):
                 self.reviews.append(items)
                 return {"content": encode(classify(list(items), len(self.reviews))),
                         "prompt_tokens": 25, "completion_tokens": 7}
+            hook = self.manager.builder.pressure
+            pending = hook.pending
+            if pending or hook.ready:
+                # Simulate one foreground tool turn while the reviewer finishes.
+                if pending:
+                    pending[0].result(timeout=2)
+                return {"tool_calls": [{"id": f"next{len(self.calls)}", "name": "read_file",
+                                        "arguments": "{}"}]}
             return {"content": "done"}
 
         return run_tool_loop(client=SimpleNamespace(complete=complete),
                              system_prompt="rules", user_prompt="read", tools=[],
-                             execute_tool=lambda name, args: texts[args["i"]],
+                             execute_tool=lambda name, args: texts[args["i"]] if "i" in args else "ok",
                              max_steps=limit, deadline=time.monotonic() + 60,
                              budget=budget, context_manager=self.manager)
+
+    def test_blocked_reviewer_never_blocks_main_call_or_exit(self):
+        started, release, finished = Event(), Event(), Event()
+        work = []
+
+        def complete(messages, tools):
+            if messages[0]["content"].startswith("Manage working memory"):
+                started.set()
+                release.wait(5)
+                finished.set()
+                return {"content": "{}"}
+            work.append(messages)
+            if len(work) == 1:
+                return {"tool_calls": [{"id": "read", "name": "read_file", "arguments": "{}"}]}
+            self.assertTrue(started.wait(2))
+            self.assertFalse(finished.is_set())
+            return {"content": "done"}
+
+        try:
+            result = run_tool_loop(client=SimpleNamespace(complete=complete),
+                                   system_prompt="rules", user_prompt="read", tools=[],
+                                   execute_tool=lambda *_: "X" * 5800,
+                                   max_steps=4, deadline=time.monotonic() + 10,
+                                   context_manager=self.manager)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["pending_reviews"], 1)
+            self.assertTrue(result["tool_pairing"]["ok"])
+            self.assertIn("context_ref", encode(work[-1]))
+            self.assertLessEqual(result["context_metrics"][-1]["final_request_tokens"], 1800)
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(2))
+
+    def test_review_consumed_once_only_for_current_instruction(self):
+        state = self.manager.state
+        ref = self.manager.record_tool(call_id="a", name="read_file", args={},
+                                       result="test material", step_id="S1")["info_id"]
+        messages = [{"role": "tool", "content": encode({"context_ref": ref, "preview": "test material"})}]
+        hook = PressureHook(self.store, self.settings)
+        for stale in (True, False):
+            job = Future()
+            hook.prepare(messages, state, set(), lambda _: 1500, lambda _: job, {})
+            hook.prepare(messages, state, set(), lambda _: 1500, self.fail, {})
+            if stale:
+                state.instruction_version += 1
+            job.set_result({"content": encode({"L0": [], "L1": {}, "L2": [ref]})})
+            metrics = {}
+            hook.prepare(messages, state, set(), lambda _: 1500, self.fail, metrics)
+            self.assertEqual(metrics["review_status"], "stale" if stale else "applied")
+            self.assertEqual(ref in hook.choices, not stale)
 
     def test_three_levels_restore_and_budget(self):
         texts = ["A" * 1800, "B" * 1700, "C" * 1600]
         result = self.run_loop(texts, lambda ids, n: {
             "L0": ids[:1], "L1": {ids[1]: "short B"}, "L2": ids[2:]})
         self.assertEqual(result["status"], "completed")
-        self.assertEqual((result["steps"], result["prompt_tokens"], result["completion_tokens"]), (3, 25, 7))
+        self.assertEqual((result["steps"], result["prompt_tokens"], result["completion_tokens"]), (4, 25, 7))
         self.assertTrue(result["tool_pairing"]["ok"])
         final = encode(self.calls[-1])
         self.assertIn(texts[0], final)
@@ -78,10 +138,10 @@ class PressureTests(unittest.TestCase):
     def test_second_pass_keeps_level(self):
         result = self.run_loop(["A" * 5000], lambda ids, n: (
             {"L0": ids, "L1": {}, "L2": []} if n == 1 else {ids[0]: "A essentials"}))
-        self.assertEqual(result["steps"], 4)
+        self.assertEqual(result["steps"], 6)
         self.assertIn("A essentials", encode(self.calls[-1]))
-        self.assertEqual(result["context_metrics"][1]["review_calls"], 2)
-        self.assertEqual(set(result["context_metrics"][1]["retention"].values()), {"L0"})
+        self.assertEqual([m["review_calls"] for m in result["context_metrics"]], [0, 1, 1, 0])
+        self.assertEqual(set(result["context_metrics"][-1]["retention"].values()), {"L0"})
 
     def test_duplicate_results_avoid_model_review(self):
         result = self.run_loop(["Z" * 2700] * 2, self.fail)
@@ -92,7 +152,7 @@ class PressureTests(unittest.TestCase):
 
     def test_bad_reply_cannot_discard_data(self):
         result = self.run_loop(["Q" * 4900], lambda ids, n: {"L0": ids, "L1": {}, "L2": ids})
-        self.assertEqual(result["steps"], 3)
+        self.assertEqual(result["steps"], 4)
         self.assertIn("Q" * 4900, encode(self.calls[-1]))
         self.assertFalse(self.manager.builder.pressure.choices)
 

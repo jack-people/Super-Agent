@@ -688,6 +688,8 @@ class JITContextManager:
             "choices": {key: list(value) for key, value in hook.choices.items()},
             "processed": sorted(hook.processed),
             "retention_seq": int(hook.retention_seq),
+            "ready_review": hook.ready_review(),
+            "last_review": hook.last_review,
             "usage_ratio": float(hook.usage_ratio),
         }
 
@@ -746,6 +748,16 @@ class JITContextManager:
             }, correlation_id=request_id, event_id=f"{request_id}:meta")
         assembly = self.builder.assemble(messages=messages, tools=tools, state=state,
                                          turn=turn, step_id=step_id, review=review)
+        if assembly.metrics.get("review_status") == "applied":
+            # Project the committed retention decisions exactly as replay does.
+            # Never launch or consume a second review for the same main request.
+            self._last_pressure_snapshot = self._pressure_snapshot()
+            updated = self.builder.assemble(messages=messages, tools=tools, state=state,
+                                            turn=turn, step_id=step_id, review=REPLAY_REVIEW,
+                                            read_only=True)
+            for key in ("review_status", "retention", "compressed", "after_review_tokens"):
+                updated.metrics[key] = assembly.metrics[key]
+            assembly = updated
         assembly.metrics["applied_instructions"] = applied
         assembly.metrics["readonly"] = state.readonly
         assembly.metrics["suspended"] = state.suspended
@@ -1778,6 +1790,10 @@ class JITContextManager:
         hook.choices = choices
         hook.processed = {str(call) for call in (snapshot.get("processed") or []) if call}
         hook.retention_seq = int(snapshot.get("retention_seq") or 0)
+        hook.pending = None
+        hook.ready = snapshot.get("ready_review")
+        last = snapshot.get("last_review")
+        hook.last_review = (last[0], last[1], tuple(last[2])) if last else None
 
     def _load_protocol_artifact(self, ref: str, kind: str, project: str) -> dict[str, Any]:
         if not ref:
@@ -2084,6 +2100,7 @@ class JITContextManager:
         hook.processed.clear()
         hook.notes.clear()
         hook.last_review = None
+        hook.pending = hook.ready = None
         hook._record_retention(self.task_id, {"choices": {}, "reset": True})
         return self.save_checkpoint(
             snapshot_sha256="", snapshot_ref="", evidence=[], pending=[],

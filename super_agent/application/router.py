@@ -237,7 +237,7 @@ class Router:
             event = {"source": source, "external_id": external_id}
             return self._duplicate(db, event, row["payload"])
 
-    def _evaluate(self, event, thread, bundle, *, session=None):
+    def _evaluate(self, event, thread, bundle, *, session=None, event_id=None):
         router_budget = int(getattr(self.config, "router_context_token_budget", 3200))
         snapshot = ThreadContextBuilder.build_thread_snapshot(bundle, token_budget=max(250, int(router_budget * 0.45)))
         if event["source"] == "feishu" and event["addressed"] and event.get("thread_key"):
@@ -258,6 +258,7 @@ class Router:
                 project_memory = self.memory.recall(
                     event["repository"], event["text"], exclude_thread_id=thread["id"] if thread else None,
                     actor=event.get("actor"), project_id=event.get("project_id"),
+                    route_event_id=event_id,
                 )
             except Exception:
                 project_memory = None
@@ -417,9 +418,9 @@ class Router:
                             # Re-plan from the new revision, retaining the original call and time limits.
                             session.thread, session.subject = thread, ""
                             session.inspected.clear()
-                        evaluated = self._evaluate(event, thread, bundle, session=session)
+                        evaluated = self._evaluate(event, thread, bundle, session=session, event_id=event_id)
                     else:
-                        evaluated = self._evaluate(event, thread, bundle)
+                        evaluated = self._evaluate(event, thread, bundle, event_id=event_id)
                     if getattr(evaluated, "model_evaluated", False):
                         model_calls = session.calls if session else model_calls + 1
                         paths.append("model")
