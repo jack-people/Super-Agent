@@ -48,7 +48,6 @@ _MISSING = object()
 _LEGACY_LIST_CAP = 200
 _COMPLETE_MARKER = "protocol_complete"
 _COMPARE_IGNORED = ("reasoning_content",)
-_HISTORY_REF_V2 = ":checkpoint_history_v2:"
 _HISTORY_KIND = "checkpoint_history"
 _NORMALIZATION = (
     "ignore reasoning_content (private reasoning is never persisted)",
@@ -84,9 +83,35 @@ def encode_checkpoint_history(messages: list[dict[str, Any]]) -> str:
     return json.dumps(list(messages), ensure_ascii=False, sort_keys=True)
 
 
-def history_provenance(ref: str) -> str:
-    """Derive provenance from the artifact reference written by this version."""
-    return "v2" if _HISTORY_REF_V2 in str(ref or "") else "legacy"
+def history_provenance(ref: str, *, task_id: str = "", content: str | None = None) -> str:
+    """Classify a checkpoint-history reference against its task and content.
+
+    V2 provenance is granted only when the complete reference equals the
+    canonical form written by ``JITContextManager._store_history_artifact``
+    for the caller's task id and the loaded artifact content:
+    ``<task_id>:checkpoint_history_v2:<sha256(content)[:24]>``.  This keeps a
+    task id that happens to contain the version marker from being mistaken
+    for a v2 reference, and rejects misplaced markers, wrong digests and
+    foreign task prefixes.  Old-format references keep legacy semantics;
+    anything else is unknown and never receives v2 identity.
+    """
+    ref_text = str(ref or "")
+    task_text = str(task_id or "")
+    if task_text and content is not None:
+        digest = hashlib.sha256(str(content).encode("utf-8")).hexdigest()[:24]
+        prefix = f"{task_text}:checkpoint_history_v2:"
+        if ref_text == f"{prefix}{digest}":
+            return "v2"
+        suffix = ref_text[len(prefix):] if ref_text.startswith(prefix) else ""
+        if len(suffix) == 24 and all(ch in "0123456789abcdef" for ch in suffix):
+            # Well-formed v2 reference whose digest no longer matches the
+            # loaded content: the artifact was modified after it was written.
+            # It is reported for read-only comparison but never trusted for
+            # restore, continued saves or pruning.
+            return "v2_digest_mismatch"
+    if task_text and ref_text.startswith(f"{task_text}:checkpoint_history:"):
+        return "legacy"
+    return "unknown"
 
 
 def decode_checkpoint_history(content: str, *, provenance: str = "legacy"
@@ -108,6 +133,13 @@ def decode_checkpoint_history(content: str, *, provenance: str = "legacy"
         return [], "artifact_corrupt", provenance
     if provenance == "v2":
         pass
+    elif provenance == "v2_digest_mismatch":
+        # A well-formed v2 reference whose digest does not match the loaded
+        # content can still be projected for read-only shadow comparison, but
+        # a legacy truncation signature is rejected conservatively and restore
+        # / prune / continued-save gates refuse this provenance explicitly.
+        if _legacy_truncated_group(parsed):
+            return [], "legacy_truncation_suspected", provenance
     elif provenance == "legacy":
         if _legacy_truncated_group(parsed):
             return [], "legacy_truncation_suspected", "legacy"
@@ -409,13 +441,17 @@ class SessionLog:
         """Never prune entries at or after the active checkpoint's cursor."""
         checkpoint = self.store.get_checkpoint(task_id)
         boundary = int(before_seq)
-        if checkpoint is not None and checkpoint.last_seq:
-            # Never prune behind a checkpoint whose persisted history cannot
-            # be verified: removing those events would destroy the evidence
-            # needed to identify a legacy truncation.
-            _, history_error, _ = self._checkpoint_history(
+        if checkpoint is not None:
+            # Verify persisted history first, regardless of the cursor value:
+            # an unverifiable legacy truncation must keep its evidence even
+            # when metadata is anomalous (for example last_seq == 0).
+            _, history_error, history_provenance = self._checkpoint_history(
                 checkpoint, task_id, str(checkpoint.project or ""))
-            if history_error:
+            if history_error or history_provenance == "v2_digest_mismatch":
+                return 0
+            if not checkpoint.last_seq:
+                # No usable cursor means the protected boundary is unknown;
+                # pruning could destroy the only evidence of an old checkpoint.
                 return 0
             boundary = min(boundary, int(checkpoint.last_seq))
         cutoff = (datetime.now(timezone.utc)
@@ -652,8 +688,9 @@ class SessionLog:
             return [], reason, ""
         if not loaded.get("replayable"):
             return [], "sensitive_payload_not_replayable", ""
-        return decode_checkpoint_history(
-            loaded["content"], provenance=history_provenance(ref))
+        provenance = history_provenance(
+            ref, task_id=task_id, content=loaded["content"])
+        return decode_checkpoint_history(loaded["content"], provenance=provenance)
 
     def history_since(self, task_id: str, *, after_seq: int, expected_project: str = "",
                       max_entries: int = 4000) -> dict[str, Any]:

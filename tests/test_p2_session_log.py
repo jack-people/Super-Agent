@@ -645,7 +645,8 @@ class LegacyTruncatedCheckpointTests(unittest.TestCase):
         return manager
 
     def _fixture(self, task_id="T-legacy", *, calls=201, results=200, retention=0.0):
-        store = ContextStore.sqlite(self.root / f"legacy-{task_id}.sqlite")
+        safe = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]
+        store = ContextStore.sqlite(self.root / f"legacy-{safe}.sqlite")
         self.addCleanup(store.close)
         manager = self._start(task_id, store, retention=retention)
         manager.before_request(self._base(), self._tools(), 1)
@@ -764,7 +765,8 @@ class LegacyTruncatedCheckpointTests(unittest.TestCase):
         self.assertEqual(manager.replay_rebuild()["reason"], "legacy_truncation_suspected")
 
     def _valid_200_fixture(self, task_id):
-        store = ContextStore.sqlite(self.root / f"valid-{task_id}.sqlite")
+        safe = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]
+        store = ContextStore.sqlite(self.root / f"valid-{safe}.sqlite")
         self.addCleanup(store.close)
         manager = self._start(task_id, store)
         tools = self._tools()
@@ -805,10 +807,34 @@ class LegacyTruncatedCheckpointTests(unittest.TestCase):
         self.assertEqual(
             decode_checkpoint_history(content, provenance="foreign")[1],
             "history_provenance_unknown")
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
         self.assertEqual(
-            history_provenance("T1:checkpoint_history_v2:abc"), "v2")
+            history_provenance(f"T1:checkpoint_history_v2:{digest}",
+                               task_id="T1", content=content), "v2")
         self.assertEqual(
-            history_provenance("T1:checkpoint_history:abc"), "legacy")
+            history_provenance("T1:checkpoint_history:abc", task_id="T1", content=content),
+            "legacy")
+        # A v2-looking marker without the exact task/content digest is never trusted.
+        self.assertEqual(
+            history_provenance("T1:checkpoint_history_v2:abc", task_id="T1", content=content),
+            "unknown")
+        self.assertEqual(
+            history_provenance(f"T2:checkpoint_history_v2:{digest}",
+                               task_id="T1", content=content), "unknown")
+        self.assertEqual(
+            history_provenance(f"T1:checkpoint_history_v2:{'0' * 24}",
+                               task_id="T1", content=content), "v2_digest_mismatch")
+        self.assertEqual(
+            history_provenance("T1:checkpoint_history_v2:abc"), "unknown")
+        # A task id containing the marker keeps legacy semantics for old refs
+        # and only receives v2 when the full canonical reference matches.
+        special = "T:checkpoint_history_v2:old"
+        self.assertEqual(
+            history_provenance(f"{special}:checkpoint_history:{digest}",
+                               task_id=special, content=content), "legacy")
+        self.assertEqual(
+            history_provenance(f"{special}:checkpoint_history_v2:{digest}",
+                               task_id=special, content=content), "v2")
         unpaired = encode_checkpoint_history([{"role": "assistant", "content": "",
             "tool_calls": [{"id": "c1", "type": "function",
                             "function": {"name": "read_file", "arguments": "{}"}}]}])
@@ -822,6 +848,355 @@ class LegacyTruncatedCheckpointTests(unittest.TestCase):
         self.assertEqual(
             decode_checkpoint_history(legacy, provenance="legacy")[1],
             "legacy_truncation_suspected")
+
+    # -- Round 3: strict reference provenance, cursor and raw-history gates --
+    def _snapshot(self, store):
+        tables = ("ctx_session_entries", "ctx_checkpoints", "ctx_artifacts")
+        with store.tx(write=False) as db:
+            return {
+                table: sorted(
+                    str(tuple(row)) for row in db.execute(f"SELECT * FROM {table}").fetchall()
+                )
+                for table in tables
+            }
+
+    def _age_entries(self, store, task_id):
+        with store.tx() as db:
+            db.execute(
+                "UPDATE ctx_session_entries SET created_at='2000-01-01T00:00:00.000+00:00' "
+                "WHERE task_id=?", (task_id,))
+
+    def test_special_task_id_legacy_ref_rejected_and_evidence_preserved(self):
+        task_id = "T:checkpoint_history_v2:old"
+        manager, store, legacy_ref = self._fixture(task_id)
+        self.assertTrue(legacy_ref.startswith(f"{task_id}:checkpoint_history:"))
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        projected = manager.session_log.history_since(
+            task_id, after_seq=0, expected_project="repo")
+        self.assertEqual(projected["reason"], "legacy_truncation_suspected")
+        shadow = manager.shadow_rebuild()
+        self.assertEqual(shadow["status"], "needs_verification")
+        self.assertEqual(shadow["reason"], "legacy_truncation_suspected")
+        self.assertEqual(shadow["history_provenance"], "legacy")
+        replay = manager.replay_rebuild()
+        self.assertFalse(replay["restore_allowed"])
+        self.assertEqual(replay["reason"], "legacy_truncation_suspected")
+        self.assertEqual(replay["history_provenance"], "legacy")
+        progress = manager.save_progress_checkpoint()
+        self.assertFalse(progress["ok"])
+        self.assertEqual(progress["error"], "legacy_truncation_suspected")
+        self.assertEqual(store.get_checkpoint(task_id).history_ref, legacy_ref)
+        self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+        self.assertEqual(len(store.session_entries(task_id)), 204)
+
+    def test_special_task_id_valid_v2_still_restores(self):
+        task_id = "T:checkpoint_history_v2:new"
+        store = ContextStore.sqlite(self.root / "valid-special.sqlite")
+        self.addCleanup(store.close)
+        manager = self._start(task_id, store)
+        tools = self._tools()
+        manager.before_request(self._base(), tools, 1)
+        manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")
+        calls = [dict(id=f"sp{i}", name="read_file", arguments="{}") for i in range(3)]
+        manager.record_assistant_reply("", calls)
+        for call in calls:
+            manager.session_log.append(
+                task_id, project="repo", kind="tool_result",
+                event_id=f"sres-{call['id']}", correlation_id=call["id"],
+                payload={"call_id": call["id"], "message_content": "ok"})
+        saved = manager.save_progress_checkpoint()
+        self.assertTrue(saved["ok"], saved)
+        checkpoint = store.get_checkpoint(task_id)
+        content = store.get_artifact(
+            checkpoint.history_ref, task_id=task_id, expected_project="repo")["content"]
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
+        self.assertEqual(checkpoint.history_ref,
+                         f"{task_id}:checkpoint_history_v2:{digest}")
+        fresh = JITContextManager(
+            store, ContextSettings(session_log_enabled=True, shadow_rebuild_enabled=True,
+                                   restore_enabled=True),
+            task_id=task_id, project="repo", owner="w1")
+        replay = fresh.replay_rebuild(live_tools=tools)
+        self.assertEqual(replay["status"], "rebuilt", replay)
+        self.assertTrue(replay["restore_allowed"], replay)
+        self.assertEqual(replay["history_provenance"], "v2")
+
+    def test_bad_reference_suffix_rejected_and_evidence_preserved(self):
+        for index, (suffix, expected_reason) in enumerate((
+                ("wrong", "history_provenance_unknown"),
+                ("0" * 24, "legacy_truncation_suspected"))):
+            with self.subTest(suffix=suffix):
+                task_id = f"T-badref-{index}"
+                manager, store, legacy_ref = self._fixture(task_id)
+                content = store.get_artifact(
+                    legacy_ref, task_id=task_id, expected_project="repo")["content"]
+                fake = f"{task_id}:checkpoint_history_v2:{suffix}"
+                store.save_artifact(task_id, artifact_id=fake,
+                                    kind="checkpoint_history", content=content,
+                                    project="repo", replayable=True)
+                with store.tx() as db:
+                    db.execute("UPDATE ctx_checkpoints SET history_ref=? WHERE task_id=?",
+                               (fake, task_id))
+                self._age_entries(store, task_id)
+                manager.session_log.retention_seconds = 0.0
+                before = self._snapshot(store)
+                shadow = manager.shadow_rebuild()
+                self.assertEqual(shadow["status"], "needs_verification")
+                self.assertEqual(shadow["reason"], expected_reason)
+                replay = manager.replay_rebuild()
+                self.assertFalse(replay["restore_allowed"])
+                self.assertEqual(replay["reason"], expected_reason)
+                progress = manager.save_progress_checkpoint()
+                self.assertFalse(progress["ok"])
+                self.assertEqual(progress["error"], expected_reason)
+                self.assertEqual(store.get_checkpoint(task_id).history_ref, fake)
+                self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+                self.assertEqual(self._snapshot(store), before)
+                self.assertEqual(len(store.session_entries(task_id)), 204)
+
+    def test_tampered_v2_artifact_blocks_restore_prune_and_resave(self):
+        task_id = "T-tamper-v2"
+        store = ContextStore.sqlite(self.root / "tamper-v2.sqlite")
+        self.addCleanup(store.close)
+        manager = self._start(task_id, store)
+        tools = self._tools()
+        manager.before_request(self._base(), tools, 1)
+        manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")
+        calls = [dict(id=f"tc{i}", name="read_file", arguments="{}") for i in range(2)]
+        manager.record_assistant_reply("", calls)
+        for call in calls:
+            manager.session_log.append(
+                task_id, project="repo", kind="tool_result",
+                event_id=f"tres-{call['id']}", correlation_id=call["id"],
+                payload={"call_id": call["id"], "message_content": "ok"})
+        saved = manager.save_progress_checkpoint()
+        self.assertTrue(saved["ok"], saved)
+        checkpoint = store.get_checkpoint(task_id)
+        artifact = store.get_artifact(
+            checkpoint.history_ref, task_id=task_id, expected_project="repo")
+        messages = json.loads(artifact["content"])
+        for message in messages:
+            if message.get("role") == "tool":
+                message["content"] = str(message.get("content")) + " tampered"
+        content = json.dumps(messages, ensure_ascii=False, sort_keys=True)
+        with store.tx() as db:
+            db.execute("UPDATE ctx_artifacts SET content=?, sha256=? WHERE artifact_id=?",
+                       (content, hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                        checkpoint.history_ref))
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        shadow = manager.shadow_rebuild()
+        self.assertEqual(shadow["status"], "rebuilt")
+        self.assertEqual(shadow["history_provenance"], "v2_digest_mismatch")
+        fresh = JITContextManager(
+            store, ContextSettings(session_log_enabled=True, shadow_rebuild_enabled=True,
+                                   restore_enabled=True),
+            task_id=task_id, project="repo", owner="w1")
+        replay = fresh.replay_rebuild(live_tools=tools)
+        self.assertEqual(replay["status"], "rebuilt", replay)
+        self.assertFalse(replay["restore_allowed"])
+        self.assertEqual(replay["restore_block_reason"], "history_digest_mismatch")
+        self.assertEqual(replay["history_provenance"], "v2_digest_mismatch")
+        progress = fresh.save_progress_checkpoint()
+        self.assertFalse(progress["ok"])
+        self.assertEqual(progress["error"], "history_digest_mismatch")
+        self.assertEqual(fresh.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+
+    def test_wrong_task_reference_rejected_and_evidence_preserved(self):
+        task_id = "T-wrongtask"
+        manager, store, legacy_ref = self._fixture(task_id)
+        content = store.get_artifact(
+            legacy_ref, task_id=task_id, expected_project="repo")["content"]
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
+        fake = f"other:checkpoint_history_v2:{digest}"
+        store.save_artifact(task_id, artifact_id=fake, kind="checkpoint_history",
+                            content=content, project="repo", replayable=True)
+        with store.tx() as db:
+            db.execute("UPDATE ctx_checkpoints SET history_ref=? WHERE task_id=?",
+                       (fake, task_id))
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        shadow = manager.shadow_rebuild()
+        self.assertEqual(shadow["status"], "needs_verification")
+        self.assertEqual(shadow["reason"], "history_provenance_unknown")
+        replay = manager.replay_rebuild()
+        self.assertFalse(replay["restore_allowed"])
+        self.assertEqual(replay["reason"], "history_provenance_unknown")
+        progress = manager.save_progress_checkpoint()
+        self.assertFalse(progress["ok"])
+        self.assertEqual(progress["error"], "history_provenance_unknown")
+        self.assertEqual(store.get_checkpoint(task_id).history_ref, fake)
+        self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+
+    def test_zero_cursor_suspicious_history_preserves_evidence(self):
+        task_id = "T-zero"
+        manager, store, _ = self._fixture(task_id)
+        with store.tx() as db:
+            db.execute("UPDATE ctx_checkpoints SET last_seq=0 WHERE task_id=?", (task_id,))
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        shadow = manager.shadow_rebuild()
+        self.assertEqual(shadow["status"], "legacy")
+        self.assertEqual(shadow["reason"], "checkpoint_has_no_session_cursor")
+        replay = manager.replay_rebuild()
+        self.assertFalse(replay["restore_allowed"])
+        self.assertEqual(replay["reason"], "checkpoint_has_no_session_cursor")
+        progress = manager.save_progress_checkpoint()
+        self.assertFalse(progress["ok"])
+        self.assertEqual(progress["error"], "legacy_truncation_suspected")
+        self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+        self.assertEqual(len(store.session_entries(task_id)), 204)
+
+    def test_zero_cursor_verified_history_preserves_boundary_evidence(self):
+        task_id = "T-zero-valid"
+        manager, store, _ = self._valid_200_fixture(task_id)
+        with store.tx() as db:
+            db.execute("UPDATE ctx_checkpoints SET last_seq=0 WHERE task_id=?", (task_id,))
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        replay = manager.replay_rebuild()
+        self.assertFalse(replay["restore_allowed"])
+        self.assertEqual(replay["reason"], "checkpoint_has_no_session_cursor")
+        self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+
+    def test_prune_without_checkpoint_keeps_existing_policy(self):
+        task_id = "T-nocheckpoint"
+        store = ContextStore.sqlite(self.root / "no-checkpoint.sqlite")
+        self.addCleanup(store.close)
+        manager = self._start(task_id, store)
+        manager.session_log.append(
+            task_id, project="repo", kind="visible_note",
+            event_id="note-old", payload={"text": "old"})
+        self._age_entries(store, task_id)
+        self.assertIsNone(store.get_checkpoint(task_id))
+        before = len(store.session_entries(task_id))
+        manager.session_log.retention_seconds = 0.0
+        removed = manager.prune_session_log(before_seq=10 ** 6)
+        self.assertEqual(removed, before)
+        self.assertEqual(len(store.session_entries(task_id)), 0)
+
+    def test_explicit_raw_history_cannot_mint_v2(self):
+        task_id = "T-raw"
+        manager, store, legacy_ref = self._fixture(task_id)
+        content = store.get_artifact(
+            legacy_ref, task_id=task_id, expected_project="repo")["content"]
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        saved = manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref",
+                                        history=json.loads(content))
+        self.assertFalse(saved["ok"])
+        self.assertEqual(saved["error"], "history_provenance_unverified")
+        self.assertEqual(store.get_checkpoint(task_id).history_ref, legacy_ref)
+        replay = manager.replay_rebuild()
+        self.assertFalse(replay["restore_allowed"])
+        self.assertEqual(replay["reason"], "legacy_truncation_suspected")
+        progress = manager.save_progress_checkpoint()
+        self.assertFalse(progress["ok"])
+        self.assertEqual(progress["error"], "legacy_truncation_suspected")
+        self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+
+    def test_explicit_empty_boundary_and_reset_still_legal(self):
+        task_id = "T-empty"
+        store = ContextStore.sqlite(self.root / "empty-boundary.sqlite")
+        self.addCleanup(store.close)
+        manager = self._start(task_id, store)
+        manager.before_request(self._base(), self._tools(), 1)
+        saved = manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref", history=[])
+        self.assertTrue(saved["ok"], saved)
+        checkpoint = store.get_checkpoint(task_id)
+        content = store.get_artifact(
+            checkpoint.history_ref, task_id=task_id, expected_project="repo")["content"]
+        self.assertEqual(json.loads(content), [])
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
+        self.assertEqual(checkpoint.history_ref,
+                         f"{task_id}:checkpoint_history_v2:{digest}")
+        reset = manager.save_reset_checkpoint()
+        self.assertTrue(reset["ok"], reset)
+
+    def test_forged_event_marker_does_not_launder_legacy_history(self):
+        task_id = "T-marker"
+        manager, store, legacy_ref = self._fixture(task_id)
+        with store.tx() as db:
+            db.execute(
+                "UPDATE ctx_session_entries "
+                "SET payload_json=json_set(payload_json,'$._protocol_v',3) "
+                "WHERE task_id=? AND kind='assistant_message'", (task_id,))
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        shadow = manager.shadow_rebuild()
+        self.assertEqual(shadow["reason"], "legacy_truncation_suspected")
+        replay = manager.replay_rebuild()
+        self.assertFalse(replay["restore_allowed"])
+        self.assertEqual(replay["reason"], "legacy_truncation_suspected")
+        progress = manager.save_progress_checkpoint()
+        self.assertFalse(progress["ok"])
+        self.assertEqual(progress["error"], "legacy_truncation_suspected")
+        self.assertEqual(store.get_checkpoint(task_id).history_ref, legacy_ref)
+        self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+
+    def test_new_v2_199_200_201_restore_and_prune_boundary(self):
+        for n in (199, 200, 201):
+            with self.subTest(n=n):
+                task_id = f"T-v2-{n}"
+                store = ContextStore.sqlite(self.root / f"v2-{n}.sqlite")
+                self.addCleanup(store.close)
+                manager = self._start(task_id, store)
+                tools = self._tools()
+                manager.before_request(self._base(), tools, 1)
+                manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")
+                calls = [dict(id=f"bc{i}", name="read_file", arguments="{}")
+                         for i in range(n)]
+                manager.record_assistant_reply("", calls)
+                for call in calls:
+                    manager.session_log.append(
+                        task_id, project="repo", kind="tool_result",
+                        event_id=f"bres-{call['id']}", correlation_id=call["id"],
+                        payload={"call_id": call["id"], "message_content": "ok"})
+                saved = manager.save_progress_checkpoint()
+                self.assertTrue(saved["ok"], saved)
+                checkpoint = store.get_checkpoint(task_id)
+                content = store.get_artifact(
+                    checkpoint.history_ref, task_id=task_id,
+                    expected_project="repo")["content"]
+                digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
+                self.assertEqual(checkpoint.history_ref,
+                                 f"{task_id}:checkpoint_history_v2:{digest}")
+                fresh = JITContextManager(
+                    store, ContextSettings(session_log_enabled=True,
+                                           shadow_rebuild_enabled=True,
+                                           restore_enabled=True),
+                    task_id=task_id, project="repo", owner="w1")
+                replay = fresh.replay_rebuild(live_tools=tools)
+                self.assertEqual(replay["status"], "rebuilt", replay)
+                self.assertTrue(replay["protocol"]["ok"])
+                self.assertTrue(replay["restore_allowed"], replay)
+                self.assertEqual(replay["history_provenance"], "v2")
+                self.assertEqual(replay["protocol"]["paired_calls"], n)
+                assistants = [m for m in replay["history_messages"]
+                              if m["role"] == "assistant"]
+                self.assertEqual(len(assistants[0]["tool_calls"]), n)
+                self._age_entries(store, task_id)
+                fresh.session_log.retention_seconds = 0.0
+                removed = fresh.prune_session_log(before_seq=10 ** 6)
+                remaining = store.session_entries(task_id)
+                self.assertGreater(removed, 0)
+                self.assertEqual(len(remaining), 1)
+                self.assertGreaterEqual(remaining[0]["seq"], checkpoint.last_seq)
 
 if __name__ == "__main__":
     unittest.main()

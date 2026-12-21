@@ -18,7 +18,7 @@ from .memory import ContextMemory
 from .models import Checkpoint, Dependency, TaskState
 from .session_log import (
     SessionLog, compare_requests, visible_digest, visible_digest_legacy,
-    decode_checkpoint_history, encode_checkpoint_history, history_provenance,
+    encode_checkpoint_history,
 )
 from .storage import ContextStore, SessionLogConflict
 from .working_set import (
@@ -1678,6 +1678,24 @@ class JITContextManager:
         rows = self.store.pending_instructions(self.task_id, 0)
         return max([int(row["seq"]) for row in rows] or [0])
 
+    def _save_checkpoint_record(self, *, history_ref: str, snapshot_sha256: str,
+                                snapshot_ref: str, cursor: int | None,
+                                pending: list[dict[str, Any]] | None,
+                                evidence: list[dict[str, Any]] | None,
+                                budget_ref: str, fresh_boundary: bool) -> dict[str, Any]:
+        try:
+            checkpoint = self.checkpoints.save(
+                self.state, cursor=self._cursor() if cursor is None else cursor,
+                snapshot_sha256=snapshot_sha256, snapshot_ref=snapshot_ref,
+                pending=pending, evidence=evidence, budget_ref=budget_ref or self.state.budget_ref,
+                lease_until=self._lease_until(),
+                **self._session_checkpoint_fields(history_ref=history_ref,
+                                                  fresh_boundary=fresh_boundary),
+            )
+        except LeaseConflict as exc:
+            return {"ok": False, "error": "LEASE_CONFLICT", "reason": str(exc)}
+        return {"ok": True, "checkpoint": checkpoint.to_dict()}
+
     def save_checkpoint(self, *, snapshot_sha256: str, snapshot_ref: str,
                         cursor: int | None = None, pending: list[dict[str, Any]] | None = None,
                         evidence: list[dict[str, Any]] | None = None, budget_ref: str = "",
@@ -1692,20 +1710,22 @@ class JITContextManager:
                 history_ref = previous.history_ref if previous is not None else ""
                 if not history_ref:
                     history_ref = self._store_history_artifact([])
+            elif not history:
+                # Explicit empty boundary is legal: it carries no unverified
+                # history and is used by fresh-start resets.
+                history_ref = self._store_history_artifact([])
             else:
-                history_ref = self._store_history_artifact(history)
-        try:
-            checkpoint = self.checkpoints.save(
-                self.state, cursor=self._cursor() if cursor is None else cursor,
-                snapshot_sha256=snapshot_sha256, snapshot_ref=snapshot_ref,
-                pending=pending, evidence=evidence, budget_ref=budget_ref or self.state.budget_ref,
-                lease_until=self._lease_until(),
-                **self._session_checkpoint_fields(history_ref=history_ref,
-                                                  fresh_boundary=fresh_boundary),
-            )
-        except LeaseConflict as exc:
-            return {"ok": False, "error": "LEASE_CONFLICT", "reason": str(exc)}
-        return {"ok": True, "checkpoint": checkpoint.to_dict()}
+                # Generic callers cannot mint a trusted v2 reference from a
+                # bare history list.  Only an internally validated projection
+                # (save_progress_checkpoint) may write non-empty v2 history.
+                return {"ok": False, "error": "history_provenance_unverified",
+                        "reason": "explicit_history_requires_validated_projection"}
+        return self._save_checkpoint_record(
+            history_ref=history_ref, snapshot_sha256=snapshot_sha256,
+            snapshot_ref=snapshot_ref, cursor=cursor, pending=pending,
+            evidence=evidence, budget_ref=budget_ref,
+            fresh_boundary=fresh_boundary,
+        )
 
     def save_progress_checkpoint(self) -> dict[str, Any]:
         """Persist a consistent boundary after a completed tool group (shadow/restore only)."""
@@ -1715,17 +1735,19 @@ class JITContextManager:
         previous_seq = int(previous.last_seq) if previous is not None and previous.last_seq else 0
         history: list[dict[str, Any]] = []
         if previous is not None and previous.history_ref:
-            loaded = self.store.get_artifact(previous.history_ref, task_id=self.task_id,
-                                             expected_project=self.project)
-            if not loaded.get("ok"):
-                return {"ok": False, "error": "history_artifact_unavailable",
-                        "reason": loaded.get("reason")}
-            history, history_error, _ = decode_checkpoint_history(
-                loaded["content"],
-                provenance=history_provenance(previous.history_ref))
+            history, history_error, history_provenance = self.session_log._checkpoint_history(
+                previous, self.task_id, self.project)
+            if history_provenance == "v2_digest_mismatch" and not history_error:
+                return {"ok": False, "error": "history_digest_mismatch",
+                        "reason": "checkpoint_history_integrity"}
             if history_error:
-                # A legacy truncated history cannot be laundered into a new
-                # checkpoint by re-saving it with the current code version.
+                if history_error in ("artifact_missing", "artifact_foreign_task",
+                                     "project_mismatch", "artifact_corrupt",
+                                     "sensitive_payload_not_replayable"):
+                    return {"ok": False, "error": "history_artifact_unavailable",
+                            "reason": history_error}
+                # A legacy truncated or unknown-provenance history cannot be
+                # laundered into a new checkpoint by re-saving it.
                 return {"ok": False, "error": history_error,
                         "reason": "checkpoint_history_integrity"}
         projected = self.session_log.history_since(
@@ -1733,14 +1755,20 @@ class JITContextManager:
         if projected.get("status") != "ok":
             return {"ok": False, "error": projected.get("reason") or projected.get("status")}
         history = [*history, *projected["messages"]]
-        return self.save_checkpoint(
+        # The combined history is the validated previous artifact plus the
+        # complete projection of persisted events; only this internal path
+        # writes a new v2 history artifact.
+        history_ref = self._store_history_artifact(history)
+        return self._save_checkpoint_record(
+            history_ref=history_ref,
             snapshot_sha256=str(previous.snapshot_sha256) if previous is not None else "",
             snapshot_ref=str(previous.snapshot_ref) if previous is not None else "",
+            cursor=None,
             evidence=list(previous.evidence) if previous is not None else [],
             pending=list(previous.pending) if previous is not None else [],
             budget_ref=(str(previous.budget_ref) if previous is not None and previous.budget_ref
                         else self.state.budget_ref),
-            history=history,
+            fresh_boundary=False,
         )
 
     def plan_read(self, section: str, ids: list[str] | None = None, cursor: int = 0,
@@ -1826,6 +1854,8 @@ class JITContextManager:
                       ) -> tuple[bool, str]:
         if not self.restore_enabled:
             return False, "restore_disabled"
+        if rebuilt.get("history_provenance") == "v2_digest_mismatch":
+            return False, "history_digest_mismatch"
         if not (result.get("protocol") or {}).get("ok"):
             return False, "protocol_broken"
         if rebuilt.get("unsettled_request"):
