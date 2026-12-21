@@ -6,10 +6,13 @@ be cleaned strictly, with no residual directories and no swallowed errors.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import inspect
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 from tempfile import TemporaryDirectory
@@ -135,10 +138,25 @@ class StrictWorktreeCleanupTests(unittest.TestCase):
 
         return calls, factory
 
+    @contextmanager
+    def _override_temp_root(self, value):
+        # Restoring an entire os.environ via patch.dict can drop inherited
+        # empty-valued variables from the native Windows environment.
+        key = "SA_P1_TEST_TMP_ROOT"
+        previous = os.environ.get(key)
+        os.environ[key] = value
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
     def test_short_temporary_directory_does_not_swallow_cleanup_errors(self):
         calls, factory = self._template_calls()
         with patch.object(p1_test_paths, "TemporaryDirectory", factory), \
-                patch.dict(os.environ, {"SA_P1_TEST_TMP_ROOT": str(self.root)}):
+                self._override_temp_root(str(self.root)):
             tmp = p1_test_paths.short_temporary_directory("sa-p1-r3-strict-")
             path = Path(tmp.name)
             (path / "child").mkdir()
@@ -151,13 +169,41 @@ class StrictWorktreeCleanupTests(unittest.TestCase):
     def test_default_temporary_directory_does_not_swallow_cleanup_errors(self):
         calls, factory = self._template_calls()
         with patch.object(p1_test_paths, "TemporaryDirectory", factory), \
-                patch.dict(os.environ, {"SA_P1_TEST_TMP_ROOT": ""}), \
+                self._override_temp_root(""), \
                 patch.object(p1_test_paths, "DEFAULT_PATH_LIMIT", 10000):
             tmp = p1_test_paths.short_temporary_directory("sa-p1-r3-default-")
             path = Path(tmp.name)
             tmp.cleanup()
         self.assertEqual(calls, [{"prefix": "sa-p1-r3-default-"}])
         self.assertFalse(path.exists())
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    def test_temp_root_overrides_preserve_empty_inherited_git_config(self):
+        code = """import subprocess
+import sys
+import unittest
+from tests.test_p1_rework_round3 import StrictWorktreeCleanupTests
+
+names = [
+    "test_default_temporary_directory_does_not_swallow_cleanup_errors",
+    "test_short_temporary_directory_does_not_swallow_cleanup_errors",
+]
+suite = unittest.TestSuite(StrictWorktreeCleanupTests(name) for name in names)
+if not unittest.TextTestRunner().run(suite).wasSuccessful():
+    raise SystemExit(1)
+result = subprocess.run(["git", "init", sys.argv[1]], capture_output=True)
+if result.returncode:
+    sys.stderr.buffer.write(result.stderr)
+    raise SystemExit(result.returncode)
+"""
+        environment = dict(os.environ, GIT_CONFIG_COUNT="1",
+                           GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="")
+        temporary = p1_test_paths.short_temporary_directory("sa-p1-git-env-")
+        self.addCleanup(p1_test_paths.cleanup_temporary_directory, temporary)
+        result = subprocess.run([sys.executable, "-B", "-c", code, temporary.name],
+                                cwd=Path(__file__).resolve().parents[1],
+                                env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_cleanup_failure_is_not_swallowed(self):
         class Locked:

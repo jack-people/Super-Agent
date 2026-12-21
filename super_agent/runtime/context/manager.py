@@ -1703,23 +1703,31 @@ class JITContextManager:
                         fresh_boundary: bool = False) -> dict[str, Any]:
         history_ref = ""
         if self.session_log is not None and self.task_id:
+            if history:
+                return {"ok": False, "error": "history_provenance_unverified",
+                        "reason": "explicit_history_requires_validated_projection"}
+            previous = self.store.get_checkpoint(self.task_id)
+            if previous is not None and not fresh_boundary:
+                prior_history, history_error, provenance = self.session_log._checkpoint_history(
+                    previous, self.task_id, self.project)
+                if history_error or provenance == "v2_digest_mismatch":
+                    return {"ok": False, "error": history_error or "history_digest_mismatch"}
+                cursor_error = self.session_log.checkpoint_cursor_error(
+                    previous, self.task_id, self.project)
+                if cursor_error:
+                    return {"ok": False, "error": cursor_error}
+                if history is not None and prior_history:
+                    return {"ok": False, "error": "history_reset_required"}
             if history is None:
                 # Reuse the existing artifact verbatim: re-encoding an old
                 # history would launder unknown provenance into a v2 artifact.
-                previous = self.store.get_checkpoint(self.task_id)
                 history_ref = previous.history_ref if previous is not None else ""
                 if not history_ref:
                     history_ref = self._store_history_artifact([])
-            elif not history:
+            else:
                 # Explicit empty boundary is legal: it carries no unverified
                 # history and is used by fresh-start resets.
                 history_ref = self._store_history_artifact([])
-            else:
-                # Generic callers cannot mint a trusted v2 reference from a
-                # bare history list.  Only an internally validated projection
-                # (save_progress_checkpoint) may write non-empty v2 history.
-                return {"ok": False, "error": "history_provenance_unverified",
-                        "reason": "explicit_history_requires_validated_projection"}
         return self._save_checkpoint_record(
             history_ref=history_ref, snapshot_sha256=snapshot_sha256,
             snapshot_ref=snapshot_ref, cursor=cursor, pending=pending,
@@ -1734,7 +1742,7 @@ class JITContextManager:
         previous = self.store.get_checkpoint(self.task_id)
         previous_seq = int(previous.last_seq) if previous is not None and previous.last_seq else 0
         history: list[dict[str, Any]] = []
-        if previous is not None and previous.history_ref:
+        if previous is not None:
             history, history_error, history_provenance = self.session_log._checkpoint_history(
                 previous, self.task_id, self.project)
             if history_provenance == "v2_digest_mismatch" and not history_error:
@@ -1750,6 +1758,10 @@ class JITContextManager:
                 # laundered into a new checkpoint by re-saving it.
                 return {"ok": False, "error": history_error,
                         "reason": "checkpoint_history_integrity"}
+            cursor_error = self.session_log.checkpoint_cursor_error(
+                previous, self.task_id, self.project)
+            if cursor_error:
+                return {"ok": False, "error": cursor_error}
         projected = self.session_log.history_since(
             self.task_id, after_seq=previous_seq, expected_project=self.project)
         if projected.get("status") != "ok":

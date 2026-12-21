@@ -1070,6 +1070,53 @@ class LegacyTruncatedCheckpointTests(unittest.TestCase):
         self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
         self.assertEqual(self._snapshot(store), before)
 
+    def test_missing_history_reference_preserves_checkpoint_evidence(self):
+        task_id = "T-missing-history"
+        manager, store, tools = self._valid_200_fixture(task_id)
+        with store.tx() as db:
+            db.execute("UPDATE ctx_checkpoints SET history_ref='' WHERE task_id=?",
+                       (task_id,))
+        self._age_entries(store, task_id)
+        manager.session_log.retention_seconds = 0.0
+        before = self._snapshot(store)
+        self.assertFalse(manager.replay_rebuild(live_tools=tools)["restore_allowed"])
+        self.assertFalse(manager.save_progress_checkpoint()["ok"])
+        self.assertFalse(manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")["ok"])
+        self.assertFalse(manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref",
+                                                 history=[])["ok"])
+        self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+        self.assertEqual(self._snapshot(store), before)
+
+    def test_missing_or_future_session_anchor_preserves_checkpoint_evidence(self):
+        for mode in ("future", "missing_anchor"):
+            with self.subTest(mode=mode):
+                task_id = f"T-anchor-{mode}"
+                manager, store, tools = self._valid_200_fixture(task_id)
+                checkpoint = store.get_checkpoint(task_id)
+                with store.tx() as db:
+                    if mode == "future":
+                        db.execute("UPDATE ctx_checkpoints SET last_seq=last_seq+1 WHERE task_id=?",
+                                   (task_id,))
+                    else:
+                        db.execute("DELETE FROM ctx_session_entries WHERE task_id=? AND seq=?",
+                                   (task_id, checkpoint.last_seq))
+                self._age_entries(store, task_id)
+                manager.session_log.retention_seconds = 0.0
+                before = self._snapshot(store)
+                self.assertFalse(manager.replay_rebuild(live_tools=tools)["restore_allowed"])
+                self.assertFalse(manager.save_progress_checkpoint()["ok"])
+                self.assertFalse(manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref")["ok"])
+                self.assertEqual(manager.prune_session_log(before_seq=10 ** 6), 0)
+                self.assertEqual(self._snapshot(store), before)
+
+    def test_suspicious_history_cannot_be_overwritten_by_empty_list(self):
+        task_id = "T-suspicious-empty"
+        manager, store, _ = self._fixture(task_id)
+        before = self._snapshot(store)
+        result = manager.save_checkpoint(snapshot_sha256="sha", snapshot_ref="ref", history=[])
+        self.assertFalse(result["ok"])
+        self.assertEqual(self._snapshot(store), before)
+
     def test_prune_without_checkpoint_keeps_existing_policy(self):
         task_id = "T-nocheckpoint"
         store = ContextStore.sqlite(self.root / "no-checkpoint.sqlite")

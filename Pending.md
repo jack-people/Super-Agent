@@ -1,5 +1,11 @@
 # Known limitations
 
+## P2 checkpoint boundary and Windows test isolation (2026-12-21)
+
+- Active checkpoint recovery, continued saves, and log pruning now reject missing history references and missing or out-of-range session anchors. Ordinary empty history cannot replace an unverifiable checkpoint; authorized reset boundaries remain supported. New regression cases verify all persisted evidence is retained.
+- The Windows temporary-root test fixture preserves unrelated environment entries, including empty Git configuration values; the subprocess regression passes.
+- The full local rerun recorded 811 passes, six skips, and one A11 run blocked by its existing hard context budget. Nine isolated A11 reruns passed. The intermittent protective stop remains under observation; the budget threshold and assertions are unchanged. PostgreSQL dedicated-database repository tests passed 22/22. Public CI verification pending.
+
 Updated 2026-12-21.
 
 ## P2 rework round 3: strict checkpoint-history provenance (2026-12-21; executor verification complete, independent acceptance pending)

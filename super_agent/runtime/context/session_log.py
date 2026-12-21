@@ -449,9 +449,7 @@ class SessionLog:
                 checkpoint, task_id, str(checkpoint.project or ""))
             if history_error or history_provenance == "v2_digest_mismatch":
                 return 0
-            if not checkpoint.last_seq:
-                # No usable cursor means the protected boundary is unknown;
-                # pruning could destroy the only evidence of an old checkpoint.
+            if self.checkpoint_cursor_error(checkpoint, task_id, str(checkpoint.project or "")):
                 return 0
             boundary = min(boundary, int(checkpoint.last_seq))
         cutoff = (datetime.now(timezone.utc)
@@ -679,7 +677,7 @@ class SessionLog:
                             ) -> tuple[list[dict[str, Any]], str, str]:
         ref = str(getattr(checkpoint, "history_ref", "") or "")
         if not ref:
-            return [], "", ""
+            return [], "checkpoint_history_missing", ""
         loaded = self.store.get_artifact(ref, task_id=task_id, expected_project=expected_project)
         if not loaded.get("ok"):
             reason = str(loaded.get("reason") or "artifact_missing")
@@ -691,6 +689,21 @@ class SessionLog:
         provenance = history_provenance(
             ref, task_id=task_id, content=loaded["content"])
         return decode_checkpoint_history(loaded["content"], provenance=provenance)
+
+    def checkpoint_cursor_error(self, checkpoint: Any, task_id: str,
+                                expected_project: str) -> str:
+        """Verify that the checkpoint still has a persisted session anchor."""
+        seq = int(checkpoint.last_seq)
+        if seq <= 0:
+            return "checkpoint_has_no_session_cursor"
+        try:
+            anchor = self.entries(task_id, after_seq=seq - 1, limit=1,
+                                  expected_project=expected_project)
+        except SessionLogConflict:
+            return "project_mismatch"
+        if not anchor or int(anchor[0]["seq"]) != seq:
+            return "checkpoint_session_anchor_missing"
+        return ""
 
     def history_since(self, task_id: str, *, after_seq: int, expected_project: str = "",
                       max_entries: int = 4000) -> dict[str, Any]:
@@ -732,6 +745,10 @@ class SessionLog:
             checkpoint, task_id, project)
         if history_error:
             return self._failed(history_error, checkpoint_seq=int(checkpoint.last_seq),
+                                history_provenance=history_provenance)
+        cursor_error = self.checkpoint_cursor_error(checkpoint, task_id, project)
+        if cursor_error:
+            return self._failed(cursor_error, checkpoint_seq=int(checkpoint.last_seq),
                                 history_provenance=history_provenance)
         try:
             entries = self.entries(task_id, after_seq=int(after_seq),
