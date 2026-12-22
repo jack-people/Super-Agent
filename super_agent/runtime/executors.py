@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import queue
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from ..application.context_builder import (
@@ -58,6 +60,62 @@ def ensure_worktree_paths(*paths: Path | str | None) -> None:
                 "choose a shorter, dedicated workspace root (for example <project>/out) "
                 "and retry. No worktree was created."
             )
+
+
+@contextmanager
+def _worktree_git_lock(source_repo: Path, timeout: float = 120.0):
+    """Serialize Git worktree metadata mutations for one source repository.
+
+    Concurrent ``git worktree add`` calls create and prune the same
+    ``.git/worktrees/<basename>`` administrative directories. Git can observe a
+    half-created ``commondir`` file and fail with ``failed to read
+    .git/worktrees/.../commondir``. A per-repository advisory lock removes the
+    race while keeping worktree paths unchanged.
+    """
+    git_dir = source_repo / ".git"
+    if git_dir.is_dir():
+        lock_path = git_dir / "super-agent-worktree.lock"
+    else:
+        digest = hashlib.sha256(str(source_repo.resolve()).encode("utf-8")).hexdigest()[:16]
+        lock_path = Path(tempfile.gettempdir()) / f"super-agent-worktree-{digest}.lock"
+    deadline = time.monotonic() + timeout
+    handle = None
+    locked = False
+    try:
+        while True:
+            try:
+                if handle is None:
+                    handle = open(lock_path, "a+b")
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "timed out waiting for git worktree lock on source repository"
+                    )
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if handle is not None:
+            handle.close()
 
 
 # Session-level failures that are safe to retry once without --resume. Anything
@@ -692,10 +750,11 @@ class ConfiguredProcessExecutor:
     def _discard_worktree(self, source_repo: Path, repo_worktree: Path, branch: str) -> None:
         """Best-effort cleanup of a worktree created during this attempt after a failed restore."""
         try:
-            subprocess.run(
-                [self.git, "-C", str(source_repo), "worktree", "remove", "--force", str(repo_worktree)],
-                capture_output=True, text=True, timeout=30, shell=False,
-            )
+            with _worktree_git_lock(source_repo):
+                subprocess.run(
+                    [self.git, "-C", str(source_repo), "worktree", "remove", "--force", str(repo_worktree)],
+                    capture_output=True, text=True, timeout=30, shell=False,
+                )
         except Exception:
             pass
         try:
@@ -748,8 +807,11 @@ class ConfiguredProcessExecutor:
         workspace.mkdir(parents=True, exist_ok=reuse_existing)
         suffix = f"{int(time.time() * 1000) % 1_000_000:06d}"
         branch = f"sa/{task['id'][:12]}-{task['attempt']}-{suffix}"
-        add = subprocess.run([self.git, "-C", str(source_repo), "worktree", "add", "-b", branch, str(repo_worktree), base_commit],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False)
+        with _worktree_git_lock(source_repo):
+            add = subprocess.run(
+                [self.git, "-C", str(source_repo), "worktree", "add", "-b", branch, str(repo_worktree), base_commit],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False,
+            )
         if add.returncode != 0:
             raise RuntimeError(f"git worktree creation failed: {add.stderr[-2000:]}")
         try:

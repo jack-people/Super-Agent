@@ -853,6 +853,44 @@ class DirectModelExecutorTests(unittest.TestCase):
                 app.close()
                 sandbox.close()
 
+    def test_concurrent_worktree_creation_is_serialized_per_repository(self):
+        from super_agent.runtime.executors import _worktree_git_lock
+
+        with TemporaryDirectory(prefix="sa-dm-wtlock-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            executor = create_executor(self._config(repo))
+            started = threading.Event()
+            finished = threading.Event()
+            outcome = {}
+
+            def create_worktree():
+                started.set()
+                try:
+                    outcome["value"] = executor._prepare_worktree(
+                        {"id": "task-lock-1", "attempt": 1}, root / "ws1"
+                    )
+                except Exception as exc:  # pragma: no cover - failure diagnostic
+                    outcome["error"] = exc
+                finally:
+                    finished.set()
+
+            with _worktree_git_lock(repo):
+                worker = threading.Thread(target=create_worktree)
+                worker.start()
+                self.assertTrue(started.wait(5))
+                # While the repository worktree lock is held, another task must
+                # not race git's .git/worktrees/<basename> metadata creation.
+                self.assertFalse(finished.wait(0.5))
+                self.assertFalse((root / "ws1" / "repo").exists())
+            worker.join(15)
+            self.assertFalse(worker.is_alive())
+            self.assertNotIn("error", outcome)
+            worktree, branch = outcome["value"]
+            self.assertTrue((worktree / "app.py").is_file())
+            self.assertTrue(branch.startswith("sa/task-lock-1-1-"))
+
     def test_worker_endpoint_isolates_evaluator_key_and_timeout(self):
         with TemporaryDirectory() as tmp:
             _init_git_repo(Path(tmp))
@@ -890,7 +928,8 @@ class DirectModelExecutorTests(unittest.TestCase):
                 ])
                 _, _, details, report = self._run(root, cfg, chat)
                 self.assertEqual(details["task"]["status"], expected)
-                self.assertEqual(report["evaluator_review"]["model"], cfg.evaluator_model)
+                from super_agent.config import post_approval_model
+                self.assertEqual(report["evaluator_review"]["model"], post_approval_model(cfg))
                 self.assertIn("app.py", reviewer.call_args.args[1])
                 if expected == "blocked":
                     self.assertTrue(report["completion_error"])
