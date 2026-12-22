@@ -179,6 +179,18 @@ class WorkspaceSnapshotStore:
         elif porcelain_z.returncode != 0:
             incomplete.append("status_list_unavailable")
 
+        # Git can report a staged deletion while the same path has already been
+        # recreated in the working tree. Snapshots describe the final worktree,
+        # so a present path must be captured as a file instead of remaining in
+        # the deletion set.
+        for posix in list(deleted):
+            worktree_path = wt_root / posix
+            if worktree_path.exists():
+                deleted_set.discard(posix)
+                deleted.remove(posix)
+                if posix not in candidate_paths:
+                    candidate_paths.append(posix)
+
         # A delivery snapshot must describe the complete deliverable workspace, not
         # only the changed paths, so unchanged tracked files (tests, docs, etc.) are
         # included alongside the edits. Resume checkpoints keep the compact default.
