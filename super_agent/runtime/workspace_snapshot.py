@@ -98,6 +98,7 @@ class WorkspaceSnapshotStore:
         binding_version: int = 0,
         base_commit: str = "",
         request_id: str = "",
+        include_unchanged: bool = False,
     ) -> dict[str, Any] | None:
         wt_root = Path(repo_worktree).resolve()
         if not wt_root.exists() or not wt_root.is_dir():
@@ -169,6 +170,23 @@ class WorkspaceSnapshotStore:
                 candidate_paths.append(rel)
         elif porcelain_z.returncode != 0:
             incomplete.append("status_list_unavailable")
+
+        # A delivery snapshot must describe the complete deliverable workspace, not
+        # only the changed paths, so unchanged tracked files (tests, docs, etc.) are
+        # included alongside the edits. Resume checkpoints keep the compact default.
+        if include_unchanged:
+            tracked_proc = subprocess.run(
+                [git_bin, "-C", str(wt_root), "ls-files", "-z"],
+                capture_output=True, text=False, timeout=15, shell=False,
+            )
+            if tracked_proc.returncode == 0:
+                seen = set(candidate_paths)
+                for rel in tracked_proc.stdout.decode("utf-8", errors="replace").split("\x00"):
+                    if rel and rel not in seen and rel not in deleted_set:
+                        seen.add(rel)
+                        candidate_paths.append(rel)
+            else:
+                incomplete.append("tracked_list_unavailable")
 
         files: dict[str, str] = {}
         total_bytes = 0

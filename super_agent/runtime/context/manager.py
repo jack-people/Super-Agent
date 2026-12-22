@@ -1349,6 +1349,12 @@ class JITContextManager:
                              missing=[], failed=case_eval["failed"])
 
         records = self._check_records(evidence)
+        if str(evidence.get("reason_code") or "") == "ARTIFACT_REFS_MISSING":
+            return block(
+                "not_verified", "ARTIFACT_REFS_MISSING",
+                str(evidence.get("reason") or "artifact_refs must be existing workspace file paths"),
+                missing=[], failed={}, checks=records,
+            )
         if case_eval is not None and not effective_required:
             # Non-case program checks (syntax/startup) reported by the trusted runner still
             # apply: a failed basic check can never be overridden by passing cases alone.

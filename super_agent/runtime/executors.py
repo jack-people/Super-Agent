@@ -351,6 +351,8 @@ class ConfiguredProcessExecutor:
         git_changes: dict,
         report: dict,
         extra_meta: dict,
+        *,
+        include_unchanged: bool = False,
     ) -> None:
         if self.snapshot_store is None or not git_changes.get("changed_files"):
             return
@@ -365,6 +367,7 @@ class ConfiguredProcessExecutor:
                 binding_version=binding.binding_version if binding else 0,
                 base_commit=binding.base_commit if binding else "",
                 request_id=f"{task['id']}:{task.get('assignment_id') or 'attempt-' + str(task.get('attempt', 0))}",
+                include_unchanged=include_unchanged,
             )
             if snap:
                 report["snapshot_id"] = snap["snapshot_id"]
@@ -737,7 +740,8 @@ class ConfiguredProcessExecutor:
             "changed_files": git_changes["changed_files"],
         }
         if returncode == 0:
-            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta)
+            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
+                                         include_unchanged=True)
         result = SimulatedExecutor._write_report(
             workspace, task, report,
             "外部执行器已结束，变更留在独立 Git Worktree 中等待人工审查。" if returncode == 0 else "外部执行器返回非零状态，等待分析。",
@@ -1452,7 +1456,8 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
             "conversation_id": (parsed or {}).get("conversation_id"),
         }
         if succeeded:
-            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta)
+            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
+                                         include_unchanged=True)
         result = SimulatedExecutor._write_report(
             workspace,
             task,

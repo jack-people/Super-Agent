@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from ..application import execution_book as book
 from ..domain.clock import now
 from ..tools.cli.testing import snapshot
-from .acceptance import excerpt
+from .acceptance import excerpt, parse_model_json
 from .delivery_review import _COMPILE, _run
 
 _MAX_PREVIEW_CHARS = 12000
@@ -40,7 +40,8 @@ def _previews(files: dict[str, bytes], baseline: dict[str, bytes] | None) -> tup
 
 
 def _record(case_id: str, status: str, snapshot_sha256: str, actual: str, *,
-            profile: str = "", evidence_ref: str = "", test_count: int | None = None) -> dict:
+            profile: str = "", evidence_ref: str = "", test_count: int | None = None,
+            sandbox: dict | None = None) -> dict:
     record = {
         "case_id": case_id, "status": status, "snapshot_sha256": snapshot_sha256,
         "actual": excerpt(actual, 300), "output": excerpt(actual, 300), "profile": profile,
@@ -48,6 +49,8 @@ def _record(case_id: str, status: str, snapshot_sha256: str, actual: str, *,
     }
     if test_count is not None:
         record["test_count"] = test_count
+    if sandbox is not None:
+        record["sandbox"] = dict(sandbox)
     return record
 
 
@@ -64,20 +67,37 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict)
         "report": {key: plan[key] for key in ("goal", "scope", "delivery", "version")},
         "case": case, "criterion": criterion, "files": previews,
     }
-    data = json.loads(gateway.complete_text(prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000))
-    if not isinstance(data, dict):
-        raise ValueError("no executable case")
-    code = data.get("code")
-    if not isinstance(code, str) or len(code) > 12000 or "assert" not in code:
-        raise ValueError("no executable case")
-    compile(code, "<verifier-case>", "exec")
-    return code
+    last_error = None
+    for _ in range(2):
+        try:
+            raw = gateway.complete_text(prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000)
+            data = parse_model_json(raw)
+        except Exception as exc:  # noqa: BLE001 - one bounded retry for malformed model output
+            last_error = exc
+            continue
+        if isinstance(data, dict) and data.get("unsupported"):
+            raise ValueError("unsupported by verifier")
+        if not isinstance(data, dict):
+            last_error = ValueError("no executable case")
+            continue
+        code = data.get("code")
+        if not isinstance(code, str) or len(code) > 12000 or "assert" not in code:
+            last_error = ValueError("no executable case")
+            continue
+        try:
+            compile(code, "<verifier-case>", "exec")
+        except SyntaxError as exc:
+            last_error = exc
+            continue
+        return code
+    raise ValueError(f"no executable case ({type(last_error).__name__})") from last_error
 
 
 def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
                   bundle: dict[str, bytes], current_snapshot: str, cancelled,
                   code: str = "") -> dict:
     sid = None
+    sandbox = {"network_policy": "deny_all", "image": config.opensandbox_image}
     try:
         if cancelled():
             return _record(case_id, "not_verified", current_snapshot, "cancelled", profile=profile)
@@ -96,13 +116,15 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
         result = _record(
             case_id, status, current_snapshot, output, profile=profile,
             evidence_ref=f"case:{case_id}:1", test_count=record.get("test_count"),
+            sandbox=sandbox,
         )
         if code:
             result["test_code"] = code
         return result
     except Exception as exc:  # noqa: BLE001 - surfaced as evidence, never as a pass
         return _record(case_id, "error", current_snapshot,
-                       f"独立检查未完成 ({type(exc).__name__})", profile=profile)
+                       f"独立检查未完成 ({type(exc).__name__})", profile=profile,
+                       sandbox=sandbox if sid is not None else None)
     finally:
         if sid is not None:
             try:

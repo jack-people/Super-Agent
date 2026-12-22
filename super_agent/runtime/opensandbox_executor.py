@@ -607,7 +607,8 @@ class OpenSandboxExecutor(ConfiguredProcessExecutor):
             "block_reason": "no_file_changes" if no_implementation else None,
         }
         if returncode == 0:
-            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta)
+            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
+                                         include_unchanged=True)
         result = SimulatedExecutor._write_report(
             workspace,
             task,

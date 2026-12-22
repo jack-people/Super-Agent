@@ -213,6 +213,30 @@ class WorkspaceBindingTests(unittest.TestCase):
         self.assertEqual((target / "empty.txt").read_text(encoding="utf-8"), "")
         self.assertFalse((target / "del.txt").exists())
 
+    def test_t21_full_snapshot_includes_unchanged_tracked_files_for_delivery(self):
+        root = self._temp()
+        store = WorkspaceSnapshotStore(root / "snapshots")
+        source = root / "repo"
+        _init_repo(source, "A")
+        (source / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (source / "tests").mkdir()
+        (source / "tests" / "test_app.py").write_text("import app\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(source), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(source), "commit", "-m", "add app"], check=True, capture_output=True)
+        (source / "app.py").write_text("x = 2\n", encoding="utf-8")
+        partial = store.capture(source, "git", ticket_id="t" * 32, attempt=1)
+        full = store.capture(source, "git", ticket_id="t" * 32, attempt=1, include_unchanged=True)
+        partial_data = json.loads((store.root_dir / f"{partial['snapshot_id']}.json").read_text(encoding="utf-8"))
+        full_data = json.loads((store.root_dir / f"{full['snapshot_id']}.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(partial_data["files"]), {"app.py"})
+        self.assertEqual(set(full_data["files"]), {"README.md", "app.py", "tests/test_app.py"})
+        self.assertNotEqual(partial["sha256"], full["sha256"])
+        target = root / "restored"
+        _init_repo(target, "A")
+        self.assertEqual(store.restore(full["snapshot_id"], target), 3)
+        self.assertEqual((target / "app.py").read_text(encoding="utf-8"), "x = 2\n")
+        self.assertEqual((target / "tests" / "test_app.py").read_text(encoding="utf-8"), "import app\n")
+
     def test_t22_wrong_project_corrupt_and_unowned_snapshots_are_blocked(self):
         root = self._temp()
         store = WorkspaceSnapshotStore(root / "snapshots")

@@ -75,6 +75,7 @@ class AcceptanceTests(TestCase):
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(result["items"][-1]["status"], "passed")
         self.assertEqual(len(result["items"]), 4)
+        self.assertTrue(any(d["error"].startswith("TimeoutError") for d in result["judge_diagnostics"]))
 
     def test_zero_and_all_skipped_cannot_be_approved(self):
         for output, status in [("Ran 0 tests in 1s", "zero_tests"),
@@ -111,9 +112,145 @@ class AcceptanceTests(TestCase):
             self.assertEqual(len(result["items"]), 2)
         self.client.create_sandbox.assert_not_called()
 
+    def test_truncated_batch_json_retries_per_criterion(self):
+        self.files = {"README.md": b"docs"}
+        result = self.review(
+            ["inspect", "inspect", "inspect"],
+            ["{\"items\":[", verdict(row(1, "file:README.md")),
+             verdict(row(2, "file:README.md")), verdict(row(3, "file_manifest"))],
+        )
+        self.assertEqual([item["status"] for item in result["items"]],
+                         ["passed", "passed", "passed"])
+        self.assertTrue(result["approved"], result["reason"])
+        self.assertEqual(self.gateway.call_count, 4)
+
+    def test_review_evidence_includes_manifest_and_inspected_unchanged_files(self):
+        self.files = {"app.py": b"def run(): return 'v2'", "tests/test_app.py": b"import app"}
+        baseline = {"app.py": b"def run(): return 'v1'", "tests/test_app.py": b"import app"}
+        criteria = [
+            dict(id="AC01", method="inspect", expected="test unchanged", verify="compare hash"),
+            dict(id="AC02", method="inspect", expected="only app.py changed", verify="manifest"),
+        ]
+        self.client.run_command.side_effect = [command(""), command("Ran 1 test in 0s\nOK")]
+        with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+                   side_effect=[verdict(row(1, "file:tests/test_app.py"), row(2, "file_manifest"))]) as gateway:
+            result = review_delivery(
+                self.cfg, {"text": "requirements"},
+                {"changed_files": ["M app.py"], "diff_preview": ""}, {}, "Worker says passed",
+                files=self.files, baseline=baseline, permissions=self.permissions,
+                client=self.client, cancelled=lambda: False,
+                plan=dict(criteria=criteria, allow_checks=True, version="version-1"),
+                inspected=("tests/test_app.py",),
+            )
+        self.assertTrue(result["approved"], result["reason"])
+        payload = json.loads(gateway.call_args.args[1])
+        manifest = payload["file_manifest"]
+        self.assertEqual(manifest["modified"], ["app.py"])
+        self.assertEqual(manifest["added"], [])
+        self.assertEqual(manifest["removed"], [])
+        entries = {entry["path"]: entry for entry in manifest["files"]}
+        self.assertEqual(entries["tests/test_app.py"]["status"], "unchanged")
+        self.assertEqual(entries["tests/test_app.py"]["sha256"],
+                         entries["tests/test_app.py"]["baseline_sha256"])
+        self.assertIn("tests/test_app.py", payload["changed_text"])
+        self.assertIn("file_manifest", payload["evidence_ids"])
+        self.assertIn("file:tests/test_app.py", payload["evidence_ids"])
+
     def test_incomplete_verdict_keeps_other_findings(self):
         self.files = {"readme.md": b"content"}
         result = self.review(["inspect", "inspect"], [verdict(row(2, "file:readme.md", status="failed"))])
         self.assertEqual(result["counts"], {"passed": 0, "failed": 1, "unverified": 1})
         self.assertIn("fix 2", result["reason"])
         self.assertFalse(result["approved"])
+
+    def test_passed_verdict_without_fix_field_is_still_valid(self):
+        self.files = {"readme.md": b"content"}
+        missing_fix = dict(id="AC01", actual="file read", status="passed", evidence=["file:readme.md"])
+        result = self.review(["inspect"], [verdict(missing_fix)])
+        self.assertEqual(result["items"][0]["status"], "passed")
+        self.assertTrue(result["approved"], result["reason"])
+        null_fix = dict(missing_fix, fix=None)
+        result = self.review(["inspect"], [verdict(null_fix)])
+        self.assertEqual(result["items"][0]["status"], "passed")
+        self.assertTrue(result["approved"], result["reason"])
+
+    def test_failed_batch_blocks_with_diagnostics_without_retry(self):
+        self.files = {"readme.md": b"content"}
+
+        def respond(prompt, payload, **kwargs):
+            raise TimeoutError("judge timed out")
+
+        result = self.review(["inspect", "inspect"], respond)
+        self.assertEqual([item["status"] for item in result["items"]], ["unverified", "unverified"])
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(self.gateway.call_count, 1)
+        self.assertTrue(any(d["ids"] == ["AC01", "AC02"] and d["error"].startswith("TimeoutError")
+                            for d in result["judge_diagnostics"]))
+
+    def test_inspect_passed_verdict_accepts_independent_check_record(self):
+        result = self.review(["inspect"], [verdict(row(1, "python_compile"))],
+                             [command(""), command("Ran 1 test in 0s\nOK")])
+        self.assertEqual(result["items"][0]["status"], "passed")
+        self.assertTrue(result["approved"], result["reason"])
+
+    def test_sandbox_network_policy_recorded_in_check_evidence(self):
+        self.files = {"app.py": b"x=1"}
+        result = self.review(["compile"], [verdict(row(1, "python_compile"))], [command("")])
+        self.assertEqual(result["checks"][0]["sandbox"]["network_policy"], "deny_all")
+        payload = json.loads(self.gateway.call_args.args[1])
+        self.assertEqual(payload["independent_checks"][0]["sandbox"]["network_policy"], "deny_all")
+        self.assertTrue(result["approved"], result["reason"])
+
+    def test_extra_non_dict_and_lowercase_verdict_rows_keep_valid_siblings(self):
+        self.files = {"readme.md": b"content"}
+        rows = [
+            "not-a-row",
+            dict(id="ac01", actual="file read", status="passed", evidence=["file:readme.md"], fix=""),
+            dict(id="AC02", actual="file read", status="passed", evidence=["file:readme.md"], fix=""),
+            dict(id="AC99", actual="extra", status="passed", evidence=["file:readme.md"], fix=""),
+        ]
+        result = self.review(["inspect", "inspect"], [verdict(*rows)])
+        self.assertEqual([item["status"] for item in result["items"]], ["passed", "passed"])
+        self.assertTrue(result["approved"], result["reason"])
+
+    def test_dict_items_payload_is_accepted(self):
+        self.files = {"readme.md": b"content"}
+        payload = {"items": {"AC01": dict(actual="file read", status="passed",
+                                          evidence=["file:readme.md"], fix="")}}
+        result = self.review(["inspect"], [json.dumps(payload)])
+        self.assertEqual(result["items"][0]["status"], "passed")
+        self.assertTrue(result["approved"], result["reason"])
+
+    def test_parse_model_json_accepts_fences_and_prose(self):
+        from super_agent.runtime.acceptance import parse_model_json
+        self.assertEqual(parse_model_json('```json\n{"code":"x"}\n```'), {"code": "x"})
+        self.assertEqual(parse_model_json('prefix {"a": 2} suffix'), {"a": 2})
+        with self.assertRaises(ValueError):
+            parse_model_json('{"code": "truncated')
+
+    def test_functional_case_generation_retries_and_accepts_fenced_json(self):
+        self.files = {"app.py": b"def run(): return 'v2'", "tests/test_app.py": b"import app"}
+        criteria = [dict(id="AC01", requirement="REQ01", method="test",
+                         expected="run returns v2", verify="test")]
+        code = ("import unittest\nfrom app import run\nclass T(unittest.TestCase):\n"
+                "    def test_run(self):\n        self.assertEqual(run(), 'v2')\n")
+        good = "```json\n" + json.dumps({"code": code}) + "\n```"
+        self.client.run_command.side_effect = [
+            command("test_run (tests.test_app.TestApp.test_run) ... ok\nRan 1 test in 0s\nOK"),
+            command("test_run (T.test_run) ... ok\nRan 1 test in 0s\nOK"),
+        ]
+        with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+                   side_effect=['{"code":"broken', good,
+                                verdict(row(1, "python_unittest", "case:1"))]) as gateway:
+            result = review_delivery(
+                self.cfg, {"text": "requirements"},
+                {"changed_files": ["M app.py"], "diff_preview": ""}, {}, "Worker says passed",
+                files=self.files, baseline={"app.py": b"def run(): return 'v1'",
+                                            "tests/test_app.py": b"import app"},
+                permissions=self.permissions, client=self.client, cancelled=lambda: False,
+                plan=dict(criteria=criteria, requirements=[{"id": "REQ01", "text": "x"}],
+                          allow_checks=True, version="version-1"))
+        self.assertTrue(result["approved"], result["reason"])
+        self.assertEqual(gateway.call_count, 3)
+        self.assertEqual(result["checks"][-1]["profile"], "functional_AC01")
+        self.assertEqual(result["checks"][-1]["sandbox"]["network_policy"], "deny_all")

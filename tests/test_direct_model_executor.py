@@ -197,6 +197,61 @@ class ThreadRoutingChatClient:
         return nxt
 
 
+class StepFlowChatClient:
+    """Scripted worker that first submits invalid step refs, then corrects them."""
+
+    model = "fake-worker-model"
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.turn = 0
+        self.verification_notices: list[str] = []
+
+    def _reply(self, *calls):
+        reply = _reply_tool(*calls)
+        for index, call in enumerate(reply["tool_calls"], 1):
+            call["id"] = f"call_{self.turn}_{index}"
+        return reply
+
+    def complete(self, messages, tools=None):
+        self.requests.append({
+            "messages": json.loads(json.dumps(messages)),
+            "tools": json.loads(json.dumps(tools or [])),
+        })
+        self.turn += 1
+        state = {}
+        for message in messages:
+            content = str(message.get("content") or "")
+            if message.get("role") == "system" and content.startswith("WORKING STATE"):
+                state = json.loads(content.split("\n", 1)[1])
+                break
+        revision = int(state.get("revision") or 1)
+        step_id = str((state.get("current_step") or {}).get("id") or "S1")
+        if self.turn == 1:
+            return self._reply(("write_file", {
+                "path": "app.py", "content": "def run():\n    return 'v2'\n",
+            }))
+        if self.turn == 2:
+            return self._reply(("run_check", {"profile": "python_compile"}))
+        if self.turn == 3:
+            return self._reply(("step_complete", {
+                "step": step_id, "revision": revision,
+                "artifact_refs": ["tool_output-deadbeef"],
+                "pending_checks": ["独立验收器运行测试"],
+            }))
+        if self.turn == 4:
+            self.verification_notices = [
+                str(message.get("content") or "") for message in messages
+                if message.get("role") == "system"
+                and str(message.get("content") or "").startswith("VERIFICATION_RESULT")
+            ]
+            return self._reply(("step_complete", {
+                "step": step_id, "revision": revision,
+                "artifact_refs": ["app.py"], "pending_checks": ["python_compile"],
+            }))
+        return _reply_text("Updated app.py so run() returns 'v2'.")
+
+
 def _commit_file(repo_dir: Path, name: str, content: str) -> None:
     git = shutil.which("git")
     assert git, "git is required"
@@ -890,6 +945,43 @@ class DirectModelExecutorTests(unittest.TestCase):
             worktree, branch = outcome["value"]
             self.assertTrue((worktree / "app.py").is_file())
             self.assertTrue(branch.startswith("sa/task-lock-1-1-"))
+
+    def test_managed_step_completion_explains_refs_and_commits_after_correction(self):
+        test_code = (
+            "import unittest\nfrom app import run\n\n"
+            "class Verify(unittest.TestCase):\n"
+            "    def test_run(self): self.assertEqual(run(), 'v2')\n"
+        )
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[json.dumps(dict(code=test_code)), _verdict(_judgment(ref="case:AC01:1"))],
+        ):
+            root = Path(tmp)
+            cfg = self._config(
+                root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                context_management_enabled=True, verifier_permissions=("workspace.read", "checks.run"),
+                verifier_max_revisions=1,
+                mandate_permissions=("workspace.read", "workspace.write", "checks.run", "commands.run"),
+            )
+            chat = StepFlowChatClient()
+            _, _, details, report = self._run(root, cfg, chat, draft=_draft(method="test"))
+            self.assertEqual(details["task"]["status"], "ready_for_review",
+                             (details["task"].get("error"), (report or {}).get("completion_error")))
+            prompt = chat.requests[0]["messages"][0]["content"]
+            self.assertIn("step_complete", prompt)
+            self.assertIn("artifact_refs", prompt)
+            self.assertIn("tool_output", prompt)
+            self.assertIn("pending_checks", prompt)
+            self.assertTrue(chat.verification_notices)
+            self.assertIn("missing artifact refs", chat.verification_notices[-1])
+            self.assertNotIn("no program check evidence", chat.verification_notices[-1])
+            state = report["context"]["state"]
+            self.assertTrue(state["finished"])
+            self.assertEqual(state["completed_refs"], ["S1"])
+            self.assertEqual(report["verification"]["steps"][0]["artifact_refs"], ["app.py"])
+            self.assertTrue(report["final_gate"]["ok"])
+            self.assertEqual(report["verification"]["status"], "passed")
+            self.assertTrue(report["review_history"][0]["approved"])
 
     def test_worker_endpoint_isolates_evaluator_key_and_timeout(self):
         with TemporaryDirectory() as tmp:

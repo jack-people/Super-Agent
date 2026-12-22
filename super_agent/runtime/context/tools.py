@@ -215,13 +215,26 @@ class UpdateTaskStateTool(JITTool):
 class StepCompleteTool(JITTool):
     has_side_effects = True
     name = "step_complete"
-    description = "Request completion of the current step; the program runs checks before accepting it."
+    description = (
+        "Request completion of the current step; the program verifies it on the current snapshot. "
+        "artifact_refs lists workspace-relative file paths changed by this step (for example app.py), "
+        "never tool_output-... context IDs. pending_checks lists check profile IDs returned by run_check "
+        "(for example python_compile), not acceptance prose."
+    )
     parameters = {
         "type": "object", "properties": {
             "step": {"type": "string", "minLength": 1, "maxLength": 80},
             "revision": {"type": "integer", "minimum": 1},
-            "artifact_refs": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 30},
-            "pending_checks": {"type": "array", "items": {"type": "string", "maxLength": 120}, "maxItems": 20},
+            "artifact_refs": {
+                "type": "array",
+                "description": "Workspace-relative file paths claimed by this step (for example app.py); not tool_output IDs.",
+                "items": {"type": "string", "maxLength": 200}, "maxItems": 30,
+            },
+            "pending_checks": {
+                "type": "array",
+                "description": "Check profile IDs such as python_compile or python_unittest; empty when no extra check is required.",
+                "items": {"type": "string", "maxLength": 120}, "maxItems": 20,
+            },
         }, "required": ["step", "revision"],
     }
 
