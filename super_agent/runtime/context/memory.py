@@ -32,19 +32,23 @@ class ContextMemory:
              project: str = "") -> dict[str, Any]:
         clean = redact_sensitive_text(str(content or ""), max_chars=0 if info_type == "tool_output" else 200000)
         digest = content_hash(clean)
-        existing = self.store.find_hash(task_id, digest, source_version)
-        if info_type in ("tool_output", "assistant_note"):
-            # A matching body alone does not imply a matching source and version.
-            if existing and (existing.info_type != info_type or existing.content_ref != content_ref
-                             or existing.source_version != source_version or existing.status != "valid"):
-                existing = None
+        existing = self.store.find_hash(task_id, digest, source_version,
+                                        info_type=info_type, content_ref=content_ref)
+        # A matching body alone never implies the same instance: type, root source,
+        # version and validity must all match before returning the existing id.
+        if existing is not None and (
+                existing.info_type != info_type or existing.content_ref != content_ref
+                or existing.source_version != source_version or existing.status != "valid"):
+            existing = None
         if existing is not None:
             return {"ok": True, "id": existing.object_id, "deduped": True,
                     "version": existing.source_version, "est_tokens": existing.est_tokens}
-        object_id = f"{info_type}-{digest[:12]}-{self._safe_version(source_version)}"
-        if info_type in ("tool_output", "assistant_note"):
-            # Identical observations in two tasks must remain independently retrievable.
-            object_id += "-" + content_hash(repr((task_id, content_ref, source_version)))[:16]
+        # Identical bodies in two tasks must remain independently retrievable and
+        # mutable: ctx_info is keyed by the global object_id, so the task/source
+        # scope is always part of the instance identity (content hash alone is
+        # only deduplication metadata).
+        object_id = (f"{info_type}-{digest[:12]}-{self._safe_version(source_version)}-"
+                     + content_hash(repr((task_id, content_ref, source_version)))[:16])
         summary = redact_sensitive_text(summary or clean[:240], max_chars=600)
         info = InfoObject(
             object_id=object_id, task_id=task_id, source_step=source_step,

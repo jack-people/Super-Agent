@@ -584,12 +584,19 @@ class ContextStore:
             rows = db.execute(sql + " ORDER BY created_at,object_id", params).fetchall()
         return [InfoObject.from_row(_row_dict(row)) for row in rows]
 
-    def find_hash(self, task_id: str, digest: str, version: str = "") -> InfoObject | None:
+    def find_hash(self, task_id: str, digest: str, version: str = "",
+                  *, info_type: str = "", content_ref: str = "") -> InfoObject | None:
         sql = "SELECT * FROM ctx_info WHERE task_id=? AND content_sha256=?"
         params: list[Any] = [task_id, digest]
         if version:
             sql += " AND source_version=?"
             params.append(version)
+        if info_type:
+            sql += " AND info_type=?"
+            params.append(info_type)
+        if content_ref:
+            sql += " AND content_ref=?"
+            params.append(content_ref)
         with self.tx(write=False) as db:
             row = db.execute(sql + " ORDER BY created_at LIMIT 1", params).fetchone()
         return InfoObject.from_row(_row_dict(row)) if row else None
@@ -757,6 +764,15 @@ class ContextStore:
                 (event_id, task_id, kind, compact_json(payload), now()),
             )
             return True
+
+    def get_event(self, event_id: str) -> dict[str, Any] | None:
+        import json
+
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM ctx_events WHERE event_id=?", (event_id,)).fetchone()
+        if row is None:
+            return None
+        return {**_row_dict(row), "payload": json.loads(row["payload_json"])}
 
     def events(self, task_id: str, *, kind: str = "") -> list[dict[str, Any]]:
         import json

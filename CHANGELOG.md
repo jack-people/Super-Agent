@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased — Phase 4–6 (not yet published)
+## 0.7.0 — Schema V8, execution book, JIT context, direct model and cross-node reliability (2026-12-22)
 
-- Phase 4: verifiable progress evidence, classified recovery with bounded backoff, and transparent deduplicated escalation notifications.
-- Phase 5: evaluation baseline, slow-path batching, many-to-many subscription policy, chain-of-recall, route tracing and concurrency experiments. All metrics come from synthetic isolation; real-channel SLAs remain unverified.
-- Phase 6: dependency probes wired into recovery, chain recall and subscription/batching wired into the live Router, route tracing exposed through an authenticated API and the dashboard.
-- Local startup layout: default `--state-dir` is now `log`; a one-time import from legacy `data/` is performed on first start. Run scripts and backup scripts accept both layouts.
+- **Package/Schema**: unified package version `0.7.0` (`pyproject.toml`, `super_agent/__init__.py`); SQLite `user_version=8`, PostgreSQL `super_agent_schema_migrations=8`, `ctx_schema_version=4`. Added `docs/database-schema.md`, updated architecture, deployment and rollback notes.
+- **P0.5 runtime upgrade**: live service switched from HTTP 500 to 200 with SQLite schema 6→8, three pre-upgrade SQLite backups verified, task identity/status preserved, OpenSandbox dependency recovered and real sandbox smoke passed.
+- **P1 single-host reliability**: assignment ownership guards (`tasks.current_assignment_id`), trusted management finish path, conditional heartbeat/progress updates, stale-lease rejection, Windows test path/cleanup hardening, and Git long-path diagnostics.
+- **P2 JIT context, long tasks and same-host recovery**: externalized memory (`ctx_info` with task/source scoped instance IDs), dependency graph and version invalidation, working-set budget/degradation, session event log with protocol/provenance checks, shadow rebuild and opt-in controlled restore (default off), asynchronous compression review, context handoff dedupe, and cost metrics.
+- **P3 cross-node reliability**: fail-closed preflight (`scripts/verify_cross_node.py`, `runtime/cross_node.py`), shared budget ledger and artifact store checks, shared-dependency rechecks in workers, real PostgreSQL repository contract 23/23, two-container takeover/fault-injection drill 17/17. Cross-node takeover remains default-off; physical-host deployment acceptance is still pending.
+- **Execution book v2 and direct model**: v2 execution book with step verifier and `final_gate`, `direct_model` executor with OpenSandbox tool execution, full delivery snapshots including unchanged tracked tests, delivery sandbox tests/preview for `direct_model`, review evidence manifest and sandbox `network_policy` records, tolerant judge JSON parsing with explicit `judge_diagnostics`.
+- **Fixes from real-model acceptance**: serialized `git worktree add/remove` per source repository to remove Windows concurrency race; clarified `step_complete` refs/checks contract and `ARTIFACT_REFS_MISSING`; aligned `post_approval_model` across private/public repositories; fixed cross-task evidence isolation (`ctx_info` IDs, tool-result dedupe event keys and write ordering, `memory_load` root-source inheritance), protocol pairing validation before trimming, hard-dependency fail-closed checks, and project attribution for ticket summaries/context candidates.
+- **Phase 4–6**: verifiable progress evidence, classified recovery with bounded backoff, transparent deduplicated escalations, evaluation baseline, slow-path batching, many-to-many subscription policy, chain-of-recall, route tracing and concurrency experiments; local startup layout defaults to `--state-dir log` with one-time legacy import.
+- **Known pending items**: physical two-host deployment, role separation for tool text in `REFERENCE` system messages, step-switch incremental visibility (R16), replay upper bound (R20), checkpoint overhead reporting (R21), non-Python functional adapters, usage/cache accounting, Feishu app-token platform restriction, and long-running production load/cost metrics. See `Pending.md`.
 
 ## 0.6.0 — Schema V6 and Semantic Watchdog
 

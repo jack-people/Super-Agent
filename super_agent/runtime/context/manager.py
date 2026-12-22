@@ -952,11 +952,17 @@ class JITContextManager:
     def record_tool_observation(self, *, call_id: str, name: str, args: dict[str, Any],
                                 result: str, step_id: str, source_version: str = "") -> dict[str, Any]:
         """Persist objective facts; large output is externalized before reaching the model."""
-        # Dedupe is scoped to the current execution epoch: a fresh attempt after a crash
-        # may legitimately reuse the same model-generated call id in its new history.
-        if not self.store.record_event(f"tool:{self.epoch}:{call_id}", self.task_id, "tool_result",
-                                       {"name": name, "step_id": step_id}):
-            return {"ok": True, "call_id": call_id, "duplicate": True}
+        # Dedupe is scoped to the current execution epoch and task: a fresh attempt
+        # after a crash may legitimately reuse the same model-generated call id in
+        # its new history, and two tasks must never suppress each other's evidence.
+        event_id = f"tool:{self.task_id}:{self.epoch}:{call_id}"
+        existing_event = self.store.get_event(event_id)
+        if existing_event is not None:
+            payload = existing_event.get("payload") or {}
+            duplicate = {"ok": True, "call_id": call_id, "duplicate": True}
+            if payload.get("info_id"):
+                duplicate["info_id"] = payload["info_id"]
+            return duplicate
         raw_tokens = estimate_tokens(result)
         self._raw_input_tokens_total += raw_tokens
         shortened = len(result) > self.settings.tool_preview_chars
@@ -969,12 +975,35 @@ class JITContextManager:
             if isinstance(observation, dict) and observation.get("sha256"):
                 source_path = str(args.get("path") or observation.get("path") or "").replace("\\", "/")
                 source_version = str(observation["sha256"])
+        elif name == "memory_load":
+            # A loaded copy inherits its root source/version so invalidating the
+            # original file also marks the copy stale instead of leaving valid
+            # duplicate evidence behind.
+            try:
+                observation = json.loads(result)
+            except ValueError:
+                observation = None
+            loaded_id = ""
+            if isinstance(observation, dict):
+                loaded_id = str(observation.get("id") or "")
+            if not loaded_id and isinstance(args, dict):
+                loaded_id = str(args.get("id") or "")
+            loaded = self.store.get_info(loaded_id) if loaded_id else None
+            if loaded is not None and loaded.task_id == self.task_id and loaded.content_ref:
+                source_path = str(loaded.content_ref).replace("\\", "/")
+                source_version = str(loaded.source_version or "")
+        # Store the body before publishing the dedupe marker: if the body write
+        # fails the call can be retried, and a duplicate always resolves to the
+        # original info id instead of an evidence-less success.
         stored = self.memory.tool_output(self.task_id, name=name, output=result,
                                          step_id=step_id, source_version=source_version,
                                          source_path=source_path)
         info_id = stored["id"]
         if shortened:
             self._entry_truncated_tokens_total += estimate_tokens(stored["preview"])
+        if not self.store.record_event(event_id, self.task_id, "tool_result",
+                                       {"name": name, "step_id": step_id, "info_id": info_id}):
+            return {"ok": True, "call_id": call_id, "duplicate": True, "info_id": info_id}
         # Every tool output is a read observation; only a model declaration creates a business edge.
         self.graph.add(Dependency(self.task_id, step_id, info_id, source_version,
                                   "reads", "soft", "program", "tool output recorded"))

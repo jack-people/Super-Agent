@@ -106,14 +106,19 @@ def _reusable_conclusions(jit_manager) -> list[dict[str, str]]:
     for info in items:
         if str(getattr(info, "status", "valid")) != "valid":
             continue
-        text = str(getattr(info, "content", "") or "")
+        text = str(getattr(info, "content", "") or "").strip()
+        # Keep provenance markers ([observation] / [inference][needs_review]) on
+        # the candidate text: stripping them would present unverified inference as
+        # an observed fact during human review.
+        body = text
         for prefix in ("[observation] ", "[inference][needs_review] "):
-            if text.startswith(prefix):
-                text = text[len(prefix):]
-        text = text.strip()
-        if len(text) < 12:
+            if body.startswith(prefix):
+                body = body[len(prefix):]
+                break
+        body = body.strip()
+        if len(body) < 12:
             continue
-        lowered = text.lower().strip(" .!。！")
+        lowered = body.lower().strip(" .!。！")
         if any(lowered == token or (lowered.startswith(token) and len(lowered) <= len(token) + 8)
                for token in _GENERIC_RECEIPT_TOKENS):
             continue

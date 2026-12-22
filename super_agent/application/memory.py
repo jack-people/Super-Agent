@@ -194,6 +194,15 @@ class MemoryService:
                     raise UserError(source_problem)
                 repository = str(candidate.get("project") or self.config.repository)
                 candidate_project = str(candidate.get("project_id") or "") or None
+                if not candidate_project and candidate.get("task_id"):
+                    # Context candidates store the repository in `project`; the bound
+                    # project comes from the source task so approved memory stays recallable.
+                    try:
+                        detail = self.store.task(str(candidate["task_id"]))
+                        task_row = detail.get("task", detail) if isinstance(detail, dict) else {}
+                        candidate_project = str(task_row.get("project_id") or "") or None
+                    except Exception:  # noqa: BLE001 - missing task leaves the entry unscoped
+                        candidate_project = None
                 title = redact_sensitive_text(str(candidate.get("title") or "Worker result"), max_chars=200)
                 content = redact_sensitive_text(str(candidate.get("content") or ""), max_chars=4000)
                 if candidate.get("status") == "approved":

@@ -44,3 +44,21 @@ The repository contains an opt-in PostgreSQL integration test and
 `tests/p3_container_drill.py` for a disposable two-container validation using
 synthetic model and sandbox fixtures. Physical-host network failover and
 production rollout remain deployment-specific.
+
+## Current validation status (0.7.0)
+
+- Passed in isolation: real PostgreSQL P3 and repository contract 23/23; two
+  independent Docker containers (distinct private state, real PostgreSQL,
+  shared synthetic artifact/ledger storage) takeover and fault injection 17/17,
+  including missing artifact store, missing budget ledger, Git baseline not
+  visible, PostgreSQL unreachable, evidence preservation, and budget continuity
+  (`budget_not_reset=true`).
+- Topology boundary: the container drill runs two containers on one Docker host
+  (`two containers; one Docker host`). It does **not** validate physical-host
+  network failures, shared-filesystem lock semantics, or production rollout.
+  Keep `cross_node_enabled=false` until a real two-host environment is
+  provisioned and the drills above are repeated there.
+- Rollback: disable `cross_node_enabled` and restart workers on the single-node
+  configuration; the shared budget ledger is never recreated automatically, and
+  the original SQLite/PostgreSQL backups remain the rollback source.
+
