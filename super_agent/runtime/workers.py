@@ -5,6 +5,8 @@ import threading
 import time
 from pathlib import Path
 from ..application.engine import Engine
+from ..domain.errors import UserError
+from .cross_node import cross_node_shared_checks
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
 
@@ -37,7 +39,14 @@ class Workers:
 
     def _configure_snapshot_dir(self, executor, config):
         if hasattr(executor, "set_budget_path"):
-            executor.set_budget_path(self.directory.parent / "worker-budget.sqlite")
+            root = self.directory.parent
+            if getattr(config, "cross_node_enabled", False):
+                root = Path(config.shared_state_dir)
+                if (getattr(self.engine.store, "backend", "") != "postgresql"
+                        or not root.is_absolute()
+                        or not (root / "worker-budget.sqlite").is_file()):
+                    raise UserError("跨节点 Worker 缺少已配置的共享预算账本或 PostgreSQL")
+            executor.set_budget_path(root / "worker-budget.sqlite")
         if (
             self.snapshot_dir is not None
             and hasattr(executor, "set_snapshot_dir")
@@ -173,6 +182,15 @@ class Workers:
         if not _owns_task():
             _audit_stale("stale_assignment")
             return
+        if getattr(self.engine.config, "cross_node_enabled", False):
+            checks = cross_node_shared_checks(self.engine.config)
+            failed = [f"{name}={item.get('reason', 'failed')}" for name, item in checks.items()
+                      if not item.get("ok")]
+            if failed:
+                self.engine.finish(task["id"], "blocked",
+                                   error="cross_node_dependency_unavailable[" + ", ".join(failed) + "]",
+                                   assignment_id=assignment_id)
+                return
 
         if "checkpoint_stage" in task:
             directory = directory.with_name("r-" + assignment_id[:8])

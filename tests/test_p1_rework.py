@@ -9,7 +9,6 @@ without declaring `ack_inbox`.
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -22,6 +21,7 @@ from super_agent.domain.clock import now
 from super_agent.infrastructure.sqlite_store import Store
 from super_agent.application.engine import Engine
 from super_agent.runtime.cross_node import cross_node_preflight, explain_preflight
+from super_agent.runtime.worker_budget import WorkerBudget
 from super_agent.runtime.workers import Workers
 
 
@@ -406,17 +406,12 @@ class ReworkPathTests(unittest.TestCase):
             artifacts, baseline = root / "artifacts", root / "repo"
             artifacts.mkdir()
             baseline.mkdir()
-            ledger = sqlite3.connect(state / "worker-budget.sqlite")
-            try:
-                ledger.execute("CREATE TABLE charges (id TEXT PRIMARY KEY, amount REAL NOT NULL)")
-                ledger.commit()
-            finally:
-                ledger.close()
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
-            result = cross_node_preflight(cfg, dsn="postgresql://user:pw@db.internal/sa")
-            self.assertTrue(result["ok"], explain_preflight(result))
-            self.assertEqual(result["status"], "ready")
+            WorkerBudget(state / "worker-budget.sqlite", "fixture", self._config())
+            result = cross_node_preflight(cfg, dsn="invalid")
+            self.assertTrue(result["checks"]["budget_ledger"]["ok"], explain_preflight(result))
+            self.assertNotIn("budget_ledger", result["blocked"])
 
 
 if __name__ == "__main__":

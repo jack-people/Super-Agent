@@ -1,0 +1,114 @@
+"""Optional real-PostgreSQL, independent-root cross-node takeover acceptance."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import unittest
+from urllib.parse import unquote, urlsplit
+
+from super_agent.infrastructure.postgres_store import PostgresStore
+from super_agent.runtime.cross_node import _ownership_source_ok
+from super_agent.runtime.worker_budget import WorkerBudget
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from p1_test_paths import cleanup_temporary_directory, short_temporary_directory
+from p2_long_task_worker import ensure_repo, long_config
+
+
+class P3CrossNodeTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("SUPER_AGENT_P3_TEST_DATABASE_URL"),
+                         "requires a new dedicated PostgreSQL *_test database")
+    def test_two_independent_worker_roots_restore_and_deliver(self):
+        import psycopg
+        dsn = os.environ["SUPER_AGENT_P3_TEST_DATABASE_URL"]
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            name = connection.execute("SELECT current_database()").fetchone()[0]
+            self.assertTrue(name.endswith("_test"), "dedicated test database is required")
+            existing = connection.execute(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'"
+            ).fetchone()[0]
+            self.assertEqual(existing, 0, "refusing to modify an existing schema")
+        self.assertEqual(_ownership_source_ok(dsn)["reason"], "postgres_ownership_schema_unavailable")
+        store = PostgresStore(dsn)
+        store.close()
+        temporary = short_temporary_directory("sa-p3-node-")
+        self.addCleanup(cleanup_temporary_directory, temporary)
+        root = Path(temporary.name).resolve()
+        shared = root / "shared"
+        (shared / "snapshots").mkdir(parents=True)
+        repo = ensure_repo(shared, line_ending="lf")
+        WorkerBudget(shared / "worker-budget.sqlite", "fixture", long_config(repo, restore=True))
+        env = dict(os.environ, PYTHONUTF8="1")
+        worker = HERE / "p3_cross_node_worker.py"
+
+        def diagnostic(stderr):
+            safe = stderr or ""
+            for secret in (dsn, os.getenv("PGPASSWORD", ""), unquote(urlsplit(dsn).password or "")):
+                if secret:
+                    safe = safe.replace(secret, "[REDACTED]")
+            return safe[-1800:]
+
+        def spawn(mode):
+            return subprocess.Popen([sys.executable, "-B", str(worker), "--root", str(root), "--mode", mode],
+                                    cwd=HERE.parent, env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+        pre = spawn("pre")
+        ready = root / "ready.json"
+        try:
+            deadline = time.monotonic() + 150
+            while not ready.exists() and pre.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if pre.poll() is not None:
+                _, err = pre.communicate(timeout=5)
+                self.fail(f"pre node exited before checkpoint ({pre.returncode}): {diagnostic(err)}")
+            self.assertTrue(ready.is_file(), "node A checkpoint not persisted")
+            self.assertEqual(json.loads(ready.read_text(encoding="utf-8"))["main_requests"], 34)
+            pre.kill()
+            pre.wait(timeout=15)
+        finally:
+            if pre.poll() is None:
+                pre.kill()
+                pre.wait(timeout=15)
+            for stream in (pre.stdout, pre.stderr):
+                if stream:
+                    stream.close()
+
+        # Make A's entire private root inaccessible at its original path.
+        # B can only reuse the shared stable Git baseline, ledger, snapshots,
+        # sandbox fixture and the common PostgreSQL store.
+        a = root / "node-a"
+        offline = root / "node-a-offline"
+        a.rename(offline)
+        post = spawn("post")
+        try:
+            _, err = post.communicate(timeout=220)
+        finally:
+            if post.poll() is None:
+                post.kill()
+                post.wait(timeout=15)
+            for stream in (post.stdout, post.stderr):
+                if stream:
+                    stream.close()
+        self.assertEqual(post.returncode, 0, diagnostic(err))
+        self.assertFalse(a.exists(), "node B used node A's private state path")
+        wiring_a = json.loads((offline / "wiring.json").read_text(encoding="utf-8"))
+        wiring_b = json.loads((root / "node-b" / "wiring.json").read_text(encoding="utf-8"))
+        self.assertEqual(wiring_a["budget_path"], wiring_b["budget_path"])
+        self.assertEqual(wiring_a["output_path"], wiring_b["output_path"])
+        self.assertNotEqual(wiring_a["state_dir"], wiring_b["state_dir"])
+        report = json.loads((root / "post_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["task_status"], "ready_for_review", report.get("task_error"))
+        self.assertEqual(report["execute_error"], "")
+        self.assertEqual(report["restore"]["status"], "restored")
+        self.assertTrue(report["restore"]["restore_allowed"])
+        self.assertEqual(report["main_requests"], 16)
+        self.assertEqual(report["outbox_statuses"], ["ready_for_review"])
+        self.assertEqual(report["worktree_app"], "def run():\n    return 'v2'\n")
+        self.assertEqual(report["shadow"]["diff"], 0)

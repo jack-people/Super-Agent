@@ -1,10 +1,16 @@
 # Known limitations
 
+## Cross-node takeover validation (2026-12-22)
+
+- Cross-node startup and per-assignment dependency checks now reject unusable PostgreSQL, missing or invalid shared directories, malformed budget ledgers, and non-Git baselines. Workers use the configured shared ledger and output location; missing shared ledgers are never recreated.
+- Focused tests 17/17, real dedicated PostgreSQL integration plus repository contracts 23/23, and a two-container takeover/fault drill 17/17 passed. The drill used independent private volumes, one disposable PostgreSQL database, shared synthetic storage and scripted model/sandbox fixtures. All test containers, networks and volumes were removed.
+- Cross-node execution stays off by default. Multi-host target-deployment storage locking, network failover and rollout validation remain an operational acceptance requirement. Full local and public CI verification pending.
+
 ## P2 checkpoint boundary and Windows test isolation (2026-12-21)
 
 - Active checkpoint recovery, continued saves, and log pruning now reject missing history references and missing or out-of-range session anchors. Ordinary empty history cannot replace an unverifiable checkpoint; authorized reset boundaries remain supported. New regression cases verify all persisted evidence is retained.
 - The Windows temporary-root test fixture preserves unrelated environment entries, including empty Git configuration values; the subprocess regression passes.
-- The full local rerun recorded 811 passes, six skips, and one A11 run blocked by its existing hard context budget. Nine isolated A11 reruns passed. The intermittent protective stop remains under observation; the budget threshold and assertions are unchanged. PostgreSQL dedicated-database repository tests passed 22/22. Public CI verification pending.
+- The full local rerun recorded 811 passes, six skips, and one A11 run blocked by its existing hard context budget. Nine isolated A11 reruns passed, and the standalone P2 suite passed 80/80. The intermittent protective stop remains under observation; the budget threshold and assertions are unchanged. PostgreSQL dedicated-database repository tests passed 22/22. Public CI 50800724426 passed on all four platforms; frontend was path-skipped.
 
 Updated 2026-12-21.
 

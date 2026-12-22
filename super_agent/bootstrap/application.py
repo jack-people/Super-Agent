@@ -18,6 +18,7 @@ from ..infrastructure.process_lock import StateLock
 from ..infrastructure.store_factory import create_store
 from ..rsi.engine import RSIEngine
 from ..runtime.context.storage import ContextStore
+from ..runtime.cross_node import cross_node_preflight, explain_preflight
 from ..runtime.jobs import BackgroundJobManager
 from ..runtime.workers import Workers
 from ..watchdog.service import Watchdog
@@ -38,6 +39,10 @@ class Application:
         github_client=None,
         start_in_simulation=False,
     ):
+        if config.cross_node_enabled:
+            preflight = cross_node_preflight(config, dsn=database_url or "")
+            if not preflight["ok"]:
+                raise UserError(f"跨节点执行依赖未通过预检：{explain_preflight(preflight)}")
         self.state_dir = state_dir.resolve()
         role = getattr(config, "runtime_role", "all")
         if role == "control-plane":
@@ -48,10 +53,13 @@ class Application:
             lock_name = "host.lock"
         self.lock = StateLock(self.state_dir, lock_name=lock_name)
         try:
-            self.outputs = OutputStore(prepare_storage(self.state_dir))
+            output_root = prepare_storage(self.state_dir)
+            if config.cross_node_enabled:
+                output_root = Path(config.shared_state_dir) / "out"
+            self.outputs = OutputStore(output_root)
             self._executor_configs = {config.executor_mode: config}
             self._executor_mode_file = self.state_dir / "executor-mode"
-            if role == "all" and config.executor_mode != "simulation":
+            if role == "all" and config.executor_mode != "simulation" and not config.cross_node_enabled:
                 self._executor_configs["simulation"] = replace(
                     config, executor_mode="simulation", evaluator_mode="rules",
                     mandate_permissions=(), planner_model="",
