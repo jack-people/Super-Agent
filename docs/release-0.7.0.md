@@ -8,7 +8,7 @@
 
 - 数据库 Schema V8：SQLite `user_version=8`、PostgreSQL `super_agent_schema_migrations=8`、即时上下文 `ctx_schema_version=4`。结构与备份说明见 [database-schema.md](database-schema.md)。
 - 架构与能力：执行书 v2 + 逐步证据 + `final_gate`；`direct_model` + OpenSandbox；即时上下文、会话日志、影子重建与受控同机恢复（默认关闭）；P1 执行权与租约；P2 长任务/压缩/恢复；P3 跨节点预检、共享账本与双容器演练（跨节点默认关闭）。
-- 关键修复：worktree 并发竞态串行化；公共/私有 `delivery_review` 模型契约一致；`step_complete` 语义与 `ARTIFACT_REFS_MISSING`；交付快照包含未修改已跟踪文件；复核证据 manifest/沙箱网络策略；评审 JSON 容错与 `judge_diagnostics`；跨任务证据隔离、工具结果去重顺序、`memory_load` 根来源失效、协议配对裁剪前校验、硬依赖阻断与项目归属。
+- 关键修复：worktree 并发竞态串行化；公共/私有 `delivery_review` 模型契约一致；`step_complete` 语义与 `ARTIFACT_REFS_MISSING`；交付快照包含未修改已跟踪文件；复核证据 manifest/沙箱网络策略；评审 JSON 容错与 `judge_diagnostics`；跨任务证据隔离、工具结果去重顺序、`memory_load` 根来源失效、协议配对裁剪前校验、硬依赖阻断与项目归属。归档观测投影在预算压力下按条裁剪而非阻断受保护引用，且不再被当作真实用户轮次（修复 A11 恢复后偶发超限）。
 - 完整变更见 [CHANGELOG.md](../CHANGELOG.md) 与 [CURRENT_ARCHITECTURE.md](architecture/CURRENT_ARCHITECTURE.md)。
 
 ## 二、部署前检查（Codex 独立验收时执行）

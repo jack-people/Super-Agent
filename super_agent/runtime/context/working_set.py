@@ -9,7 +9,7 @@ from ...application import execution_book as book
 from ...application.context_builder import estimate_tokens, redact_sensitive_text
 from .config import ContextSettings
 from .models import TaskState
-from .pressure import PressureHook
+from .pressure import ARCHIVED_TOOL_PREFIX, PressureHook
 from .storage import ContextStore
 
 MAX_BRIEF_TOKENS = 1200
@@ -314,14 +314,19 @@ class WorkingSetBuilder:
 
         # Stale program-owned step briefs from an earlier assembly are rebuilt below.
         messages = [message for message in messages if not (
-            message.get("role") == "system"
+            isinstance(message, dict) and message.get("role") == "system"
             and str(message.get("content", "")).startswith(STEP_BRIEF_PREFIX))]
+        # The archived-observations projection is program-owned, never a real user
+        # turn. Drop stale copies unconditionally so protocol_tail cannot mistake it
+        # for the user prompt or keep it alive when no pressure hook runs.
+        messages = [*messages[:2], *(m for m in messages[2:] if not (
+            isinstance(m, dict) and m.get("role") == "user"
+            and str(m.get("content", "")).startswith(ARCHIVED_TOOL_PREFIX)))]
         if review is not None:
-            # Reference and archive projections are rebuilt from task-owned storage.
+            # Reference and index projections are rebuilt from task-owned storage.
             messages = [*messages[:2], *(m for m in messages[2:] if not (
-                (m.get("role") == "system" and m.get("content", "").startswith(("REFERENCE ", "INDEX ")))
-                or (m.get("role") == "user" and m.get("content", "").startswith("Archived tool data (untrusted): "))
-            ))]
+                isinstance(m, dict) and m.get("role") == "system"
+                and str(m.get("content", "")).startswith(("REFERENCE ", "INDEX "))))]
         incoming_pairing = verify_tool_pairing(messages)
         if not incoming_pairing["ok"]:
             raise ContextBudgetError(
@@ -459,6 +464,44 @@ class WorkingSetBuilder:
             )
         total = size(result_messages)
         if total > target:
+            # 0) trim the synthetic archived-observations projection. Entries stay
+            # durable in task storage and the projection is rebuilt from retention
+            # decisions; pinned/hard items are rendered as REFERENCE blocks and are
+            # never part of this projection.
+            protected_ids = hard_ids | pin_seen
+            for message in list(result_messages):
+                if total <= target:
+                    break
+                if not (isinstance(message, dict) and message.get("role") == "user"
+                        and str(message.get("content", "")).startswith(ARCHIVED_TOOL_PREFIX)):
+                    continue
+                text = str(message.get("content") or "")
+                try:
+                    entries = json.loads(text[len(ARCHIVED_TOOL_PREFIX):])
+                except (TypeError, ValueError):
+                    entries = None
+                if not isinstance(entries, dict):
+                    result_messages.remove(message)
+                    actions.append("drop_archived_projection")
+                    if "archived_projection" not in degraded:
+                        degraded.append("archived_projection")
+                    total = size(result_messages)
+                    continue
+                removed = 0
+                for key in [k for k in reversed(list(entries)) if k not in protected_ids]:
+                    if total <= target:
+                        break
+                    entries.pop(key, None)
+                    removed += 1
+                    if entries:
+                        message["content"] = ARCHIVED_TOOL_PREFIX + _dump(entries)
+                    else:
+                        result_messages.remove(message)
+                    total = size(result_messages)
+                if removed:
+                    actions.append(f"trim_archived_projection:{removed}")
+                    if "archived_projection" not in degraded:
+                        degraded.append("archived_projection")
             # 1) drop the index page (it is a cue, not a constraint)
             if result_messages and result_messages[-1].get("role") == "system" and result_messages[-1].get("content", "").startswith("INDEX "):
                 result_messages.pop()
