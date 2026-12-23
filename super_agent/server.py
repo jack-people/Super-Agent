@@ -8,6 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import queue
+import subprocess
+import sys
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,6 +19,38 @@ from .application.projects import browse_local_directories
 from .core import Application, UserError
 
 MAX_BODY = 65536
+_PICKER_LOCK = threading.Lock()
+
+
+def pick_local_folder() -> dict:
+    # Tk must own its main thread. Isolate the native dialog from HTTP workers.
+    script = """
+import json
+import tkinter as tk
+from tkinter import filedialog
+root = tk.Tk()
+root.withdraw()
+root.attributes("-topmost", True)
+try:
+    print(json.dumps(filedialog.askdirectory(parent=root, title="选择文件夹", mustexist=True) or ""))
+finally:
+    root.destroy()
+"""
+    if not _PICKER_LOCK.acquire(blocking=False):
+        raise UserError("已有文件夹选择窗口打开")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", script], capture_output=True, timeout=300,
+            check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        path = json.loads(result.stdout)
+        return {"path": str(Path(path)) if path else ""}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"unavailable": True}
+    finally:
+        _PICKER_LOCK.release()
+
+
 WEB_FILE = Path(__file__).resolve().parent / "web" / "index.html"
 if not WEB_FILE.is_file():
     WEB_FILE = Path(__file__).resolve().parent.parent / "web" / "index.html"
@@ -81,7 +116,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 return True
             # Stage E: project selection and recovery candidate reads are part
             # of the same trusted local dashboard surface.
-            if path in ("/api/projects", "/api/projects/register", "/api/fs/dirs") or path.startswith("/api/recovery/"):
+            if path in ("/api/projects", "/api/projects/register", "/api/fs/dirs", "/api/fs/pick") or path.startswith("/api/recovery/"):
                 return True
             parts = path.split("/")
             return (len(parts) == 5 and parts[1:3] == ["api", "tasks"]
@@ -487,6 +522,13 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     )
                     self.send(201, {key: created.get(key) for key in
                                     ("id", "repository", "display_name", "status", "binding_version")})
+                elif path == "/api/fs/pick":
+                    if host != "127.0.0.1" or self.client_address[0] != "127.0.0.1":
+                        self.send(200, {"unavailable": True})
+                    elif self._scope_actor(parse_qs(urlsplit(self.path).query)) is None:
+                        raise UserError("请选择可信用户")
+                    else:
+                        self.send(200, pick_local_folder())
                 elif path == "/api/projects/register":
                     actor = self._scope_actor(parse_qs(urlsplit(self.path).query))
                     if actor is None:
@@ -495,7 +537,9 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         raise UserError("project creation is disabled in legacy mode")
                     repository = str(data.get("repository") or app.engine.config.repository or "").strip()[:200]
                     display_name = str(data.get("display_name") or "").strip()
-                    root_ref = str(data.get("root_ref") or "").strip()[:4096]
+                    root_ref = str(data.get("root_ref") or "").strip()
+                    if len(root_ref) > 4096:
+                        raise UserError("目录路径过长")
                     if not repository or "://" in repository or ".." in repository:
                         raise UserError("repository must be a controlled logical name")
                     created = app.projects.register_local_project(

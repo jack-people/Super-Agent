@@ -156,11 +156,14 @@ def resolve_task_binding(
         raise WorkspaceBindingError("project root_ref is missing")
 
     # Path safety is checked outside the DB transaction.
-    from ..application.projects import validate_registered_root, validate_safe_path
+    from ..application.projects import local_baseline_root, validate_registered_root, validate_safe_path
 
     managed_root = str(getattr(config, "managed_workspace_root", "") or "").strip()
     try:
-        if kind == "managed" and managed_root:
+        if kind == "local":
+            validate_registered_root(root_ref)
+            root = local_baseline_root(store, project_id)
+        elif kind == "managed" and managed_root:
             root = validate_safe_path(root_ref, managed_root)
         else:
             root = validate_registered_root(root_ref)

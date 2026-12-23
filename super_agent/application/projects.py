@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
 import threading
 import uuid
 
@@ -14,7 +15,6 @@ from ..domain.errors import UserError
 
 _FORBIDDEN_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".git"}
 _REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-_SHA_RE = re.compile(r"[0-9a-f]{40,64}")
 _BROWSE_ENTRY_LIMIT = 500
 _CREATE_LOCKS_GUARD = threading.Lock()
 _CREATE_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
@@ -128,14 +128,14 @@ def validate_registered_root(
         raise UserError("registered project root must be an existing directory")
     resolved = candidate.resolve(strict=True)
     # Check every ancestor/component for reparse points.
-    for parent in (resolved, *resolved.parents):
+    for parent in (candidate, *candidate.parents):
         if parent == parent.parent:
             break
         if _is_reparse_or_symlink(parent):
             raise UserError("registered project root contains symlink or junction")
     if resolved == resolved.parent:
         raise UserError("cannot register filesystem root as a project")
-    if any(part in _FORBIDDEN_DIR_NAMES for part in resolved.parts):
+    if any(part.casefold() in _FORBIDDEN_DIR_NAMES for part in resolved.parts):
         raise UserError("cannot register credential or git internal directory")
     for bad in forbidden_roots:
         if not bad:
@@ -174,37 +174,72 @@ def _default_git_init(repo_dir: Path) -> None:
         raise UserError("git repository verification failed")
 
 
-def _verify_local_project_repo(repo_dir: Path) -> str:
-    """Require a local project directory to be a Git repository root with a HEAD commit."""
-    env = dict(os.environ)
-    env.pop("GIT_DIR", None)
-    env.pop("GIT_WORK_TREE", None)
-    common = ["git", "-c", "core.longpaths=true"]
 
-    def run(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [*common, "-C", str(repo_dir), *args],
-            env=env, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=15, shell=False,
-        )
+
+def local_baseline_root(store, project_id: str) -> Path:
+    state = getattr(store, "local_state_dir", None)
+    if not state or not re.fullmatch(r"[a-f0-9]{32}", project_id):
+        raise UserError("本机工作区不可用")
+    return validate_safe_path(Path("local_baselines") / project_id, state)
+
+
+def capture_local_baseline(source: Path, cache: Path) -> str:
+    """Read source files with an independent local index. Never use the source Git metadata."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    git = ["git", "-c", "core.longpaths=true", "-c", "core.autocrlf=false",
+           "-c", "user.name=Super-Agent", "-c", "user.email=noreply@super-agent.local"]
+
+    def run(*args, data=b""):
+        return subprocess.run([*git, *args], cwd=cache, env=env, input=data,
+                              capture_output=True, check=True, timeout=30).stdout
 
     try:
-        top = run("rev-parse", "--show-toplevel")
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise UserError("本地 Git 校验失败：无法执行 git") from exc
-    if top.returncode != 0 or not top.stdout.strip():
-        raise UserError("本地目录必须是 Git 仓库根目录（请先在该目录执行 git init 并提交）")
-    try:
-        top_path = Path(top.stdout.strip()).resolve(strict=True)
-    except OSError as exc:
-        raise UserError("本地目录必须是 Git 仓库根目录") from exc
-    if top_path != repo_dir.resolve():
-        raise UserError("请选择 Git 仓库的根目录，而不是仓库内的子目录")
-    head = run("rev-parse", "--verify", "HEAD")
-    sha = head.stdout.strip() if head.returncode == 0 else ""
-    if not _SHA_RE.fullmatch(sha):
-        raise UserError("本地 Git 仓库至少需要一次提交（HEAD）")
-    return sha
+        with _create_lock(("local", str(cache), "")):
+            cache.mkdir(parents=True, exist_ok=True)
+            if not (cache / ".git").exists():
+                run("init", "--template=")
+                run("config", "core.longpaths", "true")
+            if _is_reparse_or_symlink(cache / ".git") or not (cache / ".git").is_dir():
+                raise UserError("本地基线目录异常")
+            with tempfile.TemporaryDirectory(dir=cache) as temp:
+                env.update(GIT_DIR=str(cache / ".git"), GIT_WORK_TREE=str(source),
+                           GIT_INDEX_FILE=str(Path(temp) / "index"))
+                excludes = [".git", ".env*", "config.local.json", "*.pem", "*.key", "*.pfx",
+                            ".ssh", ".aws", ".gnupg", ".venv", "node_modules", "__pycache__",
+                            ".idea", ".codex", ".workbuddy*", "id_rsa*", "id_ed25519*"]
+                paths = run("ls-files", "--others", "--exclude-standard", "-z",
+                            *("--exclude=" + pattern for pattern in excludes))
+                safe = []
+                total = 0
+                checked_dirs = {Path(".")}
+                for raw in paths.split(b"\0"):
+                    if not raw or raw.endswith(b"/"):
+                        continue
+                    rel = Path(raw.decode("utf-8"))
+                    path = source / rel
+                    if rel.is_absolute() or ".." in rel.parts or not path.is_file() or _is_reparse_or_symlink(path):
+                        continue
+                    if rel.parent not in checked_dirs:
+                        if any(_is_reparse_or_symlink(source / p) for p in rel.parents):
+                            continue
+                        checked_dirs.add(rel.parent)
+                    total += path.stat().st_size
+                    if total > 256 * 1024 * 1024 or len(safe) >= 20000:
+                        raise UserError("工作区超过 256 MB 或 2 万个文件，请选择更小的目录或配置 .gitignore")
+                    safe.append(raw)
+                run("update-index", "--add", "-z", "--stdin", data=b"\0".join(safe))
+                tree = run("write-tree").strip().decode()
+                parents = []
+                if run("for-each-ref", "refs/heads/"):
+                    if run("rev-parse", "HEAD^{tree}").strip().decode() == tree:
+                        return run("rev-parse", "HEAD").strip().decode()
+                    parents = ["-p", "HEAD"]
+                sha = run("commit-tree", tree, *parents, "-m", "Local workspace baseline").strip().decode()
+                run("update-ref", "HEAD", sha)
+                return sha
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise UserError("创建本地任务快照失败，请检查 Git 安装及文件访问权限") from exc
 
 
 def browse_local_directories(raw_path: str | None = None) -> dict:
@@ -359,6 +394,7 @@ class ProjectService:
         source: str,
         display_name: str,
         root_ref: str,
+        local: bool = False,
     ) -> dict:
         with self.store.tx(write=False) as db:
             existing_roots = tuple(
@@ -392,7 +428,8 @@ class ProjectService:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name, root_ref=excluded.root_ref, "
                 "binding_version=projects.binding_version+1, status='active', updated_at=excluded.updated_at",
-                (project_id, repository, owner, "registered", display_name, str(resolved), 1, "active", None, stamp, stamp),
+                (project_id, repository, owner, "local" if local else "registered", display_name,
+                 str(resolved), 1, "active", None, stamp, stamp),
             )
             db.execute(
                 "INSERT INTO project_access(project_id,principal,source,role,version,created_at) "
@@ -410,7 +447,7 @@ class ProjectService:
         display_name: str,
         root_ref: str,
     ) -> dict:
-        """Register an existing local Git repository as a project."""
+        """Record only the folder binding. Selection never writes to the folder."""
         raw = str(root_ref or "").strip()
         if not raw:
             raise UserError("请选择本地项目目录")
@@ -419,9 +456,9 @@ class ProjectService:
             raise UserError("本地项目目录必须是绝对路径")
         if not candidate.is_dir():
             raise UserError("本地项目目录不存在或不是文件夹")
-        resolved = candidate.resolve(strict=True)
-        _verify_local_project_repo(resolved)
-        name = str(display_name or "").strip()[:120] or resolved.name or str(resolved)
+        if candidate.resolve() == Path.home().resolve():
+            raise UserError("请选择用户主目录下的项目文件夹")
+        name = str(display_name or "").strip()[:120] or candidate.name
         return self.register_project(
             project_id=uuid.uuid4().hex,
             repository=repository,
@@ -429,6 +466,7 @@ class ProjectService:
             source=source,
             display_name=name,
             root_ref=str(candidate),
+            local=True,
         )
 
     def list_projects(self, principal: str, *, source: str | None = None, repository: str | None = None) -> list[dict]:

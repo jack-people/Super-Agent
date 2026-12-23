@@ -831,7 +831,7 @@ button,input,textarea,select{font:inherit}
           <label for="project-select" class="project-label">项目</label>
           <select id="project-select" aria-label="选择项目" style="max-width:260px"></select>
           <button type="button" class="chip-btn" id="project-new">新建空白项目</button>
-          <button type="button" class="chip-btn" id="project-local">从本地目录新建</button>
+          <button type="button" class="chip-btn" id="project-local">打开本地文件夹</button>
           <span id="project-feedback" class="feedback ok" role="status"></span>
         </div>
         <button type="button" class="chip-btn" id="amend-task" hidden>补充当前任务要求</button>
@@ -858,13 +858,13 @@ button,input,textarea,select{font:inherit}
 </dialog>
 <dialog id="local-project" aria-labelledby="local-project-title">
   <div class="review-bar">
-    <strong id="local-project-title">从本地目录新建项目</strong>
+    <strong id="local-project-title">打开本地工作区</strong>
     <button type="button" class="btn" id="local-project-close">关闭</button>
   </div>
   <div class="local-project-body">
     <div class="local-project-row">
       <input id="local-project-path" type="text" placeholder="输入或粘贴本地目录的绝对路径" autocomplete="off" spellcheck="false">
-      <button type="button" class="btn" id="local-project-go">打开</button>
+      <button type="button" class="btn" id="local-project-go">重新选择</button>
     </div>
     <div id="local-project-roots" class="local-project-roots"></div>
     <div id="local-project-list" class="local-project-list" role="listbox" aria-label="子目录"></div>
@@ -873,7 +873,7 @@ button,input,textarea,select{font:inherit}
       <button type="button" class="btn primary" id="local-project-submit">使用此目录</button>
     </div>
     <div id="local-project-error" class="error" role="alert" hidden></div>
-    <p class="local-project-hint">目录需为 Git 仓库根目录且至少有一次提交；文件不会复制，项目直接绑定该目录。</p>
+    <p class="local-project-hint">仅在本机保存工作区路径，不修改文件夹或上传到代码仓库。执行任务时会在本机单独保存文件快照，跳过 .gitignore 忽略的文件。</p>
   </div>
 </dialog>
 <script>
@@ -1259,7 +1259,8 @@ button,input,textarea,select{font:inherit}
     for (const project of state.projects) {
       const option = document.createElement('option');
       option.value = project.id;
-      option.textContent = (project.display_name || project.id) + ' · ' + (project.status || '');
+      option.textContent = (project.display_name || project.id) + ' · ' +
+        (project.kind === 'local' && project.status === 'active' ? '本地工作区' : project.status || '');
       select.append(option);
     }
     select.value = state.projectId || '';
@@ -1341,25 +1342,52 @@ button,input,textarea,select{font:inherit}
       error('local-project-error', '读取目录失败：' + err.message);
     }
   }
-  function openLocalProjectDialog() {
-    if (!isAuthed()) return;
-    localProjectPath = '';
-    $('local-project-path').value = '';
-    $('local-project-name').value = '';
-    $('local-project-roots').replaceChildren();
-    $('local-project-list').replaceChildren();
-    error('local-project-error', '');
-    $('local-project').showModal();
-    void loadLocalProjectDir('');
+  async function openLocalProjectDialog() {
+    if (!isAuthed() || localProjectBusy) return;
+    const dialog = $('local-project');
+    const input = $('local-project-path');
+    const go = $('local-project-go');
+    localProjectBusy = true;
+    $('project-local').disabled = go.disabled = true;
+    $('project-feedback').textContent = '';
+    try {
+      const picked = await api('/api/fs/pick?' + projectQuery(), {}, {timeoutMs: 310000});
+      if (!picked.unavailable && !picked.path) return;
+      if (!dialog.open) {
+        $('local-project-name').value = '';
+        dialog.showModal();
+      }
+      error('local-project-error', '');
+      localProjectPath = input.value = picked.path || '';
+      input.readOnly = !!picked.path;
+      go.textContent = picked.path ? '重新选择' : '打开';
+      for (const id of ['local-project-roots', 'local-project-list']) {
+        $(id).style.display = picked.path ? 'none' : '';
+        $(id).replaceChildren();
+      }
+      if (!picked.path) await loadLocalProjectDir('');
+    } catch (err) {
+      if (dialog.open) error('local-project-error', err.message);
+      else $('project-feedback').textContent = '选择文件夹失败：' + err.message;
+    } finally {
+      localProjectBusy = false;
+      $('project-local').disabled = go.disabled = false;
+    }
   }
   $('project-local')?.addEventListener('click', openLocalProjectDialog);
   $('local-project-close')?.addEventListener('click', () => $('local-project').close());
-  $('local-project-go')?.addEventListener('click', () => loadLocalProjectDir($('local-project-path').value.trim()));
+  $('local-project-go')?.addEventListener('click', () => $('local-project-path').readOnly
+    ? openLocalProjectDialog() : loadLocalProjectDir($('local-project-path').value.trim()));
   $('local-project-path')?.addEventListener('keydown', event => {
-    if (event.key === 'Enter') { event.preventDefault(); loadLocalProjectDir($('local-project-path').value.trim()); }
+    if (event.key === 'Enter' && !event.target.readOnly) { event.preventDefault(); loadLocalProjectDir(event.target.value.trim()); }
   });
   $('local-project-submit')?.addEventListener('click', async () => {
-    if (localProjectBusy || !localProjectPath) return;
+    if (localProjectBusy) return;
+    const selected = $('local-project-path').value.trim();
+    if (!selected || selected !== localProjectPath) {
+      error('local-project-error', '请先打开目标文件夹，确认路径后再创建。');
+      return;
+    }
     const button = $('local-project-submit');
     localProjectBusy = true;
     button.disabled = true;
@@ -1367,15 +1395,15 @@ button,input,textarea,select{font:inherit}
     try {
       const created = await api('/api/projects/register?' + projectQuery(), {
         repository: state.status.repository || 'project',
-        root_ref: localProjectPath,
+        root_ref: selected,
         display_name: $('local-project-name').value.trim(),
       });
       $('local-project').close();
       await loadProjects();
       if (created && created.id) {
-        state.projectId = created.id;
+        setProject(created.id);
         renderProjectBar();
-        $('project-feedback').textContent = '已从本地目录创建并切换到新项目。';
+        $('project-feedback').textContent = '已打开本地工作区。';
       }
     } catch (err) {
       error('local-project-error', '创建失败：' + err.message);

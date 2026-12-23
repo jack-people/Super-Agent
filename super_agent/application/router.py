@@ -620,14 +620,16 @@ class Router:
                 resume_authorization = None
                 if effective_project_id:
                     from ..runtime.workspace_binding import read_repo_head, verify_base_commit
-                    from .projects import validate_registered_root
+                    from .projects import capture_local_baseline, local_baseline_root, validate_registered_root
                     project = db.execute(
-                        "SELECT root_ref, binding_version FROM projects WHERE id=? AND status='active'",
+                        "SELECT root_ref, binding_version, kind FROM projects WHERE id=? AND status='active'",
                         (effective_project_id,),
                     ).fetchone()
                     if project is None:
                         raise UserError("Project is unavailable at task approval")
-                    repo_root = validate_registered_root(project["root_ref"])
+                    source_root = validate_registered_root(project["root_ref"])
+                    local = project["kind"] == "local"
+                    repo_root = local_baseline_root(self.store, effective_project_id) if local else source_root
                     project_version = int(project["binding_version"] or 0)
                     if resume_source:
                         source = db.execute(
@@ -657,7 +659,7 @@ class Router:
                             "snapshot_sha256": str(anchor.get("snapshot_sha256") or ""),
                         }
                     else:
-                        base_commit = read_repo_head(repo_root)
+                        base_commit = capture_local_baseline(source_root, repo_root) if local else read_repo_head(repo_root)
                 if resume_source and resume_authorization is None:
                     # Legacy unbound tasks keep ticket-scoped recovery without a project baseline.
                     source = db.execute(

@@ -77,6 +77,7 @@ class Application:
                 default_mode = "simulation" if start_in_simulation else config.executor_mode
                 config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
             self.store = create_store(self.state_dir, database_url)
+            self.store.local_state_dir = self.state_dir
             # Stage E: project registry service shared by the HTTP layer.
             self.projects = ProjectService(self.store, config, self.state_dir)
             self.context_store = (ContextStore(self.store)

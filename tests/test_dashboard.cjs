@@ -233,9 +233,10 @@ function mountDashboard(initialAuthed, options = {}) {
         }
         return result(receiptView(receipt), 202);
       }
+      if (url.startsWith('/api/fs/pick')) return result(options.picker || { unavailable: true });
       if (url.startsWith('/api/projects/register')) {
         posts.push({ url, payload, headers: fetchOptions.headers });
-        const created = { id: 'proj-local', display_name: payload.display_name || 'repo-local', kind: 'registered', status: 'active', repository: payload.repository };
+        const created = { id: 'proj-local', display_name: payload.display_name || 'repo-local', kind: 'local', status: 'active', repository: payload.repository };
         projects.push(created);
         return result(created, 201);
       }
@@ -634,7 +635,22 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(lastPost.payload.project_id, 'proj-a');
   }
 
-  // 13. Local directory projects: browse folders and register a local Git repository.
+  // Native selection, cancellation, and web fallback.
+  {
+    const picker = { path: '' };
+    const page = mountDashboard(true, { picker });
+    await page.settle();
+    await page.elements.get('project-local').click();
+    assert.equal(page.elements.get('local-project').open, false);
+    picker.path = 'D:/本地 项目';
+    await page.elements.get('project-local').click();
+    assert.equal(page.elements.get('local-project-path').value, picker.path);
+    assert.equal(page.elements.get('local-project-list').style.display, 'none');
+    assert.equal(page.posts.length, 0);
+    await page.elements.get('local-project-submit').click();
+    assert.equal(page.posts[0].payload.root_ref, picker.path);
+    assert.equal(page.posts[0].payload.initialize_git, undefined);
+  }
   {
     const projects = [{ id: 'proj-a', display_name: '项目 A', status: 'active' }];
     const page = mountDashboard(true, { projects });
@@ -659,7 +675,7 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(registerPost.payload.display_name, '本地仓库');
     assert.equal(registerPost.payload.repository, 'example/demo');
     assert.equal(dialog.open, false, 'dialog closes after creation');
-    assert.match(page.elements.get('project-feedback').textContent, /已从本地目录创建/);
+    assert.match(page.elements.get('project-feedback').textContent, /已打开本地工作区/);
     assert.equal(page.elements.get('project-select').value, 'proj-local');
   }
 
