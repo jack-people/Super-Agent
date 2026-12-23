@@ -96,7 +96,7 @@ try {
         function Start-Process {
             param($FilePath, $ArgumentList, $WindowStyle, $WorkingDirectory, $RedirectStandardOutput, $RedirectStandardError, [switch]$PassThru)
             if ($WindowStyle -ne 'Hidden') { throw 'Service window must be hidden' }
-            if ($ArgumentList -notcontains 'opensandbox_server.cli') { throw 'Wrong server command' }
+            if ($ArgumentList[0] -ne '-I' -or $ArgumentList[1] -notlike '*opensandbox_server_guard.py"') { throw 'Missing pipe guard' }
             $script:starts++
         }
         Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 1
@@ -156,6 +156,17 @@ try {
     }
     & {
         . $helper
+        function Get-SuperAgentSandboxPortOwners { return @(12, 23) }
+        function Get-CimInstance {
+            param($ClassName, $Filter, $ErrorAction)
+            if ($Filter -match '12') { return [pscustomobject]@{ ProcessId = 12; Name = 'python.exe'; CommandLine = 'python -m opensandbox_server_diagnostics' } }
+            return [pscustomobject]@{ ProcessId = 23; Name = 'python.exe'; CommandLine = 'python -I "D:\Test Folder\scripts\opensandbox_server_guard.py" --config "C:\Users\example\.sandbox.toml"' }
+        }
+        $guarded = Get-SuperAgentStaleSandboxProcess -Port 8080
+        if (-not $guarded -or $guarded.Id -ne 23) { throw 'Guarded server detection failed' }
+    }
+    & {
+        . $helper
         $script:checks = 0
         $script:starts = 0
         $script:stopped = 0
@@ -172,7 +183,7 @@ try {
         }
         function Start-Process {
             param($FilePath, $ArgumentList, $WindowStyle, $WorkingDirectory, $RedirectStandardOutput, $RedirectStandardError, [switch]$PassThru)
-            if ($ArgumentList -notcontains 'opensandbox_server.cli') { throw 'Wrong server command' }
+            if ($ArgumentList[1] -notlike '*opensandbox_server_guard.py"') { throw 'Missing pipe guard' }
             $script:starts++
         }
         Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 1

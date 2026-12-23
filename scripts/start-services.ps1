@@ -111,7 +111,7 @@ function Get-SuperAgentStaleSandboxProcess {
         $process = Get-CimInstance Win32_Process -Filter "ProcessId = $owner" -ErrorAction SilentlyContinue
         if (-not $process) { continue }
         $commandLine = [string]$process.CommandLine
-        if ($commandLine -match '(?i)opensandbox_server') {
+        if ($commandLine -match '(?i)(?:-m\s+opensandbox_server\.cli\b|[\\/]opensandbox_server_guard\.py["\s])') {
             return [pscustomobject]@{ Id = [int]$process.ProcessId; Name = [string]$process.Name; CommandLine = $commandLine }
         }
     }
@@ -173,9 +173,12 @@ function Start-SuperAgentSandbox {
     $null = New-Item -ItemType Directory -Path $logs -Force
     $prefix = Join-Path $logs ('opensandbox-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N'))
     Write-Host 'Starting OpenSandbox Server...'
-    $null = Start-Process -FilePath $SandboxPython -ArgumentList @('-m', 'opensandbox_server.cli', '--config', ('"' + $config + '"')) -WindowStyle Hidden -WorkingDirectory (Resolve-Path -LiteralPath $StateDir).Path -RedirectStandardOutput ($prefix + '.out.log') -RedirectStandardError ($prefix + '.err.log') -PassThru
+    $guard = Join-Path $PSScriptRoot 'opensandbox_server_guard.py'
+    if (-not (Test-Path -LiteralPath $guard)) { throw 'OpenSandbox Docker pipe guard is missing.' }
+    $server = Start-Process -FilePath $SandboxPython -ArgumentList @('-I', ('"' + $guard + '"'), '--config', ('"' + $config + '"')) -WindowStyle Hidden -WorkingDirectory (Resolve-Path -LiteralPath $StateDir).Path -RedirectStandardOutput ($prefix + '.out.log') -RedirectStandardError ($prefix + '.err.log') -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     do {
+        if ($server -and $server.HasExited) { throw 'OpenSandbox exited during startup. Check the Docker Engine connection and service-logs.' }
         if (Test-SuperAgentSandbox $domain $apiKey) {
             Write-Host 'OpenSandbox authenticated API is ready.' -ForegroundColor Green
             return

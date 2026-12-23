@@ -203,16 +203,26 @@ class OpenSandboxSdkClient:
     def create_sandbox(self, *, image: str, timeout_seconds: int | None, env: dict[str, str], network_policy: str) -> str:
         from datetime import timedelta
 
-        sb = self._call(
-            self._Sandbox.create(
-                image=image,
-                timeout=None if timeout_seconds is None else timedelta(seconds=timeout_seconds),
-                env=dict(env),
-                network_policy=self._network_policy(network_policy),
-                connection_config=self._conn,
-            ),
-            timeout=None if timeout_seconds is None else max(self.timeout, timeout_seconds + 30.0),
-        )
+        from opensandbox.exceptions.sandbox import SandboxApiException
+
+        try:
+            sb = self._call(
+                self._Sandbox.create(
+                    image=image,
+                    timeout=None if timeout_seconds is None else timedelta(seconds=timeout_seconds),
+                    env=dict(env),
+                    network_policy=self._network_policy(network_policy),
+                    connection_config=self._conn,
+                ),
+                timeout=None if timeout_seconds is None else max(self.timeout, timeout_seconds + 30.0),
+            )
+        except SandboxApiException as exc:
+            if exc.status_code != 500:
+                raise
+            raise RuntimeError(
+                "OpenSandbox 创建沙箱失败（HTTP 500）。请检查服务端日志、Docker 连接和镜像。"
+                "创建结果未知，为避免重复创建，未重发请求。"
+            ) from exc
         sid = str(getattr(sb, "id", None) or "")
         if not sid:
             raise RuntimeError("OpenSandbox SDK create did not return a sandbox id")
