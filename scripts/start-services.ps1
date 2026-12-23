@@ -69,19 +69,53 @@ function Start-SuperAgentDocker {
     throw 'Docker Engine did not become ready. Check Docker Desktop before starting Super-Agent.'
 }
 
-function Test-SuperAgentSandbox {
+function Invoke-SuperAgentSandboxProbe {
     param([string]$Domain, [string]$ApiKey)
     $headers = @{}
     if ($ApiKey) { $headers['OPEN-SANDBOX-API-KEY'] = $ApiKey }
     try {
         $response = Invoke-WebRequest -Uri ($Domain.TrimEnd('/') + '/sandboxes') -Headers $headers -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
-        return ($response.StatusCode -eq 200)
+        return [pscustomobject]@{ Ready = ($response.StatusCode -eq 200); StatusCode = [int]$response.StatusCode; Detail = '' }
     } catch {
-        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -in @(401, 403)) {
+        $status = 0
+        if ($_.Exception.Response) {
+            try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = 0 }
+        }
+        if ($status -in @(401, 403)) {
             throw 'OpenSandbox rejected authentication. Check the configured API key environment variable and server configuration.'
         }
-        return $false
+        $detail = if ($status) { "HTTP $status" } else { 'no HTTP response (request timed out or connection failed)' }
+        return [pscustomobject]@{ Ready = $false; StatusCode = $status; Detail = $detail }
     }
+}
+
+function Test-SuperAgentSandbox {
+    param([string]$Domain, [string]$ApiKey)
+    $script:SuperAgentSandboxProbe = Invoke-SuperAgentSandboxProbe $Domain $ApiKey
+    return [bool]$script:SuperAgentSandboxProbe.Ready
+}
+
+function Get-SuperAgentSandboxPortOwners {
+    param([int]$Port)
+    if (-not (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) { return @() }
+    try {
+        $connections = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    } catch { return @() }
+    return @($connections | ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique)
+}
+
+function Get-SuperAgentStaleSandboxProcess {
+    param([int]$Port)
+    foreach ($owner in (Get-SuperAgentSandboxPortOwners -Port $Port)) {
+        if ($owner -le 0) { continue }
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $owner" -ErrorAction SilentlyContinue
+        if (-not $process) { continue }
+        $commandLine = [string]$process.CommandLine
+        if ($commandLine -match '(?i)opensandbox_server') {
+            return [pscustomobject]@{ Id = [int]$process.ProcessId; Name = [string]$process.Name; CommandLine = $commandLine }
+        }
+    }
+    return $null
 }
 
 function Start-SuperAgentSandbox {
@@ -101,10 +135,26 @@ function Start-SuperAgentSandbox {
         if ($apiKey) { [Environment]::SetEnvironmentVariable($keyName, $apiKey, 'Process') }
     }
     if ($address.IsLoopback) { Start-SuperAgentDocker -TimeoutSeconds $TimeoutSeconds }
+    $script:SuperAgentSandboxProbe = $null
     if (Test-SuperAgentSandbox $domain $apiKey) { return }
+    $probeDetail = ''
+    if ($script:SuperAgentSandboxProbe -and $script:SuperAgentSandboxProbe.Detail) { $probeDetail = [string]$script:SuperAgentSandboxProbe.Detail }
     if (-not $address.IsLoopback) { throw 'Remote OpenSandbox is unavailable. Check the remote service and network.' }
-    if (Test-SuperAgentTcp $address.Host $address.Port) {
-        throw 'The OpenSandbox port is occupied but its API is not ready. Check the service logs and configured address.'
+    $port = if ($address.Port -gt 0) { $address.Port } else { 80 }
+    if (Test-SuperAgentTcp $address.Host $port) {
+        $detail = if ($probeDetail) { " (API probe: $probeDetail)" } else { '' }
+        $stale = Get-SuperAgentStaleSandboxProcess -Port $port
+        if (-not $stale) {
+            throw "The OpenSandbox port is occupied but its API is not ready$detail. The listener is not a recognized OpenSandbox server process; check the service logs and configured address."
+        }
+        Write-Host "Restarting unresponsive OpenSandbox Server (PID $($stale.Id))..."
+        try { Stop-Process -Id $stale.Id -Force -ErrorAction Stop }
+        catch { throw "The OpenSandbox API is not ready$detail and its server process (PID $($stale.Id)) could not be stopped. Restart it manually and retry." }
+        $releaseDeadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ((Test-SuperAgentTcp $address.Host $port) -and [DateTime]::UtcNow -lt $releaseDeadline) { Start-Sleep -Milliseconds 500 }
+        if (Test-SuperAgentTcp $address.Host $port) {
+            throw "The OpenSandbox API is not ready$detail and port $port is still occupied after stopping PID $($stale.Id). Check the service logs and configured address."
+        }
     }
     $config = Join-Path $env:USERPROFILE '.sandbox.toml'
     if (-not (Test-Path -LiteralPath $config)) { throw 'OpenSandbox server configuration is missing. Configure ~/.sandbox.toml before starting the local server.' }

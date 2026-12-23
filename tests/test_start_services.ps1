@@ -1,4 +1,14 @@
 $ErrorActionPreference = 'Stop'
+
+class SuperAgentFakeResponse {
+    [int]$StatusCode
+    SuperAgentFakeResponse([int]$code) { $this.StatusCode = $code }
+}
+class SuperAgentFakeWebException : System.Exception {
+    [object]$Response
+    SuperAgentFakeWebException([int]$code) : base("HTTP $code") { $this.Response = [SuperAgentFakeResponse]::new($code) }
+}
+
 $helper = Join-Path $PSScriptRoot '..\scripts\start-services.ps1'
 $testDir = Join-Path ([IO.Path]::GetTempPath()) ('sa-service-tests-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $testDir
@@ -102,6 +112,105 @@ try {
         try { Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 0 }
         catch { $failed = $_.Exception.Message -like 'OpenSandbox Server did not become ready*' }
         if (-not $failed) { throw 'Sandbox readiness failure must stop startup' }
+    }
+    & {
+        . $helper
+        function Invoke-WebRequest {
+            param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
+            throw [SuperAgentFakeWebException]::new(500)
+        }
+        if (Test-SuperAgentSandbox 'http://127.0.0.1:8080' 'test-key') { throw 'HTTP 500 must not be reported as ready' }
+        if ($script:SuperAgentSandboxProbe.Detail -ne 'HTTP 500') { throw 'HTTP 500 detail was not reported' }
+    }
+    & {
+        . $helper
+        function Invoke-WebRequest {
+            param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
+            throw 'request timed out'
+        }
+        if (Test-SuperAgentSandbox 'http://127.0.0.1:8080' 'test-key') { throw 'Timed out probe must not be reported as ready' }
+        if ($script:SuperAgentSandboxProbe.Detail -notlike 'no HTTP response*') { throw 'Probe timeout detail was not reported' }
+    }
+    & {
+        . $helper
+        function Invoke-WebRequest {
+            param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
+            throw [SuperAgentFakeWebException]::new(401)
+        }
+        $rejected = $false
+        try { Test-SuperAgentSandbox 'http://127.0.0.1:8080' 'bad-key' }
+        catch { $rejected = $_.Exception.Message -like 'OpenSandbox rejected authentication*' }
+        if (-not $rejected) { throw 'Rejected authentication must stop startup' }
+    }
+    & {
+        . $helper
+        function Get-SuperAgentSandboxPortOwners { return @(11, 22) }
+        function Get-CimInstance {
+            param($ClassName, $Filter, $ErrorAction)
+            if ($Filter -match '11') { return [pscustomobject]@{ ProcessId = 11; Name = 'docker.exe'; CommandLine = 'docker.exe -p 8080:8080 proxy' } }
+            if ($Filter -match '22') { return [pscustomobject]@{ ProcessId = 22; Name = 'python.exe'; CommandLine = '"python.exe" -m opensandbox_server.cli --config "C:\Users\example\.sandbox.toml"' } }
+            return $null
+        }
+        $stale = Get-SuperAgentStaleSandboxProcess -Port 8080
+        if (-not $stale -or $stale.Id -ne 22) { throw 'Only the OpenSandbox server process may be restarted' }
+    }
+    & {
+        . $helper
+        $script:checks = 0
+        $script:starts = 0
+        $script:stopped = 0
+        $script:listening = $true
+        function Start-SuperAgentDocker {}
+        function Test-SuperAgentSandbox { $script:checks++; return ($script:checks -gt 1) }
+        function Test-SuperAgentTcp { return $script:listening }
+        function Get-SuperAgentStaleSandboxProcess { return [pscustomobject]@{ Id = 4242; Name = 'python.exe'; CommandLine = 'opensandbox_server.cli' } }
+        function Stop-Process {
+            param($Id, [switch]$Force, $ErrorAction)
+            if ($Id -ne 4242) { throw 'Wrong process stopped' }
+            $script:stopped++
+            $script:listening = $false
+        }
+        function Start-Process {
+            param($FilePath, $ArgumentList, $WindowStyle, $WorkingDirectory, $RedirectStandardOutput, $RedirectStandardError, [switch]$PassThru)
+            if ($ArgumentList -notcontains 'opensandbox_server.cli') { throw 'Wrong server command' }
+            $script:starts++
+        }
+        Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 1
+        if ($script:stopped -ne 1 -or $script:starts -ne 1) { throw 'Unresponsive OpenSandbox server was not restarted exactly once' }
+    }
+    & {
+        . $helper
+        function Start-SuperAgentDocker {}
+        function Test-SuperAgentSandbox {
+            $script:SuperAgentSandboxProbe = [pscustomobject]@{ Ready = $false; StatusCode = 500; Detail = 'HTTP 500' }
+            return $false
+        }
+        function Test-SuperAgentTcp { return $true }
+        function Get-SuperAgentStaleSandboxProcess { return $null }
+        function Stop-Process { throw 'Unrelated listener must not be stopped' }
+        function Start-Process { throw 'Unrelated listener must not be replaced' }
+        $failed = $false
+        try { Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 1 }
+        catch {
+            $message = $_.Exception.Message
+            $failed = ($message -like 'The OpenSandbox port is occupied*') -and ($message -like '*HTTP 500*') -and ($message -like '*not a recognized OpenSandbox server process*')
+        }
+        if (-not $failed) { throw 'Occupied port with an unknown listener must report the probe detail without stopping it' }
+    }
+    & {
+        . $helper
+        function Start-SuperAgentDocker {}
+        function Test-SuperAgentSandbox { return $false }
+        function Test-SuperAgentTcp { return $true }
+        function Get-SuperAgentStaleSandboxProcess { return [pscustomobject]@{ Id = 4242; Name = 'python.exe'; CommandLine = 'opensandbox_server.cli' } }
+        function Stop-Process {
+            param($Id, [switch]$Force, $ErrorAction)
+            throw 'Access denied'
+        }
+        $failed = $false
+        try { Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 1 }
+        catch { $failed = $_.Exception.Message -like 'The OpenSandbox API is not ready*PID 4242*could not be stopped*' }
+        if (-not $failed) { throw 'Unstoppable stale server must stop startup with its PID' }
     }
     & {
         . $helper
