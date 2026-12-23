@@ -110,7 +110,8 @@ class LocalProjectApiTests(_ServerCase):
                 task = dict(db.execute("SELECT * FROM tasks WHERE id=?", (receipt["task_id"],)).fetchone())
             bound = resolve_task_binding(task, self.app.store, self.cfg, persist=False)
             cache = Path(bound.repo_root)
-            self.assertTrue(cache.is_relative_to(self.root / "state"))
+            # Windows runners may expose TEMP through an 8.3 alias.
+            self.assertEqual(cache.resolve(), (self.root / "state" / "local_baselines" / body["id"]).resolve())
             self.assertEqual(_git(cache, "remote").stdout, "")
             self.assertEqual(_git(cache, "ls-tree", "--name-only", bound.base_commit).stdout.splitlines(),
                              [".gitignore", "local.txt"])
