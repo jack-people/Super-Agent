@@ -62,7 +62,7 @@ Preset checks require `checks.run` and `workspace.read`. Custom commands require
 
 | Topic | Guides |
 | --- | --- |
-| Deployment | [Installation, Docker, and PostgreSQL](docs/installation.md) · [GitHub and Feishu settings](config/README.md) |
+| Deployment | [Installation, Docker, and PostgreSQL](docs/installation.md) · [Cross-node takeover](docs/cross-node-deployment.md) · [GitHub and Feishu settings](config/README.md) |
 | Internals | [Architecture](docs/architecture/CURRENT_ARCHITECTURE.md) · [Routing](docs/router-work-items.md) · [Tool registry](super_agent/tools/builtin/__init__.py) |
 | Extensions | [Code navigation and MCP](docs/worker-navigation.md) · [Offline tool comparison](docs/worker-tool-comparison.md) |
 | Development | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) |
