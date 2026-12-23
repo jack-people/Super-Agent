@@ -117,11 +117,21 @@ def migrate_projects(db, backend: str = "sqlite") -> None:
     add_column_if_missing(db, "tasks", "base_commit", "TEXT NOT NULL DEFAULT ''", backend)
     add_column_if_missing(db, "events", "project_id", "TEXT", backend)
     add_column_if_missing(db, "memory_entries", "project_id", "TEXT", backend)
+    add_column_if_missing(db, "memory_entries", "owner_id", "TEXT", backend)
+    add_column_if_missing(db, "memory_entries", "scope", "TEXT NOT NULL DEFAULT 'project'", backend)
+    add_column_if_missing(db, "memory_entries", "subject_id", "TEXT", backend)
+    add_column_if_missing(db, "memory_entries", "memory_key", "TEXT NOT NULL DEFAULT ''", backend)
+    add_column_if_missing(db, "memory_entries", "revision", "INTEGER NOT NULL DEFAULT 1", backend)
+    add_column_if_missing(db, "memory_entries", "source_event_seq", "BIGINT NOT NULL DEFAULT 0", backend)
+    add_column_if_missing(db, "memory_entries", "evidence_json", "TEXT NOT NULL DEFAULT '[]'", backend)
+    add_column_if_missing(db, "memory_entries", "supersedes_id", "TEXT", backend)
 
     for idx in (
         "CREATE INDEX IF NOT EXISTS work_items_project ON work_items(repository, owner, project_id)",
         "CREATE INDEX IF NOT EXISTS tasks_project_actor_status ON tasks(project_id, actor, status, created_at)",
         "CREATE INDEX IF NOT EXISTS memory_entries_project ON memory_entries(repository, project_id, status)",
+        "CREATE INDEX IF NOT EXISTS memory_entries_scope_key ON memory_entries(repository, scope, subject_id, memory_key, status)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_active_owner_key ON memory_entries(repository, scope, subject_id, memory_key, owner_id) WHERE owner_id IS NOT NULL AND memory_key<>'' AND status IN ('approved','active')",
     ):
         db.execute(idx)
 

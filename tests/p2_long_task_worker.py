@@ -265,6 +265,10 @@ class LongScriptChat:
             info = dict(self.ready_info)
             info["main_requests"] = len(self.main_requests)
             info["review_calls"] = self.review_calls
+            info["review_tokens"] = self.review_tokens
+            info["main_prompt_tokens"] = self.main_prompt_tokens
+            info["main_completion_tokens"] = self.main_completion_tokens
+            info["request_bytes_total"] = sum(self.request_bytes)
             base.write_json_atomic(self.ready_path, info)
             time.sleep(60)
         reply = round_reply(messages)
@@ -509,6 +513,10 @@ def mode_crash(root: Path, args):
                     if chat is not None:
                         info["main_requests"] = len(chat.main_requests)
                         info["review_calls"] = chat.review_calls
+                        info["review_tokens"] = chat.review_tokens
+                        info["main_prompt_tokens"] = chat.main_prompt_tokens
+                        info["main_completion_tokens"] = chat.main_completion_tokens
+                        info["request_bytes_total"] = sum(chat.request_bytes)
                     base.write_json_atomic(ready, info)
                     time.sleep(60)
             return result

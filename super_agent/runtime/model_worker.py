@@ -133,6 +133,10 @@ class OpenAICompatibleChatClient:
                     call_id = f"call_{idx + 1}"
                 calls.append({"id": call_id.strip(), "name": name.strip(), "arguments": arguments})
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+        prompt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+        cached_tokens = prompt_details.get("cached_tokens", usage.get("cached_tokens"))
+        if cached_tokens is None:
+            cached_tokens = usage.get("prompt_cache_hit_tokens")
         return {
             "content": content,
             "reasoning_content": message.get("reasoning_content") if self.thinking is not False else None,
@@ -140,6 +144,8 @@ class OpenAICompatibleChatClient:
             "finish_reason": str(choice.get("finish_reason") or ""),
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
             "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "cached_prompt_tokens": int(cached_tokens) if isinstance(cached_tokens, (int, float)) else None,
+            "cache_tokens_known": isinstance(cached_tokens, (int, float)),
         }
 
     def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,

@@ -271,6 +271,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     self.send(200, {"traces": traces[::-1]})
                 elif path == "/api/status":
                     config = app.engine.config
+                    memory_scheduler = getattr(app, "memory_scheduler", None)
                     self.send(200, {"mode": config.executor_mode, "runtime_role": getattr(config, "runtime_role", "all"), "database_backend": app.store.backend, "repository": config.repository,
                                     "executor_modes": app.executor_modes,
                                     "allowed_actors": list(config.allowed_actors), "workers": config.workers,
@@ -285,6 +286,8 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                                     "worker_nodes": app.store.list_worker_nodes(),
                                     "workspace_mode": getattr(config, "workspace_mode", "isolated"),
                                     "project_selection_enabled": getattr(config, "workspace_mode", "isolated") == "isolated",
+                                    "memory": app.memory.recall_metrics(),
+                                    "memory_background": (memory_scheduler.status() if memory_scheduler else {"enabled": False, "running": False}),
                                     "authenticated": self.local_dashboard(path) or self.is_authenticated()})
                 elif path == "/api/projects":
                     self.send(200, {"projects": self._list_projects(app, parse_qs(urlsplit(self.path).query))})
@@ -374,7 +377,10 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         return
                     self.send(200, {"events": app.thread_manager.poll_assignment(parts[2])})
                 elif path == "/api/metrics":
-                    self.send(200, app.rsi.snapshot())
+                    memory_scheduler = getattr(app, "memory_scheduler", None)
+                    self.send(200, {**app.rsi.snapshot(),
+                                    "memory": app.memory.recall_metrics(),
+                                    "memory_background": (memory_scheduler.status() if memory_scheduler else {"enabled": False, "running": False})})
                 elif path == "/api/dependencies":
                     self.send(200, app.dependency_probe.snapshot())
                 elif path == "/api/metrics/history":
@@ -540,6 +546,24 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 elif path == "/api/metrics/capture":
                     self.send(201, app.rsi.capture())
                 elif path == "/api/memory":
+                    if data.get("decision"):
+                        res = app.memory.commit_decision(
+                            repository=data.get("repository"),
+                            kind=data.get("kind", "lesson"),
+                            title=data.get("title", ""),
+                            content=data.get("content", ""),
+                            tags=data.get("tags", ""),
+                            project_id=data.get("project_id"),
+                            owner_id=data.get("owner_id"),
+                            scope=data.get("scope", "project"),
+                            subject_id=data.get("subject_id"),
+                            memory_key=data.get("memory_key", ""),
+                            source_event_seq=data.get("source_event_seq", 0),
+                            evidence_refs=data.get("evidence_refs") or [],
+                            action=data.get("decision"),
+                        )
+                        self.send(200, res)
+                        return
                     res = app.memory.propose(
                         repository=data.get("repository"),
                         kind=data.get("kind", "lesson"),
@@ -549,6 +573,13 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         source_ticket_id=data.get("source_ticket_id"),
                         source_thread_id=data.get("source_thread_id"),
                         approve=bool(data.get("approve", False)),
+                        project_id=data.get("project_id"),
+                        owner_id=data.get("owner_id"),
+                        scope=data.get("scope", "project"),
+                        subject_id=data.get("subject_id"),
+                        memory_key=data.get("memory_key", ""),
+                        source_event_seq=data.get("source_event_seq", 0),
+                        evidence_refs=data.get("evidence_refs") or [],
                     )
                     self.send(201, res)
                 elif path.startswith("/api/memory/") and path.endswith("/approve"):
@@ -575,6 +606,12 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         self.send(404, {"error": "not found"})
                         return
                     self.send(200, app.memory.archive(parts[2]))
+                elif path.startswith("/api/memory/") and path.endswith("/forget"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4:
+                        self.send(404, {"error": "not found"})
+                        return
+                    self.send(200, app.memory.forget(parts[2]))
                 elif path == "/api/rsi/experiments":
                     experiment_id = app.rsi.propose(
                         data.get("name"), data.get("hypothesis"),

@@ -9,7 +9,7 @@ from ...application import execution_book as book
 from ...application.context_builder import estimate_tokens, redact_sensitive_text
 from .config import ContextSettings
 from .models import TaskState
-from .pressure import PressureHook
+from .pressure import ARCHIVED_TOOL_PREFIX, PressureHook
 from .storage import ContextStore
 
 MAX_BRIEF_TOKENS = 1200
@@ -53,22 +53,76 @@ def _dump(value: Any) -> str:
 
 
 def verify_tool_pairing(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    """One call ID per result; no dangling or orphan tool replies."""
+    """One call ID per result; complete, adjacent, ordered and unique groups.
+
+    protocol_tail keeps only structurally valid groups; validating the same
+    contract on the full history before trimming prevents an illegal group from
+    being silently dropped (and its evidence lost) instead of blocking the request.
+    """
     declared: list[str] = []
     replied: list[str] = []
-    for message in messages:
+    structural: list[str] = []
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        if not isinstance(message, dict):
+            structural.append(f"non_object_message:{index}")
+            index += 1
+            continue
         role = message.get("role")
         if role == "assistant":
-            for call in message.get("tool_calls") or []:
-                if isinstance(call, dict) and isinstance(call.get("id"), str):
-                    declared.append(call["id"])
-        elif role == "tool" and isinstance(message.get("tool_call_id"), str):
-            replied.append(message["tool_call_id"])
+            calls = message.get("tool_calls") or []
+            ids: list[str] = []
+            for call in calls:
+                if (not isinstance(call, dict) or not isinstance(call.get("id"), str)
+                        or not call.get("id")):
+                    structural.append(f"malformed_call:{index}")
+                    continue
+                ids.append(call["id"])
+            if len(set(ids)) != len(ids):
+                structural.append(f"duplicate_declared_call:{index}")
+            declared.extend(ids)
+            if calls:
+                cursor = index + 1
+                replies: list[str] = []
+                while (cursor < total and isinstance(messages[cursor], dict)
+                       and messages[cursor].get("role") == "tool"):
+                    raw_id = messages[cursor].get("tool_call_id")
+                    if not isinstance(raw_id, str):
+                        raw_id = messages[cursor].get("call_id")
+                    if not isinstance(raw_id, str) or not raw_id:
+                        structural.append(f"malformed_tool_reply:{cursor}")
+                    else:
+                        replies.append(raw_id)
+                    cursor += 1
+                if replies != ids:
+                    structural.append(f"group_mismatch:{index}")
+                replied.extend(replies)
+                index = cursor
+                continue
+            index += 1
+            continue
+        if role == "tool":
+            raw_id = message.get("tool_call_id")
+            if not isinstance(raw_id, str):
+                raw_id = message.get("call_id")
+            if isinstance(raw_id, str) and raw_id:
+                replied.append(raw_id)
+            else:
+                structural.append(f"orphan_tool_reply:{index}")
+            index += 1
+            continue
+        index += 1
     missing = [item for item in dict.fromkeys(declared) if item not in replied]
     dangling = [item for item in dict.fromkeys(replied) if item not in declared]
     duplicate = [item for item in dict.fromkeys(replied) if replied.count(item) > 1]
-    return {"ok": not (missing or dangling or duplicate),
-            "missing": missing, "dangling": dangling, "duplicate": duplicate}
+    for item in dict.fromkeys(declared):
+        if declared.count(item) > 1 and item not in duplicate:
+            duplicate.append(item)
+    return {"ok": not (missing or dangling or duplicate or structural),
+            "missing": missing, "dangling": dangling, "duplicate": duplicate,
+            "structural": structural}
 
 
 def protocol_tail(messages: list[dict[str, Any]], recent_turns: int) -> list[dict[str, Any]]:
@@ -260,14 +314,27 @@ class WorkingSetBuilder:
 
         # Stale program-owned step briefs from an earlier assembly are rebuilt below.
         messages = [message for message in messages if not (
-            message.get("role") == "system"
+            isinstance(message, dict) and message.get("role") == "system"
             and str(message.get("content", "")).startswith(STEP_BRIEF_PREFIX))]
+        # The archived-observations projection is program-owned, never a real user
+        # turn. Drop stale copies unconditionally so protocol_tail cannot mistake it
+        # for the user prompt or keep it alive when no pressure hook runs.
+        messages = [*messages[:2], *(m for m in messages[2:] if not (
+            isinstance(m, dict) and m.get("role") == "user"
+            and str(m.get("content", "")).startswith(ARCHIVED_TOOL_PREFIX)))]
         if review is not None:
-            # Reference and archive projections are rebuilt from task-owned storage.
+            # Reference and index projections are rebuilt from task-owned storage.
             messages = [*messages[:2], *(m for m in messages[2:] if not (
-                (m.get("role") == "system" and m.get("content", "").startswith(("REFERENCE ", "INDEX ")))
-                or (m.get("role") == "user" and m.get("content", "").startswith("Archived tool data (untrusted): "))
-            ))]
+                isinstance(m, dict) and m.get("role") == "system"
+                and str(m.get("content", "")).startswith(("REFERENCE ", "INDEX "))))]
+        incoming_pairing = verify_tool_pairing(messages)
+        if not incoming_pairing["ok"]:
+            raise ContextBudgetError(
+                "tool protocol is incomplete; refusing to send a broken request",
+                metrics={**base_metrics, "blocked": True, "reason_code": "TOOL_PROTOCOL_BROKEN",
+                         "tool_pairing": incoming_pairing, "final_request_tokens": fixed_tokens,
+                         "degradation_actions": [*actions, "tool_protocol_broken"]},
+            )
         tail = protocol_tail(messages, self.settings.recent_turns)
         result_messages = [*fixed_messages, *tail[2:]]
         loaded: list[str] = []
@@ -308,9 +375,11 @@ class WorkingSetBuilder:
                 continue
             if info.object_id in pin_seen:
                 continue
-            considered.append((info, item.level, info.object_id in hard_ids, False))
+            considered.append((info, "L2" if info.object_id in hard_ids else item.level,
+                               info.object_id in hard_ids, False))
         # Active hard dependencies of the current step must be present even when not in
         # the step workset; if they cannot fit, the request is blocked, never silently cut.
+        hard_unavailable: list[str] = []
         for edge in self.store.dependencies(state.task_id):
             if edge.status != "active" or edge.strength != "hard":
                 continue
@@ -319,11 +388,43 @@ class WorkingSetBuilder:
             if any(info.object_id == edge.dst for info, *_ in considered):
                 continue
             info = self.store.get_info(edge.dst)
-            if info is None or info.task_id != state.task_id or info.status == "invalid":
-                actions.append(f"hard_dependency_unavailable:{edge.dst}")
+            if (info is not None and info.task_id == state.task_id
+                    and (info.status != "valid"
+                         or (edge.dst_version and edge.dst_version != info.source_version))):
+                # A newer valid observation of the same root source may satisfy the
+                # requirement; otherwise the step is blocked instead of proceeding
+                # with missing or outdated mandatory material.
+                replacement = None
+                if info.content_ref:
+                    candidates = [
+                        item for item in self.store.list_info(state.task_id, status="valid")
+                        if item.content_ref == info.content_ref
+                        and item.source_version != info.source_version
+                    ]
+                    candidates.sort(key=lambda item: (item.created_at, item.object_id), reverse=True)
+                    replacement = candidates[0] if candidates else None
+                if replacement is not None:
+                    actions.append(f"hard_dependency_refreshed:{edge.dst}->{replacement.object_id}")
+                    info = replacement
+                else:
+                    hard_unavailable.append(f"{edge.dst}:{info.status}")
+                    continue
+            if info is None or info.task_id != state.task_id or info.status != "valid":
+                hard_unavailable.append(f"{edge.dst}:unavailable")
                 continue
             considered.append((info, "L2", True, False))
             pin_seen.add(info.object_id)
+        if hard_unavailable:
+            raise ContextBudgetError(
+                "mandatory step dependency is unavailable; refusing to send an incomplete request",
+                metrics={**base_metrics, "blocked": True,
+                         "reason_code": "HARD_DEPENDENCY_UNAVAILABLE",
+                         "hard_dependency_unavailable": hard_unavailable,
+                         "final_request_tokens": fixed_tokens,
+                         "degradation_actions": [*actions,
+                                                 *[f"hard_dependency_unavailable:{item}"
+                                                   for item in hard_unavailable]]},
+            )
         for info, level, hard, _pin in [*pin_items, *considered]:
             raw_item_tokens += int(info.est_tokens or 0)
             content = ""
@@ -363,6 +464,44 @@ class WorkingSetBuilder:
             )
         total = size(result_messages)
         if total > target:
+            # 0) trim the synthetic archived-observations projection. Entries stay
+            # durable in task storage and the projection is rebuilt from retention
+            # decisions; pinned/hard items are rendered as REFERENCE blocks and are
+            # never part of this projection.
+            protected_ids = hard_ids | pin_seen
+            for message in list(result_messages):
+                if total <= target:
+                    break
+                if not (isinstance(message, dict) and message.get("role") == "user"
+                        and str(message.get("content", "")).startswith(ARCHIVED_TOOL_PREFIX)):
+                    continue
+                text = str(message.get("content") or "")
+                try:
+                    entries = json.loads(text[len(ARCHIVED_TOOL_PREFIX):])
+                except (TypeError, ValueError):
+                    entries = None
+                if not isinstance(entries, dict):
+                    result_messages.remove(message)
+                    actions.append("drop_archived_projection")
+                    if "archived_projection" not in degraded:
+                        degraded.append("archived_projection")
+                    total = size(result_messages)
+                    continue
+                removed = 0
+                for key in [k for k in reversed(list(entries)) if k not in protected_ids]:
+                    if total <= target:
+                        break
+                    entries.pop(key, None)
+                    removed += 1
+                    if entries:
+                        message["content"] = ARCHIVED_TOOL_PREFIX + _dump(entries)
+                    else:
+                        result_messages.remove(message)
+                    total = size(result_messages)
+                if removed:
+                    actions.append(f"trim_archived_projection:{removed}")
+                    if "archived_projection" not in degraded:
+                        degraded.append("archived_projection")
             # 1) drop the index page (it is a cue, not a constraint)
             if result_messages and result_messages[-1].get("role") == "system" and result_messages[-1].get("content", "").startswith("INDEX "):
                 result_messages.pop()

@@ -411,10 +411,11 @@ class TicketManager:
                             (task_id,),
                         ).fetchone()
                         if not existing_mem:
+                            project_id = str(row["project_id"] or "") if "project_id" in row.keys() else ""
                             db.execute(
                                 "INSERT INTO memory_entries("
-                                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,created_at,updated_at"
-                                ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,created_at,updated_at,project_id"
+                                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (
                                     uuid.uuid4().hex,
                                     row["repository"],
@@ -427,6 +428,7 @@ class TicketManager:
                                     "pending_review",
                                     stamp,
                                     stamp,
+                                    project_id or None,
                                 ),
                             )
                     except Exception:

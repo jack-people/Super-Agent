@@ -171,6 +171,30 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.call("console", path="app/web.py")["output"].strip(), "hello")
         self.client.delete_sandbox.assert_called_once()
 
+    def test_direct_model_executor_can_run_tests_and_preview_in_sandbox(self):
+        class DirectModelMockExecutor(MockExecutor):
+            name = "direct_model"
+
+        config = Config(
+            executor_mode="direct_model", workspace_root=str(self.root), executor_command=["python"],
+            evaluator_provider="openai_compatible", evaluator_endpoint="http://127.0.0.1:9/v1",
+            evaluator_model="deepseek-v4-flash", executor_model="deepseek-v4-pro",
+            evaluator_api_key_env="SA_TEST_UNUSED_KEY", opensandbox_domain="http://127.0.0.1:8080",
+            opensandbox_image="python:3.12-slim",
+        )
+        self.app.engine.config = config
+        self.app.engine.router.artifacts = ToolArtifacts(
+            self.root, lambda: DirectModelMockExecutor(self.client, config))
+        self.client.run_command.return_value = dict(exit_code=0, stdout="Ran 1 test in 0s\nOK", stderr="")
+        result = self.call("tests")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(self.client.create_sandbox.call_args.kwargs["network_policy"], "deny_all")
+        self.client.delete_sandbox.assert_called_once()
+        self.client.run_command.return_value = dict(exit_code=0, stdout=json.dumps({"status": 200, "body": "ok"}))
+        session = self.call("run", path="app/web.py")["session"]
+        self.assertEqual(self.call("request", session=session, method="GET", path="/api")["body"], "ok")
+        self.call("stop", session=session)
+
 
 class MockExecutor:
     name = "opensandbox"

@@ -10,8 +10,9 @@ from types import SimpleNamespace
 
 from super_agent.runtime.context.config import ContextSettings
 from super_agent.runtime.context.manager import JITContextManager
-from super_agent.runtime.context.pressure import PressureHook, encode, merge_ranges
+from super_agent.runtime.context.pressure import ARCHIVED_TOOL_PREFIX, PressureHook, encode, merge_ranges
 from super_agent.runtime.context.storage import ContextStore
+from super_agent.runtime.context.working_set import REPLAY_REVIEW, ContextBudgetError
 from super_agent.runtime.model_worker import run_tool_loop
 
 
@@ -250,3 +251,97 @@ class PressureTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(self.manager.memory.load("other", second, level="L2")["content"], "common")
         self.assertFalse(self.manager.memory.load("other", first, level="L2")["ok"])
+
+    def _archived_projection_manager(self, target):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = ContextStore.sqlite(Path(tmp.name) / "archived.sqlite")
+        self.addCleanup(store.close)
+        settings = ContextSettings(enabled=True, target_tokens=target,
+                                   soft_limit_tokens=target - 50, reserve_tokens=64,
+                                   recent_turns=2, tool_preview_chars=500)
+        manager = JITContextManager(store, settings, task_id="t1", owner="local")
+        manager.start_task(task_id="t1", goal="g", constraints=[], acceptance=[],
+                           user_prompt="read data", instruction_event_id="init",
+                           first_step={"id": "S1", "objective": "inspect"})
+        manager.sync_instructions()
+        ids = []
+        for index in range(4):
+            body = json.dumps({"ok": True, "path": f"f{index}.txt",
+                               "content": chr(65 + index) * 500})
+            observation = manager.record_tool(
+                call_id=f"c{index}", name="read_file", args={"path": f"f{index}.txt"},
+                result=body, step_id="S1")
+            ids.append(observation["info_id"])
+        manager.memory.pin("t1", ids[0], expires_step="S1", reason="keep", step_id="S1")
+        hook = manager.builder.pressure
+        hook.task = "t1"
+        hook.choices = {info_id: ["L0", ""] for info_id in ids[1:]}
+        hook.observed = {
+            info_id: ("S1", json.dumps({"ok": True, "path": "f.txt", "content": "X" * 500}))
+            for info_id in ids[1:]
+        }
+        return manager, ids
+
+    def test_archived_projection_is_trimmed_instead_of_blocking(self):
+        manager, ids = self._archived_projection_manager(target=500)
+        assembly = manager.builder.assemble(
+            messages=[{"role": "system", "content": "rules"},
+                      {"role": "user", "content": "read data"}],
+            tools=[], state=manager.state, turn=2, step_id="S1",
+            review=REPLAY_REVIEW, read_only=True)
+        metrics = assembly.metrics
+        self.assertLessEqual(metrics["final_request_tokens"], 500)
+        self.assertTrue(any(action.startswith("trim_archived_projection:")
+                            for action in metrics["degradation_actions"]), metrics)
+        self.assertIn("archived_projection", metrics["degraded"])
+        # The pinned reference stays in the request and the trimmed entries remain
+        # durable, reloadable evidence.
+        refs = [m for m in assembly.messages
+                if str(m.get("content", "")).startswith("REFERENCE ")]
+        self.assertTrue(any(ids[0] in str(m.get("content", "")) for m in refs))
+        archived = [m for m in assembly.messages
+                    if str(m.get("content", "")).startswith(ARCHIVED_TOOL_PREFIX)]
+        self.assertEqual(len(archived), 1)
+        remaining = json.loads(archived[0]["content"][len(ARCHIVED_TOOL_PREFIX):])
+        self.assertTrue(set(remaining) < set(ids[1:]))
+        for index, info_id in enumerate(ids[1:], start=1):
+            loaded = manager.memory.load("t1", info_id, level="L2")
+            self.assertTrue(loaded["ok"])
+            self.assertIn(chr(65 + index) * 500, loaded["content"])
+
+    def test_archived_projection_trim_keeps_budget_enforcement(self):
+        manager, _ids = self._archived_projection_manager(target=250)
+        with self.assertRaises(ContextBudgetError) as caught:
+            manager.builder.assemble(
+                messages=[{"role": "system", "content": "rules"},
+                          {"role": "user", "content": "read data"}],
+                tools=[], state=manager.state, turn=2, step_id="S1",
+                review=REPLAY_REVIEW, read_only=True)
+        metrics = caught.exception.metrics
+        self.assertTrue(metrics["blocked"])
+        self.assertGreater(metrics["final_request_tokens"], 250)
+        self.assertTrue(any(action.startswith("trim_archived_projection:")
+                            for action in metrics["degradation_actions"]), metrics)
+
+    def test_stale_archived_projection_is_not_kept_as_user_turn(self):
+        manager, ids = self._archived_projection_manager(target=2000)
+        stale = ARCHIVED_TOOL_PREFIX + json.dumps({ids[1]: "X" * 300})
+        messages = [
+            {"role": "system", "content": "rules"},
+            {"role": "user", "content": "read data"},
+            {"role": "user", "content": stale},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c9", "type": "function",
+                 "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c9", "content": "{}"},
+        ]
+        assembly = manager.builder.assemble(
+            messages=messages, tools=[], state=manager.state, turn=3,
+            step_id="S1", review=None)
+        self.assertFalse(any(
+            str(message.get("content", "")).startswith(ARCHIVED_TOOL_PREFIX)
+            for message in assembly.messages))
+        self.assertTrue(any(
+            message.get("role") == "tool" and message.get("tool_call_id") == "c9"
+            for message in assembly.messages))

@@ -620,19 +620,104 @@ class StoreQueries:
         source_thread_id=None,
         status="pending_review",
         project_id=None,
+        owner_id=None,
+        scope="project",
+        subject_id=None,
+        memory_key="",
+        revision=1,
+        source_event_seq=0,
+        evidence_refs=None,
     ):
         entry_id = uuid.uuid4().hex
         stamp = now()
         with self.tx() as db:
             db.execute(
                 "INSERT INTO memory_entries("
-                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,created_at,updated_at,project_id"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,created_at,updated_at,project_id,"
+                "owner_id,scope,subject_id,memory_key,revision,source_event_seq,evidence_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (entry_id, repository, kind, title[:200], content[:4000], tags[:500],
                  source_ticket_id, source_thread_id, status, stamp, stamp,
-                 str(project_id) if project_id else None),
+                 str(project_id) if project_id else None,
+                 str(owner_id) if owner_id else None, str(scope or "project"),
+                 str(subject_id) if subject_id else None, str(memory_key or ""),
+                 max(1, int(revision or 1)), max(0, int(source_event_seq or 0)),
+                 json.dumps(list(evidence_refs or []), ensure_ascii=False)),
             )
         return entry_id
+
+    def commit_memory_decision(
+        self, *, repository, kind, title, content, tags="", project_id=None,
+        owner_id=None, scope="project", subject_id=None, memory_key="",
+        source_event_seq=0, evidence_refs=None, action="upsert",
+    ):
+        """Apply a validated memory decision with source-order protection."""
+        stamp = now()
+        scope = str(scope or "project")
+        subject_id = str(subject_id or project_id or owner_id or "")
+        key = str(memory_key or title or "").strip()
+        seq = max(0, int(source_event_seq or 0))
+        evidence_json = json.dumps(list(evidence_refs or []), ensure_ascii=False)
+        with self.tx() as db:
+            current = None
+            if key and subject_id:
+                owner_clause = "owner_id=?" if owner_id else "owner_id IS NULL"
+                owner_params = (str(owner_id),) if owner_id else ()
+                current = db.execute(
+                    "SELECT * FROM memory_entries WHERE repository=? AND scope=? "
+                    "AND subject_id=? AND memory_key=? AND " + owner_clause + " "
+                    "AND status IN ('approved','active','revoked','archived','superseded') "
+                    "ORDER BY revision DESC LIMIT 1",
+                    (repository, scope, subject_id, key, *owner_params),
+                ).fetchone()
+            if current is not None and int(current["source_event_seq"] or 0) > seq:
+                return {**dict(current), "applied": False, "reason": "older_source_event"}
+            if current is not None and int(current["source_event_seq"] or 0) == seq and seq > 0:
+                same = (str(current["title"] or "") == str(title) and
+                        str(current["content"] or "") == str(content) and
+                        str(current["status"] or "") == "approved" and action == "upsert")
+                return {**dict(current), "applied": False,
+                        "reason": "duplicate_source_event" if same else "source_event_conflict"}
+            if action in ("revoke", "archive", "invalidate"):
+                if current is None:
+                    entry_id = uuid.uuid4().hex
+                    status = "revoked" if action == "revoke" else "archived"
+                    db.execute(
+                        "INSERT INTO memory_entries(id,repository,kind,title,content,tags,status,created_at,updated_at,"
+                        "project_id,owner_id,scope,subject_id,memory_key,revision,source_event_seq,evidence_json) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (entry_id, repository, kind, title[:200], content[:4000], tags[:500], status,
+                         stamp, stamp, str(project_id) if project_id else None, str(owner_id), scope,
+                         subject_id, key, 1, seq, evidence_json),
+                    )
+                    return {"id": entry_id, "status": status, "revision": 1,
+                            "source_event_seq": seq, "applied": True}
+                db.execute(
+                    "UPDATE memory_entries SET status=?,updated_at=? WHERE id=?",
+                    ("revoked" if action == "revoke" else "archived", stamp, current["id"]),
+                )
+                return {**dict(current), "status": "revoked" if action == "revoke" else "archived",
+                        "applied": True}
+            revision = int(current["revision"] or 0) + 1 if current is not None else 1
+            if current is not None:
+                db.execute(
+                    "UPDATE memory_entries SET status='superseded',updated_at=? WHERE id=?",
+                    (stamp, current["id"]),
+                )
+            entry_id = uuid.uuid4().hex
+            db.execute(
+                "INSERT INTO memory_entries("
+                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,"
+                "created_at,updated_at,project_id,owner_id,scope,subject_id,memory_key,revision,"
+                "source_event_seq,evidence_json,supersedes_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (entry_id, repository, kind, title[:200], content[:4000], tags[:500],
+                 None, None, "approved", stamp, stamp, str(project_id) if project_id else None,
+                 str(owner_id) if owner_id else None, scope, subject_id, key, revision, seq,
+                 evidence_json, current["id"] if current is not None else None),
+            )
+            return {"id": entry_id, "status": "approved", "revision": revision,
+                    "source_event_seq": seq, "applied": True,
+                    "supersedes": current["id"] if current is not None else None}
 
     def list_memory_entries(self, repository=None, status=None, limit=100):
         clauses = []

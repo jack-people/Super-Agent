@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+import uuid
 from typing import Any, Iterator
 
 from ...domain.clock import now
@@ -106,6 +107,18 @@ _DDL = (
     "event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '',"
     " payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS ctx_events_task ON ctx_events(task_id,created_at)",
+    "CREATE TABLE IF NOT EXISTS ctx_memory_progress ("
+    " task_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0,"
+    " next_seq INTEGER NOT NULL DEFAULT 1,"
+    " lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '',"
+    " lease_token TEXT NOT NULL DEFAULT '', lease_max_seq INTEGER NOT NULL DEFAULT 0,"
+    " updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS ctx_memory_events ("
+    " task_id TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL,"
+    " info_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '',"
+    " status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,"
+    " PRIMARY KEY(task_id,seq), UNIQUE(task_id,event_id))",
+    "CREATE INDEX IF NOT EXISTS ctx_memory_events_pending ON ctx_memory_events(task_id,status,seq)",
     "CREATE TABLE IF NOT EXISTS ctx_candidates ("
     "candidate_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL,"
     " title TEXT NOT NULL, content TEXT NOT NULL, source_version TEXT NOT NULL DEFAULT '',"
@@ -155,6 +168,21 @@ def _ensure_columns(db: Any, backend: str) -> None:
                 db.execute(ddl)
             except Exception:
                 pass
+    try:
+        table = "ctx_memory_progress"
+        if backend in ("postgresql", "postgres"):
+            rows = db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='ctx_memory_progress'").fetchall()
+            progress_existing = {_row_dict(row).get("column_name") for row in rows}
+        else:
+            rows = db.execute("PRAGMA table_info(ctx_memory_progress)").fetchall()
+            progress_existing = {_row_dict(row).get("name") for row in rows}
+        for name, ddl in (("next_seq", "ALTER TABLE ctx_memory_progress ADD COLUMN next_seq INTEGER NOT NULL DEFAULT 1"),
+                          ("lease_token", "ALTER TABLE ctx_memory_progress ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''"),
+                          ("lease_max_seq", "ALTER TABLE ctx_memory_progress ADD COLUMN lease_max_seq INTEGER NOT NULL DEFAULT 0")):
+            if progress_existing and name not in progress_existing:
+                db.execute(ddl)
+    except Exception:
+        pass
     try:
         if backend in ("postgresql", "postgres"):
             rows = db.execute(
@@ -584,12 +612,19 @@ class ContextStore:
             rows = db.execute(sql + " ORDER BY created_at,object_id", params).fetchall()
         return [InfoObject.from_row(_row_dict(row)) for row in rows]
 
-    def find_hash(self, task_id: str, digest: str, version: str = "") -> InfoObject | None:
+    def find_hash(self, task_id: str, digest: str, version: str = "",
+                  *, info_type: str = "", content_ref: str = "") -> InfoObject | None:
         sql = "SELECT * FROM ctx_info WHERE task_id=? AND content_sha256=?"
         params: list[Any] = [task_id, digest]
         if version:
             sql += " AND source_version=?"
             params.append(version)
+        if info_type:
+            sql += " AND info_type=?"
+            params.append(info_type)
+        if content_ref:
+            sql += " AND content_ref=?"
+            params.append(content_ref)
         with self.tx(write=False) as db:
             row = db.execute(sql + " ORDER BY created_at LIMIT 1", params).fetchone()
         return InfoObject.from_row(_row_dict(row)) if row else None
@@ -758,6 +793,15 @@ class ContextStore:
             )
             return True
 
+    def get_event(self, event_id: str) -> dict[str, Any] | None:
+        import json
+
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM ctx_events WHERE event_id=?", (event_id,)).fetchone()
+        if row is None:
+            return None
+        return {**_row_dict(row), "payload": json.loads(row["payload_json"])}
+
     def events(self, task_id: str, *, kind: str = "") -> list[dict[str, Any]]:
         import json
 
@@ -771,6 +815,130 @@ class ContextStore:
             {**_row_dict(row), "payload": json.loads(row["payload_json"])}
             for row in rows
         ]
+
+    def append_memory_event(self, task_id: str, event_id: str, *, info_id: str = "",
+                            kind: str = "information") -> int:
+        with self.tx() as db:
+            existing = db.execute(
+                "SELECT seq FROM ctx_memory_events WHERE task_id=? AND event_id=?",
+                (task_id, event_id),
+            ).fetchone()
+            if existing is not None:
+                return int(_row_dict(existing).get("seq") or 0)
+            progress = db.execute("SELECT next_seq FROM ctx_memory_progress WHERE task_id=?", (task_id,)).fetchone()
+            if progress is None:
+                row = db.execute(
+                    "SELECT COALESCE(MAX(seq),0)+1 AS next_seq FROM ctx_memory_events WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                seq = int(_row_dict(row).get("next_seq") or 1)
+                db.execute(
+                    "INSERT INTO ctx_memory_progress(task_id,cursor,next_seq,updated_at) VALUES(?,?,?,?)",
+                    (task_id, 0, seq + 1, now()),
+                )
+            else:
+                current_next = int(_row_dict(progress).get("next_seq") or 0)
+                row = db.execute(
+                    "SELECT COALESCE(MAX(seq),0)+1 AS next_seq FROM ctx_memory_events WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                max_next = int(_row_dict(row).get("next_seq") or 1)
+                if current_next <= 0 or current_next < max_next:
+                    current_next = max_next
+                seq = current_next
+                db.execute("UPDATE ctx_memory_progress SET next_seq=?,updated_at=? WHERE task_id=?",
+                           (seq + 1, now(), task_id))
+            db.execute(
+                "INSERT INTO ctx_memory_events(task_id,seq,event_id,info_id,kind,status,created_at)"
+                " VALUES(?,?,?,?,?,'pending',?)",
+                (task_id, seq, event_id, info_id, kind, now()),
+            )
+            return seq
+
+    def claim_memory_events(self, task_id: str, owner: str, *, limit: int = 50,
+                            lease_seconds: float = 60.0) -> list[dict[str, Any]]:
+        import datetime as _dt
+        until = (_dt.datetime.now(_dt.timezone.utc) +
+                 _dt.timedelta(seconds=max(1.0, float(lease_seconds)))).isoformat()
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM ctx_memory_progress WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                max_row = db.execute("SELECT COALESCE(MAX(seq),0)+1 AS next_seq FROM ctx_memory_events WHERE task_id=?",
+                                     (task_id,)).fetchone()
+                next_seq = int(_row_dict(max_row).get("next_seq") or 1)
+                db.execute(
+                    "INSERT INTO ctx_memory_progress(task_id,cursor,next_seq,updated_at) VALUES(?,?,?,?)",
+                    (task_id, 0, next_seq, now()),
+                )
+                cursor, lease_owner, lease_until, lease_token, lease_max_seq = 0, "", "", "", 0
+            else:
+                data = _row_dict(row)
+                cursor = int(data.get("cursor") or 0)
+                lease_owner = str(data.get("lease_owner") or "")
+                lease_until = str(data.get("lease_until") or "")
+                lease_token = str(data.get("lease_token") or "")
+                lease_max_seq = int(data.get("lease_max_seq") or 0)
+            if lease_owner and lease_owner != owner and lease_until > now():
+                return []
+            if lease_owner and lease_until <= now():
+                db.execute("UPDATE ctx_memory_events SET status='pending' WHERE task_id=? AND seq>? AND status='processing'",
+                           (task_id, cursor))
+            lease_token = uuid.uuid4().hex
+            db.execute(
+                "UPDATE ctx_memory_progress SET lease_owner=?,lease_until=?,lease_token=?,lease_max_seq=0,updated_at=? WHERE task_id=?",
+                (owner, until, lease_token, now(), task_id),
+            )
+            rows = db.execute(
+                "SELECT * FROM ctx_memory_events WHERE task_id=? AND seq>? "
+                "AND status IN ('pending','processing') ORDER BY seq LIMIT ?",
+                (task_id, cursor, max(1, min(int(limit), 500))),
+            ).fetchall()
+            db.execute(
+                "UPDATE ctx_memory_events SET status='processing' WHERE task_id=? AND seq>? "
+                "AND status='pending' AND seq<=?",
+                (task_id, cursor, int(_row_dict(rows[-1]).get("seq") or cursor) if rows else cursor),
+            )
+            max_seq = int(_row_dict(rows[-1]).get("seq") or cursor) if rows else cursor
+            db.execute("UPDATE ctx_memory_progress SET lease_max_seq=? WHERE task_id=?", (max_seq, task_id))
+            result = [_row_dict(item) for item in rows]
+            for item in result:
+                item["lease_token"] = lease_token
+            return result
+
+    def complete_memory_events(self, task_id: str, owner: str, last_seq: int, lease_token: str = "") -> bool:
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT * FROM ctx_memory_progress WHERE task_id=? AND lease_owner=?",
+                (task_id, owner),
+            ).fetchone()
+            if row is None:
+                return False
+            data = _row_dict(row)
+            from datetime import datetime, timezone
+            until = str(data.get("lease_until") or "")
+            try:
+                expired = datetime.fromisoformat(until).timestamp() <= datetime.now(timezone.utc).timestamp()
+            except ValueError:
+                expired = True
+            if expired or (lease_token and lease_token != str(data.get("lease_token") or "")):
+                return False
+            current = int(data.get("cursor") or 0)
+            max_seq = int(data.get("lease_max_seq") or current)
+            target = int(last_seq)
+            if target < current or target > max_seq:
+                return False
+            db.execute(
+                "UPDATE ctx_memory_events SET status='done' WHERE task_id=? AND seq>? AND seq<=?",
+                (task_id, current, target),
+            )
+            if target < max_seq:
+                db.execute("UPDATE ctx_memory_events SET status='pending' WHERE task_id=? AND seq>? AND seq<=? AND status='processing'",
+                           (task_id, target, max_seq))
+            db.execute(
+                "UPDATE ctx_memory_progress SET cursor=?,lease_owner='',lease_until='',lease_token='',lease_max_seq=0,updated_at=? WHERE task_id=?",
+                (target, now(), task_id),
+            )
+            return True
 
     def record_intent(self, task_id: str, intent_key: str, payload: dict[str, Any]) -> bool:
         with self.tx() as db:

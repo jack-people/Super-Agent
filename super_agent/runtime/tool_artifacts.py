@@ -82,7 +82,7 @@ class ToolArtifacts:
 
     def run(self, files, path, args, stdin):
         executor = self.executor()
-        if executor.name != "opensandbox":
+        if executor.name not in ("opensandbox", "direct_model"):
             raise ValueError
         client = executor.client
         request = self.entry_command(files, path)

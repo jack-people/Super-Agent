@@ -7,7 +7,8 @@ import re
 
 from ..adapters.models import HttpJsonModelGateway
 from ..tools.cli.testing import snapshot
-from .acceptance import assess, excerpt, finish_review, follow_up, judge_batch
+from .acceptance import (assess, excerpt, finish_review, follow_up, judge_batch,
+                         judgement_problem, parse_model_json)
 
 
 def _shareable(path):
@@ -67,12 +68,30 @@ def _functional_case(gateway, plan, criterion, previews):
         "assertions, no main guard. Return JSON only: {\"code\":\"...\"} or {\"unsupported\":\"reason\"}."
     )
     payload = dict(report=plan, target=criterion["id"], files=previews)
-    data = json.loads(gateway.complete_text(prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000))
-    code = data.get("code")
-    if not isinstance(code, str) or len(code) > 12000 or "assert" not in code:
-        raise ValueError("no executable case")
-    compile(code, "<verifier>", "exec")
-    return code
+    last_error = None
+    for _ in range(2):
+        try:
+            raw = gateway.complete_text(prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000)
+            data = parse_model_json(raw)
+        except Exception as exc:  # noqa: BLE001 - one bounded retry for malformed model output
+            last_error = exc
+            continue
+        if isinstance(data, dict) and data.get("unsupported"):
+            raise ValueError("unsupported by verifier")
+        if not isinstance(data, dict):
+            last_error = ValueError("no executable case")
+            continue
+        code = data.get("code")
+        if not isinstance(code, str) or len(code) > 12000 or "assert" not in code:
+            last_error = ValueError("no executable case")
+            continue
+        try:
+            compile(code, "<verifier>", "exec")
+        except SyntaxError as exc:
+            last_error = exc
+            continue
+        return code
+    raise ValueError(f"no executable case ({type(last_error).__name__})") from last_error
 
 
 def _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews):
@@ -117,6 +136,7 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
             continue
         # Fresh copies ensure a failed or mutating check cannot affect the next check.
         sid = None
+        sandbox = {"network_policy": "deny_all", "image": config.opensandbox_image}
         try:
             bundle = files
             if profile in generated:
@@ -128,6 +148,7 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
                                         network_policy="deny_all", env={})
             client.upload_files(sid, bundle)
             record = _run(client, sid, "python_unittest" if profile in generated else profile, argv)
+            record["sandbox"] = dict(sandbox)
             if profile in generated:
                 record.update(profile=profile, test_code=code, cases={
                     f"case:{generated[profile]['id']}:{n}": case
@@ -135,6 +156,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
                 })
         except Exception as exc:
             record = {"profile": profile, "status": "error", "output": f"检查未完成 ({type(exc).__name__})"}
+            if sid is not None:
+                record["sandbox"] = dict(sandbox)
         finally:
             if sid is not None:
                 try:
@@ -149,7 +172,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
 def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,
                     client, cancelled, plan, inspected=(), missing_changes=False,
                     case_verifier=None):
-    model = config.verifier_model.strip() or config.evaluator_model
+    from ..config import post_approval_model
+    model = post_approval_model(config)
     result = {"model": model, "approved": False, "status": "unavailable", "plan": plan,
               "reason": "独立验证未完成", "checks": [], "reads": [], "items": [],
               "snapshot_sha256": snapshot(files)}
@@ -158,11 +182,17 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         return result
     changed = sorted(p for p in files if files[p] != baseline.get(p))
     scope = set(changed).union(inspected)
-    visible = {p: files[p] for p in sorted(scope)
+    unchanged_tests = {
+        p for p in files
+        if p in baseline and files[p] == baseline[p] and _shareable(p)
+        and (p.startswith("tests/") or PurePosixPath(p).name.startswith("test"))
+    }
+    preview_scope = scope | unchanged_tests
+    visible = {p: files[p] for p in sorted(preview_scope)
                if p in files and _shareable(p) and b"\0" not in files[p][:8192]}
     previews = {}
     remaining = 12000
-    for path in changed:
+    for path in sorted(preview_scope):
         if path not in visible:
             continue
         if remaining <= 0 or len(previews) >= 30:
@@ -171,6 +201,27 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         previews[path] = text
         remaining -= len(text)
     removed = sorted(set(baseline) - set(files))
+    baseline_hashes = {path: hashlib.sha256(raw).hexdigest() for path, raw in baseline.items()}
+    current_hashes = {path: hashlib.sha256(raw).hexdigest() for path, raw in files.items()}
+    added = sorted(set(files) - set(baseline))
+    modified = sorted(path for path in files if path in baseline and files[path] != baseline[path])
+    unchanged = sorted(path for path in files if path in baseline and files[path] == baseline[path])
+    manifest_paths = [path for path in sorted(preview_scope) if path in files]
+    manifest_paths.extend(path for path in unchanged if path not in preview_scope)
+    manifest = {
+        "baseline_count": len(baseline), "current_count": len(files),
+        "added": added[:100], "removed": removed[:100], "modified": modified[:100],
+        "unchanged_count": len(unchanged),
+        "files": [
+            {
+                "path": path,
+                "status": "added" if path in added else "modified" if path in modified else "unchanged",
+                "sha256": current_hashes.get(path, ""),
+                "baseline_sha256": baseline_hashes.get(path, ""),
+            }
+            for path in manifest_paths[:100]
+        ],
+    }
     gateway = HttpJsonModelGateway(replace(config, evaluator_model=model))
     checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews)
     if plan.get("cases"):
@@ -209,6 +260,7 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
     diff = excerpt(changes["diff_preview"], 12000) if all(
         _shareable(p) for p in set(files) | set(baseline) if files.get(p) != baseline.get(p)) else ""
     refs = ["file:" + p for p, text in previews.items() if text.strip()]
+    refs.append("file_manifest")
     if diff.strip():
         refs.append("diff")
     if "workspace.write" not in permissions and summary:
@@ -222,7 +274,8 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
                                if isinstance(ev, dict)], 2000),
         "changed_files": excerpt(changes["changed_files"], 3000),
         "removed_files": excerpt(removed, 2000),
-        "diff_preview": diff, "changed_text": previews, "readable_files": excerpt(list(visible), 3000),
+        "diff_preview": diff, "changed_text": previews, "file_manifest": manifest,
+        "readable_files": excerpt(list(visible), 3000),
         "worker_checks": excerpt(verification, 2500), "worker_claim": excerpt(summary, 3000),
         "independent_checks": checks, "evidence_ids": refs,
     }
@@ -231,19 +284,27 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         if task.get("workflow"):
             evidence["workflow"] = task["workflow"]
     criteria = plan["criteria"]
+    diagnostics = []
     for start in range(0, len(criteria), 3):
         if cancelled():
             return result
         batch = criteria[start:start + 3]
         try:
-            rows = judge_batch(gateway, evidence, batch, visible, result["reads"], cancelled)
-        except Exception:
+            rows = judge_batch(gateway, evidence, batch, visible, result["reads"], cancelled) or {}
+        except Exception as exc:  # noqa: BLE001 - recorded below, never treated as a pass
             rows = {}
+            diagnostics.append({"ids": [item["id"] for item in batch],
+                                "error": excerpt(f"{type(exc).__name__}: {exc}", 300)})
         for criterion in batch:
-            item = assess(criterion, rows.get(criterion["id"]), evidence, checks)
+            row = rows.get(criterion["id"])
+            problem = judgement_problem(row, evidence)
+            if problem:
+                diagnostics.append({"ids": [criterion["id"]], "error": problem})
+            item = assess(criterion, row, evidence, checks)
             item.update(snapshot_sha256=result["snapshot_sha256"], version=plan["version"])
             result["items"].append(item)
-    result["evidence"] = {k: evidence[k] for k in ("diff_preview", "changed_text", "evidence_ids")}
+    result["judge_diagnostics"] = diagnostics
+    result["evidence"] = {k: evidence[k] for k in ("diff_preview", "changed_text", "file_manifest", "evidence_ids")}
     result["evidence"]["chunks"] = evidence.get("chunks", {})
     if "answer" in refs:
         result["evidence"]["answer"] = evidence["worker_claim"]

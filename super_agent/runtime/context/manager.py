@@ -16,7 +16,10 @@ from .config import ContextSettings
 from .dependencies import DependencyGraph
 from .memory import ContextMemory
 from .models import Checkpoint, Dependency, TaskState
-from .session_log import SessionLog, compare_requests, visible_digest, visible_digest_legacy
+from .session_log import (
+    SessionLog, compare_requests, visible_digest, visible_digest_legacy,
+    encode_checkpoint_history,
+)
 from .storage import ContextStore, SessionLogConflict
 from .working_set import (
     REPLAY_REVIEW, Assembly, ContextBudgetError, WorkingSetBuilder, verify_tool_pairing,
@@ -109,6 +112,9 @@ class JITContextManager:
         self._last_request_correlation = ""
         self._tools_version = ""
         self._prompt_version = ""
+        self._cache_prefix_digest = ""
+        self._cache_prefix_requests = 0
+        self._cache_prefix_hits = 0
         self.metrics: list[dict[str, Any]] = []
         self._pending_completion: dict[str, Any] | None = None
         self._base_messages: list[dict[str, Any]] | None = None
@@ -215,9 +221,9 @@ class JITContextManager:
     def _store_history_artifact(self, messages: list[dict[str, Any]]) -> str:
         if self.session_log is None or not self.task_id:
             return ""
-        content = json.dumps(messages, ensure_ascii=False, sort_keys=True)
+        content = encode_checkpoint_history(messages)
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        artifact_id = f"{self.task_id}:checkpoint_history:{digest[:24]}"
+        artifact_id = f"{self.task_id}:checkpoint_history_v2:{digest[:24]}"
         self.store.save_artifact(self.task_id, artifact_id=artifact_id,
                                  kind="checkpoint_history", content=content,
                                  project=self.project, replayable=True)
@@ -255,6 +261,16 @@ class JITContextManager:
         self.store.record_event(instruction_event_id, task_id, "instruction",
                                 {"version": 1, "readonly": bool(_READONLY_RE.search(user_prompt)),
                                  "required_checks": trusted_checks})
+        if user_prompt.strip():
+            info = self.memory.save(
+                task_id, info_type="user_context", content=user_prompt,
+                source_step="instruction", content_ref="user_prompt",
+                source_version=str(instruction_event_id or "instruction"),
+            )
+            self.store.append_memory_event(
+                task_id, f"memory:{task_id}:instruction:{instruction_event_id}",
+                info_id=str(info["id"]), kind="user_context",
+            )
         self._session("instruction_received",
                       {"text": user_prompt[:self.settings.tool_preview_chars],
                        "author": "user", "required_checks": trusted_checks},
@@ -671,6 +687,13 @@ class JITContextManager:
             source_step="instruction", content_ref="user_prompt", source_version=version,
             summary=content[:240], retention="retained",
         )
+        try:
+            self.store.append_memory_event(
+                self.task_id, f"user-context:{self.task_id}:{version}",
+                info_id=saved["id"], kind="user_context",
+            )
+        except Exception:
+            pass
         messages = [dict(message) for message in messages]
         messages[1] = {
             "role": "user",
@@ -718,6 +741,18 @@ class JITContextManager:
             start = 3 if (len(messages) >= 3 and messages[1].get("role") == "system"
                           and messages[1].get("content", "").startswith("WORKING STATE ")) else 2
             messages = [*self._base_messages, *messages[start:]]
+        # The base requirement and tool schema are the stable prefix boundary.
+        # Working state, step briefs and recalled evidence are intentionally
+        # projected after this boundary so asynchronous memory updates cannot
+        # invalidate the prefix identity.
+        prefix_payload = json.dumps({"base": self._base_messages or [], "tools": tools},
+                                    ensure_ascii=False, sort_keys=True, default=str)
+        prefix_digest = hashlib.sha256(prefix_payload.encode("utf-8")).hexdigest()
+        self._cache_prefix_requests += 1
+        prefix_hit = self._cache_prefix_requests > 1 and prefix_digest == self._cache_prefix_digest
+        if prefix_hit:
+            self._cache_prefix_hits += 1
+        self._cache_prefix_digest = prefix_digest
         step_id = str(state.current_step.get("id") or "S1")
         request_id = f"{self.task_id}:req:{uuid.uuid4().hex[:16]}"
         if self.session_log is not None and self.task_id:
@@ -743,6 +778,8 @@ class JITContextManager:
                 "base_replayable": base_art["replayable"],
                 "tools_ref": tools_art["artifact_id"], "tools_sha256": tools_art["sha256"],
                 "tools_replayable": tools_art["replayable"],
+                "cache_prefix_digest": prefix_digest,
+                "cache_prefix_hit": prefix_hit,
                 "pressure": self._last_pressure_snapshot,
                 "applied_instructions": applied,
             }, correlation_id=request_id, event_id=f"{request_id}:meta")
@@ -764,6 +801,10 @@ class JITContextManager:
         assembly.metrics["tool_raw_input_tokens"] = self._raw_input_tokens_total
         assembly.metrics["entry_truncated_tokens"] = self._entry_truncated_tokens_total
         assembly.metrics["request_id"] = request_id
+        assembly.metrics["cache_prefix_digest"] = prefix_digest
+        assembly.metrics["cache_prefix_requests"] = self._cache_prefix_requests
+        assembly.metrics["cache_prefix_hits"] = self._cache_prefix_hits
+        assembly.metrics["cache_prefix_hit"] = prefix_hit
         self.metrics.append(assembly.metrics)
         if self.session_log is not None and self.task_id:
             self._prompt_version = visible_digest(assembly.messages)
@@ -873,6 +914,13 @@ class JITContextManager:
         step = self.state.current_step.get("id", "S1")
         note = self.memory.save(self.task_id, info_type="assistant_note", content=text,
                                 content_ref="assistant", source_step=step)
+        try:
+            self.store.append_memory_event(
+                self.task_id, f"assistant-note:{self.task_id}:{call_id}",
+                info_id=note["id"], kind="assistant_note",
+            )
+        except Exception:
+            pass
         self.builder.pressure.note(self.task_id, call_id, note["id"], text, step)
         self._session_safe("assistant_message",
                            {"visible_text": text, "content": text, "info_id": note["id"],
@@ -883,6 +931,7 @@ class JITContextManager:
                                *, step_id: str = "", request_id: str = "") -> dict[str, Any] | None:
         """Record one complete assistant message group exactly once per model reply."""
         step = step_id or str(self.state.current_step.get("id") or "S1")
+        rid = request_id or self._last_request_id or f"reply:{uuid.uuid4().hex[:16]}"
         normalized: list[dict[str, Any]] = []
         for call in calls or []:
             if not isinstance(call, dict):
@@ -894,15 +943,22 @@ class JITContextManager:
             normalized.append({"id": str(call.get("id") or ""),
                                "name": str(call.get("name") or ""),
                                "arguments": arguments})
-        if content and normalized:
+        if content:
             try:
                 note = self.memory.save(self.task_id, info_type="assistant_note", content=content,
                                         content_ref="assistant", source_step=step)
-                self.builder.pressure.note(self.task_id, normalized[0]["id"], note["id"],
-                                           content, step)
+                if normalized:
+                    self.builder.pressure.note(self.task_id, normalized[0]["id"], note["id"],
+                                               content, step)
+                try:
+                    self.store.append_memory_event(
+                        self.task_id, f"assistant-reply:{self.task_id}:{rid}",
+                        info_id=note["id"], kind="assistant_note",
+                    )
+                except Exception:
+                    pass
             except Exception:  # noqa: BLE001 - note bookkeeping must not change the reply
                 pass
-        rid = request_id or self._last_request_id or f"reply:{uuid.uuid4().hex[:16]}"
         return self._session_safe(
             "assistant_message",
             {"visible_text": content, "content": content, "tool_calls": normalized},
@@ -949,11 +1005,24 @@ class JITContextManager:
     def record_tool_observation(self, *, call_id: str, name: str, args: dict[str, Any],
                                 result: str, step_id: str, source_version: str = "") -> dict[str, Any]:
         """Persist objective facts; large output is externalized before reaching the model."""
-        # Dedupe is scoped to the current execution epoch: a fresh attempt after a crash
-        # may legitimately reuse the same model-generated call id in its new history.
-        if not self.store.record_event(f"tool:{self.epoch}:{call_id}", self.task_id, "tool_result",
-                                       {"name": name, "step_id": step_id}):
-            return {"ok": True, "call_id": call_id, "duplicate": True}
+        # Dedupe is scoped to the current execution epoch and task: a fresh attempt
+        # after a crash may legitimately reuse the same model-generated call id in
+        # its new history, and two tasks must never suppress each other's evidence.
+        event_id = f"tool:{self.task_id}:{self.epoch}:{call_id}"
+        existing_event = self.store.get_event(event_id)
+        if existing_event is not None:
+            payload = existing_event.get("payload") or {}
+            duplicate = {"ok": True, "call_id": call_id, "duplicate": True}
+            if payload.get("info_id"):
+                duplicate["info_id"] = payload["info_id"]
+                try:
+                    self.store.append_memory_event(
+                        self.task_id, event_id, info_id=str(payload["info_id"]), kind="tool_output",
+                    )
+                    duplicate["memory_event_pending"] = False
+                except Exception:
+                    duplicate["memory_event_pending"] = True
+            return duplicate
         raw_tokens = estimate_tokens(result)
         self._raw_input_tokens_total += raw_tokens
         shortened = len(result) > self.settings.tool_preview_chars
@@ -966,12 +1035,42 @@ class JITContextManager:
             if isinstance(observation, dict) and observation.get("sha256"):
                 source_path = str(args.get("path") or observation.get("path") or "").replace("\\", "/")
                 source_version = str(observation["sha256"])
+        elif name == "memory_load":
+            # A loaded copy inherits its root source/version so invalidating the
+            # original file also marks the copy stale instead of leaving valid
+            # duplicate evidence behind.
+            try:
+                observation = json.loads(result)
+            except ValueError:
+                observation = None
+            loaded_id = ""
+            if isinstance(observation, dict):
+                loaded_id = str(observation.get("id") or "")
+            if not loaded_id and isinstance(args, dict):
+                loaded_id = str(args.get("id") or "")
+            loaded = self.store.get_info(loaded_id) if loaded_id else None
+            if loaded is not None and loaded.task_id == self.task_id and loaded.content_ref:
+                source_path = str(loaded.content_ref).replace("\\", "/")
+                source_version = str(loaded.source_version or "")
+        # Store the body before publishing the dedupe marker: if the body write
+        # fails the call can be retried, and a duplicate always resolves to the
+        # original info id instead of an evidence-less success.
         stored = self.memory.tool_output(self.task_id, name=name, output=result,
                                          step_id=step_id, source_version=source_version,
                                          source_path=source_path)
         info_id = stored["id"]
         if shortened:
             self._entry_truncated_tokens_total += estimate_tokens(stored["preview"])
+        if not self.store.record_event(event_id, self.task_id, "tool_result",
+                                       {"name": name, "step_id": step_id, "info_id": info_id}):
+            return {"ok": True, "call_id": call_id, "duplicate": True, "info_id": info_id}
+        try:
+            self.store.append_memory_event(
+                self.task_id, event_id, info_id=info_id, kind="tool_output",
+            )
+        except Exception:
+            # The durable evidence remains available for reconciliation.
+            pass
         # Every tool output is a read observation; only a model declaration creates a business edge.
         self.graph.add(Dependency(self.task_id, step_id, info_id, source_version,
                                   "reads", "soft", "program", "tool output recorded"))
@@ -1346,6 +1445,12 @@ class JITContextManager:
                              missing=[], failed=case_eval["failed"])
 
         records = self._check_records(evidence)
+        if str(evidence.get("reason_code") or "") == "ARTIFACT_REFS_MISSING":
+            return block(
+                "not_verified", "ARTIFACT_REFS_MISSING",
+                str(evidence.get("reason") or "artifact_refs must be existing workspace file paths"),
+                missing=[], failed={}, checks=records,
+            )
         if case_eval is not None and not effective_required:
             # Non-case program checks (syntax/startup) reported by the trusted runner still
             # apply: a failed basic check can never be overridden by passing cases alone.
@@ -1469,8 +1574,9 @@ class JITContextManager:
             "step_id": completed, "revision": updated["revision"],
             "snapshot_sha256": snapshot_sha256, "snapshot_ref": effective_ref,
         }, correlation_id=f"step:{completed}:{updated['revision']}", step_id=completed)
-        history_ref = (self._store_history_artifact([])
-                       if self.session_log is not None and self.task_id else "")
+        history_ref = ""
+        if self.session_log is not None and self.task_id:
+            history_ref = self._store_history_artifact([])
         self.checkpoints.save(state, cursor=self._cursor(), snapshot_sha256=snapshot_sha256,
                               snapshot_ref=effective_ref,
                               evidence=[{"step_id": completed, **normalized_evidence}],
@@ -1674,20 +1780,11 @@ class JITContextManager:
         rows = self.store.pending_instructions(self.task_id, 0)
         return max([int(row["seq"]) for row in rows] or [0])
 
-    def save_checkpoint(self, *, snapshot_sha256: str, snapshot_ref: str,
-                        cursor: int | None = None, pending: list[dict[str, Any]] | None = None,
-                        evidence: list[dict[str, Any]] | None = None, budget_ref: str = "",
-                        history: list[dict[str, Any]] | None = None,
-                        fresh_boundary: bool = False) -> dict[str, Any]:
-        history_ref = ""
-        if self.session_log is not None and self.task_id:
-            if history is None:
-                previous = self.store.get_checkpoint(self.task_id)
-                history_ref = previous.history_ref if previous is not None else ""
-                if not history_ref:
-                    history_ref = self._store_history_artifact([])
-            else:
-                history_ref = self._store_history_artifact(history)
+    def _save_checkpoint_record(self, *, history_ref: str, snapshot_sha256: str,
+                                snapshot_ref: str, cursor: int | None,
+                                pending: list[dict[str, Any]] | None,
+                                evidence: list[dict[str, Any]] | None,
+                                budget_ref: str, fresh_boundary: bool) -> dict[str, Any]:
         try:
             checkpoint = self.checkpoints.save(
                 self.state, cursor=self._cursor() if cursor is None else cursor,
@@ -1701,6 +1798,45 @@ class JITContextManager:
             return {"ok": False, "error": "LEASE_CONFLICT", "reason": str(exc)}
         return {"ok": True, "checkpoint": checkpoint.to_dict()}
 
+    def save_checkpoint(self, *, snapshot_sha256: str, snapshot_ref: str,
+                        cursor: int | None = None, pending: list[dict[str, Any]] | None = None,
+                        evidence: list[dict[str, Any]] | None = None, budget_ref: str = "",
+                        history: list[dict[str, Any]] | None = None,
+                        fresh_boundary: bool = False) -> dict[str, Any]:
+        history_ref = ""
+        if self.session_log is not None and self.task_id:
+            if history:
+                return {"ok": False, "error": "history_provenance_unverified",
+                        "reason": "explicit_history_requires_validated_projection"}
+            previous = self.store.get_checkpoint(self.task_id)
+            if previous is not None and not fresh_boundary:
+                prior_history, history_error, provenance = self.session_log._checkpoint_history(
+                    previous, self.task_id, self.project)
+                if history_error or provenance == "v2_digest_mismatch":
+                    return {"ok": False, "error": history_error or "history_digest_mismatch"}
+                cursor_error = self.session_log.checkpoint_cursor_error(
+                    previous, self.task_id, self.project)
+                if cursor_error:
+                    return {"ok": False, "error": cursor_error}
+                if history is not None and prior_history:
+                    return {"ok": False, "error": "history_reset_required"}
+            if history is None:
+                # Reuse the existing artifact verbatim: re-encoding an old
+                # history would launder unknown provenance into a v2 artifact.
+                history_ref = previous.history_ref if previous is not None else ""
+                if not history_ref:
+                    history_ref = self._store_history_artifact([])
+            else:
+                # Explicit empty boundary is legal: it carries no unverified
+                # history and is used by fresh-start resets.
+                history_ref = self._store_history_artifact([])
+        return self._save_checkpoint_record(
+            history_ref=history_ref, snapshot_sha256=snapshot_sha256,
+            snapshot_ref=snapshot_ref, cursor=cursor, pending=pending,
+            evidence=evidence, budget_ref=budget_ref,
+            fresh_boundary=fresh_boundary,
+        )
+
     def save_progress_checkpoint(self) -> dict[str, Any]:
         """Persist a consistent boundary after a completed tool group (shadow/restore only)."""
         if self.session_log is None or not self.task_id:
@@ -1708,32 +1844,45 @@ class JITContextManager:
         previous = self.store.get_checkpoint(self.task_id)
         previous_seq = int(previous.last_seq) if previous is not None and previous.last_seq else 0
         history: list[dict[str, Any]] = []
-        if previous is not None and previous.history_ref:
-            loaded = self.store.get_artifact(previous.history_ref, task_id=self.task_id,
-                                             expected_project=self.project)
-            if not loaded.get("ok"):
-                return {"ok": False, "error": "history_artifact_unavailable",
-                        "reason": loaded.get("reason")}
-            try:
-                parsed = json.loads(loaded["content"])
-            except ValueError:
-                return {"ok": False, "error": "history_artifact_corrupt"}
-            if not isinstance(parsed, list):
-                return {"ok": False, "error": "history_artifact_corrupt"}
-            history = parsed
+        if previous is not None:
+            history, history_error, history_provenance = self.session_log._checkpoint_history(
+                previous, self.task_id, self.project)
+            if history_provenance == "v2_digest_mismatch" and not history_error:
+                return {"ok": False, "error": "history_digest_mismatch",
+                        "reason": "checkpoint_history_integrity"}
+            if history_error:
+                if history_error in ("artifact_missing", "artifact_foreign_task",
+                                     "project_mismatch", "artifact_corrupt",
+                                     "sensitive_payload_not_replayable"):
+                    return {"ok": False, "error": "history_artifact_unavailable",
+                            "reason": history_error}
+                # A legacy truncated or unknown-provenance history cannot be
+                # laundered into a new checkpoint by re-saving it.
+                return {"ok": False, "error": history_error,
+                        "reason": "checkpoint_history_integrity"}
+            cursor_error = self.session_log.checkpoint_cursor_error(
+                previous, self.task_id, self.project)
+            if cursor_error:
+                return {"ok": False, "error": cursor_error}
         projected = self.session_log.history_since(
             self.task_id, after_seq=previous_seq, expected_project=self.project)
         if projected.get("status") != "ok":
             return {"ok": False, "error": projected.get("reason") or projected.get("status")}
         history = [*history, *projected["messages"]]
-        return self.save_checkpoint(
+        # The combined history is the validated previous artifact plus the
+        # complete projection of persisted events; only this internal path
+        # writes a new v2 history artifact.
+        history_ref = self._store_history_artifact(history)
+        return self._save_checkpoint_record(
+            history_ref=history_ref,
             snapshot_sha256=str(previous.snapshot_sha256) if previous is not None else "",
             snapshot_ref=str(previous.snapshot_ref) if previous is not None else "",
+            cursor=None,
             evidence=list(previous.evidence) if previous is not None else [],
             pending=list(previous.pending) if previous is not None else [],
             budget_ref=(str(previous.budget_ref) if previous is not None and previous.budget_ref
                         else self.state.budget_ref),
-            history=history,
+            fresh_boundary=False,
         )
 
     def plan_read(self, section: str, ids: list[str] | None = None, cursor: int = 0,
@@ -1819,6 +1968,8 @@ class JITContextManager:
                       ) -> tuple[bool, str]:
         if not self.restore_enabled:
             return False, "restore_disabled"
+        if rebuilt.get("history_provenance") == "v2_digest_mismatch":
+            return False, "history_digest_mismatch"
         if not (result.get("protocol") or {}).get("ok"):
             return False, "protocol_broken"
         if rebuilt.get("unsettled_request"):
@@ -1973,6 +2124,7 @@ class JITContextManager:
             "protocol": protocol,
             "entries_read": int(rebuilt.get("entries_read") or 0),
             "history_count": int(rebuilt.get("history_count") or 0),
+            "history_provenance": str(rebuilt.get("history_provenance") or ""),
             "last_seq": int(rebuilt.get("last_seq") or checkpoint.last_seq),
             "checkpoint_seq": int(checkpoint.last_seq),
             "instruction_cursor": int(rebuilt.get("instruction_cursor") or checkpoint.cursor),

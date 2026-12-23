@@ -22,6 +22,7 @@ from .storage import ContextStore, SessionLogConflict
 __all__ = [
     "SessionLog", "SessionLogConflict", "visible_digest", "visible_digest_legacy",
     "compare_requests", "normalize_message", "normalize_tools",
+    "encode_checkpoint_history", "decode_checkpoint_history", "history_provenance",
 ]
 
 _SENSITIVE_PARTS = (
@@ -47,6 +48,7 @@ _MISSING = object()
 _LEGACY_LIST_CAP = 200
 _COMPLETE_MARKER = "protocol_complete"
 _COMPARE_IGNORED = ("reasoning_content",)
+_HISTORY_KIND = "checkpoint_history"
 _NORMALIZATION = (
     "ignore reasoning_content (private reasoning is never persisted)",
     "canonicalize JSON object key order and whitespace in tool call arguments",
@@ -57,6 +59,96 @@ _NORMALIZATION = (
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.lower()
     return any(part in lowered for part in _SENSITIVE_PARTS)
+
+
+def _legacy_truncated_group(messages: list[Any]) -> bool:
+    """Old ``value[:200]`` left exactly 200 calls in an assistant group."""
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls")
+        if isinstance(calls, list) and len(calls) == _LEGACY_LIST_CAP:
+            return True
+    return False
+
+
+def encode_checkpoint_history(messages: list[dict[str, Any]]) -> str:
+    """Serialize checkpoint history as a bare list.
+
+    Provenance is carried by the artifact reference prefix, not by the
+    content shape or kind, so existing readers and tamper drills keep
+    working.  Only callers that have validated completeness may store a
+    v2-prefixed reference.  Byte integrity is checked in get_artifact.
+    """
+    return json.dumps(list(messages), ensure_ascii=False, sort_keys=True)
+
+
+def history_provenance(ref: str, *, task_id: str = "", content: str | None = None) -> str:
+    """Classify a checkpoint-history reference against its task and content.
+
+    V2 provenance is granted only when the complete reference equals the
+    canonical form written by ``JITContextManager._store_history_artifact``
+    for the caller's task id and the loaded artifact content:
+    ``<task_id>:checkpoint_history_v2:<sha256(content)[:24]>``.  This keeps a
+    task id that happens to contain the version marker from being mistaken
+    for a v2 reference, and rejects misplaced markers, wrong digests and
+    foreign task prefixes.  Old-format references keep legacy semantics;
+    anything else is unknown and never receives v2 identity.
+    """
+    ref_text = str(ref or "")
+    task_text = str(task_id or "")
+    if task_text and content is not None:
+        digest = hashlib.sha256(str(content).encode("utf-8")).hexdigest()[:24]
+        prefix = f"{task_text}:checkpoint_history_v2:"
+        if ref_text == f"{prefix}{digest}":
+            return "v2"
+        suffix = ref_text[len(prefix):] if ref_text.startswith(prefix) else ""
+        if len(suffix) == 24 and all(ch in "0123456789abcdef" for ch in suffix):
+            # Well-formed v2 reference whose digest no longer matches the
+            # loaded content: the artifact was modified after it was written.
+            # It is reported for read-only comparison but never trusted for
+            # restore, continued saves or pruning.
+            return "v2_digest_mismatch"
+    if task_text and ref_text.startswith(f"{task_text}:checkpoint_history:"):
+        return "legacy"
+    return "unknown"
+
+
+def decode_checkpoint_history(content: str, *, provenance: str = "legacy"
+                              ) -> tuple[list[dict[str, Any]], str, str]:
+    """Decode history into (messages, error, provenance).
+
+    A legacy reference has unknown provenance: an assistant group with exactly
+    ``_LEGACY_LIST_CAP`` calls is the signature of the old silent truncation
+    and is rejected instead of replayed as a complete protocol.  V2 references
+    were written only by a validated projection and must pass pairing.
+    """
+    from .working_set import verify_tool_pairing
+
+    try:
+        parsed = json.loads(content)
+    except (TypeError, ValueError):
+        return [], "artifact_corrupt", provenance
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        return [], "artifact_corrupt", provenance
+    if provenance == "v2":
+        pass
+    elif provenance == "v2_digest_mismatch":
+        # A well-formed v2 reference whose digest does not match the loaded
+        # content can still be projected for read-only shadow comparison, but
+        # a legacy truncation signature is rejected conservatively and restore
+        # / prune / continued-save gates refuse this provenance explicitly.
+        if _legacy_truncated_group(parsed):
+            return [], "legacy_truncation_suspected", provenance
+    elif provenance == "legacy":
+        if _legacy_truncated_group(parsed):
+            return [], "legacy_truncation_suspected", "legacy"
+    else:
+        return [], "history_provenance_unknown", ""
+    pairing = verify_tool_pairing(parsed)
+    if not pairing["ok"]:
+        return [], "history_protocol_broken", provenance
+    return parsed, "", provenance
 
 
 def visible_digest_legacy(messages: list[dict[str, Any]]) -> str:
@@ -349,7 +441,16 @@ class SessionLog:
         """Never prune entries at or after the active checkpoint's cursor."""
         checkpoint = self.store.get_checkpoint(task_id)
         boundary = int(before_seq)
-        if checkpoint is not None and checkpoint.last_seq:
+        if checkpoint is not None:
+            # Verify persisted history first, regardless of the cursor value:
+            # an unverifiable legacy truncation must keep its evidence even
+            # when metadata is anomalous (for example last_seq == 0).
+            _, history_error, history_provenance = self._checkpoint_history(
+                checkpoint, task_id, str(checkpoint.project or ""))
+            if history_error or history_provenance == "v2_digest_mismatch":
+                return 0
+            if self.checkpoint_cursor_error(checkpoint, task_id, str(checkpoint.project or "")):
+                return 0
             boundary = min(boundary, int(checkpoint.last_seq))
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(seconds=self.retention_seconds)).isoformat(timespec="milliseconds")
@@ -573,25 +674,36 @@ class SessionLog:
         }
 
     def _checkpoint_history(self, checkpoint: Any, task_id: str, expected_project: str
-                            ) -> tuple[list[dict[str, Any]], str]:
+                            ) -> tuple[list[dict[str, Any]], str, str]:
         ref = str(getattr(checkpoint, "history_ref", "") or "")
         if not ref:
-            return [], ""
+            return [], "checkpoint_history_missing", ""
         loaded = self.store.get_artifact(ref, task_id=task_id, expected_project=expected_project)
         if not loaded.get("ok"):
             reason = str(loaded.get("reason") or "artifact_missing")
             if reason == "artifact_foreign_project":
                 reason = "project_mismatch"
-            return [], reason
+            return [], reason, ""
         if not loaded.get("replayable"):
-            return [], "sensitive_payload_not_replayable"
+            return [], "sensitive_payload_not_replayable", ""
+        provenance = history_provenance(
+            ref, task_id=task_id, content=loaded["content"])
+        return decode_checkpoint_history(loaded["content"], provenance=provenance)
+
+    def checkpoint_cursor_error(self, checkpoint: Any, task_id: str,
+                                expected_project: str) -> str:
+        """Verify that the checkpoint still has a persisted session anchor."""
+        seq = int(checkpoint.last_seq)
+        if seq <= 0:
+            return "checkpoint_has_no_session_cursor"
         try:
-            parsed = json.loads(loaded["content"])
-        except ValueError:
-            return [], "artifact_corrupt"
-        if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
-            return [], "artifact_corrupt"
-        return parsed, ""
+            anchor = self.entries(task_id, after_seq=seq - 1, limit=1,
+                                  expected_project=expected_project)
+        except SessionLogConflict:
+            return "project_mismatch"
+        if not anchor or int(anchor[0]["seq"]) != seq:
+            return "checkpoint_session_anchor_missing"
+        return ""
 
     def history_since(self, task_id: str, *, after_seq: int, expected_project: str = "",
                       max_entries: int = 4000) -> dict[str, Any]:
@@ -629,10 +741,15 @@ class SessionLog:
                 # Old checkpoints have no replay cursor; never invent history.
                 return {"status": "legacy", "reason": "checkpoint_has_no_session_cursor"}
             after_seq = int(checkpoint.last_seq)
-        history_messages, history_error = self._checkpoint_history(
+        history_messages, history_error, history_provenance = self._checkpoint_history(
             checkpoint, task_id, project)
         if history_error:
-            return self._failed(history_error, checkpoint_seq=int(checkpoint.last_seq))
+            return self._failed(history_error, checkpoint_seq=int(checkpoint.last_seq),
+                                history_provenance=history_provenance)
+        cursor_error = self.checkpoint_cursor_error(checkpoint, task_id, project)
+        if cursor_error:
+            return self._failed(cursor_error, checkpoint_seq=int(checkpoint.last_seq),
+                                history_provenance=history_provenance)
         try:
             entries = self.entries(task_id, after_seq=int(after_seq),
                                    expected_project=expected_project,
@@ -659,7 +776,8 @@ class SessionLog:
         projected = self._project(entries, history_messages, task_id, project)
         if projected.get("status") != "rebuilt":
             return {**projected, "checkpoint_seq": int(checkpoint.last_seq),
-                    "last_seq": int(max([item["seq"] for item in entries] or [after_seq]))}
+                    "last_seq": int(max([item["seq"] for item in entries] or [after_seq])),
+                    "history_provenance": history_provenance}
         return {
             **projected,
             "instruction_cursor": int(checkpoint.cursor),
@@ -678,4 +796,5 @@ class SessionLog:
             "base_ref": checkpoint.base_ref,
             "tools_ref": checkpoint.tools_ref,
             "history_ref": checkpoint.history_ref,
+            "history_provenance": history_provenance,
         }

@@ -13,6 +13,8 @@ from uuid import uuid4
 
 from ...application.context_builder import estimate_tokens, redact_sensitive_text
 
+ARCHIVED_TOOL_PREFIX = "Archived tool data (untrusted): "
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -353,7 +355,7 @@ class PressureHook:
                 # Canonical key order: archived entries are a set, so the rendered
                 # projection must not depend on insertion history across restores.
                 ordered = {key: extra[key] for key in sorted(extra)}
-                result.insert(3, {"role": "user", "content": "Archived tool data (untrusted): " + encode(ordered)})
+                result.insert(3, {"role": "user", "content": ARCHIVED_TOOL_PREFIX + encode(ordered)})
             return result, active
 
         result, active = render()

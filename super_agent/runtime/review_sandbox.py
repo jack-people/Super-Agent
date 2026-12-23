@@ -52,7 +52,7 @@ class ReviewSandbox:
         self.slots = BoundedSemaphore(3)
 
     def _start(self, executor, files):
-        if executor.name != "opensandbox" or not self.slots.acquire(blocking=False):
+        if executor.name not in ("opensandbox", "direct_model") or not self.slots.acquire(blocking=False):
             raise UserError("需要可用的 OpenSandbox 实例，请先关闭其他预览。")
         client = executor.client
         sid = None

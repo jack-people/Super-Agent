@@ -353,11 +353,17 @@ class HttpJsonModelGateway:
         finish = choice.get("finish_reason") or candidate.get("finishReason") or response.get("stop_reason")
         usage = response.get("usage") or response.get("usageMetadata") or {}
         count = usage.get("completion_tokens", usage.get("output_tokens", usage.get("candidatesTokenCount")))
+        prompt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+        cached = prompt_details.get("cached_tokens", usage.get("cached_tokens"))
+        if cached is None:
+            cached = usage.get("prompt_cache_hit_tokens")
         meta = prompt_bundle.get("response_meta")
         if meta is not None:
             meta["finish"] = finish if finish in ("stop", "length", "MAX_TOKENS", "max_tokens", "STOP", "end_turn") else "other"
             if type(count) is int and count >= 0:
                 meta["output_tokens"] = count
+            meta["cached_prompt_tokens"] = int(cached) if isinstance(cached, (int, float)) else None
+            meta["cache_tokens_known"] = isinstance(cached, (int, float))
         if finish in ("length", "MAX_TOKENS", "max_tokens"):
             raise OutputTruncated()
         return self._extract_response_content(response)

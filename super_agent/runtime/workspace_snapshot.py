@@ -98,6 +98,7 @@ class WorkspaceSnapshotStore:
         binding_version: int = 0,
         base_commit: str = "",
         request_id: str = "",
+        include_unchanged: bool = False,
     ) -> dict[str, Any] | None:
         wt_root = Path(repo_worktree).resolve()
         if not wt_root.exists() or not wt_root.is_dir():
@@ -118,14 +119,16 @@ class WorkspaceSnapshotStore:
 
         incomplete: list[str] = []
         deleted_proc = subprocess.run(
-            [git_bin, "-C", str(wt_root), "ls-files", "--deleted"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False,
+            [git_bin, "-C", str(wt_root), "ls-files", "--deleted", "-z"],
+            capture_output=True, text=False, timeout=15, shell=False,
         )
         deleted: list[str] = []
         deleted_set: set[str] = set()
         if deleted_proc.returncode == 0:
-            for line in deleted_proc.stdout.splitlines():
-                raw_line = line.strip()
+            for raw_bytes in deleted_proc.stdout.split(b"\0"):
+                if not raw_bytes:
+                    continue
+                raw_line = raw_bytes.decode("utf-8", errors="replace")
                 if not raw_line:
                     continue
                 safe_rel = _safe_rel_posix(raw_line)
@@ -146,29 +149,64 @@ class WorkspaceSnapshotStore:
         )
         candidate_paths: list[str] = []
         if porcelain_z.returncode == 0 and porcelain_z.stdout:
-            tokens = porcelain_z.stdout.decode("utf-8", errors="replace").split("\x00")
+            tokens = porcelain_z.stdout.split(b"\x00")
             i = 0
             while i < len(tokens):
                 entry = tokens[i]
                 i += 1
                 if not entry or len(entry) < 4:
                     continue
-                code = entry[:2]
-                rel = entry[3:]
-                if "R" in code or "C" in code:
+                code = entry[:2].decode("ascii", errors="replace")
+                rel = entry[3:].decode("utf-8", errors="replace")
+                if "R" in code:
                     # Next token is original path in `-z` output
                     if i < len(tokens):
-                        orig_rel = tokens[i]
+                        orig_rel = tokens[i].decode("utf-8", errors="replace")
                         i += 1
                         safe_orig = _safe_rel_posix(orig_rel)
                         if safe_orig is not None and safe_orig.as_posix() not in deleted_set:
                             deleted_set.add(safe_orig.as_posix())
                             deleted.append(safe_orig.as_posix())
-                if code.strip() == "D":
+                if "D" in code:
+                    safe_deleted = _safe_rel_posix(rel)
+                    if safe_deleted is not None and safe_deleted.as_posix() not in deleted_set:
+                        deleted_set.add(safe_deleted.as_posix())
+                        deleted.append(safe_deleted.as_posix())
+                    elif safe_deleted is None:
+                        incomplete.append("unsafe_path")
                     continue
                 candidate_paths.append(rel)
         elif porcelain_z.returncode != 0:
             incomplete.append("status_list_unavailable")
+
+        # Git can report a staged deletion while the same path has already been
+        # recreated in the working tree. Snapshots describe the final worktree,
+        # so a present path must be captured as a file instead of remaining in
+        # the deletion set.
+        for posix in list(deleted):
+            worktree_path = wt_root / posix
+            if worktree_path.exists():
+                deleted_set.discard(posix)
+                deleted.remove(posix)
+                if posix not in candidate_paths:
+                    candidate_paths.append(posix)
+
+        # A delivery snapshot must describe the complete deliverable workspace, not
+        # only the changed paths, so unchanged tracked files (tests, docs, etc.) are
+        # included alongside the edits. Resume checkpoints keep the compact default.
+        if include_unchanged:
+            tracked_proc = subprocess.run(
+                [git_bin, "-C", str(wt_root), "ls-files", "-z"],
+                capture_output=True, text=False, timeout=15, shell=False,
+            )
+            if tracked_proc.returncode == 0:
+                seen = set(candidate_paths)
+                for rel in tracked_proc.stdout.decode("utf-8", errors="replace").split("\x00"):
+                    if rel and rel not in seen and rel not in deleted_set:
+                        seen.add(rel)
+                        candidate_paths.append(rel)
+            else:
+                incomplete.append("tracked_list_unavailable")
 
         files: dict[str, str] = {}
         total_bytes = 0

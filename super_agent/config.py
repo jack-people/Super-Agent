@@ -144,6 +144,19 @@ class Config:
     memory_max_items: int = 3
     memory_markdown_max_chars: int = 3000
     memory_thread_summary_threshold: int = 8
+    # Asynchronous memory extraction. Disabled by default; shadow mode never
+    # publishes model decisions to the durable memory table.
+    memory_background_enabled: bool = False
+    memory_background_mode: str = "shadow"
+    memory_background_interval_seconds: float = 5.0
+    memory_background_max_workers: int = 1
+    memory_background_max_tasks_per_tick: int = 4
+    memory_background_owner_id: str = ""
+    # Fourth-stage controlled auto publication. Empty scopes means all scopes;
+    # production rollout should keep this limited to explicitly approved scopes.
+    memory_auto_publish_enabled: bool = False
+    memory_auto_publish_max_items: int = 1
+    memory_auto_publish_scopes: tuple[str, ...] = ("resident",)
     # V0.4.1 Section 3.3 Context Organization & Token Budgeting
     router_context_token_budget: int = 3200
     worker_context_token_budget: int = 6000
@@ -495,6 +508,30 @@ class Config:
             raise UserError("memory_markdown_max_chars must be between 200 and 20000")
         if type(self.memory_thread_summary_threshold) is not int or not 4 <= self.memory_thread_summary_threshold <= 100:
             raise UserError("memory_thread_summary_threshold must be between 4 and 100")
+        if type(self.memory_background_enabled) is not bool:
+            raise UserError("memory_background_enabled must be boolean")
+        if self.memory_background_mode not in ("shadow", "active"):
+            raise UserError("memory_background_mode must be shadow or active")
+        if isinstance(self.memory_background_interval_seconds, bool) or not isinstance(self.memory_background_interval_seconds, (int, float)) or not math.isfinite(self.memory_background_interval_seconds) or not 0.5 <= self.memory_background_interval_seconds <= 3600:
+            raise UserError("memory_background_interval_seconds must be between 0.5 and 3600")
+        if type(self.memory_background_max_workers) is not int or not 1 <= self.memory_background_max_workers <= 2:
+            raise UserError("memory_background_max_workers must be between 1 and 2")
+        if type(self.memory_background_max_tasks_per_tick) is not int or not 1 <= self.memory_background_max_tasks_per_tick <= 100:
+            raise UserError("memory_background_max_tasks_per_tick must be between 1 and 100")
+        if not isinstance(self.memory_background_owner_id, str) or len(self.memory_background_owner_id) > 200:
+            raise UserError("memory_background_owner_id must be a string of at most 200 characters")
+        if self.memory_background_enabled and self.memory_background_mode == "active" and not self.memory_background_owner_id.strip():
+            raise UserError("active memory background requires memory_background_owner_id")
+        if type(self.memory_auto_publish_enabled) is not bool:
+            raise UserError("memory_auto_publish_enabled must be boolean")
+        if type(self.memory_auto_publish_max_items) is not int or not 1 <= self.memory_auto_publish_max_items <= 10:
+            raise UserError("memory_auto_publish_max_items must be between 1 and 10")
+        if not isinstance(self.memory_auto_publish_scopes, (list, tuple)) or any(
+            str(scope) not in {"task", "project", "resident", "preference"}
+            for scope in self.memory_auto_publish_scopes
+        ):
+            raise UserError("memory_auto_publish_scopes contains an unknown scope")
+        object.__setattr__(self, "memory_auto_publish_scopes", tuple(dict.fromkeys(self.memory_auto_publish_scopes)))
         if type(self.router_context_token_budget) is not int or not 512 <= self.router_context_token_budget <= 64000:
             raise UserError("router_context_token_budget must be between 512 and 64000")
         if type(self.worker_context_token_budget) is not int or not 1024 <= self.worker_context_token_budget <= 128000:

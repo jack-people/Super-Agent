@@ -106,14 +106,19 @@ def _reusable_conclusions(jit_manager) -> list[dict[str, str]]:
     for info in items:
         if str(getattr(info, "status", "valid")) != "valid":
             continue
-        text = str(getattr(info, "content", "") or "")
+        text = str(getattr(info, "content", "") or "").strip()
+        # Keep provenance markers ([observation] / [inference][needs_review]) on
+        # the candidate text: stripping them would present unverified inference as
+        # an observed fact during human review.
+        body = text
         for prefix in ("[observation] ", "[inference][needs_review] "):
-            if text.startswith(prefix):
-                text = text[len(prefix):]
-        text = text.strip()
-        if len(text) < 12:
+            if body.startswith(prefix):
+                body = body[len(prefix):]
+                break
+        body = body.strip()
+        if len(body) < 12:
             continue
-        lowered = text.lower().strip(" .!。！")
+        lowered = body.lower().strip(" .!。！")
         if any(lowered == token or (lowered.startswith(token) and len(lowered) <= len(token) + 8)
                for token in _GENERIC_RECEIPT_TOKENS):
             continue
@@ -132,6 +137,12 @@ _PROMPT_WRITABLE_RULES = (
     "within a bounded number of attempts.\n"
     "- When finished, stop calling tools and reply with a concise final summary: changed files, exact verification "
     "commands and their results, and any remaining issues or pending steps."
+)
+
+_CONTEXT_TOOL_RULES = (
+    "Context step tools://n"
+    "- WORKING STATE is authoritative; use its revision for update_task_state/step_complete and re-read it after VERSION_CONFLICT.\n"
+    "- step_complete(step, revision, artifact_refs, pending_checks): artifact_refs must list existing workspace-relative file paths changed by this step (for example app.py), never tool_output-... context IDs. pending_checks must list check profile IDs returned by run_check (for example python_compile) or be empty; do not put acceptance prose there. The program runs checks on the current snapshot and returns VERIFICATION_RESULT; fix the reported cause and resubmit when it is not verified.\n"
 )
 
 _PROMPT_READONLY_RULES = (
@@ -763,6 +774,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     "Only syntax and startup checks are allowed. The host performs these on submission. "
                     "Do not run, write or modify functional tests to prove your implementation. "
                     "Summarize changes and remaining limitations.")
+            if jit_manager is not None:
+                system_prompt = system_prompt + "\n" + _CONTEXT_TOOL_RULES
 
             def current_handle() -> SandboxHandle:
                 nonlocal handle, sandbox_id
@@ -1520,8 +1533,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
                             cancelled=cancelled,
                         )
                 statuses = {str(r.get("status") or "not_verified") for r in records}
+                reason_code = ""
                 if missing:
-                    status, reason = "not_verified", "missing artifact refs: " + ",".join(missing)
+                    status, reason = "not_verified", (
+                        "missing artifact refs (must be existing workspace file paths): " + ",".join(missing)
+                    )
+                    reason_code = "ARTIFACT_REFS_MISSING"
                 elif records and statuses == {"passed"}:
                     status, reason = "passed", ""
                 elif "failed" in statuses:
@@ -1551,6 +1568,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return {
                     "status": status, "task_id": task["id"],
                     "step_id": request.get("step_id"), "scope": request.get("step_id"),
+                    "reason_code": reason_code,
                     "profile": records[0].get("profile") if records else "",
                     "check_id": records[0].get("check_id") if records else "",
                     "checks": records, "required_checks": required,
@@ -1958,7 +1976,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             ),
         }
         if returncode == 0:
-            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta)
+            self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
+                                         include_unchanged=True)
         result = SimulatedExecutor._write_report(
             workspace,
             task,

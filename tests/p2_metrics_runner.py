@@ -119,6 +119,10 @@ def collect(variant: str, flags: dict, sample: int) -> dict:
         "pre_restore": ({
             "main_requests": pre_restore.get("main_requests"),
             "review_calls": pre_restore.get("review_calls"),
+            "review_tokens": pre_restore.get("review_tokens"),
+            "main_prompt_tokens": pre_restore.get("main_prompt_tokens"),
+            "main_completion_tokens": pre_restore.get("main_completion_tokens"),
+            "request_bytes_total": pre_restore.get("request_bytes_total"),
         } if pre_restore is not None else None),
         "full_task": (
             {
@@ -126,9 +130,21 @@ def collect(variant: str, flags: dict, sample: int) -> dict:
                 + (report.get("main_requests") or 0),
                 "review_calls": (pre_restore.get("review_calls") or 0)
                 + (report.get("review_calls") or 0),
+                "review_tokens": (pre_restore.get("review_tokens") or 0)
+                + (report.get("review_tokens") or 0),
+                "main_prompt_tokens": (pre_restore.get("main_prompt_tokens") or 0)
+                + (report.get("main_prompt_tokens") or 0),
+                "main_completion_tokens": (pre_restore.get("main_completion_tokens") or 0)
+                + (report.get("main_completion_tokens") or 0),
+                "request_bytes_total": (pre_restore.get("request_bytes_total") or 0)
+                + (report.get("request_bytes_total") or 0),
             } if pre_restore is not None else {
                 "main_requests": report.get("main_requests"),
                 "review_calls": report.get("review_calls"),
+                "review_tokens": report.get("review_tokens"),
+                "main_prompt_tokens": report.get("main_prompt_tokens"),
+                "main_completion_tokens": report.get("main_completion_tokens"),
+                "request_bytes_total": report.get("request_bytes_total"),
             }),
     }
     return sample_data

@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import date
 from decimal import Decimal, ROUND_CEILING
+from pathlib import Path
 import sqlite3
 import time
 
@@ -12,10 +13,18 @@ class BudgetExceeded(Exception):
 
 class WorkerBudget:
     def __init__(self, path, task_id, config):
-        self.path = path
+        self.path = Path(path)
         self.task_id = task_id
         self.config = config
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self.require_existing = bool(getattr(config, "cross_node_enabled", False))
+        if self.require_existing:
+            try:
+                with closing(self._connect()) as db:
+                    db.execute("SELECT id,task,day,tokens,nano_usd,pending FROM charges LIMIT 0")
+            except sqlite3.Error as exc:
+                raise BudgetExceeded("shared_budget_ledger_unavailable") from exc
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         schema = """
                 CREATE TABLE IF NOT EXISTS charges (
                     id INTEGER PRIMARY KEY, task TEXT, day TEXT,
@@ -37,6 +46,14 @@ class WorkerBudget:
                     raise
                 time.sleep(0.05 * (attempt + 1))
 
+    def _connect(self):
+        if not self.require_existing:
+            return sqlite3.connect(self.path, timeout=10)
+        try:
+            return sqlite3.connect(self.path.resolve().as_uri() + "?mode=rw", uri=True, timeout=10)
+        except sqlite3.Error as exc:
+            raise BudgetExceeded("shared_budget_ledger_unavailable") from exc
+
     def _price(self, inputs, outputs):
         c = self.config
         cost = (Decimal(str(c.executor_input_usd_per_million)) * inputs
@@ -57,7 +74,7 @@ class WorkerBudget:
         charge = self._price(inputs, max_output)
         day = date.today().isoformat()
         c = self.config
-        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+        with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             tokens, cost, daily, _ = self._totals(db, day)
             if c.executor_task_tokens and tokens + inputs + max_output > c.executor_task_tokens:
@@ -76,12 +93,12 @@ class WorkerBudget:
         inputs, outputs = usage.get("prompt_tokens"), usage.get("completion_tokens")
         if type(inputs) is not int or inputs <= 0 or type(outputs) is not int or outputs < 0:
             return
-        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+        with closing(self._connect()) as db, db:
             db.execute("UPDATE charges SET tokens=?,nano_usd=?,pending=0 WHERE id=? AND task=? AND pending=1",
                        (inputs + outputs, self._price(inputs, outputs), reservation, self.task_id))
 
     def snapshot(self):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             tokens, cost, daily, pending = self._totals(db, date.today().isoformat())
         return {"task_tokens": tokens, "task_estimated_usd": cost / 1e9,
                 "daily_estimated_usd": daily / 1e9, "unconfirmed_requests": pending}
