@@ -530,4 +530,8 @@ class BackgroundJobManager:
         for ctrl in controls:
             thread_obj = ctrl.get("thread")
             if thread_obj is not None and thread_obj.is_alive():
-                thread_obj.join(timeout=3.0)
+                # Process-tree termination on Windows can take several
+                # seconds when taskkill is waiting on a descendant.  Give the
+                # worker enough time to finish its finally block before the
+                # caller removes its temporary workspace.
+                thread_obj.join(timeout=8.0)

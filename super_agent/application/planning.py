@@ -130,7 +130,14 @@ def plan_with_tools(gateway, bundle, slow_input, session):
             elif transient:
                 stage = "transport"
             meta["stage"] = stage
-            session.planning_errors.append(meta)
+            # Keep planning diagnostics stable and independent from provider
+            # response metadata (for example cached-token accounting fields
+            # added to response_meta by the gateway).
+            planning_error = {"call": meta["call"], "stage": stage}
+            for key in ("finish", "output_tokens"):
+                if key in meta:
+                    planning_error[key] = meta[key]
+            session.planning_errors.append(planning_error)
             if retries >= (1 if transient else 2) or session.calls >= 6 or monotonic() >= session.deadline:
                 if transient and not session.audit and all(e["stage"] == "transport" for e in session.planning_errors):
                     raise  # Preserve configured offline rules before any tool use.
