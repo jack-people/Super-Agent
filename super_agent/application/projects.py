@@ -156,6 +156,10 @@ def _default_git_init(repo_dir: Path) -> None:
     env.pop("GIT_WORK_TREE", None)
     common = [
         "git",
+        # Windows runners may place temporary managed projects below a long
+        # sandbox path.  Enabling Git's long-path handling is harmless on
+        # POSIX and prevents the initial empty commit from failing there.
+        "-c", "core.longpaths=true",
         "-c", "user.name=Super-Agent",
         "-c", "user.email=noreply@super-agent.local",
     ]

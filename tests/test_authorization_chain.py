@@ -39,8 +39,11 @@ def _make_dir_link(link: Path, target: Path) -> None:
         os.symlink(target, link, target_is_directory=True)
     except (OSError, NotImplementedError):
         if os.name == "nt":
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                           check=True, capture_output=True)
+            try:
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                               check=True, capture_output=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise unittest.SkipTest("directory junction creation is unavailable") from exc
         else:
             raise
 
