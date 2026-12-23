@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import threading
@@ -13,6 +14,8 @@ from ..domain.errors import UserError
 
 _FORBIDDEN_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".git"}
 _REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_SHA_RE = re.compile(r"[0-9a-f]{40,64}")
+_BROWSE_ENTRY_LIMIT = 500
 _CREATE_LOCKS_GUARD = threading.Lock()
 _CREATE_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
 
@@ -171,6 +174,92 @@ def _default_git_init(repo_dir: Path) -> None:
         raise UserError("git repository verification failed")
 
 
+def _verify_local_project_repo(repo_dir: Path) -> str:
+    """Require a local project directory to be a Git repository root with a HEAD commit."""
+    env = dict(os.environ)
+    env.pop("GIT_DIR", None)
+    env.pop("GIT_WORK_TREE", None)
+    common = ["git", "-c", "core.longpaths=true"]
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [*common, "-C", str(repo_dir), *args],
+            env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=15, shell=False,
+        )
+
+    try:
+        top = run("rev-parse", "--show-toplevel")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UserError("本地 Git 校验失败：无法执行 git") from exc
+    if top.returncode != 0 or not top.stdout.strip():
+        raise UserError("本地目录必须是 Git 仓库根目录（请先在该目录执行 git init 并提交）")
+    try:
+        top_path = Path(top.stdout.strip()).resolve(strict=True)
+    except OSError as exc:
+        raise UserError("本地目录必须是 Git 仓库根目录") from exc
+    if top_path != repo_dir.resolve():
+        raise UserError("请选择 Git 仓库的根目录，而不是仓库内的子目录")
+    head = run("rev-parse", "--verify", "HEAD")
+    sha = head.stdout.strip() if head.returncode == 0 else ""
+    if not _SHA_RE.fullmatch(sha):
+        raise UserError("本地 Git 仓库至少需要一次提交（HEAD）")
+    return sha
+
+
+def browse_local_directories(raw_path: str | None = None) -> dict:
+    """List immediate subdirectories for the local project directory picker.
+
+    Read-only: returns directory names only, never file contents, and skips
+    hidden entries, symlinks and junctions.
+    """
+    raw = str(raw_path or "").strip()
+    if "\x00" in raw:
+        raise UserError("无效的目录路径")
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        raise UserError("不支持网络共享路径")
+    target = Path(raw).expanduser() if raw else Path.home()
+    if not target.is_absolute():
+        raise UserError("请提供本地目录的绝对路径")
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError as exc:
+        raise UserError("目录不存在或无法访问") from exc
+    if not resolved.is_dir():
+        raise UserError("所选路径不是目录")
+    names: list[str] = []
+    try:
+        with os.scandir(resolved) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                if _is_reparse_or_symlink(Path(entry.path)):
+                    continue
+                names.append(entry.name)
+    except OSError as exc:
+        raise UserError("目录无法读取") from exc
+    names.sort(key=str.lower)
+    truncated = len(names) > _BROWSE_ENTRY_LIMIT
+    dirs = [{"name": name, "path": str(resolved / name)} for name in names[:_BROWSE_ENTRY_LIMIT]]
+    if os.name == "nt":
+        roots = [f"{letter}:\\" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{letter}:\\")]
+    else:
+        roots = ["/"]
+    parent = "" if resolved.parent == resolved else str(resolved.parent)
+    return {
+        "path": str(resolved),
+        "parent": parent,
+        "roots": roots,
+        "dirs": dirs,
+        "truncated": truncated,
+    }
+
+
 class ProjectService:
     """Manage project records, access control, and managed Git base repositories."""
 
@@ -275,6 +364,19 @@ class ProjectService:
             existing_roots = tuple(
                 r["root_ref"] for r in db.execute("SELECT root_ref FROM projects WHERE id<>?", (project_id,)).fetchall()
             )
+        try:
+            candidate_resolved = Path(root_ref).expanduser().resolve(strict=True)
+        except OSError:
+            candidate_resolved = None
+        if candidate_resolved is not None:
+            for existing in existing_roots:
+                if not existing:
+                    continue
+                try:
+                    if Path(existing).resolve(strict=False) == candidate_resolved:
+                        raise UserError("该本地目录已注册为项目")
+                except OSError:
+                    continue
         forbidden = [self.state_dir] if self.state_dir else []
         if getattr(self.config, "managed_workspace_root", ""):
             forbidden.append(self.config.managed_workspace_root)
@@ -298,6 +400,36 @@ class ProjectService:
                 (project_id, owner, source, "owner", 1, stamp),
             )
             return dict(db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone())
+
+    def register_local_project(
+        self,
+        *,
+        repository: str,
+        owner: str,
+        source: str,
+        display_name: str,
+        root_ref: str,
+    ) -> dict:
+        """Register an existing local Git repository as a project."""
+        raw = str(root_ref or "").strip()
+        if not raw:
+            raise UserError("请选择本地项目目录")
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            raise UserError("本地项目目录必须是绝对路径")
+        if not candidate.is_dir():
+            raise UserError("本地项目目录不存在或不是文件夹")
+        resolved = candidate.resolve(strict=True)
+        _verify_local_project_repo(resolved)
+        name = str(display_name or "").strip()[:120] or resolved.name or str(resolved)
+        return self.register_project(
+            project_id=uuid.uuid4().hex,
+            repository=repository,
+            owner=owner,
+            source=source,
+            display_name=name,
+            root_ref=str(candidate),
+        )
 
     def list_projects(self, principal: str, *, source: str | None = None, repository: str | None = None) -> list[dict]:
         sql = (

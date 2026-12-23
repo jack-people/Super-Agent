@@ -233,6 +233,12 @@ function mountDashboard(initialAuthed, options = {}) {
         }
         return result(receiptView(receipt), 202);
       }
+      if (url.startsWith('/api/projects/register')) {
+        posts.push({ url, payload, headers: fetchOptions.headers });
+        const created = { id: 'proj-local', display_name: payload.display_name || 'repo-local', kind: 'registered', status: 'active', repository: payload.repository };
+        projects.push(created);
+        return result(created, 201);
+      }
       posts.push({ url, payload, headers: fetchOptions.headers });
       return result({ ok: true });
     }
@@ -241,6 +247,13 @@ function mountDashboard(initialAuthed, options = {}) {
       candidates: ['gate', 'interaction'], proposed: 'progress', decision_ms: 3
     }] });
     if (url === '/api/status') return result(status);
+    if (url.startsWith('/api/fs/dirs')) {
+      const qIndex = url.indexOf('?');
+      const params = new URLSearchParams(qIndex >= 0 ? url.slice(qIndex + 1) : '');
+      const p = params.get('path') || '/home/tester';
+      const dirs = p === '/home/tester' ? [{ name: 'repo-local', path: '/home/tester/repo-local' }] : [];
+      return result({ path: p, parent: p === '/' ? '' : '/home', roots: ['/'], dirs, truncated: false });
+    }
     if (url.startsWith('/api/projects')) return result({ projects: projects.map(p => ({ ...p })) });
     if (url.startsWith('/api/recovery/')) return result({ candidates: [] });
     if (url === '/api/sidebar') return result({ tasks, threads });
@@ -619,6 +632,35 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('chat-title').textContent, '在 A 中完成需求');
     const lastPost = page.posts[0];
     assert.equal(lastPost.payload.project_id, 'proj-a');
+  }
+
+  // 13. Local directory projects: browse folders and register a local Git repository.
+  {
+    const projects = [{ id: 'proj-a', display_name: '项目 A', status: 'active' }];
+    const page = mountDashboard(true, { projects });
+    await page.settle();
+    await page.elements.get('project-local').click();
+    await page.settle();
+    const dialog = page.elements.get('local-project');
+    assert.equal(dialog.open, true, 'local directory dialog opens');
+    assert.equal(page.elements.get('local-project-path').value, '/home/tester');
+    const entries = page.elements.get('local-project-list').querySelectorAll('.local-project-item');
+    const repoEntry = entries.find(item => item.textContent.includes('repo-local'));
+    assert.ok(repoEntry, 'subdirectory entry is listed');
+    await repoEntry.click();
+    await page.settle();
+    assert.equal(page.elements.get('local-project-path').value, '/home/tester/repo-local');
+    page.elements.get('local-project-name').value = '本地仓库';
+    await page.elements.get('local-project-submit').click();
+    await page.settle();
+    const registerPost = page.posts.find(p => p.url.startsWith('/api/projects/register'));
+    assert.ok(registerPost, 'register request sent');
+    assert.equal(registerPost.payload.root_ref, '/home/tester/repo-local');
+    assert.equal(registerPost.payload.display_name, '本地仓库');
+    assert.equal(registerPost.payload.repository, 'example/demo');
+    assert.equal(dialog.open, false, 'dialog closes after creation');
+    assert.match(page.elements.get('project-feedback').textContent, /已从本地目录创建/);
+    assert.equal(page.elements.get('project-select').value, 'proj-local');
   }
 
   console.log('PASS dashboard: immediate ack, non-blocking composer, receipt polling, recovery, clarification, rounds, review, auth, deletion, project isolation');

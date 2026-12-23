@@ -12,6 +12,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .adapters.github import github_event
+from .application.projects import browse_local_directories
 from .core import Application, UserError
 
 MAX_BODY = 65536
@@ -80,7 +81,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 return True
             # Stage E: project selection and recovery candidate reads are part
             # of the same trusted local dashboard surface.
-            if path == "/api/projects" or path.startswith("/api/recovery/"):
+            if path in ("/api/projects", "/api/projects/register", "/api/fs/dirs") or path.startswith("/api/recovery/"):
                 return True
             parts = path.split("/")
             return (len(parts) == 5 and parts[1:3] == ["api", "tasks"]
@@ -291,6 +292,12 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                                     "authenticated": self.local_dashboard(path) or self.is_authenticated()})
                 elif path == "/api/projects":
                     self.send(200, {"projects": self._list_projects(app, parse_qs(urlsplit(self.path).query))})
+                elif path == "/api/fs/dirs":
+                    if not self.local_dashboard(path) and not self.is_authenticated():
+                        self.send(401, {"error": "authentication required"})
+                        return
+                    query = parse_qs(urlsplit(self.path).query)
+                    self.send(200, browse_local_directories((query.get("path") or [""])[0]))
                 elif path == "/api/recovery/candidates":
                     self.send(200, {"candidates": self._recovery_candidates(app, parse_qs(urlsplit(self.path).query))})
                 elif path.startswith("/api/recovery/choices/"):
@@ -480,6 +487,23 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     )
                     self.send(201, {key: created.get(key) for key in
                                     ("id", "repository", "display_name", "status", "binding_version")})
+                elif path == "/api/projects/register":
+                    actor = self._scope_actor(parse_qs(urlsplit(self.path).query))
+                    if actor is None:
+                        raise UserError("a trusted actor is required to create a project")
+                    if getattr(app.engine.config, "workspace_mode", "isolated") != "isolated":
+                        raise UserError("project creation is disabled in legacy mode")
+                    repository = str(data.get("repository") or app.engine.config.repository or "").strip()[:200]
+                    display_name = str(data.get("display_name") or "").strip()
+                    root_ref = str(data.get("root_ref") or "").strip()[:4096]
+                    if not repository or "://" in repository or ".." in repository:
+                        raise UserError("repository must be a controlled logical name")
+                    created = app.projects.register_local_project(
+                        repository=repository, owner=actor, source="manual",
+                        display_name=display_name, root_ref=root_ref,
+                    )
+                    self.send(201, {key: created.get(key) for key in
+                                    ("id", "repository", "display_name", "kind", "status", "binding_version")})
                 elif path == "/api/events":
                     if data.get("source") != "manual":
                         raise UserError("manual endpoint only accepts source=manual; GitHub requires signed webhook")

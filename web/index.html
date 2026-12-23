@@ -699,6 +699,21 @@ button,input,textarea,select{font:inherit}
 .diff-add,.diff-del{display:block;width:max-content;min-width:100%}
 .diff-add{background:#12433360;color:#8cf2bc}
 .diff-del{background:#5d273260;color:#ffabae}
+#local-project{width:min(640px,94vw);max-height:86vh;margin:auto;padding:0;
+  background:var(--sidebar-bg);color:var(--text);border:1px solid var(--line-strong);border-radius:16px;box-shadow:var(--shadow-md)}
+#local-project[open]{display:flex;flex-direction:column}
+#local-project::backdrop{background:#03060bc9}
+.local-project-body{display:flex;flex-direction:column;gap:10px;padding:14px 16px;min-height:0}
+.local-project-row{display:flex;gap:8px;align-items:center}
+.local-project-row input{flex:1;min-width:0;background:var(--surface);color:var(--text);border:1px solid var(--line-strong);border-radius:8px;padding:7px 10px;font-size:12.5px}
+.local-project-roots{display:flex;gap:6px;flex-wrap:wrap}
+.local-project-list{flex:1;min-height:150px;max-height:300px;overflow:auto;border:1px solid var(--line);border-radius:10px;
+  background:var(--surface-subtle);padding:6px;display:flex;flex-direction:column;gap:2px}
+.local-project-item{display:flex;align-items:center;width:100%;text-align:left;border:0;background:transparent;color:var(--text-secondary);
+  padding:7px 9px;border-radius:7px;cursor:pointer;font-size:12.5px;overflow-wrap:anywhere}
+.local-project-item:hover{background:var(--accent-soft);color:var(--accent)}
+.local-project-empty{color:var(--muted);font-size:12.5px;padding:8px}
+.local-project-hint{margin:0;color:var(--muted);font-size:11.5px;line-height:1.5}
 @media (max-width: 600px){
   .chat-header{height:auto;min-height:56px;padding:8px 12px;flex-wrap:wrap}
   .chat-header-left{max-width:100%}
@@ -816,6 +831,7 @@ button,input,textarea,select{font:inherit}
           <label for="project-select" class="project-label">项目</label>
           <select id="project-select" aria-label="选择项目" style="max-width:260px"></select>
           <button type="button" class="chip-btn" id="project-new">新建空白项目</button>
+          <button type="button" class="chip-btn" id="project-local">从本地目录新建</button>
           <span id="project-feedback" class="feedback ok" role="status"></span>
         </div>
         <button type="button" class="chip-btn" id="amend-task" hidden>补充当前任务要求</button>
@@ -839,6 +855,26 @@ button,input,textarea,select{font:inherit}
   </div>
   <div class="review-bar" id="review-tabs"></div>
   <div id="review-panel" aria-live="polite"></div>
+</dialog>
+<dialog id="local-project" aria-labelledby="local-project-title">
+  <div class="review-bar">
+    <strong id="local-project-title">从本地目录新建项目</strong>
+    <button type="button" class="btn" id="local-project-close">关闭</button>
+  </div>
+  <div class="local-project-body">
+    <div class="local-project-row">
+      <input id="local-project-path" type="text" placeholder="输入或粘贴本地目录的绝对路径" autocomplete="off" spellcheck="false">
+      <button type="button" class="btn" id="local-project-go">打开</button>
+    </div>
+    <div id="local-project-roots" class="local-project-roots"></div>
+    <div id="local-project-list" class="local-project-list" role="listbox" aria-label="子目录"></div>
+    <div class="local-project-row">
+      <input id="local-project-name" type="text" maxlength="120" placeholder="项目显示名称（可选，默认取目录名）" autocomplete="off">
+      <button type="button" class="btn primary" id="local-project-submit">使用此目录</button>
+    </div>
+    <div id="local-project-error" class="error" role="alert" hidden></div>
+    <p class="local-project-hint">目录需为 Git 仓库根目录且至少有一次提交；文件不会复制，项目直接绑定该目录。</p>
+  </div>
 </dialog>
 <script>
 'use strict';
@@ -1247,7 +1283,7 @@ button,input,textarea,select{font:inherit}
     $('project-feedback').textContent = '';
     try {
       const created = await api('/api/projects?' + projectQuery(), {
-        repository: 'managed/' + (state.status.repository || 'project'),
+        repository: state.status.repository || 'project',
         display_name: '新建空白项目 ' + new Date().toLocaleString('zh-CN', { hour12: false }),
         request_id: uniqueToken(),
       });
@@ -1260,6 +1296,91 @@ button,input,textarea,select{font:inherit}
     } catch (err) {
       $('project-feedback').textContent = '创建失败：' + err.message;
     } finally {
+      button.disabled = false;
+    }
+  });
+
+  // Local directory projects: browse server-side folders and bind an existing
+  // local Git repository (no copy) to a new project.
+  let localProjectPath = '';
+  let localProjectBusy = false;
+  function renderLocalProjectList(payload) {
+    localProjectPath = payload.path || '';
+    $('local-project-path').value = localProjectPath;
+    const roots = $('local-project-roots');
+    roots.replaceChildren();
+    for (const root of (payload.roots || [])) {
+      const rootButton = node('button', root, 'chip-btn');
+      rootButton.type = 'button';
+      rootButton.addEventListener('click', () => loadLocalProjectDir(root));
+      roots.append(rootButton);
+    }
+    const list = $('local-project-list');
+    list.replaceChildren();
+    if (payload.parent) {
+      const up = node('button', '上一级目录', 'local-project-item');
+      up.type = 'button';
+      up.addEventListener('click', () => loadLocalProjectDir(payload.parent));
+      list.append(up);
+    }
+    const dirs = Array.isArray(payload.dirs) ? payload.dirs : [];
+    if (!dirs.length) list.append(node('div', '此目录下没有子目录，可直接使用当前目录。', 'local-project-empty'));
+    for (const dir of dirs) {
+      const item = node('button', dir.name + '/', 'local-project-item');
+      item.type = 'button';
+      item.addEventListener('click', () => loadLocalProjectDir(dir.path));
+      list.append(item);
+    }
+  }
+  async function loadLocalProjectDir(path) {
+    error('local-project-error', '');
+    try {
+      const payload = await api('/api/fs/dirs' + (path ? '?path=' + encodeURIComponent(path) : ''));
+      renderLocalProjectList(payload);
+    } catch (err) {
+      error('local-project-error', '读取目录失败：' + err.message);
+    }
+  }
+  function openLocalProjectDialog() {
+    if (!isAuthed()) return;
+    localProjectPath = '';
+    $('local-project-path').value = '';
+    $('local-project-name').value = '';
+    $('local-project-roots').replaceChildren();
+    $('local-project-list').replaceChildren();
+    error('local-project-error', '');
+    $('local-project').showModal();
+    void loadLocalProjectDir('');
+  }
+  $('project-local')?.addEventListener('click', openLocalProjectDialog);
+  $('local-project-close')?.addEventListener('click', () => $('local-project').close());
+  $('local-project-go')?.addEventListener('click', () => loadLocalProjectDir($('local-project-path').value.trim()));
+  $('local-project-path')?.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); loadLocalProjectDir($('local-project-path').value.trim()); }
+  });
+  $('local-project-submit')?.addEventListener('click', async () => {
+    if (localProjectBusy || !localProjectPath) return;
+    const button = $('local-project-submit');
+    localProjectBusy = true;
+    button.disabled = true;
+    error('local-project-error', '');
+    try {
+      const created = await api('/api/projects/register?' + projectQuery(), {
+        repository: state.status.repository || 'project',
+        root_ref: localProjectPath,
+        display_name: $('local-project-name').value.trim(),
+      });
+      $('local-project').close();
+      await loadProjects();
+      if (created && created.id) {
+        state.projectId = created.id;
+        renderProjectBar();
+        $('project-feedback').textContent = '已从本地目录创建并切换到新项目。';
+      }
+    } catch (err) {
+      error('local-project-error', '创建失败：' + err.message);
+    } finally {
+      localProjectBusy = false;
       button.disabled = false;
     }
   });
