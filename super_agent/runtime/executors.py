@@ -148,11 +148,17 @@ def _terminate_process_tree(process: subprocess.Popen) -> None:
     if os.name == "nt":
         taskkill = shutil.which("taskkill")
         if taskkill:
-            subprocess.run(
-                [taskkill, "/F", "/T", "/PID", str(process.pid)],
-                capture_output=True, text=True, timeout=5, shell=False,
-                encoding="utf-8", errors="replace",
-            )
+            try:
+                subprocess.run(
+                    [taskkill, "/F", "/T", "/PID", str(process.pid)],
+                    capture_output=True, text=True, timeout=5, shell=False,
+                    encoding="utf-8", errors="replace",
+                )
+            except subprocess.TimeoutExpired:
+                # taskkill can hang while a descendant is exiting.  Fall back
+                # to the parent handle instead of propagating the timeout and
+                # preventing job cleanup/application shutdown.
+                pass
         if process.poll() is None:
             process.terminate()
             try:

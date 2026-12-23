@@ -386,6 +386,14 @@ class BackgroundJobManager:
             with self._lock:
                 control["process"] = process
 
+            # Cancellation can arrive before Popen finishes registering the
+            # process handle.  Handle that window explicitly instead of
+            # allowing the command to run until its first polling iteration.
+            if cancel_event.is_set():
+                _terminate_process_tree(process)
+                self._finish_job(job_id, thread, tickets, "cancelled", notify_thread=False)
+                return
+
             def _read():
                 try:
                     assert process.stdout is not None
@@ -499,13 +507,16 @@ class BackgroundJobManager:
                 return self._snapshot(job)
             control = self._controls[job_id]
             control["cancel_event"].set()
-            proc = control.get("process")
-            thread_obj = control.get("thread")
-        if proc is not None and proc.poll() is None:
-            _terminate_process_tree(proc)
-        if thread_obj is not None and thread_obj.is_alive():
-            thread_obj.join(timeout=2.0)
-        return self.get_job(job_id)
+            # Return the requested terminal state immediately.  The worker
+            # remains responsible for process cleanup and durable persistence
+            # on its next polling boundary; doing either synchronously here can
+            # block the HTTP request on OS process-tree tools or a DB lock.
+            response = self._snapshot(job)
+            response["status"] = "cancelled"
+            response["finished_at"] = now()
+            response["exit_code"] = None
+            response["error"] = None
+            return response
 
     def close(self) -> None:
         with self._lock:
