@@ -1,12 +1,15 @@
 """Noninteractive Codex transport. Workspace operations go through the worker's tool dispatcher."""
+from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 from subprocess import Popen
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile, mkdtemp
+from threading import Thread
 import time
 import uuid
 
@@ -36,6 +39,40 @@ def catalog():
         if isinstance(slug, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}", slug):
             result[slug] = window if type(window) is int and 0 < window < 2**31 else None
     return result
+
+
+def _remove_turn_directory(root, *, deferred=False):
+    # A Windows helper may hold the cwd for several seconds. Retry only the
+    # schema and its empty directory, without blocking or repeating a paid turn.
+    for delay in ((0.1, 0.4, 1, 2, 4, 8, 15, 30) if deferred else (0,)):
+        if delay:
+            time.sleep(delay)
+        try:
+            (root / "reply.json").unlink(missing_ok=True)
+            root.rmdir()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32):
+                break
+            if not deferred:
+                try:
+                    Thread(target=_remove_turn_directory, args=(root,), kwargs={"deferred": True},
+                           name="codex-cleanup", daemon=True).start()
+                    return
+                except RuntimeError:
+                    break
+    logging.getLogger(__name__).warning("Unable to remove Codex turn directory %s", root.name)
+
+
+@contextmanager
+def _turn_directory():
+    path = mkdtemp(prefix="super-agent-codex-")
+    try:
+        yield path
+    finally:
+        _remove_turn_directory(Path(path))
 
 
 def _object(fields):
@@ -119,7 +156,7 @@ class CodexClient:
         end = min(self.deadline or float("inf"), time.monotonic() + self.timeout)
         if time.monotonic() >= end or (self.cancelled and self.cancelled()):
             raise ModelWorkerError("Codex 请求已取消或超时。")
-        with TemporaryDirectory(prefix="super-agent-codex-") as tmp:
+        with _turn_directory() as tmp:
             root = Path(tmp)
             schema = root / "reply.json"
             schema.write_text(json.dumps(_SCHEMA), encoding="utf-8")

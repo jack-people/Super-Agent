@@ -3,9 +3,11 @@ import json
 import os
 from io import BytesIO
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -131,6 +133,46 @@ class ModelManagementTests(unittest.TestCase):
         self.assertEqual(usage["completion_tokens"], 55)
         self.assertEqual({u["provider"] for u in usage["breakdown"]}, {"deepseek", "codex"})
         self.assertEqual(ledger.snapshot()["task_tokens"], 541)
+
+    def test_windows_busy_directory_retries_cleanup_without_repeating_or_recharging_turn(self):
+        cli = CodexClient("", max_tokens=400, timeout=10)
+        ledger = WorkerBudget(self.path, "task", self.cfg, provider="codex")
+        busy = PermissionError("busy")
+        busy.winerror = 32
+        removed = []
+        remove = Path.rmdir
+        finished = threading.Event()
+
+        def cleanup(path):
+            removed.append(str(path))
+            if len(removed) == 1:
+                raise busy
+            remove(path)
+            finished.set()
+
+        def launch(args, **opts):
+            opts["stdout"].write(result("done"))
+            return Mock(returncode=0, poll=lambda: 0)
+
+        with patch("super_agent.adapters.codex_cli.Popen", side_effect=launch) as call, \
+                patch.object(Path, "rmdir", new=cleanup):
+            reply = cli.complete([], [], budget=ledger)
+            self.assertTrue(finished.wait(5))
+        self.assertEqual(reply["content"], "done")
+        call.assert_called_once()
+        self.assertEqual(removed, [call.call_args.kwargs["cwd"]] * 2)
+        self.assertFalse(Path(removed[0]).exists())
+        self.assertEqual(ledger.snapshot()["task_tokens"], 541)
+
+    def test_cleanup_error_does_not_hide_the_original_cli_error(self):
+        cli = CodexClient("", max_tokens=400, timeout=10)
+        with patch("super_agent.adapters.codex_cli.Popen", side_effect=OSError("launch failed")) as call, \
+                patch.object(Path, "rmdir", side_effect=OSError("cleanup failed")), \
+                self.assertLogs("super_agent.adapters.codex_cli", level="WARNING"), \
+                self.assertRaises(ModelWorkerError) as error:
+            cli.complete([])
+        self.addCleanup(shutil.rmtree, call.call_args.kwargs["cwd"])
+        self.assertEqual(str(error.exception.__cause__), "launch failed")
 
     def test_invalid_output_missing_usage_cancellation_and_quota(self):
         cli = CodexClient("", max_tokens=400, timeout=10)
