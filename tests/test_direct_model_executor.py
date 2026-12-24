@@ -381,6 +381,31 @@ class DirectModelExecutorTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_worker_window_is_discovered_once_for_multiple_tool_turns(self):
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.runtime.context.model_window._read_models",
+            return_value={"data": [{"id": "active", "context_window": 128000}]}
+        ) as probe:
+            root = Path(tmp)
+            config = self._config(root / "repo", context_management_enabled=True)
+            chat = OpenAICompatibleChatClient(endpoint="https://worker.example/v1", model="active",
+                                              api_key="", max_tokens=16384)
+            replies = [_reply_tool(("read_file", {"path": "app.py"})),
+                       _reply_tool(("write_file", {"path": "notes.md", "content": "ok"})),
+                       _reply_text("done")]
+            replies[1]["tool_calls"][0]["id"] = "call_2"
+            with patch.object(chat, "complete", side_effect=replies):
+                _, _, _, report = self._run(root, config, chat)
+            probe.assert_called_once_with("https://worker.example/v1/models", "", 3.0)
+            metrics = report["context_metrics"]
+            self.assertEqual(len(metrics), 3)
+            for item in metrics:
+                self.assertFalse(item.get("blocked"), item)
+                self.assertEqual(item["context_window_source"], "provider_metadata")
+                self.assertEqual(item["context_window_tokens"], 128000)
+                self.assertEqual(item["target_tokens"], 111360)
+                self.assertEqual(item["pressure_threshold"], 89088)
+
     def test_approved_workflow_in_every_context_and_revision(self):
         with TemporaryDirectory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",

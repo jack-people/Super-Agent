@@ -1,21 +1,16 @@
-"""Experimental settings for just-in-time context management.
-
-Defaults mirror the hand-off document: the mechanism is OFF, 16K is an input
-soft target, 4K is reserved for output. The live pressure hook uses 80% of the
-calibrated input target; soft_limit_tokens remains a legacy diagnostic.  All
-numbers are tokens; a provider window smaller than target + reserve + safety
-margin wins.  No char/byte/token units are mixed here.
-"""
+"""Worker window accounting in tokens. The legacy soft limit is diagnostic only."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
 
+from .model_window import SAFETY_MARGIN, UNKNOWN_WINDOW, resolve_window
+
 
 @dataclass(frozen=True)
 class ContextSettings:
     enabled: bool = False
-    target_tokens: int = 16000
+    target_tokens: int = 0
     soft_limit_tokens: int = 12000
     reserve_tokens: int = 4096
     recent_turns: int = 3
@@ -34,18 +29,21 @@ class ContextSettings:
     shadow_rebuild_enabled: bool = False
     restore_enabled: bool = False
     session_retention_seconds: float = 86400.0
+    window_source: str = ""
 
-    def effective_target(self) -> int:
-        """Input ceiling: the smaller of the target and the provider-safe window."""
-        if self.provider_window_tokens > 0:
-            safe = self.provider_window_tokens - self.reserve_tokens - 256
-            return max(1024, min(self.target_tokens, safe))
-        return self.target_tokens
+    def effective_target(self, usage_ratio: float = 1.0) -> int:
+        """Reserve output before applying any explicit input cap and usage calibration."""
+        window = self.provider_window_tokens or UNKNOWN_WINDOW
+        available = max(0, window - self.reserve_tokens - SAFETY_MARGIN)
+        if self.target_tokens:
+            available = min(self.target_tokens, available)
+        return int(available / max(1.0, usage_ratio))
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "context_management_enabled": self.enabled,
             "context_target_tokens": self.target_tokens,
+            "context_provider_window_tokens": self.provider_window_tokens,
             "context_soft_limit_tokens": self.soft_limit_tokens,
             "context_reserve_tokens": self.reserve_tokens,
             "context_recent_turns": self.recent_turns,
@@ -59,21 +57,24 @@ class ContextSettings:
         }
 
 
-def settings_from_config(config: Any) -> ContextSettings:
+def settings_from_config(config: Any, *, client=None) -> ContextSettings:
     """Read experiment flags from the normal Config object (missing keys = defaults)."""
     def flag(name: str, default):
         return getattr(config, name, default)
 
+    window, source = resolve_window(config, client)
+    output = getattr(client, "max_tokens", None) or flag("executor_max_tokens", 4096)
     return ContextSettings(
         enabled=bool(flag("context_management_enabled", False)),
-        target_tokens=int(flag("context_target_tokens", 16000)),
+        target_tokens=int(flag("context_target_tokens", 0)),
         soft_limit_tokens=int(flag("context_soft_limit_tokens", 12000)),
-        reserve_tokens=int(flag("context_reserve_tokens", 4096)),
+        reserve_tokens=max(int(flag("context_reserve_tokens", 4096)), int(output)),
         recent_turns=int(flag("context_recent_turns", 3)),
         index_max_tokens=int(flag("context_index_max_tokens", 1500)),
         tool_preview_chars=int(flag("context_tool_preview_chars", 3000)),
         max_pinned_tokens=int(flag("context_max_pinned_tokens", 4000)),
-        provider_window_tokens=int(flag("context_provider_window_tokens", 0)),
+        provider_window_tokens=window,
+        window_source=source,
         compact_state=bool(flag("context_compact_state", True)),
         lease_seconds=float(flag("context_lease_seconds", 7200.0)),
         session_log_enabled=bool(flag("context_session_log_enabled", False)),

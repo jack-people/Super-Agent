@@ -8,6 +8,7 @@ from typing import Any
 from ...application import execution_book as book
 from ...application.context_builder import estimate_tokens, redact_sensitive_text
 from .config import ContextSettings
+from .model_window import SAFETY_MARGIN, UNKNOWN_WINDOW
 from .models import TaskState
 from .pressure import ARCHIVED_TOOL_PREFIX, PressureHook
 from .storage import ContextStore
@@ -284,9 +285,7 @@ class WorkingSetBuilder:
 
         started = time.monotonic()
         replay = review is REPLAY_REVIEW
-        target = self.settings.effective_target()
-        if review is not None:
-            target = int(target / self.pressure.usage_ratio)
+        target = self.settings.effective_target(self.pressure.usage_ratio if review is not None else 1.0)
         actions: list[str] = []
         projection = state.projection()
         if self.settings.compact_state:
@@ -329,6 +328,10 @@ class WorkingSetBuilder:
         fixed_tokens = estimate_tokens(_dump(fixed_messages)) + estimate_tokens(_dump(tools))
         base_metrics = {
             "fixed_tokens": fixed_tokens, "target_tokens": target,
+            "context_window_tokens": self.settings.provider_window_tokens or UNKNOWN_WINDOW,
+            "context_window_source": self.settings.window_source or (
+                "configured" if self.settings.provider_window_tokens else "fallback"),
+            "safety_margin_tokens": SAFETY_MARGIN,
             "soft_limit_tokens": self.settings.soft_limit_tokens,
             "reserve_tokens": self.settings.reserve_tokens,
             "turn": turn, "step_id": step_id, "task_revision": state.revision,
@@ -620,11 +623,7 @@ class WorkingSetBuilder:
                 metrics=metrics,
             )
         metrics = {
-            **base_metrics, "estimated_input_tokens": total, "fixed_tokens": fixed_tokens,
-            "target_tokens": target, "soft_limit_tokens": self.settings.soft_limit_tokens,
-            "reserve_tokens": self.settings.reserve_tokens,
-            "turn": turn, "step_id": step_id, "task_revision": state.revision,
-            "instruction_version": state.instruction_version,
+            **base_metrics, "estimated_input_tokens": total,
             "raw_input_tokens": raw_item_tokens,
             "final_request_tokens": total,
             "degradation_actions": actions,

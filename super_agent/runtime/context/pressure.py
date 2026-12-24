@@ -218,7 +218,7 @@ class PressureHook:
         result = self._prepare(messages, state, protected, size, ask, metrics, replay=replay)
         # A slow reviewer cannot be required to fit the current request. Trim
         # only reloadable previews, never tool pairs, pins or hard dependencies.
-        target = int(self.settings.effective_target() / self.usage_ratio)
+        target = self.settings.effective_target(self.usage_ratio)
         if size(result) > target:
             for i, msg in enumerate(result):
                 if msg.get("role") != "tool":
@@ -237,7 +237,7 @@ class PressureHook:
 
     def _prepare(self, messages, state, protected, size, ask, metrics, *, replay):
         self._restore(state.task_id)
-        target = int(self.settings.effective_target() / self.usage_ratio)
+        target = self.settings.effective_target(self.usage_ratio)
         trigger = (target * 4 + 4) // 5
         step = state.current_step.get("id")
         # Keep the original envelope outside the outgoing message projection.

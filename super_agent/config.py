@@ -164,7 +164,7 @@ class Config:
     semantic_thread_summary_enabled: bool = True
     # Just-in-time context management (experimental, OFF by default).
     context_management_enabled: bool = False
-    context_target_tokens: int = 16000
+    context_target_tokens: int = 0  # Auto. A positive value caps the usable input.
     context_soft_limit_tokens: int = 12000
     context_reserve_tokens: int = 4096
     context_recent_turns: int = 3
@@ -543,20 +543,20 @@ class Config:
         if type(self.context_management_enabled) is not bool:
             raise UserError("context_management_enabled must be boolean")
         for name, low, high in (
-            ("context_target_tokens", 1024, 128000),
+            ("context_target_tokens", 0, 2**31 - 1),
             ("context_soft_limit_tokens", 512, 128000),
-            ("context_reserve_tokens", 256, 32000),
+            ("context_reserve_tokens", 256, 32768),
             ("context_recent_turns", 1, 20),
             ("context_index_max_tokens", 128, 16000),
             ("context_tool_preview_chars", 200, 50000),
             ("context_max_pinned_tokens", 512, 32000),
-            ("context_provider_window_tokens", 0, 1000000),
+            ("context_provider_window_tokens", 0, 2**31 - 1),
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise UserError(f"{name} must be an integer between {low} and {high}")
-        if self.context_soft_limit_tokens >= self.context_target_tokens:
-            raise UserError("context_soft_limit_tokens must be smaller than context_target_tokens")
+        if 0 < self.context_target_tokens < 1024:
+            raise UserError("context_target_tokens must be zero or at least 1024")
         for name in ("context_compact_tool_schemas", "context_compact_state"):
             if type(getattr(self, name)) is not bool:
                 raise UserError(f"{name} must be boolean")

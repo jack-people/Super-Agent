@@ -550,7 +550,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if legacy_file.exists():
                 store.import_legacy_sqlite(legacy_file)
             owner = str(task.get("assignment_id") or f"{task['id']}:{task.get('attempt', 0)}")
-            settings = settings_from_config(self.config)
+            settings = settings_from_config(self.config, client=self.chat_client)
             jit_manager = JITContextManager(
                 store, settings,
                 task_id=task["id"], owner=owner,
