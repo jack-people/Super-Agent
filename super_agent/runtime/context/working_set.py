@@ -346,7 +346,14 @@ class WorkingSetBuilder:
         if len(messages) > 1:
             fixed_messages.append({"role": "user", "content": redact_sensitive_text(
                 str(messages[1].get("content") or ""), max_chars=0)})
-        step_brief = _step_brief(state, step_id)
+        if state.finished:
+            fixed_messages.append({
+                "role": "system",
+                "content": "All execution steps are committed. Give the final text summary now. "
+                           "No tools are available. Use existing verification evidence and state any "
+                           "remaining limitations. Do not claim independent approval.",
+            })
+        step_brief = _step_brief(state, step_id) if not state.finished else ""
         if step_brief:
             fixed_messages.append({
                 "role": "system",

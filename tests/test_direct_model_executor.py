@@ -502,6 +502,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(states[2]["workflow"]["phase"], "revising")
             self.assertIn("fix wording", states[2]["workflow"]["issues"][0])
             self.assertFalse(states[2]["finished"])
+            self.assertTrue(chat.requests[2]["tools"])
             self.assertEqual(states[2]["current_step"]["id"], "repair-1")
             self.assertEqual(json.loads(gateway.call_args.args[1])["workflow"]["phase"], "verifying")
             final = report["context"]["state"]["workflow"]
@@ -691,6 +692,20 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(failure["remaining"], 980)
             self.assertEqual(failure["required"], failure["request_bytes"] + 256 + 4096)
             self.assertIn("剩余 980", report["completion_error"])
+
+    def test_live_repeated_reads_are_still_blocked_before_report_publication(self):
+        with TemporaryDirectory(prefix="sa-dm-repeat-") as tmp:
+            root = Path(tmp)
+            replies = []
+            for turn in range(3):
+                reply = _reply_tool(("read_file", {"path": "app.py", "offset": 0, "limit": 10}))
+                reply["tool_calls"][0]["id"] = f"read-{turn}"
+                replies.append(reply)
+            cfg = self._config(root / "repo", context_management_enabled=True, executor_repeat_limit=3)
+            _, _, details, report = self._run(root, cfg, FakeChatClient(replies))
+            self.assertEqual(details["task"]["status"], "blocked")
+            self.assertEqual(report["steps"], 3)
+            self.assertEqual(json.loads(details["task"]["result"])["block_reason"], "repeated_tools")
 
     def test_max_steps_exhausted_is_blocked(self):
         with TemporaryDirectory(prefix="sa-dm-steps-") as tmp:
@@ -1101,6 +1116,9 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("tool_output", prompt)
             self.assertIn("pending_checks", prompt)
             self.assertTrue(chat.verification_notices)
+            self.assertTrue(chat.requests[-2]["tools"])
+            self.assertEqual(chat.requests[-1]["tools"], [])
+            self.assertIn("final text summary", str(chat.requests[-1]["messages"]))
             self.assertIn("missing artifact refs", chat.verification_notices[-1])
             self.assertNotIn("no program check evidence", chat.verification_notices[-1])
             state = report["context"]["state"]
@@ -1110,6 +1128,31 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertTrue(report["final_gate"]["ok"])
             self.assertEqual(report["verification"]["status"], "passed")
             self.assertTrue(report["review_history"][0]["approved"])
+
+    def test_unsolicited_final_tool_calls_are_not_executed_or_added_to_history(self):
+        class ExtraRead(StepFlowChatClient):
+            def complete(self, messages, tools=None):
+                reply = super().complete(messages, tools)
+                if self.turn == 5:
+                    return self._reply(("read_file", {"path": "app.py"}))
+                return reply
+
+        with TemporaryDirectory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            return_value=_verdict(_judgment(ref="file:app.py")),
+        ):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True,
+                               mandate_permissions=("workspace.read", "workspace.write", "checks.run"))
+            chat = ExtraRead()
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review", details["task"]["error"])
+            self.assertEqual([request["tools"] for request in chat.requests[-2:]], [[], []])
+            self.assertEqual(report["steps"], 6)
+            self.assertEqual(report["tool_calls"], 4)
+            self.assertTrue(report["final_gate"]["ok"])
+            self.assertNotIn("call_5_1", str(chat.requests[-1]["messages"]))
 
     def test_worker_endpoint_isolates_evaluator_key_and_timeout(self):
         with TemporaryDirectory() as tmp:

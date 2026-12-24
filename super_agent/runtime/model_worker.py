@@ -349,6 +349,7 @@ def run_tool_loop(
 
     previous = None
     repeats = failures = truncated = 0
+    summary_retried = False
     while steps < max_steps:
         if cancelled is not None and cancelled():
             status = "cancelled"
@@ -369,6 +370,10 @@ def run_tool_loop(
                 context_manager.sync_instructions()
             except Exception:
                 pass
+        # Keep the full schema for later revisions. The final turn, including
+        # quota checks, replay and transport, has no tools to call.
+        summary_only = context_manager is not None and context_manager.state.finished
+        request_tools = [] if summary_only else tools
         if context_manager is not None:
             try:
                 prior = steps
@@ -378,8 +383,8 @@ def run_tool_loop(
                     available = budget.task_byte_limit(client.max_tokens)
                     if available is not None:
                         limits["task_byte_limit"] = available
-                        limits["request_size"] = lambda candidate: len(client.request_body(candidate, tools))
-                assembly = context_manager.before_request(messages, tools, steps + 1, review=review_context,
+                        limits["request_size"] = lambda candidate: len(client.request_body(candidate, request_tools))
+                assembly = context_manager.before_request(messages, request_tools, steps + 1, review=review_context,
                                                           **limits)
                 # A quota projection is for this send only. Keep the canonical history
                 # for later turns, session rebuild and tool-result pairing.
@@ -407,7 +412,7 @@ def run_tool_loop(
                 # Read-only shadow comparison at the actual send boundary. Never changes
                 # the live request, never calls a model, never fails the main path.
                 context_manager.shadow_compare(
-                    request_messages, tools,
+                    request_messages, request_tools,
                     request_id=str(assembly.metrics.get("request_id") or ""),
                     turn=steps + 1,
                 )
@@ -415,7 +420,7 @@ def run_tool_loop(
                 pass
         try:
             mark_timing("model_request")
-            reply = client.complete(request_messages, tools, **({"budget": budget} if budget else {}))
+            reply = client.complete(request_messages, request_tools, **({"budget": budget} if budget else {}))
             mark_timing("model_response")
         except ModelOutputTruncated as exc:
             mark_timing("model_truncated")
@@ -464,6 +469,16 @@ def run_tool_loop(
         completion_tokens += reply.get("completion_tokens", 0)
         content = reply.get("content", "")
         calls = reply.get("tool_calls") or []
+        if summary_only and calls:
+            # A non-compliant provider may still return calls. Never dispatch
+            # them or retain an unpaired assistant turn. Charge the attempted turn.
+            if summary_retried:
+                status, error = "blocked", "最终答复阶段模型连续返回未授权的工具调用"
+                break
+            summary_retried = True
+            if log is not None:
+                log(f"[step {steps}] ignored tool calls during final answer; retrying text only")
+            continue
         for call in calls:
             mark_timing("tool_request", kind=tool_kind(call["name"]))
         assistant_message: dict[str, Any] = {"role": "assistant", "content": content}

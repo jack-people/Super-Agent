@@ -136,6 +136,7 @@ class PostgresStore(StoreQueries):
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS parent_conversation_id TEXT",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS nudge_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS last_nudge_at TEXT",
+            "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS nudge_log_cursor TEXT",
             # Phase 4: verifiable progress — liveness/output/effective progress are distinct.
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS effective_progress_at TEXT",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS progress_evidence TEXT",

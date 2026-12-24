@@ -6,14 +6,119 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock
 
 from super_agent.config import Config
 from super_agent.core import Application
 from super_agent.ports.models import SlowPathDecision
+from super_agent.runtime.model_worker import _format_log_line
 from super_agent.watchdog.service import Watchdog, detect_semantic_soft_loop
 
 
 class WatchdogSemanticNudgeTests(unittest.TestCase):
+    def _claim(self, **settings):
+        tmp = TemporaryDirectory(prefix="sa-wd-window-")
+        self.addCleanup(tmp.cleanup)
+        app = Application(Path(tmp.name) / "state", Config(
+            step_delay=0, heartbeat_timeout=30, watchdog_interval=60,
+            loop_repeat_threshold=4, **settings,
+        ))
+        self.addCleanup(app.close)
+        tid = app.engine.receive(self._event("window", "web:window"))["task_id"]
+        aid = app.engine.claim(worker_id="w-window")["assignment_id"]
+        ws = app.workers.directory / tid / "attempt-1"
+        ws.mkdir(parents=True, exist_ok=True)
+        return app, aid, ws
+
+    @staticmethod
+    def _expire(app, aid):
+        expired = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat(timespec="milliseconds")
+        with app.store.tx() as db:
+            db.execute("UPDATE assignments SET last_nudge_at=? WHERE id=?", (expired, aid))
+
+    def test_paged_tool_reads_keep_arguments_and_identical_retries_still_match(self):
+        def read(step, *, total=797, **params):
+            result = json.dumps({
+                "ok": True, "tool": "read_file", "context_ref": f"tool_output-{step:012x}-{'ab' * 20}",
+                "preview": json.dumps({"start_line": params["offset"] + 1, "total_lines": total,
+                                       "content": "x" * 400}),
+            })
+            return _format_log_line(step, "read_file", json.dumps(params), result)
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "executor.stdout.log"
+            ranges = [(320, 220), (540, 270), (200, 300), (500, 300), (360, 145), (660, 145),
+                      (440, 70), (584, 80), (730, 70), (100, 105), (293, 70), (640, 30),
+                      (346, 18), (190, 20)]
+            pages = [read(i, path="index.html", offset=start, limit=count)
+                     for i, (start, count) in enumerate(ranges, 7)]
+            path.write_text("\n".join(pages), encoding="utf-8")
+            self.assertIsNone(detect_semantic_soft_loop(tmp, 8))
+            changes = [read(i, path="index.html", offset=0, limit=20, total=800+i) for i in range(8)]
+            path.write_text("\n".join(changes), encoding="utf-8")
+            self.assertIsNone(detect_semantic_soft_loop(tmp, 8))
+            # The distinguishing argument can be beyond the old 240-character cutoff.
+            path.write_text("\n".join(read(i, path="x" * 230, offset=0, limit=i)
+                                      for i in range(1, 10)), encoding="utf-8")
+            self.assertIsNone(detect_semantic_soft_loop(tmp, 8))
+            retries = [read(i, offset=320, path="index.html", limit=220) for i in range(8, 15)]
+            path.write_text("\n".join([pages[0], *retries]), encoding="utf-8")
+            self.assertIn("8x normalized pattern", detect_semantic_soft_loop(tmp, 8))
+
+    def test_exact_and_alternating_loops_need_fresh_cycles_after_each_nudge(self):
+        app, aid, ws = self._claim(watchdog_max_nudges=2)
+        stdout, stderr = ws / "executor.stdout.log", ws / "executor.stderr.log"
+        stdout.write_text("retrying operation\n" * 4, encoding="utf-8")
+        stderr.write_text("other stream\n" * 3, encoding="utf-8")
+        self.assertEqual(app.watchdog.inspect_once()[0]["nudge_count"], 1)
+        self._expire(app, aid)
+        stdout.touch()
+        self.assertEqual(app.watchdog.inspect_once(), [])
+        with stderr.open("a", encoding="utf-8") as out:
+            out.write("other stream\n")
+        self.assertEqual(app.watchdog.inspect_once(), [])
+        with stdout.open("a", encoding="utf-8") as out:
+            out.write("completed next operation\n")
+        self.assertEqual(app.watchdog.inspect_once(), [])
+        with stderr.open("a", encoding="utf-8") as out:
+            out.write("attempt A\nattempt B\n" * 4)
+        self.assertEqual(app.watchdog.inspect_once()[0]["nudge_count"], 2)
+        self._expire(app, aid)
+        self.assertEqual(app.watchdog.inspect_once(), [])
+        stderr.write_text("operation failed\n" * 4, encoding="utf-8")
+        self.assertEqual(app.watchdog.inspect_once()[0]["action"], "ESCALATE_LOOP")
+
+    def test_migrated_running_assignment_starts_with_a_safe_baseline(self):
+        app, aid, ws = self._claim()
+        with app.store.tx() as db:
+            db.execute("UPDATE assignments SET nudge_count=1, nudge_log_cursor=NULL WHERE id=?", (aid,))
+        self._expire(app, aid)
+        log = ws / "executor.stdout.log"
+        log.write_text("old retry\n" * 5, encoding="utf-8")
+        self.assertEqual(app.watchdog.inspect_once(), [])
+        self.assertEqual(app.watchdog.inspect_once(), [])
+        stored = app.store.running_assignments()[0]["nudge_log_cursor"]
+        self.assertNotIn("old retry", stored)
+        self.assertEqual(json.loads(stored)[log.name][0], log.stat().st_size)
+        with log.open("a", encoding="utf-8") as out:
+            out.write("new retry\n" * 4)
+        self.assertEqual(app.watchdog.inspect_once()[0]["action"], "ESCALATE_LOOP")
+
+    def test_batch_report_never_becomes_live_evidence_during_review_or_revision(self):
+        app, aid, ws = self._claim()
+        app.watchdog.model_gateway = Mock()
+        (ws / "executor.stdout.log").write_text("retrying operation\n" * 6, encoding="utf-8")
+        (ws / "executor.stderr.log").write_text("old command error\n" * 6, encoding="utf-8")
+        for mode in ("direct_model", "opensandbox"):
+            with app.store.tx() as db:
+                db.execute("UPDATE assignments SET executor_type=? WHERE id=?", (mode, aid))
+            self.assertEqual(app.watchdog.inspect_once(), [])
+        app.watchdog.model_gateway.complete_text.assert_not_called()
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        with app.store.tx() as db:
+            db.execute("UPDATE assignments SET heartbeat_at=? WHERE id=?", (expired, aid))
+        self.assertEqual(app.watchdog.inspect_once()[0]["action"], "RECOVER")
+
     def _event(self, external_id: str, thread_key: str, text: str = "@super-agent Fix export pipeline"):
         return {
             "source": "manual",
@@ -52,9 +157,9 @@ class WatchdogSemanticNudgeTests(unittest.TestCase):
                 soft_lines = []
                 for i in range(6):
                     soft_lines.append(f"2026-12-09T10:00:0{i}Z [pid={1000+i}] ToolError: connection reset on chunk 0xabc{i}def12345")
-                    soft_lines.append(f"INFO step={i} retrying step")
+                    soft_lines.append(f"INFO diagnostic {chr(65 + i)}")
                 (ws / "executor.stdout.log").write_text("\n".join(soft_lines) + "\n", encoding="utf-8")
-                self.assertIsNotNone(detect_semantic_soft_loop(ws, threshold=5))
+                self.assertIn("ToolError", detect_semantic_soft_loop(ws, threshold=5))
 
                 # 1. First detection -> gentle in-flight NUDGE (task stays running, follow-up injected into Subscription)
                 a1 = app.watchdog.inspect_once()
@@ -72,11 +177,16 @@ class WatchdogSemanticNudgeTests(unittest.TestCase):
                 a2 = app.watchdog.inspect_once()
                 self.assertEqual(a2, [])
 
-                # 3. After cooldown expires and soft loop still persists -> escalate to blocked
-                expired_nudge = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat(timespec="milliseconds")
-                with app.store.tx() as db:
-                    db.execute("UPDATE assignments SET last_nudge_at=? WHERE id=?", (expired_nudge, claimed["assignment_id"]))
-
+                # 3. A restarted inspector cannot reuse the pre-nudge output.
+                self._expire(app, claimed["assignment_id"])
+                restarted = Watchdog(app.store, cfg, workers=app.workers, engine=app.engine)
+                self.assertEqual(restarted.inspect_once(), [])
+                with (ws / "executor.stdout.log").open("a", encoding="utf-8") as out:
+                    out.write("completed a different operation\n")
+                    out.write("\n".join(soft_lines[:8]) + "\n")
+                self.assertEqual(app.watchdog.inspect_once(), [])
+                with (ws / "executor.stdout.log").open("a", encoding="utf-8") as out:
+                    out.write(soft_lines[8] + "\n")
                 a3 = app.watchdog.inspect_once()
                 self.assertEqual(len(a3), 1)
                 self.assertEqual(a3[0]["action"], "ESCALATE_LOOP")
@@ -159,6 +269,10 @@ class WatchdogSemanticNudgeTests(unittest.TestCase):
                 expired = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat(timespec="milliseconds")
                 with app.store.tx() as db:
                     db.execute("UPDATE assignments SET last_nudge_at=? WHERE id=?", (expired, claimed["assignment_id"]))
+                self.assertEqual(app.watchdog.inspect_once(), [])
+                self.assertEqual(gw.calls, 2)
+                with (ws / "executor.stdout.log").open("a", encoding="utf-8") as out:
+                    out.write("still updating unrelated styles after nudge\n")
                 a_esc = app.watchdog.inspect_once()
                 self.assertEqual(len(a_esc), 1)
                 self.assertEqual(a_esc[0]["action"], "ESCALATE_DRIFT")

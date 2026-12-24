@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,7 +18,9 @@ from ..application.recovery_policy import decide_recovery
 from ..domain.clock import now
 from ..ports.repositories import Repository
 
-_VOLATILE_SIG_RE = re.compile(r"(?:\b0x[0-9a-fA-F]+\b|\b[0-9a-f]{12,}\b|\d{4}-\d{2}-\d{2}[T ][0-9:.+-Z]+|\b\d+\b)")
+_VOLATILE_SIG_RE = re.compile(
+    r"(?:\b0x[0-9a-f]+\b|\b[0-9a-f]{12,}\b|\d{4}-\d{2}-\d{2}[t ][0-9:.+z-]+|\b\d+\b)"
+)
 
 
 def normalize_error_signature(error_text: str | None) -> str:
@@ -60,45 +63,80 @@ def describe_watchdog_action(action: str, retry_after_seconds: float = 0) -> tup
     return actions_taken, next_step
 
 
-def _read_file_tail_lines(log_path: Path, max_bytes: int = 32_768) -> list[str]:
-    if not log_path.is_file():
-        return []
+_LOG_NAMES = ("executor.stdout.log", "executor.stderr.log")
+_TOOL_CALL = re.compile(r"^\[step \d+\]\s+([\w.-]+)\(")
+_SUCCESS = re.compile(r'^\{\s*"ok"\s*:\s*true\b')
+_CONTEXT_REF = re.compile(r'"context_ref"\s*:\s*"[^"]*"')
+
+
+def _loop_signature(line: str) -> str:
+    """Keep tool inputs lossless even when the logged result or preview was clipped."""
+    match = _TOOL_CALL.match(line)
+    if not match:
+        return normalize_error_signature(line)
     try:
-        size = log_path.stat().st_size
-        if size == 0:
-            return []
-        with log_path.open("rb") as handle:
-            if size > max_bytes:
-                handle.seek(size - max_bytes)
-            tail = handle.read().decode("utf-8", errors="replace")
-    except OSError:
-        return []
-    return [raw.strip() for raw in tail.splitlines() if len(raw.strip()) >= 6]
+        args, end = json.JSONDecoder().raw_decode(line, match.end())
+        if not isinstance(args, dict) or not line.startswith(") -> ", end):
+            return ""
+        params = json.dumps(args, sort_keys=True, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        # A truncated call cannot establish equality of its unseen arguments.
+        return ""
+    result = line[end + len(") -> "):]
+    # Progress in a successful result (line range, version, count, etc.) matters.
+    # Only the observation ID may vary independently of the operation.
+    outcome = _CONTEXT_REF.sub("", result, count=1) if _SUCCESS.match(result) else normalize_error_signature(result)
+    return f"{match[1]}({params}) -> {outcome}"
 
 
-def _read_tail_lines(workspace_dir: str | Path | None, max_bytes: int = 32_768) -> list[tuple[str, str]]:
+def _log_window(
+    workspace_dir: str | Path | None, cursor: str | None = None,
+) -> tuple[list[tuple[str, str]], str]:
+    """Read one bounded snapshot. Persist offsets and fingerprints, never log contents."""
     if not workspace_dir:
-        return []
-    base = Path(workspace_dir)
-    if not base.exists() or not base.is_dir():
-        return []
-    collected: list[tuple[str, str]] = []
-    for log_name in ("executor.stdout.log", "executor.stderr.log"):
-        for line in _read_file_tail_lines(base / log_name, max_bytes=max_bytes):
-            collected.append((log_name, line))
-    return collected
+        return [], "{}"
+    previous = json.loads(cursor) if cursor else {}
+    entries = []
+    positions = {}
+    for name in _LOG_NAMES:
+        path = Path(workspace_dir) / name
+        try:
+            if not path.is_file():
+                continue
+            with path.open("rb") as handle:
+                size = handle.seek(0, 2)
+                offset, anchor = previous.get(name, (0, ""))
+                # A rotated or truncated file can start a new cycle at byte zero.
+                if offset > size:
+                    offset = 0
+                if offset:
+                    handle.seek(max(0, offset - 256))
+                    if hashlib.sha256(handle.read(min(offset, 256))).hexdigest() != anchor:
+                        offset = 0
+                start = max(0, size - 32_768)
+                handle.seek(start)
+                tail = handle.read(size - start)
+                positions[name] = (size, hashlib.sha256(tail[-256:]).hexdigest())
+                fresh = tail[max(0, offset - start):]
+        except OSError:
+            continue
+        for raw in fresh.decode("utf-8", errors="replace").splitlines():
+            if len(raw.strip()) >= 6:
+                entries.append((name, raw.strip()))
+    return entries, json.dumps(positions)
 
 
 def detect_repetitive_log_loop(workspace_dir: str | Path | None, threshold: int = 8) -> str | None:
     """Detect consecutive identical lines or 2-line alternating cycles in live executor logs."""
-    if not workspace_dir or threshold < 3:
-        return None
-    base = Path(workspace_dir)
-    if not base.exists() or not base.is_dir():
+    return _repetitive_loop(_log_window(workspace_dir)[0], threshold)
+
+
+def _repetitive_loop(entries: list[tuple[str, str]], threshold: int) -> str | None:
+    if threshold < 3:
         return None
 
-    for log_name in ("executor.stdout.log", "executor.stderr.log"):
-        lines = _read_file_tail_lines(base / log_name)
+    for log_name in _LOG_NAMES:
+        lines = [line for name, line in entries if name == log_name]
         if len(lines) < threshold:
             continue
 
@@ -124,17 +162,18 @@ def detect_repetitive_log_loop(workspace_dir: str | Path | None, threshold: int 
 
 def detect_semantic_soft_loop(workspace_dir: str | Path | None, threshold: int = 5) -> str | None:
     """Detect non-consecutive or timestamp-varying normalized log/error repetition in recent output."""
-    if not workspace_dir or threshold < 3:
-        return None
-    entries = _read_tail_lines(workspace_dir)
-    if len(entries) < threshold:
+    return _semantic_loop(_log_window(workspace_dir)[0], threshold)
+
+
+def _semantic_loop(entries: list[tuple[str, str]], threshold: int) -> str | None:
+    if threshold < 3 or len(entries) < threshold:
         return None
 
     recent = entries[-40:]
     counts: Counter[str] = Counter()
     samples: dict[str, tuple[str, str]] = {}
     for log_name, line in recent:
-        sig = normalize_error_signature(line)
+        sig = _loop_signature(line)
         if len(sig) < 12:
             continue
         counts[sig] += 1
@@ -258,7 +297,7 @@ class Watchdog:
             return gateway(self.config, "watchdog", HttpJsonModelGateway, session=session)
         return None
 
-    def _run_llm_semantic_check(self, assignment: dict, ws_dir: Path | None) -> dict | None:
+    def _run_llm_semantic_check(self, assignment: dict, entries: list[tuple[str, str]]) -> dict | None:
         gw = self._semantic_gateway(assignment.get("ticket_id"))
         if gw is None:
             return None
@@ -276,7 +315,7 @@ class Watchdog:
         except Exception:
             return None
 
-        tail_entries = _read_tail_lines(ws_dir)[-30:]
+        tail_entries = entries[-30:]
         log_excerpt = "\n".join(f"[{name}] {ln}" for name, ln in tail_entries)
         log_excerpt = redact_sensitive_text(log_excerpt, max_chars=1500) if log_excerpt else "(no executor output yet)"
 
@@ -369,26 +408,44 @@ class Watchdog:
                 or assignment["heartbeat_at"]
             )
             is_prog_stalled = bool(progress_cutoff and prog_ts < progress_cutoff)
+            if not is_hb_stale and self._in_nudge_cooldown(assignment, now_dt):
+                continue
+
+            # These executors publish a completed round after the tool/command
+            # loop returns. During review or revision its report is historical.
+            # Live direct-model repeats are guarded inside run_tool_loop.
+            live_logs = assignment.get("executor_type") not in ("direct_model", "opensandbox")
             ws_dir = self._resolve_workspace_dir(assignment)
-            loop_diag = detect_repetitive_log_loop(ws_dir, threshold=loop_threshold)
+            cursor = assignment.get("nudge_log_cursor")
+            entries, position = _log_window(ws_dir, cursor) if live_logs else ([], "{}")
+            if live_logs and assignment.get("nudge_count") and cursor is None:
+                # Assignments nudged before the migration have no trusted boundary.
+                with self.store.tx() as db:
+                    db.execute(
+                        "UPDATE assignments SET nudge_log_cursor=? "
+                        "WHERE id=? AND status='running' AND nudge_log_cursor IS NULL",
+                        (position, assignment["id"]),
+                    )
+                entries = []
+            loop_diag = _repetitive_loop(entries, loop_threshold)
             soft_loop_diag = (
-                detect_semantic_soft_loop(ws_dir, threshold=soft_threshold)
+                _semantic_loop(entries, soft_threshold)
                 if (semantic_enabled and not loop_diag)
                 else None
             )
             llm_diag = None
-            if not (is_hb_stale or is_prog_stalled or loop_diag or soft_loop_diag):
-                llm_diag = self._run_llm_semantic_check(assignment, ws_dir)
+            if entries and not (is_hb_stale or is_prog_stalled or loop_diag or soft_loop_diag):
+                llm_diag = self._run_llm_semantic_check(assignment, entries)
 
             has_anomaly = bool(is_hb_stale or is_prog_stalled or loop_diag or soft_loop_diag or llm_diag)
             if not has_anomaly:
                 continue
 
-            # Respect active nudge cooldown for non-crash anomalies so the Worker can adjust course.
-            if not is_hb_stale and self._in_nudge_cooldown(assignment, now_dt):
-                continue
-
             worker_alive = self._is_worker_alive(assignment["worker_id"], heartbeat_cutoff)
+            # Include output produced while the semantic gateway was thinking.
+            # Keep all filesystem reads outside the database transaction.
+            if live_logs and llm_diag:
+                _, position = _log_window(ws_dir)
             post_tx_nudge = None
             post_tx_bus = []
             # Phase 4: recovery metadata written back to the task. Reset per candidate.
@@ -396,6 +453,7 @@ class Watchdog:
             failure_category = self._assignment_failure_category(dict(assignment))
 
             with self.store.tx() as db:
+                self.store.lock_task(db, assignment["ticket_id"])
                 current = db.execute(
                     "SELECT * FROM assignments WHERE id=? AND status='running'",
                     (assignment["id"],),
@@ -407,6 +465,9 @@ class Watchdog:
                 stamp = now()
                 cur_dict = dict(current)
                 cur_nudges = int(cur_dict.get("nudge_count") or 0)
+                if cur_nudges != int(assignment.get("nudge_count") or 0):
+                    # Another inspector issued a nudge while we were inspecting the old window.
+                    continue
                 diag_text = loop_diag or soft_loop_diag or (llm_diag["reason"] if llm_diag else "progress stalled")
 
                 can_nudge = (
@@ -429,8 +490,9 @@ class Watchdog:
                     next_nudge = cur_nudges + 1
                     nudge_msg = self._build_nudge_message(diag_text, llm_diag, next_nudge, max_nudges)
                     db.execute(
-                        "UPDATE assignments SET nudge_count=?, last_nudge_at=?, progress_at=? WHERE id=? AND status='running'",
-                        (next_nudge, stamp, stamp, assignment["id"]),
+                        "UPDATE assignments SET nudge_count=?, last_nudge_at=?, progress_at=?, nudge_log_cursor=? "
+                        "WHERE id=? AND status='running'",
+                        (next_nudge, stamp, stamp, position, assignment["id"]),
                     )
                     self.store.log(
                         db,
