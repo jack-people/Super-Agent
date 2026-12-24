@@ -53,7 +53,18 @@ function contains(element, value) {
 function mountDashboard(initialAuthed, options = {}) {
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   const elements = new Map(ids.map(id => [id, new Element('div')]));
-  const document = { getElementById: id => elements.get(id), createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment') };
+  const document = new Element('document');
+  document.documentElement = new Element('html');
+  document.getElementById = id => elements.get(id);
+  document.createElement = tag => new Element(tag);
+  document.createDocumentFragment = () => new Element('fragment');
+  const window = new Element('window');
+  window.innerWidth = options.width || 1280;
+  const matchMedia = query => ({
+    matches: query.includes('max-width') ? window.innerWidth <= 900 : false,
+    addEventListener() {}
+  });
+  elements.get('submit-task').textContent = html.match(/<button id="submit-task"[^>]*>([^<]*)</)[1];
   const status = {
     repository: 'example/demo', allowed_actors: options.actors || ['local-user'], mode: 'simulation',
     executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2,
@@ -240,6 +251,12 @@ function mountDashboard(initialAuthed, options = {}) {
         projects.push(created);
         return result(created, 201);
       }
+      if (url.startsWith('/api/projects?')) {
+        posts.push({ url, payload });
+        const created = { id: 'proj-new', display_name: payload.display_name, kind: 'managed', status: 'active' };
+        projects.push(created);
+        return result(created, 201);
+      }
       posts.push({ url, payload, headers: fetchOptions.headers });
       return result({ ok: true });
     }
@@ -317,7 +334,7 @@ function mountDashboard(initialAuthed, options = {}) {
     now = target;
     await settle();
   }
-  const sandbox = { document, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval: () => 0, console };
+  const sandbox = { document, window, matchMedia, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval: () => 0, console };
   if (options.history) sandbox.history = options.history;
   vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
   return {
@@ -552,12 +569,14 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     const settings = mountDashboard(true);
     await settings.settle();
     const panel = settings.elements.get('trace-panel');
-    panel.open = true;
-    await panel.fire('toggle');
+    await settings.elements.get('nav-trace').click();
+    assert.equal(panel.open, true);
     const trace = settings.elements.get('trace-list').children[0];
     assert.equal(trace.children[0].textContent, '进度查询 → 已回答');
     assert.equal(trace.children[2].textContent, '权限检查 → 交互指令');
     assert.equal(trace.children[3].textContent, '初判为进度查询');
+    await settings.elements.get('trace-close').click();
+    assert.equal(panel.open, false);
     for (const id of ['system-panel', 'auth-panel', 'executor-mode', 'save-token', 'clear-token', 'actor']) {
       assert.equal(settings.elements.has(id), false);
     }
@@ -615,8 +634,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     // Release A's receipt; it must not leak into project B's view.
     page.release();
     await complete(page, 4000);
-    const detailText = page.elements.get('detail-body').textContent;
-    assert.ok(!detailText.includes('A 项目的需求'), "project A's result never renders in project B");
+    assert.ok(!contains(page.elements.get('detail-body'), 'A 项目的需求'), "project A's result never renders in project B");
+    assert.equal(page.elements.get('submit-feedback').textContent, '');
     assert.equal(page.elements.get('chat-title').textContent, '新对话', 'project B conversation stays clean');
   }
 
@@ -635,6 +654,34 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(lastPost.payload.project_id, 'proj-a');
   }
 
+  // Drafts stay attached to the current project and conversation until sent.
+  {
+    const page = mountDashboard(true, { projects: [
+      { id:'proj-a', display_name:'项目 A', status:'active' },
+      { id:'proj-b', display_name:'项目 B', status:'active' }
+    ], initialTasks:[{id:'task-a', title:'来自 A', thread_id:'thread-a', project_id:'proj-a', status:'answered'}],
+    initialThreads:[{id:'thread-a', title:'来自 A', external_key:'existing-a', status:'active', has_tasks:true}] });
+    await page.settle();
+    const field = page.elements.get('task-text');
+    const selector = page.elements.get('project-select');
+    selector.value = 'proj-b';
+    await selector.fire('change');
+    field.value = 'B 项目的草稿';
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    assert.equal(selector.value, 'proj-a');
+    assert.equal(field.value, '');
+    field.value = 'A 会话的草稿';
+    await page.elements.get('new-chat-btn').click();
+    assert.equal(field.value, '');
+    selector.value = 'proj-b';
+    await selector.fire('change');
+    assert.equal(field.value, 'B 项目的草稿');
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    assert.equal(field.value, 'A 会话的草稿');
+    await send(page, field.value);
+    assert.equal(page.posts[0].payload.project_id, 'proj-a');
+    assert.equal(page.posts[0].payload.thread_key, 'existing-a');
+  }
   // Native selection, cancellation, and web fallback.
   {
     const picker = { path: '' };
@@ -679,5 +726,68 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('project-select').value, 'proj-local');
   }
 
-  console.log('PASS dashboard: immediate ack, non-blocking composer, receipt polling, recovery, clarification, rounds, review, auth, deletion, project isolation');
+  // Navigation uses the latest round, and shortcuts only add editable text.
+  {
+    const page = mountDashboard(true, { initialTasks: [
+      {id:'old', thread_id:'one', status:'ready_for_review', created_at:'2026-01-01'},
+      {id:'new', thread_id:'one', title:'修复导出', status:'running', created_at:'2026-01-02'},
+      {id:'second', title:'验收', status:'ready_for_review'},
+      {id:'third', title:'确认', status:'awaiting_clarification'},
+      {id:'fourth', title:'暂停', status:'paused'}
+    ] });
+    await page.settle();
+    const get = id => page.elements.get(id);
+    assert.equal(get('workbench').className, 'chat-main welcome');
+    assert.equal(get('mode-label').textContent, '模拟执行');
+    for (const name of ['pause','resume','cancel','retry']) assert.equal(get(name + '-task').hidden, true);
+    assert.equal(get('waiting-count').textContent, '2');
+    await get('nav-waiting').click();
+    assert.equal(get('task-list').children.length, 2);
+    assert.equal(contains(get('task-list'), '修复导出'), false);
+    await get('nav-active').click();
+    assert.equal(get('task-list').children.length, 2);
+    get('search').value = '导出';
+    await get('search').fire('input');
+    assert.equal(get('task-list').children.length, 1);
+    await get('task-list').querySelector('.conv-item').click();
+    assert.equal(get('workbench').className, 'chat-main');
+    assert.equal(get('pause-task').hidden, false);
+    assert.equal(get('retry-task').hidden, true);
+    await get('toggle-sidebar').click();
+    await get('nav-chats').click();
+    assert.equal(get('sidebar').className, 'sidebar');
+    assert.equal(get('task-list').children.length, 4);
+    assert.equal(get('chat-title').textContent, '修复导出');
+    await get('new-chat-btn').click();
+    get('task-text').value = '草稿';
+    await get('example').click();
+    assert.match(get('task-text').value, /^草稿\n模拟任务/);
+    assert.equal(page.posts.length, 0);
+    assert.equal(get('submit-task').disabled, false);
+    await get('appearance').click();
+    assert.equal(get('theme').value, 'dark');
+    await get('appearance').click();
+    assert.equal(get('theme').value, 'light');
+  }
+  {
+    const page = mountDashboard(true, { width:390, projects:[] });
+    await page.settle();
+    const get = id => page.elements.get(id);
+    assert.equal(get('open-sidebar').hidden, false);
+    await get('open-sidebar').click();
+    assert.equal(get('workbench').inert, true);
+    await get('scrim').click();
+    assert.equal(get('workbench').inert, false);
+    await send(page, '已存在的对话');
+    await complete(page);
+    await get('project-new').click();
+    assert.match(page.posts.at(-1).url, /repository=example%2Fdemo/);
+    assert.equal(get('chat-title').textContent, '新对话');
+    await send(page, '新项目需求');
+    const latest = page.posts.at(-1).payload;
+    assert.equal(latest.project_id, 'proj-new');
+    assert.equal(latest.kind, 'issue');
+    assert.notEqual(latest.thread_key, page.posts[0].payload.thread_key);
+  }
+  console.log('PASS dashboard: intake, receipts, recovery, clarification, rounds, review, auth, deletion, projects, navigation, themes, mobile');
 })().catch(error => { console.error(error); process.exitCode = 1; });
