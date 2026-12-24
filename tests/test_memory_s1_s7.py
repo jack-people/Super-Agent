@@ -60,6 +60,55 @@ class MemoryS1S7Tests(unittest.TestCase):
         self.assertFalse(late["applied"])
         self.assertEqual(late["reason"], "older_source_event")
 
+    def test_forgotten_revision_rejects_replays_but_accepts_newer_fact(self):
+        self._decision("alice", 1, "previous")
+        latest = self._decision("alice", 5)
+        self.service.forget(latest["id"])
+        for seq in (3, 5):
+            self.assertFalse(self._decision("alice", seq, "late")["applied"])
+        result = self._decision("alice", 6, "new")
+        self.assertEqual(result["revision"], 3)
+        self.assertEqual(result["supersedes"], latest["id"])
+        self.assertEqual(self.store.list_memory_entries(status="forgotten")[0]["id"], latest["id"])
+
+    def test_task_scope_requires_exact_identity_even_on_handoff(self):
+        for task in ("T1", "T2"):
+            self.service.commit_decision(repository="owner/repo", kind="decision", title="database",
+                content="private-" + task, owner_id="alice", project_id="P", scope="task",
+                subject_id=task, memory_key="db", source_event_seq=1)
+        path = self.service.sync_markdown_file("P", "alice")
+        self.assertNotIn("private-", path.read_text(encoding="utf-8"))
+        # Old generated snapshots may still contain entries from unrelated tasks.
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write("## [decision] database\nprivate-T2\n")
+        args = dict(repository="owner/repo", query_text="database", actor="alice", project_id="P")
+        self.assertNotIn("private-", str(self.service.recall(**args)))
+        self.assertNotIn("private-", str(self.service.recall(**args, memory_scopes=["task"])))
+        first = self.service.recall(**args, subject_id="T1", route_event_id="e")
+        second = self.service.recall(**args, subject_id="T2", claim_event_id="e")
+        self.assertIn("private-T1", str(first))
+        self.assertNotIn("private-T1", str(second))
+        self.assertIn("private-T2", str(second))
+        self.assertNotIn("private-", str(self.service.recall(**args, task_id="T3")))
+        self.assertNotIn("private-", str(self.service.recall(**args, task_id="T1",
+                                                             exclude_memory_ids=[first["memories"][0]["id"]])))
+
+    def test_resident_default_across_projects_owner_only_with_budget(self):
+        for owner in ("alice", "bob"):
+            self.service.commit_decision(repository="owner/repo", kind="convention", title="editor",
+                content="concise-" + owner, owner_id=owner, scope="resident", subject_id=owner,
+                memory_key="style", source_event_seq=1)
+        for project in ("P", "Q"):
+            args = dict(repository="owner/repo", query_text="unrelated", project_id=project)
+            result = self.service.recall(**args, actor="alice", limit=1)
+            self.assertEqual([m["content"] for m in (result or {}).get("memories", [])], ["concise-alice"])
+            self.assertNotIn("concise-", str(self.service.recall(
+                **args, actor="alice", exclude_memory_ids=[result["memories"][0]["id"]])))
+            self.assertNotIn("concise-", str(self.service.recall(**args)))
+            self.assertNotIn("concise-", str(self.service.recall(**args, actor="alice", memory_scopes=["task"])))
+        self.assertNotIn("concise-bob", str(self.service.recall("owner/repo", "editor", actor="alice")))
+        self.assertNotIn("concise-", str(self.service.recall("owner/repo", "editor")))
+
     def test_s4_completion_cannot_jump_past_claimed_batch(self):
         for i in range(3):
             self.context.append_memory_event("task", f"event-{i}", info_id=f"info-{i}")
@@ -324,7 +373,8 @@ class MemoryS1S7Tests(unittest.TestCase):
             subject_id="alice", memory_key="metrics", source_event_seq=1,
         )
         self.service.recall("owner/repo", "metrics", actor="alice")
-        self.service.recall("owner/repo", "missing", actor="alice")
+        # An unrelated query still loads Alice's resident memory. Bob has none.
+        self.service.recall("owner/repo", "missing", actor="bob")
         metrics = self.service.recall_metrics()
         self.assertEqual(metrics["count"], 2)
         self.assertEqual(metrics["hits"], 1)

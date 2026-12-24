@@ -323,7 +323,7 @@ class Dispatcher:
                 task["project_memory"] = self.memory.recall(
                     task["repository"], task["text"], exclude_thread_id=task["thread_id"],
                     project_id=task.get("project_id"),
-                    actor=task.get("actor"), claim_event_id=task.get("event_id"),
+                    actor=task.get("actor"), task_id=task["id"], claim_event_id=task.get("event_id"),
                     new_thread=events["event_count"] == 1,
                 )
             except TypeError:

@@ -141,6 +141,15 @@ class MemoryExtractionWorker:
             if self.dry_run or not allowed_to_publish:
                 committed.append({"dry_run": True, **decision})
                 continue
+            if decision.get("scope") == "task":
+                # A model cannot choose a different task, owner or project for this batch.
+                decision["subject_id"] = task_id
+                with self.memory.store.tx(write=False) as db:
+                    source = db.execute("SELECT actor,project_id,repository FROM tasks WHERE id=?",
+                                        (task_id,)).fetchone()
+                if source is not None:
+                    decision.update(owner_id=source["actor"], project_id=source["project_id"],
+                                    repository=source["repository"])
             published += 1
             committed.append(self.memory.commit_decision(
                 repository=str(decision.get("repository") or self.memory.config.repository),

@@ -339,6 +339,64 @@ class V04UpgradeTests(unittest.TestCase):
     # Phase 2: Global Project Memory + Thread Rolling Summary + API
     # ------------------------------------------------------------------
 
+    def test_claim_binds_task_memory_after_router_and_includes_resident_in_jit(self):
+        from super_agent.runtime.executors import ConfiguredProcessExecutor
+        from super_agent.runtime.context import JITContextManager, ContextSettings
+        from super_agent.runtime.context.memory import ContextMemory
+        from super_agent.runtime.memory_worker import MemoryExtractionWorker
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            seen = []
+
+            def evaluate(bundle, request):
+                seen.append(request.project_memory)
+                return {"decision": "accepted", "reason": "test", "confidence": 0.95,
+                        "requested_permissions": ["workspace.read"]}
+
+            cfg = Config(workspace_root=str(repo), executor_command=[sys.executable], context_management_enabled=True,
+                         evaluator_mode="model_gateway", evaluator_fallback_to_rules=False)
+            app = Application(root / "state", cfg, model_gateway=CallableModelGateway(evaluate))
+            try:
+                def save(scope, subject, marker):
+                    app.memory.commit_decision(repository="example/demo", owner_id="local-user",
+                        kind="decision", title="editor", content=marker, memory_key="editor",
+                        scope=scope, subject_id=subject, source_event_seq=1)
+
+                save("resident", "local-user", "GLOBAL-RULE")
+                save("task", "other", "FOREIGN-ONLY")
+                receipt = app.engine.receive(self.event(text="Update app.py using the editor"))
+                self.assertIn("GLOBAL-RULE", str(seen))
+                self.assertNotIn("FOREIGN-ONLY", str(seen))
+                task_id = receipt["task_id"]
+                context = app.memory.context_store
+                info = ContextMemory(context, ContextSettings(enabled=True)).save(
+                    task_id, info_type="tool_output", content="task evidence")
+                context.append_memory_event(task_id, "event-1", info_id=info["id"])
+                worker = MemoryExtractionWorker(app.memory, worker_id="extract", decide=lambda packet: [{
+                    "scope": "task", "owner_id": "wrong", "project_id": "wrong", "subject_id": "other",
+                    "title": "editor", "content": "OWN-ONLY", "memory_key": "editor",
+                    "source_event_seq": packet["events"][0]["seq"],
+                }])
+                worker.process_task(task_id)
+                task = app.engine.claim(worker_id="worker")
+                prompt = ConfiguredProcessExecutor(cfg)._build_prompt(task)
+                manager = JITContextManager(context, ContextSettings(enabled=True),
+                                            task_id=task_id, owner="worker")
+                manager.start_task(task_id=task_id, goal="inspect", constraints=[], acceptance=[],
+                                   user_prompt=task["text"], instruction_event_id="check",
+                                   first_step={"id": "S1"})
+                assembly = manager.before_request([{"role": "system", "content": "rules"},
+                                                   {"role": "user", "content": prompt}], [], 1)
+                for message in (prompt, str(assembly.messages)):
+                    self.assertIn("OWN-ONLY", message)
+                    self.assertIn("GLOBAL-RULE", message)
+                    self.assertNotIn("FOREIGN-ONLY", message)
+            finally:
+                app.close()
+
     def test_project_memory_handoff_scope_expiry_and_invalidation(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch

@@ -156,6 +156,12 @@ class Repository(Protocol):
     ) -> str:
         ...
 
+    def scoped_memory_entries(
+        self, repository: str, owner: str, scope: str, subject: str,
+        project: str | None, limit: int,
+    ) -> list[dict[str, Any]]:
+        ...
+
     def list_memory_entries(
         self,
         repository: str | None = None,

@@ -666,13 +666,14 @@ class StoreQueries:
                 current = db.execute(
                     "SELECT * FROM memory_entries WHERE repository=? AND scope=? "
                     "AND subject_id=? AND memory_key=? AND " + owner_clause + " "
-                    "AND status IN ('approved','active','revoked','archived','superseded') "
+                    "AND status IN ('approved','active','revoked','archived','superseded','forgotten') "
                     "ORDER BY revision DESC LIMIT 1",
                     (repository, scope, subject_id, key, *owner_params),
                 ).fetchone()
             if current is not None and int(current["source_event_seq"] or 0) > seq:
                 return {**dict(current), "applied": False, "reason": "older_source_event"}
-            if current is not None and int(current["source_event_seq"] or 0) == seq and seq > 0:
+            if current is not None and int(current["source_event_seq"] or 0) == seq and (
+                    seq > 0 or current["status"] == "forgotten"):
                 same = (str(current["title"] or "") == str(title) and
                         str(current["content"] or "") == str(content) and
                         str(current["status"] or "") == "approved" and action == "upsert")
@@ -693,13 +694,13 @@ class StoreQueries:
                     return {"id": entry_id, "status": status, "revision": 1,
                             "source_event_seq": seq, "applied": True}
                 db.execute(
-                    "UPDATE memory_entries SET status=?,updated_at=? WHERE id=?",
-                    ("revoked" if action == "revoke" else "archived", stamp, current["id"]),
+                    "UPDATE memory_entries SET status=?,updated_at=?,source_event_seq=? WHERE id=?",
+                    ("revoked" if action == "revoke" else "archived", stamp, seq, current["id"]),
                 )
                 return {**dict(current), "status": "revoked" if action == "revoke" else "archived",
-                        "applied": True}
+                        "source_event_seq": seq, "applied": True}
             revision = int(current["revision"] or 0) + 1 if current is not None else 1
-            if current is not None:
+            if current is not None and current["status"] != "forgotten":
                 db.execute(
                     "UPDATE memory_entries SET status='superseded',updated_at=? WHERE id=?",
                     (stamp, current["id"]),
@@ -718,6 +719,16 @@ class StoreQueries:
             return {"id": entry_id, "status": "approved", "revision": revision,
                     "source_event_seq": seq, "applied": True,
                     "supersedes": current["id"] if current is not None else None}
+
+    def scoped_memory_entries(self, repository, owner, scope, subject, project, limit):
+        """Bounded automatic recall, independent of keyword search and other owners."""
+        with self.lock:
+            return [dict(row) for row in self.db.execute(
+                "SELECT * FROM memory_entries WHERE repository=? AND owner_id=? AND scope=? "
+                "AND subject_id=? AND status='approved' AND COALESCE(project_id,'')=? "
+                "ORDER BY updated_at DESC,id LIMIT ?",
+                (repository, owner, scope, subject, project or "", limit),
+            )]
 
     def list_memory_entries(self, repository=None, status=None, limit=100):
         clauses = []

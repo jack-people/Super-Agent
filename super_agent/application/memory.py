@@ -79,6 +79,10 @@ class MemoryService:
             if md_file is not None and md_file.is_file():
                 try:
                     content = md_file.read_text(encoding="utf-8", errors="replace").strip()
+                    # Pre-isolation generated files can still contain task or other owners' rows.
+                    if (md_file == self.state_memory_file or project_id) and content.startswith(
+                            f"# Project Memory ({self.config.repository})\n\n> Approved long-term project conventions,"):
+                        content = self._render_project_memory(project_id, owner_id, self.config.repository)
                     if content:
                         chunks.append(content)
                 except OSError:
@@ -94,15 +98,26 @@ class MemoryService:
         with self._handoff_lock:
             self._generation += 1
             self._handoffs.clear()
+        content = self._render_project_memory(project_id, owner_id, repository)
+        target = self._project_memory_file(project_id, owner_id) if project_id else self.state_memory_file
+        if target is None:
+            return self.state_memory_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".md.tmp")
+        tmp.write_text(content + "\n", encoding="utf-8")
+        tmp.replace(target)
+        return target
+
+    def _render_project_memory(self, project_id, owner_id, repository):
         entries = self.store.list_memory_entries(
             repository=repository or self.config.repository,
             status="approved",
             limit=100,
         )
-        if project_id:
-            # Unowned legacy rows are never folded into a project-scoped memory file.
-            entries = [e for e in entries if e.get("project_id") == project_id and
-                       (e.get("owner_id") == owner_id if owner_id else not e.get("owner_id"))]
+        # The global file is shared. Owner-only and task records belong in scoped recall.
+        entries = [e for e in entries if (e.get("scope") or "project") == "project"
+                   and (e.get("project_id") or None) == (project_id or None)
+                   and (e.get("owner_id") or None) == (owner_id if project_id else None)]
         lines = [
             f"# Project Memory ({self.config.repository})",
             "",
@@ -117,14 +132,7 @@ class MemoryService:
                 lines.append(f"## [{item['kind']}] {item['title']}{tag_suffix}")
                 lines.append(item["content"].strip())
                 lines.append("")
-        target = self._project_memory_file(project_id, owner_id) if project_id else self.state_memory_file
-        if target is None:
-            return self.state_memory_file
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".md.tmp")
-        tmp.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
-        tmp.replace(target)
-        return target
+        return "\n".join(lines).strip()
 
     def propose(
         self,
@@ -418,6 +426,7 @@ class MemoryService:
         query_text: str,
         *,
         exclude_thread_id: str | None = None,
+        task_id: str | None = None,
         limit: int | None = None,
         actor: str | None = None,
         project_id: str | None = None,
@@ -439,7 +448,7 @@ class MemoryService:
         # A one-shot handoff, never a shared query cache. New threads did not
         # exist at evaluation time, so there was no thread to exclude yet.
         normalized_scene = tuple(sorted({str(tag).strip().lower() for tag in (scene_tags or ()) if str(tag).strip()}))
-        scope = (repository, actor, project_id or None, query_text, max_items,
+        scope = (repository, actor, project_id or None, query_text, max_items, subject_id, tuple(memory_scopes or ()),
                  normalized_scene, since_updated_at or "", tuple(exclude_memory_ids or ()))
         with self._handoff_lock:
             generation = self._generation
@@ -448,6 +457,8 @@ class MemoryService:
             expiry, original, thread, value = saved
             if (expiry > monotonic() and original == scope and
                     (thread == exclude_thread_id or (thread is None and new_thread))):
+                value = self._with_task(value, repository, actor, project_id, task_id or subject_id, max_items,
+                                        memory_scopes, since_updated_at, exclude_memory_ids)
                 self._record_recall(started, value, handoff=True)
                 return value
         result = self._lookup(repository, query_text, exclude_thread_id, max_items, actor, project_id,
@@ -466,8 +477,31 @@ class MemoryService:
                             break
                         del self._handoffs[oldest]
                     self._handoffs[route_event_id] = (now + 30, scope, exclude_thread_id, snapshot)
+        result = self._with_task(result, repository, actor, project_id, task_id or subject_id, max_items,
+                                 memory_scopes, since_updated_at, exclude_memory_ids)
         self._record_recall(started, result)
         return result
+
+    def _with_task(self, result, repository, actor, project, task, limit, scopes, since, excluded):
+        # Router snapshots never carry task rows. Bind them only after claiming a task.
+        if not task or not actor or (scopes and "task" not in scopes):
+            return result
+        rows = self.store.scoped_memory_entries(repository, actor, "task", task, project,
+                                                limit + len(excluded or ()))
+        rows = [row for row in rows if row["id"] not in (excluded or ())
+                and (not since or row["updated_at"] > since)]
+        if not rows:
+            return result
+        result = result or {"markdown_excerpt": "", "memories": [], "related_tickets": [], "scene_tags": []}
+        result["memories"] = ([self._memory_item(row) for row in rows] + result["memories"])[:limit]
+        result["next_cursor"] = max(result.get("next_cursor", ""), rows[0]["updated_at"])
+        result["incremental"] = bool(since or excluded)
+        return result
+
+    @staticmethod
+    def _memory_item(row):
+        return {"id": row["id"], "kind": row["kind"], "title": row["title"],
+                "content": redact_sensitive_text(row["content"], max_chars=800), "tags": row.get("tags", "")}
 
     def _record_recall(self, started: float, result: dict[str, Any] | None, *, handoff: bool = False) -> None:
         observation = {
@@ -505,9 +539,7 @@ class MemoryService:
     def _lookup(self, repository, query_text, exclude_thread_id, max_items, actor, project_id,
                 *, subject_id=None, memory_scopes=None, scene_tags=(),
                 since_updated_at=None, exclude_memory_ids=None):
-        # A bound recall is filtered to that project (unowned legacy rows excluded).
-        # Unbound recall keeps repository-scoped DB memory but never reads the global
-        # workspace Markdown file (handled in read_markdown_memory).
+        # Task rows are attached separately after the router-to-worker handoff.
         try:
             memories = self.store.search_memory_entries(repository, query_text, status="approved", limit=max_items * 4)
         except Exception:
@@ -527,11 +559,16 @@ class MemoryService:
                 exclude_thread_id=exclude_thread_id,
                 limit=max_items,
             )
+        def visible(item):
+            if item.get("scope") == "task" or (item.get("owner_id") and item["owner_id"] != actor):
+                return False
+            if item.get("scope") == "resident" and not item.get("project_id"):
+                return bool(actor and item.get("owner_id") == actor and item.get("subject_id") == actor)
+            return (item.get("project_id") or None) == (project_id or None)
+
+        memories = [m for m in memories if visible(m)]
         if project_id:
-            memories = [m for m in memories if m.get("project_id") == project_id]
             related_tickets = [t for t in related_tickets if t.get("project_id") == project_id]
-            if not actor:
-                memories = [m for m in memories if not m.get("owner_id")]
         if subject_id:
             memories = [m for m in memories if str(m.get("subject_id") or "") == str(subject_id)]
         if memory_scopes:
@@ -545,15 +582,6 @@ class MemoryService:
             memories = [m for m in memories if str(m.get("id") or "") not in excluded]
         if since_updated_at:
             memories = [m for m in memories if str(m.get("updated_at") or "") > str(since_updated_at)]
-        if actor:
-            scoped = []
-            for item in memories:
-                owner = str(item.get("owner_id") or "")
-                if owner and owner != str(actor):
-                    continue
-                scoped.append(item)
-            memories = scoped
-
         # A valid memory may be unrelated to the current scene. Keep scoring
         # deterministic and bounded, while preserving legacy rows that do not
         # yet have scope metadata.
@@ -571,6 +599,13 @@ class MemoryService:
                         key=lambda pair: (pair[0], str(pair[1].get("updated_at") or "")),
                         reverse=True)
         memories = [item for item_score, item in ranked if item_score > 0 or (not query_tokens and not scene_tags)][:max_items]
+        if actor and not memory_scopes and not subject_id:
+            resident = self.store.scoped_memory_entries(repository, actor, "resident", actor, None,
+                                                        max_items + len(excluded))
+            resident = [m for m in resident if m["id"] not in excluded and
+                        (not since_updated_at or m["updated_at"] > since_updated_at)]
+            ids = {m["id"] for m in resident}
+            memories = (resident + [m for m in memories if m["id"] not in ids])[:max_items]
 
         markdown_excerpt = ""
         if repository == self.config.repository and not memory_scopes:
@@ -581,16 +616,7 @@ class MemoryService:
 
         recalled = {
             "markdown_excerpt": markdown_excerpt,
-            "memories": [
-                {
-                    "id": m["id"],
-                    "kind": m["kind"],
-                    "title": m["title"],
-                    "content": redact_sensitive_text(m["content"], max_chars=800),
-                    "tags": m.get("tags", ""),
-                }
-                for m in memories
-            ],
+            "memories": [self._memory_item(m) for m in memories],
             "related_tickets": related_tickets,
             "scene_tags": list(scene_tags),
             "incremental": bool(since_updated_at or exclude_memory_ids),
