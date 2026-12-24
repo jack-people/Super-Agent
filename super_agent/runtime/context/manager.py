@@ -727,7 +727,8 @@ class JITContextManager:
                 "replayable": replayable, "source_sha256": digest}
 
     def before_request(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                       turn: int, *, review=None) -> Assembly:
+                       turn: int, *, review=None, task_byte_limit: int | None = None,
+                       request_size: Callable[[list[dict[str, Any]]], int] | None = None) -> Assembly:
         applied = self.sync_instructions()
         state = self.state
         if self._base_messages is None:
@@ -795,6 +796,8 @@ class JITContextManager:
             for key in ("review_status", "retention", "compressed", "after_review_tokens"):
                 updated.metrics[key] = assembly.metrics[key]
             assembly = updated
+        if task_byte_limit is not None:
+            assembly.fit_task_quota(task_byte_limit, request_size)
         assembly.metrics["applied_instructions"] = applied
         assembly.metrics["readonly"] = state.readonly
         assembly.metrics["suspended"] = state.suspended
@@ -807,6 +810,9 @@ class JITContextManager:
         assembly.metrics["cache_prefix_hit"] = prefix_hit
         self.metrics.append(assembly.metrics)
         if self.session_log is not None and self.task_id:
+            if assembly.history_messages is not None:
+                # Shadow replay has neither the live ledger nor private reasoning.
+                self._last_pressure_snapshot["task_quota_checkpoint"] = True
             self._prompt_version = visible_digest(assembly.messages)
             self._last_request_id = request_id
             tool_names = []
@@ -2107,6 +2113,8 @@ class JITContextManager:
                 turn=turn or int(self.round or 0) + 1, step_id=step_id,
                 review=REPLAY_REVIEW, read_only=True,
             )
+            if snapshot.get("task_quota_checkpoint"):
+                assembly.fit_task_quota(replay=True)
         except ContextBudgetError as exc:
             return {"status": "blocked", "reason": "context_budget",
                     "reason_code": str((exc.metrics or {}).get("reason_code") or ""),

@@ -1779,6 +1779,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
         final_text = str(loop_result.get("final_text", "")) if loop_result else ""
         stop_reason = loop_result.get("error") if loop_result and loop_result["status"] == "blocked" else None
         usage = budget.snapshot() if budget else {}
+        reservation_failure = (loop_result or {}).get("reservation_failure")
+        if reservation_failure:
+            usage["reservation_failure"] = reservation_failure
         mark_timing("budget", estimated_usd=usage.get("task_estimated_usd"))
         if delivery_gate is not None and not delivery_gate.get("ok") and not stop_reason:
             code = str(delivery_gate.get("reason_code") or "")
@@ -1796,6 +1799,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
             completion_error = None
             if stop_reason:
                 reason = _STOP_REASONS.get(stop_reason, stop_reason)
+                if stop_reason == "task_tokens" and reservation_failure:
+                    reason += (f"（剩余 {reservation_failure['remaining']:,}，"
+                               f"按请求字节数和最大输出需预留 {reservation_failure['required']:,}）")
                 completion_error = (
                     f"{reason}。已停止并回收本轮成果，"
                     f"完成 {steps} 轮，调用工具 {tool_calls} 次，变更 {len(git_changes['changed_files'])} 个文件，尚未验收。"

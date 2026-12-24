@@ -8,10 +8,14 @@ import time
 
 
 class BudgetExceeded(Exception):
-    pass
+    def __init__(self, reason, **details):
+        super().__init__(reason)
+        self.details = details
 
 
 class WorkerBudget:
+    INPUT_MARGIN = 256
+
     def __init__(self, path, task_id, config):
         self.path = Path(path)
         self.task_id = task_id
@@ -68,9 +72,16 @@ class WorkerBudget:
         daily = db.execute("SELECT coalesce(sum(nano_usd),0) FROM charges WHERE day=?", (day,)).fetchone()[0]
         return tokens, cost, daily, pending
 
+    def task_byte_limit(self, max_output):
+        """Advisory only. reserve() rechecks all quotas in one write transaction."""
+        if not self.config.executor_task_tokens:
+            return None
+        remaining = self.config.executor_task_tokens - self.snapshot()["task_tokens"]
+        return max(0, remaining - self.INPUT_MARGIN - max_output)
+
     def reserve(self, request_bytes, max_output):
         # A conservative UTF-8 estimate including the tool schemas and message envelope.
-        inputs = request_bytes + 256
+        inputs = request_bytes + self.INPUT_MARGIN
         charge = self._price(inputs, max_output)
         day = date.today().isoformat()
         c = self.config
@@ -78,7 +89,12 @@ class WorkerBudget:
             db.execute("BEGIN IMMEDIATE")
             tokens, cost, daily, _ = self._totals(db, day)
             if c.executor_task_tokens and tokens + inputs + max_output > c.executor_task_tokens:
-                raise BudgetExceeded("task_tokens")
+                raise BudgetExceeded(
+                    "task_tokens", limit=c.executor_task_tokens, charged=tokens,
+                    remaining=max(0, c.executor_task_tokens - tokens),
+                    request_bytes=request_bytes, margin=self.INPUT_MARGIN,
+                    max_output=max_output, required=inputs + max_output,
+                )
             if c.executor_task_usd and cost + charge > round(c.executor_task_usd * 1e9):
                 raise BudgetExceeded("task_usd")
             if c.executor_daily_usd and daily + charge > round(c.executor_daily_usd * 1e9):

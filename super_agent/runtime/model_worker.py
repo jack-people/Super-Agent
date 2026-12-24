@@ -148,12 +148,8 @@ class OpenAICompatibleChatClient:
             "cache_tokens_known": isinstance(cached_tokens, (int, float)),
         }
 
-    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
-                 *, budget: WorkerBudget | None = None, retry: bool = True) -> dict[str, Any]:
-        if not self.endpoint:
-            raise ModelWorkerError("worker model endpoint is not configured")
-        if not self.model:
-            raise ModelWorkerError("worker model name is not configured")
+    def request_body(self, messages, tools) -> bytes:
+        """Use exactly the same encoding for quota preflight and transport."""
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -164,7 +160,15 @@ class OpenAICompatibleChatClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+                 *, budget: WorkerBudget | None = None, retry: bool = True) -> dict[str, Any]:
+        if not self.endpoint:
+            raise ModelWorkerError("worker model endpoint is not configured")
+        if not self.model:
+            raise ModelWorkerError("worker model name is not configured")
+        body = self.request_body(messages, tools)
         headers = {"Content-Type": "application/json", "User-Agent": _USER_AGENT}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -300,6 +304,7 @@ def run_tool_loop(
     final_text = ""
     status = "max_steps"
     error: str | None = None
+    reservation_failure = {}
     step_transitions: list[dict[str, Any]] = []
 
     reviews = []
@@ -356,8 +361,18 @@ def run_tool_loop(
         if context_manager is not None:
             try:
                 prior = steps
-                assembly = context_manager.before_request(messages, tools, steps + 1, review=review_context)
-                messages = assembly.messages
+                limits = {}
+                if (isinstance(budget, WorkerBudget) and type(client) is OpenAICompatibleChatClient
+                        and any(m.get("tool_calls") for m in messages)):
+                    available = budget.task_byte_limit(client.max_tokens)
+                    if available is not None:
+                        limits["task_byte_limit"] = available
+                        limits["request_size"] = lambda candidate: len(client.request_body(candidate, tools))
+                assembly = context_manager.before_request(messages, tools, steps + 1, review=review_context,
+                                                          **limits)
+                # A quota projection is for this send only. Keep the canonical history
+                # for later turns, session rebuild and tool-result pairing.
+                messages = assembly.history_messages or assembly.messages
                 assembly.metrics["review_calls"] = steps - prior
                 if steps != prior and (time.monotonic() > deadline or (cancelled and cancelled())):
                     status = "timed_out" if time.monotonic() > deadline else "cancelled"
@@ -375,12 +390,13 @@ def run_tool_loop(
                 raise
         version_at_request = context_manager.state.instruction_version if context_manager else None
         readonly_at_request = context_manager.state.readonly if context_manager else None
+        request_messages = assembly.messages if context_manager is not None else messages
         if context_manager is not None:
             try:
                 # Read-only shadow comparison at the actual send boundary. Never changes
                 # the live request, never calls a model, never fails the main path.
                 context_manager.shadow_compare(
-                    messages, tools,
+                    request_messages, tools,
                     request_id=str(assembly.metrics.get("request_id") or ""),
                     turn=steps + 1,
                 )
@@ -388,7 +404,7 @@ def run_tool_loop(
                 pass
         try:
             mark_timing("model_request")
-            reply = client.complete(messages, tools, budget=budget) if budget else client.complete(messages, tools)
+            reply = client.complete(request_messages, tools, **({"budget": budget} if budget else {}))
             mark_timing("model_response")
         except ModelOutputTruncated as exc:
             mark_timing("model_truncated")
@@ -421,6 +437,7 @@ def run_tool_loop(
             continue
         except BudgetExceeded as exc:
             status, error = "blocked", str(exc)
+            reservation_failure = exc.details
             break
         except ModelWorkerError as exc:
             mark_timing("model_error")
@@ -780,6 +797,7 @@ def run_tool_loop(
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "error": error,
+        "reservation_failure": reservation_failure,
         "context_metrics": list(context_manager.metrics) if context_manager else [],
         "tool_pairing": context_manager.verify_pairing(messages) if context_manager else None,
         "step_transitions": step_transitions,

@@ -588,6 +588,10 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("M app.py", report["changed_files"])
             self.assertEqual((Path(report["worktree"]) / "app.py").read_text(), "x = 42")
             self.assertEqual(report["budget"]["task_tokens"], 49020)
+            failure = report["budget"]["reservation_failure"]
+            self.assertEqual(failure["remaining"], 980)
+            self.assertEqual(failure["required"], failure["request_bytes"] + 256 + 4096)
+            self.assertIn("剩余 980", report["completion_error"])
 
     def test_max_steps_exhausted_is_blocked(self):
         with TemporaryDirectory(prefix="sa-dm-steps-") as tmp:

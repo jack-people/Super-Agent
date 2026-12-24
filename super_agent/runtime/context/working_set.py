@@ -83,6 +83,34 @@ class Assembly:
     loaded: list[str] = field(default_factory=list)
     degraded: list[str] = field(default_factory=list)
     blocked: bool = False
+    fixed_count: int = 0
+    history_messages: list[dict[str, Any]] | None = field(default=None, repr=False)
+
+    def fit_task_quota(self, byte_limit=None, request_size=None, *, replay=False) -> None:
+        """Project only complete, validated tool groups, without changing the window target."""
+        if not any(m.get("tool_calls") for m in self.messages):
+            return
+        if not replay:
+            if byte_limit is None or request_size is None:
+                return
+            original = request_size(self.messages)
+            self.metrics.update(task_byte_limit=byte_limit, request_bytes=original)
+            if original <= byte_limit:
+                return
+        candidate = _checkpoint_tools(self.messages)
+        total = self.metrics["fixed_tokens"] + estimate_tokens(_dump(candidate[self.fixed_count:]))
+        if total > self.metrics["target_tokens"] or not verify_tool_pairing(candidate)["ok"]:
+            return
+        if not replay:
+            reduced = request_size(candidate)
+            self.metrics["checkpoint_request_bytes"] = reduced
+            if reduced > byte_limit:
+                return
+            self.metrics.update(before_checkpoint_bytes=original, request_bytes=reduced)
+        self.metrics.update(before_checkpoint_tokens=self.metrics["final_request_tokens"],
+                            estimated_input_tokens=total, final_request_tokens=total)
+        self.metrics["degradation_actions"].append("checkpoint_task_quota")
+        self.history_messages, self.messages = self.messages, candidate
 
 
 def _dump(value: Any) -> str:
@@ -642,5 +670,5 @@ class WorkingSetBuilder:
                          "degradation_actions": [*actions, "tool_protocol_broken"]},
             )
         metrics["tool_pairing_ok"] = True
-        return Assembly(messages=result_messages, metrics=metrics,
+        return Assembly(messages=result_messages, metrics=metrics, fixed_count=len(fixed_messages),
                         loaded=loaded, released=released, degraded=degraded)
