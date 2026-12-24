@@ -63,6 +63,47 @@ class PressureTests(unittest.TestCase):
                              max_steps=limit, deadline=time.monotonic() + 60,
                              budget=budget, context_manager=self.manager)
 
+    def test_large_completed_write_resumes_without_repeating_tool(self):
+        for field in ("reasoning", "arguments"):
+            with self.subTest(field=field):
+                requests, writes = [], []
+                body = "X" * (12000 if field == "arguments" else 500)
+
+                def complete(messages, tools):
+                    if messages[0]["content"].startswith("Manage working memory"):
+                        return {"content": "{}"}
+                    requests.append(messages)
+                    if len(requests) == 1:
+                        return {"reasoning_content": "PRIVATE" * (2000 if field == "reasoning" else 1),
+                                "tool_calls": [{"id": field, "name": "write_file",
+                                                "arguments": encode({"path": "index.html", "content": body})}]}
+                    return {"content": "done"}
+
+                result = run_tool_loop(client=SimpleNamespace(complete=complete),
+                                       system_prompt="rules", user_prompt="read", tools=[],
+                                       execute_tool=lambda _, args: writes.append(args) or "saved successfully",
+                                       max_steps=4, deadline=time.monotonic() + 10,
+                                       context_manager=self.manager)
+                self.assertEqual(result["status"], "completed", result.get("error"))
+                self.assertEqual(writes, [{"path": "index.html", "content": body}])
+                self.assertEqual(len(requests), 2)
+                self.assertTrue(result["tool_pairing"]["ok"])
+                self.assertIn("context_ref", encode(requests[-1]))
+                self.assertIn("write_file", encode(requests[-1]))
+                self.assertIn("index.html", encode(requests[-1]))
+                self.assertNotIn("PRIVATE", encode(requests[-1]))
+                self.assertNotIn(body, encode(requests[-1]))
+                metrics = result["context_metrics"][-1]
+                self.assertLessEqual(metrics["final_request_tokens"], 1800)
+                self.assertIn("checkpoint_tool_history", metrics["degradation_actions"])
+
+    def test_fixed_overflow_report_includes_failed_assembly(self):
+        result = run_tool_loop(client=None, system_prompt="X" * 10000, user_prompt="read",
+                               tools=[], execute_tool=None, max_steps=2,
+                               deadline=time.monotonic() + 10, context_manager=self.manager)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["context_metrics"][-1]["reason_code"], "FIXED_INFO_OVERFLOW")
+
     def test_blocked_reviewer_never_blocks_main_call_or_exit(self):
         started, release, finished = Event(), Event(), Event()
         work = []

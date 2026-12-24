@@ -369,6 +369,7 @@ def run_tool_loop(
                 from .context.working_set import ContextBudgetError
 
                 if isinstance(exc, ContextBudgetError):
+                    context_manager.metrics.append(exc.metrics)
                     status, error = "blocked", f"context_budget: {exc}"
                     break
                 raise
