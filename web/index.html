@@ -1223,6 +1223,20 @@ dialog[open]{display:flex;flex-direction:column}
       state.projects.some(p => p.id === row.project_id && p.status !== 'blocked') ? row.project_id : '';
     renderProjectBar();
   }
+  function restoreThreadProject(events) {
+    // Threads without a task have no project column in the sidebar response.
+    // The last explicitly scoped request is available on the thread endpoint.
+    for (let i = events.length - 1; i >= 0; i--) {
+      const payload = events[i].payload;
+      if (!payload) continue;
+      let request;
+      try { request = typeof payload === 'string' ? JSON.parse(payload) : payload; }
+      catch (_) { continue; }
+      if (typeof request?.project_id !== 'string' || !request.project_id) continue;
+      restoreProject(request);
+      return;
+    }
+  }
   function setProject(projectId) {
     const next = projectId || '';
     if (next === state.projectId) return;
@@ -2129,6 +2143,7 @@ dialog[open]{display:flex;flex-direction:column}
     if (state.selectedId !== id || state.sequence !== sequence) return;
     if (threadOnly) {
       if (!data.thread || !Array.isArray(data.events) || !Array.isArray(data.tickets)) throw new Error('对话详情响应格式不正确。');
+      if (!state.detailBundle && !state.projectId && isAuthed()) restoreThreadProject(data.events);
       // Task details expose the internal event_id, not the original external_id.
       if (focus && focus !== 'latest') {
         const {source, external_id} = focus;

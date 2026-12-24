@@ -97,6 +97,7 @@ function mountDashboard(initialAuthed, options = {}) {
   function recordEvent(payload, outcome) {
     processed.push({
       seq: processed.length + 1, kind: payload.kind, actor: payload.actor, text: payload.text,
+      payload: JSON.stringify(payload),
       source: payload.source, external_id: payload.external_id, repository: payload.repository,
       decision: outcome.decision, task_id: outcome.task_id || null, thread_id: outcome.thread_id || null,
       clarification_prompt: outcome.clarification_prompt || '', final_answer: outcome.final_answer || '',
@@ -681,6 +682,31 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await send(page, field.value);
     assert.equal(page.posts[0].payload.project_id, 'proj-a');
     assert.equal(page.posts[0].payload.thread_key, 'existing-a');
+  }
+  // Thread-only clarifications omit the project in the sidebar response.
+  {
+    const page = mountDashboard(true, { clarifyFirst:true, projects:[
+      {id:'proj-a', display_name:'项目 A', status:'active'},
+      {id:'proj-b', display_name:'项目 B', status:'active'}
+    ] });
+    await page.settle();
+    const select = page.elements.get('project-select');
+    const field = page.elements.get('task-text');
+    select.value = 'proj-a';
+    await select.fire('change');
+    await send(page, '需要测试');
+    await complete(page);
+    assert.equal(page.elements.get('chat-status').textContent, '待补充');
+    field.value = '测试项目 A 的导出';
+    select.value = 'proj-b';
+    await select.fire('change');
+    assert.equal(field.value, '');
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    assert.equal(select.value, 'proj-a');
+    assert.equal(field.value, '测试项目 A 的导出');
+    await send(page, field.value);
+    assert.equal(page.posts.at(-1).payload.project_id, 'proj-a');
+    assert.equal(page.posts.at(-1).payload.thread_key, page.posts[0].payload.thread_key);
   }
   // Native selection, cancellation, and web fallback.
   {
