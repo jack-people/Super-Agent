@@ -568,6 +568,34 @@ class DirectModelExecutorTests(unittest.TestCase):
             result = json.loads(details["task"]["result"])
             self.assertEqual(result.get("block_reason"), "no_file_changes")
 
+    def test_unlimited_worker_records_usage_and_honors_dashboard_override(self):
+        from io import BytesIO
+        from super_agent.runtime.worker_budget import save_task_token_limit, task_token_usage
+        for configured, override in ((0, None), (1, 0), (0, 1)):
+            with self.subTest(configured=configured, override=override), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / "state"
+                state.mkdir()
+                if override is not None:
+                    save_task_token_limit(state, override)
+                cfg = self._config(root / "repo", executor_task_tokens=configured)
+                chat = OpenAICompatibleChatClient(endpoint="https://example.invalid", model="test", api_key="")
+                answer = {"choices": [{"message": {"content": "done"}}],
+                          "usage": {"prompt_tokens": 200005, "completion_tokens": 12}}
+                with patch("urllib.request.urlopen", return_value=BytesIO(json.dumps(answer).encode())) as send:
+                    _, _, details, report = self._run(root, cfg, chat)
+                tid = details["task"]["id"]
+                usage = task_token_usage(state / "worker-budget.sqlite", [tid])
+                if override == 1:
+                    send.assert_not_called()
+                    self.assertEqual(report["stop_reason"], "task_tokens")
+                    self.assertNotIn(tid, usage)
+                else:
+                    self.assertEqual(send.call_count, 1)
+                    self.assertEqual(usage[tid]["total_tokens"], 200017)
+                    self.assertEqual(usage[tid]["completion_tokens"], 12)
+                    self.assertEqual(report["budget"]["task_tokens"], 200017)
+
     def test_budget_stop_preserves_partial_changes(self):
         from unittest.mock import patch
         from io import BytesIO

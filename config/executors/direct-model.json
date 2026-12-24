@@ -21,7 +21,7 @@
   "executor_mode": "direct_model",
   "executor_model": "deepseek-v4-flash",
   "executor_thinking": true,
-  "executor_task_tokens": 200000,
+  "executor_task_tokens": 0,
   "executor_task_usd": 0.10,
   "executor_daily_usd": 1.00,
   "executor_input_usd_per_million": 0.30,

@@ -374,6 +374,29 @@ dialog{
 dialog::backdrop{background:#10111844}
 dialog[open]{display:flex;flex-direction:column}
 #trace-panel,#preferences{width:min(440px,94vw)}
+#settings{width:min(560px,94vw)}
+#settings h3{font-size:15px;margin:0 0 8px}
+#token-form{padding-bottom:18px;border-bottom:1px solid var(--line);margin-bottom:18px}
+.token-options{display:flex;gap:3px;background:var(--surface-muted);border-radius:9px;padding:3px}
+.token-options button{padding:5px 10px;font-size:13px;color:var(--muted);border-radius:7px}
+.token-options button[aria-pressed=true]{color:var(--text);background:var(--surface);box-shadow:var(--shadow-sm);font-weight:600}
+#token-field{margin-top:12px}
+#token-limit{width:175px;max-width:65%;padding:6px 10px;border:1px solid var(--line-strong);background:var(--bg);border-radius:8px;text-align:right}
+.token-actions{margin-top:14px}
+#token-feedback{color:var(--success)}
+#token-feedback.invalid{color:var(--warn)}
+.token-row{width:100%;display:flex;gap:12px;align-items:center;justify-content:space-between;text-align:left;padding:11px 8px;border-radius:9px}
+.token-row:hover{background:var(--surface-muted)}
+.token-row + .token-row{border-top:1px solid var(--line)}
+.token-row span{display:block;min-width:0}
+.token-row .token-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.token-amount{text-align:right;flex:none;max-width:55%;font-variant-numeric:tabular-nums}
+.token-amount strong{font-weight:600}
+.token-sub,.task-tokens{font-size:12px;color:var(--muted);font-weight:400}
+.token-sub{margin-top:3px}
+.token-sub.token-pending{color:var(--warn)}
+.task-tokens{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.msg-meta:has(.task-tokens){flex-wrap:wrap}
 #trace-panel{height:calc(100dvh - 28px);max-height:none;margin:14px 14px 14px auto}
 .dialog-body{padding:18px;overflow:auto}
 .dialog-body p{margin:0 0 14px;color:var(--muted);font-size:13px}
@@ -432,6 +455,8 @@ dialog[open]{display:flex;flex-direction:column}
   .chat-main{border:0}
 }
 @media (max-width:640px){
+  .token-row{padding-inline:0;gap:8px;font-size:13px}
+  .token-options button{padding-inline:8px}
   .chat-header{padding:9px 12px;min-height:52px;flex-wrap:wrap;gap:6px}
   .chat-header-left{gap:6px;flex-basis:70%}
   .chat-header-actions{order:3;margin-left:auto}
@@ -486,6 +511,9 @@ dialog[open]{display:flex;flex-direction:column}
       <button id="appearance" class="icon-btn" aria-label="切换明暗外观">
         <span id="moon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A9 9 0 0 1 9.5 3.2a9 9 0 1 0 11 11.3Z"/></svg></span>
         <span id="sun" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg></span>
+      </button>
+      <button id="nav-settings" class="icon-btn" aria-label="设置" aria-haspopup="dialog" aria-controls="settings">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 4 .6-2h3.8l.6 2 2.2 1.3 2.1-.4 1.9 3.3-1.5 1.6v4.4l1.5 1.6-1.9 3.3-2.1-.4-2.2 1.3-.6 2h-3.8l-.6-2-2.2-1.3-2.1.4-1.9-3.3 1.5-1.6V9.8L3.3 8.2l1.9-3.3 2.1.4Z"/><circle cx="12" cy="12" r="3.5"/></svg>
       </button>
       <button id="profile" class="icon-btn avatar" aria-label="当前身份与偏好设置" aria-haspopup="dialog">SA</button>
     </nav>
@@ -626,6 +654,35 @@ dialog[open]{display:flex;flex-direction:column}
   <button id="project-new"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建空白项目</button>
   <button id="project-local"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>打开本地文件夹</button>
 </div>
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="review-bar">
+    <strong id="settings-title">设置</strong>
+    <button class="btn" id="settings-close">关闭</button>
+  </div>
+  <div class="dialog-body">
+    <form id="token-form" novalidate>
+      <h3>Token 管理</h3>
+      <p>新任务、重试和恢复时使用保存的额度。模型上下文窗口和费用上限单独控制。</p>
+      <div class="setting-line">
+        <span id="token-mode-label">单任务额度</span>
+        <div class="token-options" role="group" aria-labelledby="token-mode-label">
+          <button type="button" id="token-unlimited" aria-pressed="true">不限制</button>
+          <button type="button" id="token-limited" aria-pressed="false">设置上限</button>
+        </div>
+      </div>
+      <label id="token-field" class="setting-line" hidden>累计上限（Token）
+        <input id="token-limit" type="text" inputmode="numeric" maxlength="16" placeholder="输入正整数" autocomplete="off">
+      </label>
+      <div class="setting-line token-actions">
+        <span id="token-feedback" role="status"></span>
+        <button type="submit" id="token-apply" class="btn primary">保存设置</button>
+      </div>
+    </form>
+    <h3>任务用量</h3>
+    <p>显示侧栏近期任务。按任务累计直连模型执行时已确认的输入和输出，包含重试。点击任务查看详情。</p>
+    <div id="token-history"></div>
+  </div>
+</dialog>
 <dialog id="preferences" aria-labelledby="preferences-title">
   <div class="review-bar">
     <strong id="preferences-title">当前身份与偏好设置</strong>
@@ -1046,6 +1103,109 @@ dialog[open]{display:flex;flex-direction:column}
   $('profile').addEventListener('click', () => $('preferences').showModal());
   $('preferences-close').addEventListener('click', () => $('preferences').close());
 
+  let savingLimit = false, usageSignature = '';
+  const formatTokens = n => n.toLocaleString('zh-CN');
+  function tokenSummary(usage) {
+    if (!usage) return {amount:'暂无记录', split:'', pending:''};
+    if (usage.unavailable) return {amount:'用量读取失败', split:'', pending:''};
+    const pending = usage.unconfirmed_requests ? usage.unconfirmed_requests + ' 次请求未确认' : '';
+    if (usage.total_tokens == null) return {amount:'待确认', split:'', pending};
+    const split = usage.prompt_tokens == null ? '历史记录仅有合计'
+      : '输入 ' + formatTokens(usage.prompt_tokens) + ' · 输出 ' + formatTokens(usage.completion_tokens);
+    return {amount:formatTokens(usage.total_tokens) + ' Token', split, pending};
+  }
+  function renderTokenHistory() {
+    if (!$('settings').open) return;
+    const tasks = state.tasks.filter(t => !t.id.startsWith('thread:'));
+    const signature = JSON.stringify(tasks.map(t => [t.id, t.title, t.status, t.updated_at, t.token_usage]));
+    if (usageSignature === signature) return;
+    usageSignature = signature;
+    const focused = document.activeElement?.className === 'token-row' ? document.activeElement.value : null;
+    const rows = tasks.map(task => {
+      const row = node('button', undefined, 'token-row');
+      row.type = 'button';
+      row.value = task.id;
+      row.title = (task.title || task.id) + ' · ' + date(task.updated_at);
+      const info = node('span');
+      info.append(node('span', task.title || task.thread_title || task.id, 'token-name'),
+                  node('span', (labels[task.status] || task.status) + ' · ' + shortDate(task.updated_at), 'token-sub'));
+      const {amount, split, pending} = tokenSummary(task.token_usage);
+      const counts = node('span', undefined, 'token-amount');
+      counts.append(node('strong', amount));
+      if (split) counts.append(node('span', split, 'token-sub'));
+      if (pending) counts.append(node('span', pending, 'token-pending token-sub'));
+      row.append(info, counts);
+      row.addEventListener('click', () => {
+        $('settings').close();
+        return openTask(task);
+      });
+      return row;
+    });
+    $('token-history').replaceChildren(...(rows.length ? rows : [node('div', '暂无任务记录', 'sidebar-empty')]));
+    rows.find(row => row.value === focused)?.focus({preventScroll:true});
+  }
+  function tokenFeedback(message, invalid = false) {
+    $('token-feedback').textContent = message;
+    $('token-feedback').className = invalid ? 'invalid' : '';
+  }
+  function tokenControls() {
+    const disabled = !isAuthed() || state.status?.executor_task_tokens === undefined || savingLimit;
+    for (const id of ['token-unlimited', 'token-limited', 'token-apply']) $(id).disabled = disabled;
+    $('token-limit').disabled = disabled || $('token-field').hidden;
+    $('token-apply').textContent = savingLimit ? '保存中…' : '保存设置';
+  }
+  function setLimitMode(limited) {
+    $('token-unlimited').setAttribute('aria-pressed', String(!limited));
+    $('token-limited').setAttribute('aria-pressed', String(limited));
+    $('token-field').hidden = !limited;
+    tokenFeedback('');
+    tokenControls();
+  }
+  function loadTokenSettings() {
+    const limit = state.status?.executor_task_tokens;
+    $('token-limit').value = limit > 0 ? String(limit) : '';
+    setLimitMode(limit > 0);
+    if (limit == null) $('token-unlimited').setAttribute('aria-pressed', 'false');
+    if (!state.status) tokenFeedback('正在读取设置…');
+    else if (!isAuthed()) tokenFeedback('请使用服务启动链接打开页面后修改。', true);
+    else if (limit === undefined) tokenFeedback('当前服务尚未加载 Token 管理，请重启服务并刷新页面。', true);
+    else if (limit === null) tokenFeedback('无法读取当前额度，请重新设置。', true);
+  }
+  $('nav-settings').addEventListener('click', () => {
+    loadTokenSettings();
+    $('settings').showModal();
+    renderTokenHistory();
+  });
+  $('settings-close').addEventListener('click', () => $('settings').close());
+  $('token-unlimited').addEventListener('click', () => setLimitMode(false));
+  $('token-limited').addEventListener('click', () => { setLimitMode(true); $('token-limit').focus(); });
+  $('token-limit').addEventListener('input', () => tokenFeedback(''));
+  $('token-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!isAuthed() || $('token-apply').disabled) return;
+    const raw = $('token-limit').value.trim();
+    const limit = $('token-field').hidden ? 0 : Number(raw);
+    if (!$('token-field').hidden && (!/^\d+$/.test(raw) || !Number.isSafeInteger(limit) || limit <= 0)) {
+      tokenFeedback('请输入有效的正整数。', true);
+      $('token-limit').focus();
+      return;
+    }
+    savingLimit = true;
+    tokenControls();
+    tokenFeedback('');
+    try {
+      const saved = await api('/api/settings/tokens', {executor_task_tokens:limit});
+      if (saved.executor_task_tokens !== limit) throw new Error('服务返回的额度与提交值不符。');
+      state.status.executor_task_tokens = limit;
+      tokenFeedback('已保存 · ' + (limit ? '每个任务 ' + formatTokens(limit) + ' Token' : '不限制'));
+    } catch (err) {
+      tokenFeedback('保存失败，' + err.message, true);
+    } finally {
+      savingLimit = false;
+      tokenControls();
+    }
+  });
+
   $('project-menu').addEventListener('beforetoggle', event => {
     if (event.newState !== 'open') return;
     const rect = $('project-actions').getBoundingClientRect();
@@ -1446,7 +1606,20 @@ dialog[open]{display:flex;flex-direction:column}
   }
 
   let listSignature;
+  async function openTask(task) {
+    closeOverlay();
+    if (state.selectedId === task.id && state.detailBundle) return;
+    saveDraft();
+    restoreProject(task);
+    $('task-text').value = '';
+    error('submit-error', '');
+    $('submit-feedback').textContent = '';
+    $('project-feedback').textContent = '';
+    await selectConversation(task.id);
+    if (state.selectedId === task.id && !$('task-text').value) restoreDraft();
+  }
   function renderTasks() {
+    renderTokenHistory();
     const search = $('search').value.toLowerCase().trim();
     const filter = $('filter').value;
     const groups = new Map();
@@ -1488,18 +1661,7 @@ dialog[open]{display:flex;flex-direction:column}
       const item = node('button', undefined, 'conv-item' + (task.selected ? ' selected' : ''));
       item.type = 'button';
       item.setAttribute('aria-current', String(task.selected));
-      item.addEventListener('click', async () => {
-        closeOverlay();
-        if (state.selectedId === task.id && state.detailBundle) return;
-        saveDraft();
-        restoreProject(task);
-        $('task-text').value = '';
-        error('submit-error', '');
-        $('submit-feedback').textContent = '';
-        $('project-feedback').textContent = '';
-        await selectConversation(task.id);
-        if (state.selectedId === task.id && !$('task-text').value) restoreDraft();
-      });
+      item.addEventListener('click', () => openTask(task));
       const dot = node('span', undefined, 'status-dot ' + text(task.status));
       const meta = node('div', undefined, 'conv-meta');
       const title = task.thread_title || task.title || '未命名对话';
@@ -1962,6 +2124,10 @@ dialog[open]{display:flex;flex-direction:column}
     const agentRow = node('div', undefined, 'msg-row assistant');
     const agentMeta = node('div', undefined, 'msg-meta');
     agentMeta.append(node('span', 'Super-Agent'), badge(task.status));
+    if (task.token_usage) {
+      const {amount, split, pending} = tokenSummary(task.token_usage);
+      agentMeta.append(node('span', [amount, split, pending].filter(Boolean).join(' · '), 'task-tokens'));
+    }
     if (task.cancel_requested && ['queued','running'].includes(task.status)) agentMeta.append(node('span', '已请求取消'));
     const agentBubble = node('div', undefined, 'msg-bubble');
 
@@ -2226,7 +2392,10 @@ dialog[open]{display:flex;flex-direction:column}
       if (!status || typeof status.repository !== 'string' || !Array.isArray(list.tasks) || !Array.isArray(list.threads)) throw new Error('状态或对话列表响应格式不正确。');
       const awaiting = list.threads.filter(thread => ['awaiting_clarification', 'answered'].includes(thread.status) && !thread.has_tasks)
         .map(thread => ({ ...thread, id:'thread:' + thread.id }));
+      const settingsReady = !state.status || status.authenticated !== state.status.authenticated ||
+        (status.executor_task_tokens === undefined) !== (state.status.executor_task_tokens === undefined);
       state.status = status;
+      if (settingsReady && $('settings').open) loadTokenSettings();
       if (status.project_selection_enabled) await loadProjects();
       else state.projects = [];
       state.tasks = list.tasks.concat(awaiting).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));

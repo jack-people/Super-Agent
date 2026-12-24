@@ -1,5 +1,7 @@
 import json
+import sqlite3
 import unittest
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -13,7 +15,7 @@ from super_agent.runtime.context.config import ContextSettings
 from super_agent.runtime.context.manager import JITContextManager
 from super_agent.runtime.context.storage import ContextStore
 from super_agent.runtime.model_worker import OpenAICompatibleChatClient, run_tool_loop
-from super_agent.runtime.worker_budget import BudgetExceeded, WorkerBudget
+from super_agent.runtime.worker_budget import BudgetExceeded, WorkerBudget, task_token_usage
 
 
 def response(tool=True, n=1):
@@ -38,6 +40,38 @@ class WorkerControls(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "ledger.sqlite"
+
+    def test_usage_is_per_task_and_excludes_unconfirmed_reservations(self):
+        self.assertEqual(task_token_usage(self.path, ["a"]), {})
+        self.assertFalse(self.path.exists())
+        first = WorkerBudget(self.path, "a", Config())
+        request = first.reserve(800, 300)
+        first.settle(request, dict(prompt_tokens=150, completion_tokens=12))
+        first.settle(request, dict(prompt_tokens=400, completion_tokens=42))
+        retry = WorkerBudget(self.path, "a", Config())
+        retry.settle(retry.reserve(300, 100), dict(prompt_tokens=80, completion_tokens=0))
+        retry.settle(retry.reserve(100, 200), None)
+        WorkerBudget(self.path, "b", Config()).reserve(200, 50)
+        usage = task_token_usage(self.path, ["a", "b", "c"])
+        self.assertEqual(usage["a"], dict(total_tokens=242, prompt_tokens=230, completion_tokens=12,
+                                         unconfirmed_requests=1))
+        self.assertIsNone(usage["b"]["total_tokens"])
+        self.assertEqual(usage["b"]["unconfirmed_requests"], 1)
+        self.assertNotIn("c", usage)
+        self.assertGreater(retry.snapshot()["task_tokens"], 242)
+        with self.assertRaises(BudgetExceeded):
+            WorkerBudget(self.path, "a", Config(executor_task_tokens=500)).reserve(1, 1)
+
+    def test_legacy_charges_keep_total_without_inventing_a_split(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE charges(id INTEGER PRIMARY KEY, task TEXT, day TEXT,"
+                       " tokens INTEGER, nano_usd INTEGER, pending INTEGER)")
+            db.execute("INSERT INTO charges VALUES (1, 'a', '2026-01-01', 500, 0, 0)")
+        self.assertEqual(task_token_usage(self.path, ["a"])["a"]["total_tokens"], 500)
+        budget = WorkerBudget(self.path, "a", Config())
+        budget.settle(budget.reserve(50, 50), dict(prompt_tokens=10, completion_tokens=4))
+        self.assertEqual(task_token_usage(self.path, ["a"])["a"],
+                         dict(total_tokens=514, prompt_tokens=None, completion_tokens=None, unconfirmed_requests=0))
 
     def test_task_quota_compacts_completed_history_without_repeating_writes(self):
         budget = WorkerBudget(self.path, "task", Config(executor_task_tokens=200000))

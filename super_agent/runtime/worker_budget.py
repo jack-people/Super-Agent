@@ -5,6 +5,56 @@ from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 import sqlite3
 import time
+import uuid
+
+from ..domain.errors import UserError
+
+
+def task_token_limit(directory, default):
+    """Read the dashboard override once per execution, including on separate workers."""
+    try:
+        value = (Path(directory) / "task-token-limit").read_bytes().strip()
+    except FileNotFoundError:
+        return default
+    if not value.isdigit() or len(value) > 16 or int(value) > 2**53 - 1:
+        raise UserError("无法读取单任务 Token 上限，请在设置中重新保存。")
+    return int(value)
+
+
+def save_task_token_limit(directory, value):
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
+        raise UserError("单任务 Token 上限必须为非负安全整数。")
+    path = Path(directory) / "task-token-limit"
+    pending = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        pending.write_text(str(value), encoding="ascii")
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+    return value
+
+
+def task_token_usage(path, task_ids):
+    """Read a dashboard page in one query. Reservations are never consumption."""
+    if not task_ids or not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        # Older ledgers retained only the combined amount for settled requests.
+        has_split = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='charge_usage'").fetchone()
+        split = "sum(u.prompt_tokens), sum(u.completion_tokens)" if has_split else "NULL, NULL"
+        join = "LEFT JOIN charge_usage u ON u.id=c.id AND c.pending=0" if has_split else ""
+        rows = db.execute(f"""
+            SELECT c.task, sum(CASE WHEN c.pending=0 THEN c.tokens END), sum(c.pending), {split}
+            FROM charges c {join}
+            WHERE c.task IN ({','.join('?' for _ in task_ids)}) GROUP BY c.task
+        """, task_ids)
+        usage = {}
+        for task_id, total, pending, inputs, outputs in rows:
+            if inputs is None or inputs + outputs != total:
+                inputs = outputs = None
+            usage[task_id] = dict(total_tokens=total, prompt_tokens=inputs,
+                                  completion_tokens=outputs, unconfirmed_requests=pending)
+        return usage
 
 
 class BudgetExceeded(Exception):
@@ -87,7 +137,9 @@ class WorkerBudget:
         c = self.config
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            tokens, cost, daily, _ = self._totals(db, day)
+            tokens = cost = daily = 0
+            if c.executor_task_tokens or c.executor_task_usd or c.executor_daily_usd:
+                tokens, cost, daily, _ = self._totals(db, day)
             if c.executor_task_tokens and tokens + inputs + max_output > c.executor_task_tokens:
                 raise BudgetExceeded(
                     "task_tokens", limit=c.executor_task_tokens, charged=tokens,
@@ -110,8 +162,13 @@ class WorkerBudget:
         if type(inputs) is not int or inputs <= 0 or type(outputs) is not int or outputs < 0:
             return
         with closing(self._connect()) as db, db:
-            db.execute("UPDATE charges SET tokens=?,nano_usd=?,pending=0 WHERE id=? AND task=? AND pending=1",
-                       (inputs + outputs, self._price(inputs, outputs), reservation, self.task_id))
+            updated = db.execute("UPDATE charges SET tokens=?,nano_usd=?,pending=0 WHERE id=? AND task=? AND pending=1",
+                                 (inputs + outputs, self._price(inputs, outputs), reservation, self.task_id))
+            if updated.rowcount:
+                # The write lock also serializes the first upgrade of an existing ledger.
+                db.execute("CREATE TABLE IF NOT EXISTS charge_usage (id INTEGER PRIMARY KEY,"
+                           " prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL)")
+                db.execute("INSERT INTO charge_usage VALUES(?,?,?)", (reservation, inputs, outputs))
 
     def snapshot(self):
         with closing(self._connect()) as db:

@@ -110,7 +110,8 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
             if (host != "127.0.0.1" or self.client_address[0] != "127.0.0.1"
                     or not app.engine.config.local_dashboard_access):
                 return False
-            if path in ("/api/status", "/api/route-traces", "/api/events", "/api/sidebar/delete"):
+            if path in ("/api/status", "/api/route-traces", "/api/events", "/api/sidebar/delete",
+                        "/api/settings/tokens"):
                 return True
             if path == "/api/receipts" or path.startswith("/api/receipts/"):
                 return True
@@ -310,6 +311,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     memory_scheduler = getattr(app, "memory_scheduler", None)
                     self.send(200, {"mode": config.executor_mode, "runtime_role": getattr(config, "runtime_role", "all"), "database_backend": app.store.backend, "repository": config.repository,
                                     "executor_modes": app.executor_modes,
+                                    "executor_task_tokens": app.get_task_token_limit(),
                                     "allowed_actors": list(config.allowed_actors), "workers": config.workers,
                                     "auto_accept": config.auto_accept, "max_attempts": config.max_attempts,
                                     "evaluator_mode": config.evaluator_mode, "evaluator_provider": config.evaluator_provider,
@@ -350,9 +352,10 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     q = query.get("q", [None])[0]
                     self.send(200, {"memories": app.memory.list(status=status_filter, query=q)})
                 elif path == "/api/sidebar":
-                    self.send(200, {"tasks": app.store.tasks(sidebar=True), "threads": app.store.threads(sidebar=True)})
+                    self.send(200, {"tasks": app.with_token_usage(app.store.tasks(sidebar=True)),
+                                    "threads": app.store.threads(sidebar=True)})
                 elif path == "/api/tasks":
-                    self.send(200, {"tasks": app.store.tasks()})
+                    self.send(200, {"tasks": app.with_token_usage(app.store.tasks())})
                 elif path == "/api/events":
                     self.send(200, {"events": app.store.events()})
                 elif path == "/api/receipts" or path.startswith("/api/receipts/"):
@@ -435,6 +438,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     with app.store.tx(write=False) as db:
                         bundle = app.store.task(task_id)
                         bundle["progress"] = report(db, task_id)
+                    app.with_token_usage([bundle["task"]])
                     self.send(200, bundle)
                 else:
                     self.send(404, {"error": "not found"})
@@ -500,7 +504,11 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 if path == "/api/auth/logout":
                     self.send(200, {"authenticated": False}, extra_headers=[("Set-Cookie", self.session_cookie_header(clear=True))])
                     return
-                if path == "/api/settings/executor-mode":
+                if path == "/api/settings/tokens":
+                    if set(data) != {"executor_task_tokens"}:
+                        raise UserError("请仅提供单任务 Token 上限。")
+                    self.send(200, {"executor_task_tokens": app.set_task_token_limit(data["executor_task_tokens"])})
+                elif path == "/api/settings/executor-mode":
                     self.send(200, {"mode": app.set_executor_mode(data.get("mode"))})
                 elif path == "/api/projects":
                     actor = self._scope_actor(parse_qs(urlsplit(self.path).query))

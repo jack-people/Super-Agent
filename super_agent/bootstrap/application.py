@@ -1,6 +1,7 @@
 from dataclasses import replace
 import os
 from pathlib import Path
+import sqlite3
 import uuid
 from ..adapters.github_poller import GitHubPoller
 from ..application.engine import Engine
@@ -26,6 +27,7 @@ from ..runtime.memory_worker import (
 )
 from ..runtime.cross_node import cross_node_preflight, explain_preflight
 from ..runtime.jobs import BackgroundJobManager
+from ..runtime.worker_budget import save_task_token_limit, task_token_limit, task_token_usage
 from ..runtime.workers import Workers
 from ..watchdog.service import Watchdog
 from .storage import prepare_storage
@@ -50,6 +52,7 @@ class Application:
             if not preflight["ok"]:
                 raise UserError(f"跨节点执行依赖未通过预检：{explain_preflight(preflight)}")
         self.state_dir = state_dir.resolve()
+        self.budget_dir = Path(config.shared_state_dir) if config.cross_node_enabled else self.state_dir
         role = getattr(config, "runtime_role", "all")
         if role == "control-plane":
             lock_name = "control-plane.lock"
@@ -170,6 +173,25 @@ class Application:
         except BaseException:
             self.lock.close()
             raise
+
+    def get_task_token_limit(self):
+        try:
+            return task_token_limit(self.budget_dir, self.engine.config.executor_task_tokens)
+        except (OSError, UserError):
+            # A broken override must not hide the dashboard or silently lift the limit.
+            return None
+
+    def set_task_token_limit(self, value):
+        return save_task_token_limit(self.budget_dir, value)
+
+    def with_token_usage(self, tasks):
+        try:
+            usage = task_token_usage(self.budget_dir / "worker-budget.sqlite", [t["id"] for t in tasks])
+        except (OSError, sqlite3.Error):
+            usage = None
+        for task in tasks:
+            task["token_usage"] = usage.get(task["id"]) if usage is not None else {"unavailable": True}
+        return tasks
 
     @property
     def executor_modes(self):

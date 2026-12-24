@@ -17,6 +17,7 @@ import hashlib
 import json
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from .executors import SimulatedExecutor
 from .model_worker import (
     ModelOutputTruncated,
     ModelWorkerError,
+    OpenAICompatibleChatClient,
     worker_chat,
     is_side_effect_tool,
     run_tool_loop,
@@ -59,7 +61,7 @@ from .sandbox_start import (
     normalize_sandbox_start_policy,
     workspace_free_exit_allowed,
 )
-from .worker_budget import WorkerBudget
+from .worker_budget import WorkerBudget, task_token_limit
 from .context.config import settings_from_config
 from .context.manager import JITContextManager
 from .context import workflow
@@ -224,7 +226,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
         self._jit_managers = {}
 
     def _verifier_gateway(self):
-        from dataclasses import replace
         from ..adapters.models import HttpJsonModelGateway
         from ..config import post_approval_model
         model = post_approval_model(self.config)
@@ -489,7 +490,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 ack_inbox=None):
         # Keep the original assignment, deadline, budget ledger and worktree across corrections.
         reviews = []
+        budget_config = self.config
+        if hasattr(self, "budget_path"):
+            limit = task_token_limit(self.budget_path.parent, self.config.executor_task_tokens)
+            if limit != self.config.executor_task_tokens:
+                budget_config = replace(self.config, executor_task_tokens=limit)
         state = {"deadline": self._task_deadline(), "reviews": reviews, "totals": {}, "inspected": set(),
+                 "budget_config": budget_config,
                  "events": list(task.get("follow_up_events") or []),
                  "sandbox_start_policy": normalize_sandbox_start_policy(
                      getattr(self.config, "direct_model_sandbox_start", "eager"))}
@@ -532,7 +539,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
             perms = tuple(p for p in perms if p not in ("commands.run", "mcp.access", "network.access"))
         budget = None
         ledger = None
-        if self.config.executor_task_tokens or self.config.executor_task_usd or self.config.executor_daily_usd:
+        budget_config = state_for_review["budget_config"]
+        # The HTTP client reports actual usage even with every quota disabled.
+        if (isinstance(self.chat_client, OpenAICompatibleChatClient) or budget_config.executor_task_tokens
+                or budget_config.executor_task_usd or budget_config.executor_daily_usd):
             # Workers allocate <state>/workspaces/<task>/<attempt> across retries and continuations.
             # The ledger object is created only after resume verification so a missing
             # shared ledger is detected instead of being silently recreated.
@@ -1642,7 +1652,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return fresh
 
             if ledger is not None:
-                budget = WorkerBudget(ledger, task["id"], self.config)
+                budget = WorkerBudget(ledger, task["id"], budget_config)
             with self._command_heartbeat(heartbeat):
                 try:
                     mark_timing("model_loop_start")

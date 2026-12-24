@@ -68,10 +68,11 @@ function mountDashboard(initialAuthed, options = {}) {
   const status = {
     repository: 'example/demo', allowed_actors: options.actors || ['local-user'], mode: 'simulation',
     executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2,
-    auto_accept: false, max_attempts: 5, authenticated: initialAuthed,
+    auto_accept: false, max_attempts: 5, authenticated: initialAuthed, executor_task_tokens: 0,
     workspace_mode: options.workspaceMode || 'legacy',
     project_selection_enabled: Boolean(options.projects)
   };
+  if (options.oldServer) delete status.executor_task_tokens;
   let projects = (options.projects || []).map(p => ({ ...p }));
   let tasks = (options.initialTasks || []).map(t => ({ ...t }));
   let threads = (options.initialThreads || []).map(t => ({ ...t }));
@@ -214,6 +215,12 @@ function mountDashboard(initialAuthed, options = {}) {
     if (fetchOptions.method === 'POST') {
       const payload = JSON.parse(fetchOptions.body);
       if (!status.authenticated) return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
+      if (url === '/api/settings/tokens') {
+        posts.push({ url, payload });
+        if (options.saveError) return result({ error: '保存失败' }, 500);
+        status.executor_task_tokens = payload.executor_task_tokens;
+        return result(payload);
+      }
       if (url === '/api/sidebar/delete') {
         posts.push({ url, payload, headers: fetchOptions.headers });
         if (payload.kind === 'thread') threads = threads.filter(t => t.id !== payload.id);
@@ -815,5 +822,69 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(latest.kind, 'issue');
     assert.notEqual(latest.thread_key, page.posts[0].payload.thread_key);
   }
-  console.log('PASS dashboard: intake, receipts, recovery, clarification, rounds, review, auth, deletion, projects, navigation, themes, mobile');
+  {
+    const page = mountDashboard(true, {
+      initialTasks: [
+        {id:'t1', title:'第一轮', status:'running', thread_id:'common',
+         token_usage:{total_tokens:12050, prompt_tokens:12000, completion_tokens:50, unconfirmed_requests:1}},
+        {id:'t2', title:'第二轮', status:'blocked', thread_id:'common',
+         token_usage:{total_tokens:808, prompt_tokens:null, completion_tokens:null, unconfirmed_requests:0}},
+        {id:'t3', title:'模拟任务', status:'accepted'}
+      ],
+      initialThreads:[{id:'q', title:'普通答复', status:'answered', has_tasks:false}]
+    });
+    await page.settle();
+    const get = id => page.elements.get(id);
+    await get('nav-settings').click();
+    assert.equal(get('settings').open, true);
+    assert.equal(get('token-unlimited')['aria-pressed'], 'true');
+    assert.equal(get('token-limit').disabled, true);
+    const rows = get('token-history').children;
+    assert.equal(rows.length, 3, 'show each task separately and exclude thread-only answers');
+    const first = rows.find(r => r.value === 't1');
+    assert.ok(contains(first, '12,050 Token'));
+    assert.ok(contains(first, '输入 12,000 · 输出 50'));
+    assert.ok(contains(first, '1 次请求未确认'));
+    assert.ok(contains(get('token-history'), '历史记录仅有合计'));
+    assert.ok(contains(get('token-history'), '暂无记录'));
+    await get('token-limited').click();
+    for (const input of ['0', '1.5', '1e6', '-8', '', '9007199254740992']) {
+      get('token-limit').value = input;
+      await get('token-form').requestSubmit();
+      assert.equal(page.posts.length, 0);
+    }
+    get('token-limit').value = '34000';
+    await get('token-form').requestSubmit();
+    assert.deepEqual(page.posts.at(-1).payload, {executor_task_tokens:34000});
+    await get('settings-close').click();
+    await get('nav-settings').click();
+    assert.equal(get('token-limit').value, '34000');
+    await get('token-unlimited').click();
+    await get('token-form').requestSubmit();
+    assert.deepEqual(page.posts.at(-1).payload, {executor_task_tokens:0});
+    await first.click();
+    assert.equal(get('settings').open, false);
+    assert.ok(contains(get('detail-body'), '12,050 Token · 输入 12,000 · 输出 50 · 1 次请求未确认'));
+  }
+  {
+    const page = mountDashboard(true, {oldServer:true});
+    await page.settle();
+    const get = id => page.elements.get(id);
+    await get('nav-settings').click();
+    assert.match(get('token-feedback').textContent, /重启服务/);
+    assert.equal(get('token-apply').disabled, true);
+    await get('token-form').requestSubmit();
+    assert.equal(page.posts.length, 0);
+  }
+  for (const authed of [true, false]) {
+    const page = mountDashboard(authed, {saveError:true});
+    await page.settle();
+    const get = id => page.elements.get(id);
+    await get('nav-settings').click();
+    assert.equal(get('token-apply').disabled, !authed);
+    await get('token-form').requestSubmit();
+    assert.equal(page.posts.length, authed ? 1 : 0);
+    assert.equal(get('token-feedback').className, 'invalid');
+  }
+  console.log('PASS dashboard: intake, receipts, recovery, clarification, rounds, review, auth, deletion, projects, navigation, themes, mobile, token management');
 })().catch(error => { console.error(error); process.exitCode = 1; });
