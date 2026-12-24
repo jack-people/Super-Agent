@@ -83,13 +83,14 @@ def planner_gateway(config):
     local Worker address and a global Config replacement is unnecessary.
     """
     from ..adapters.models import HttpJsonModelGateway
+    from ..model_management import gateway
     model = (getattr(config, "planner_model", "") or "").strip()
     if not model:
         raise ValueError("planner_model is not configured")
-    return HttpJsonModelGateway(replace(
+    return gateway(replace(
         config, evaluator_model=model,
         evaluator_max_tokens=max(int(getattr(config, "evaluator_max_tokens", 1024) or 1024), 4096),
-    ))
+    ), "planner", HttpJsonModelGateway)
 
 
 def analyze(config, inputs, *, planner=None, allow_project_context=True):
@@ -105,7 +106,8 @@ def analyze(config, inputs, *, planner=None, allow_project_context=True):
         )
         text = str(response_text or "").strip()
     else:
-        response = worker_chat(config).complete([
+        from ..model_management import worker_client
+        response = worker_client(config, "planner", None, worker_chat).complete([
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
         ])

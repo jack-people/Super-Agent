@@ -102,6 +102,11 @@ def _probe(client, parsed, model: str, alias: str | None) -> int:
 def resolve_window(config, client=None) -> tuple[int, str]:
     """Resolve once per execution round. Offline settings construction performs no I/O."""
     configured = int(getattr(config, "context_provider_window_tokens", 0))
+    if getattr(client, "provider", None) == "codex":
+        window = client.context_window()
+        if window and (not configured or window <= configured):
+            return window, "codex_catalog" if client.requested_model else "codex_catalog_min"
+        return (configured, "configured") if configured else (UNKNOWN_WINDOW, "fallback")
     model = (getattr(client, "model", "") or getattr(config, "executor_model", "")
              or getattr(config, "evaluator_model", "")).strip()
     # Never combine another endpoint's credentials with the worker URL.

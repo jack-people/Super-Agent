@@ -244,7 +244,7 @@ class Watchdog:
             return target_sig
         return None
 
-    def _semantic_gateway(self):
+    def _semantic_gateway(self, task_id=None):
         if not getattr(self.config, "watchdog_semantic_enabled", True):
             return None
         if self.model_gateway is not None and callable(getattr(self.model_gateway, "complete_text", None)):
@@ -253,11 +253,13 @@ class Watchdog:
             getattr(self.config, "evaluator_mode", "rules") == "model_gateway"
             and (getattr(self.config, "evaluator_endpoint", "") or "").strip()
         ):
-            return HttpJsonModelGateway(self.config)
+            from ..model_management import ModelSession, gateway
+            session = ModelSession(getattr(self.store, "model_settings_dir", None), self.config, task_id)
+            return gateway(self.config, "watchdog", HttpJsonModelGateway, session=session)
         return None
 
     def _run_llm_semantic_check(self, assignment: dict, ws_dir: Path | None) -> dict | None:
-        gw = self._semantic_gateway()
+        gw = self._semantic_gateway(assignment.get("ticket_id"))
         if gw is None:
             return None
         aid = assignment["id"]

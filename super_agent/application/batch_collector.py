@@ -77,6 +77,7 @@ class _Member:
     tokens: int
     boundary: tuple
     thread_key: str | None
+    client: object = None
     result: object = None
     error: BaseException | None = None
 
@@ -224,7 +225,14 @@ class BatchCollector:
         with self._lock:
             return {"policy": self.policy.to_dict(), **self._metrics}
 
-    def evaluate_trigger(self, prompt_bundle: dict, slow_input: SlowPathInput):
+    def bind(self, client, role):
+        # A concurrent request can select a different model while this member waits.
+        from functools import partial
+        from types import SimpleNamespace
+        return SimpleNamespace(model_name=client.model_name,
+                               evaluate_trigger=partial(self.evaluate_trigger, client=client, role=role))
+
+    def evaluate_trigger(self, prompt_bundle: dict, slow_input: SlowPathInput, *, client=None, role=None):
         event = slow_input.event
         payload = _parse_user_prompt(prompt_bundle)
         policy = self.policy
@@ -242,13 +250,15 @@ class BatchCollector:
                 slow_input=slow_input,
                 payload=payload or {},
                 tokens=estimate_tokens(str(prompt_bundle.get("user_prompt") or "")),
-                boundary=(event.get("repository"), tuple(slow_input.permission_ceiling), event.get("actor")),
+                boundary=(event.get("repository"), tuple(slow_input.permission_ceiling), event.get("actor"),
+                          role, getattr(client, "provider", None), getattr(client, "model_name", None)),
+                client=client,
                 thread_key=event.get("thread_key"),
             )
         if not eligible:
             with self._lock:
                 self._metrics["solo_calls"] += 1
-            return self.gateway.evaluate_trigger(prompt_bundle, slow_input)
+            return (client or self.gateway).evaluate_trigger(prompt_bundle, slow_input)
         return self._collect(member)
 
     # -- collection -----------------------------------------------------------------
@@ -319,7 +329,7 @@ class BatchCollector:
     def _solo(self, member: _Member) -> None:
         with self._lock:
             self._metrics["solo_calls"] += 1
-        member.result = self.gateway.evaluate_trigger(member.prompt_bundle, member.slow_input)
+        member.result = (member.client or self.gateway).evaluate_trigger(member.prompt_bundle, member.slow_input)
 
     def _run_batch(self, group: _Group) -> None:
         from .batching import BatchableEvent, build_batches
@@ -359,7 +369,7 @@ class BatchCollector:
                 self._metrics["calls_saved"] += len(part) - 1
                 self._metrics["largest_batch"] = max(self._metrics["largest_batch"], len(part))
             try:
-                raw = self._call_gateway(merged, slow_input, len(part))
+                raw = self._call_gateway(merged, slow_input, len(part), part[0].client)
                 results = map_batch_response(raw, part)
             except Exception as exc:
                 with self._lock:
@@ -376,8 +386,13 @@ class BatchCollector:
                 else:
                     member.result = item
 
-    def _call_gateway(self, prompt_bundle: dict, slow_input: SlowPathInput, size: int):
-        gateway = self.gateway
+    def _call_gateway(self, prompt_bundle: dict, slow_input: SlowPathInput, size: int, client=None):
+        gateway = client or self.gateway
+        if size > 1 and client:
+            # A single shared provider total cannot be assigned to any one task.
+            from copy import copy
+            gateway = copy(client)
+            gateway.usage_observer = gateway.observe = None
         base = getattr(gateway, "max_tokens", None)
         scaled = isinstance(base, int) and not isinstance(base, bool) and base > 0 and size > 1
         if scaled:

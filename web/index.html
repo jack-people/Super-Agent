@@ -374,7 +374,24 @@ dialog{
 dialog::backdrop{background:#10111844}
 dialog[open]{display:flex;flex-direction:column}
 #trace-panel,#preferences{width:min(440px,94vw)}
-#settings{width:min(560px,94vw)}
+#settings{width:min(636px,94vw)}
+#task-provider{background:transparent;border:0;border-radius:6px;padding:4px 2px;color:var(--text-secondary);font-size:13px}
+#task-provider:hover{background:var(--surface-muted)}
+#settings .settings-tabs{display:flex;padding:0 18px;gap:22px;border-bottom:1px solid var(--line)}
+.settings-tabs button{padding:12px 0 10px;color:var(--muted);border-bottom:2px solid transparent}
+.settings-tabs button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);font-weight:600}
+.model-row{display:grid;align-items:center;grid-template-columns:1.1fr 118px 1.55fr;gap:9px;padding:10px 0;border-bottom:1px solid var(--line)}
+.model-row select,.model-row input{width:100%;padding:6px 8px;font-size:13px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface)}
+.model-row input::placeholder{color:var(--muted);opacity:1}
+.model-row input:disabled{opacity:.6;background:var(--surface-subtle)}
+.model-row > span{font-size:13px;font-weight:500}
+.model-section{font-size:12px;font-weight:600;margin:20px 0 4px;color:var(--accent)}
+.model-status{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+#model-feedback{color:var(--success);overflow-wrap:anywhere}
+#model-feedback.invalid{color:var(--danger)}
+#model-actions{padding:12px 18px;border-top:1px solid var(--line)}
+.usage-detail{font-size:13px;margin-top:8px;color:var(--text-secondary)}
+.usage-line{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
 #settings h3{font-size:15px;margin:0 0 8px}
 #token-form{padding-bottom:18px;border-bottom:1px solid var(--line);margin-bottom:18px}
 .token-options{display:flex;gap:3px;background:var(--surface-muted);border-radius:9px;padding:3px}
@@ -392,6 +409,10 @@ dialog[open]{display:flex;flex-direction:column}
 .token-row .token-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .token-amount{text-align:right;flex:none;max-width:55%;font-variant-numeric:tabular-nums}
 .token-amount strong{font-weight:600}
+#usage-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;background:var(--surface-subtle);border:1px solid var(--line);padding:12px;border-radius:11px;margin:0 0 10px}
+#usage-summary strong{display:block;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#usage-summary small{color:var(--muted)}
+#usage-summary .token-sub{grid-column:1/-1}
 .token-sub,.task-tokens{font-size:12px;color:var(--muted);font-weight:400}
 .token-sub{margin-top:3px}
 .token-sub.token-pending{color:var(--warn)}
@@ -455,6 +476,9 @@ dialog[open]{display:flex;flex-direction:column}
   .chat-main{border:0}
 }
 @media (max-width:640px){
+  .model-row{grid-template-columns:minmax(0,1fr) 118px;gap:6px}
+  .model-row input{grid-column:1/-1}
+  #task-provider{font-size:12px;max-width:94px}
   .token-row{padding-inline:0;gap:8px;font-size:13px}
   .token-options button{padding-inline:8px}
   .chat-header{padding:9px 12px;min-height:52px;flex-wrap:wrap;gap:6px}
@@ -630,7 +654,11 @@ dialog[open]{display:flex;flex-direction:column}
               <button type="button" class="icon-btn" id="project-actions" popovertarget="project-menu" title="新建项目或打开本地文件夹" aria-label="新建项目或打开本地文件夹"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
               <label class="select-wrap"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><select id="project-select" aria-label="选择项目"></select></label>
             </div>
-            <span class="mode" title="当前执行模式"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 12v10"/></svg><span id="mode-label"></span></span>
+            <span class="mode" id="mode-indicator" title="当前执行模式"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 12v10"/></svg><span id="mode-label"></span></span>
+            <select id="task-provider" aria-label="本次任务执行模型" title="选择本次任务的执行模型" hidden>
+              <option value="deepseek">DeepSeek</option>
+              <option value="codex" id="task-codex">Codex</option>
+            </select>
             <button id="submit-task" class="send-btn" type="submit" title="发送 (Enter)" aria-label="发送" disabled>发送</button>
           </div>
         </form>
@@ -659,10 +687,28 @@ dialog[open]{display:flex;flex-direction:column}
     <strong id="settings-title">设置</strong>
     <button class="btn" id="settings-close">关闭</button>
   </div>
-  <div class="dialog-body">
+  <nav id="settings-tabs" class="settings-tabs" aria-label="设置类别" hidden>
+    <button id="tab-tokens" aria-pressed="true" aria-controls="token-pane">Token 管理</button>
+    <button id="tab-models" aria-pressed="false" aria-controls="model-pane">模型管理</button>
+  </nav>
+  <div class="dialog-body" id="model-pane" hidden>
+    <div class="model-status"><strong>默认执行模型</strong><span id="codex-status" class="badge"></span></div>
+    <p>可输入模型 ID 或从建议中选择。确认需求后锁定执行模型，重试沿用原选择。选择 Codex 会把该环节的内容发给本机 CLI 使用的账号。</p>
+    <form id="model-form">
+      <datalist id="deepseek-ids"></datalist>
+      <datalist id="codex-ids"></datalist>
+      <div id="model-rows"></div>
+    </form>
+    <p style="margin:14px 0 0">留空使用配置文件或 Codex CLI 默认模型。修改模型不会开启已关闭的功能。</p>
+  </div>
+  <div id="model-actions" class="setting-line" hidden>
+    <span id="model-feedback" role="status"></span>
+    <button id="model-apply" class="btn primary" type="submit" form="model-form">保存模型设置</button>
+  </div>
+  <div class="dialog-body" id="token-pane">
     <form id="token-form" novalidate>
       <h3>Token 管理</h3>
-      <p>新任务、重试和恢复时使用保存的额度。模型上下文窗口和费用上限单独控制。</p>
+      <p>执行和上下文整理共用额度。新任务、重试和恢复时生效。Codex 按轮预留，实际用量可能高于预留。</p>
       <div class="setting-line">
         <span id="token-mode-label">单任务额度</span>
         <div class="token-options" role="group" aria-labelledby="token-mode-label">
@@ -679,7 +725,8 @@ dialog[open]{display:flex;flex-direction:column}
       </div>
     </form>
     <h3>任务用量</h3>
-    <p>显示侧栏近期任务。按任务累计直连模型执行时已确认的输入和输出，包含重试。点击任务查看详情。</p>
+    <p>汇总近期任务已确认的模型用量，包含重试和可归属的规划、验证等调用。点击任务查看分项。</p>
+    <div id="usage-summary" hidden></div>
     <div id="token-history"></div>
   </div>
 </dialog>
@@ -1103,6 +1150,128 @@ dialog[open]{display:flex;flex-direction:column}
   $('profile').addEventListener('click', () => $('preferences').showModal());
   $('preferences-close').addEventListener('click', () => $('preferences').close());
 
+  let modelSettings = null, editingRoles = null, savingModels = false;
+  const providerNames = {deepseek:'DeepSeek', codex:'Codex', inherit:'跟随执行模型'};
+  const providerDrafts = new Map();
+  function taskPicker() {
+    const picker = $('task-provider');
+    picker.hidden = !modelSettings?.per_task || state.status?.mode !== 'direct_model' || !isAuthed();
+    $('mode-indicator').hidden = !picker.hidden;
+    if (picker.hidden) return;
+    const task = state.detail;
+    const active = task && ['queued','running','pausing','paused'].includes(task.status);
+    const draft = state.detailBundle?.thread?.status === 'awaiting_clarification'
+      ? state.detailBundle.thread_events?.slice().reverse().find(e => e.execution_model)?.execution_model : null;
+    picker.value = (active ? task.execution_model?.provider : providerDrafts.get(draftSlot()) || draft?.provider)
+      || modelSettings.roles.executor.provider;
+    picker.disabled = Boolean(active);
+    $('task-codex').disabled = !modelSettings.codex_available;
+    picker.title = active ? '正在执行的任务沿用原模型' : '本次任务执行模型 · ' +
+      (modelSettings.roles.executor[picker.value] || (picker.value === 'codex' ? 'CLI 默认模型' : modelSettings.defaults.executor));
+  }
+  $('task-provider').addEventListener('change', () => {
+    providerDrafts.set(draftSlot(), $('task-provider').value);
+    taskPicker();
+  });
+  function modelFeedback(message, invalid = false) {
+    $('model-feedback').textContent = message;
+    $('model-feedback').className = invalid ? 'invalid' : '';
+  }
+  function settingsTab(models) {
+    $('tab-models').setAttribute('aria-pressed', String(models));
+    $('tab-tokens').setAttribute('aria-pressed', String(!models));
+    $('token-pane').hidden = models;
+    $('model-pane').hidden = $('model-actions').hidden = !models;
+    if (models) renderModelSettings();
+  }
+  $('tab-models').addEventListener('click', () => settingsTab(true));
+  $('tab-tokens').addEventListener('click', () => settingsTab(false));
+  async function loadModels() {
+    if (!isAuthed() || !state.status?.model_management) { modelSettings = null; return; }
+    try {
+      const data = await api('/api/settings/models');
+      if (!data.roles?.executor || !data.labels) throw new Error('模型设置响应无效。');
+      modelSettings = data;
+      taskPicker();
+    } catch (err) {
+      modelFeedback('读取失败，' + err.message, true);
+    }
+  }
+  function renderModelSettings() {
+    const data = modelSettings;
+    $('model-apply').disabled = !isAuthed() || !data || savingModels;
+    if (!data) { $('model-rows').replaceChildren(); return; }
+    if (!editingRoles) editingRoles = JSON.parse(JSON.stringify(data.roles));
+    $('codex-status').textContent = data.codex_available ? '已检测到 Codex CLI' : '未检测到 Codex CLI';
+    $('codex-status').className = 'badge ' + (data.codex_available ? 'accepted' : 'blocked');
+    const sections = {planner:'需求与路由', context_review:'执行与验收', summary:'对话与后台'};
+    for (const [key, candidates] of [['deepseek', Object.values(data.defaults)], ['codex', data.codex_models || []]]) {
+      const options = [...new Set(candidates.filter(Boolean))].map(name => {
+        const option = node('option');
+        option.value = name;
+        return option;
+      });
+      $(key + '-ids').replaceChildren(...options);
+    }
+    const rows = [];
+    for (const [role, spec] of Object.entries(editingRoles)) {
+      if (sections[role]) rows.push(node('div', sections[role], 'model-section'));
+      const label = data.labels[role];
+      const row = node('div', undefined, 'model-row');
+      const select = node('select');
+      select.setAttribute('aria-label', label + '来源');
+      for (const key of (role === 'context_review' ? ['inherit','deepseek','codex'] : ['deepseek','codex'])) {
+        const option = node('option', providerNames[key]);
+        option.value = key;
+        option.disabled = key === 'codex' && !data.codex_available;
+        select.append(option);
+      }
+      select.value = spec.provider;
+      const field = node('input');
+      field.maxLength = 120;
+      field.autocomplete = 'off';
+      field.setAttribute('aria-label', label + '模型 ID');
+      function showModel() {
+        field.disabled = spec.provider === 'inherit' || savingModels;
+        field.setAttribute('list', spec.provider + '-ids');
+        field.value = spec[spec.provider] || '';
+        field.placeholder = spec.provider === 'inherit' ? '与本次执行相同' :
+          spec.provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '配置文件默认模型';
+      }
+      select.addEventListener('change', () => {
+        spec.provider = select.value;
+        showModel();
+        modelFeedback('');
+      });
+      field.addEventListener('input', () => { spec[spec.provider] = field.value.trim(); modelFeedback(''); });
+      select.disabled = savingModels;
+      showModel();
+      row.append(node('span', label), select, field);
+      rows.push(row);
+    }
+    $('model-rows').replaceChildren(...rows);
+  }
+  $('model-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (savingModels || !editingRoles || !isAuthed()) return;
+    savingModels = true;
+    renderModelSettings();
+    modelFeedback('正在保存…');
+    try {
+      const saved = await api('/api/settings/models', {roles:editingRoles});
+      if (!saved.roles?.executor) throw new Error('保存结果无效。');
+      modelSettings = saved;
+      editingRoles = null;
+      taskPicker();
+      modelFeedback('模型设置已保存');
+    } catch (err) {
+      modelFeedback('保存失败，' + err.message, true);
+    } finally {
+      savingModels = false;
+      renderModelSettings();
+    }
+  });
+
   let savingLimit = false, usageSignature = '';
   const formatTokens = n => n.toLocaleString('zh-CN');
   function tokenSummary(usage) {
@@ -1121,6 +1290,7 @@ dialog[open]{display:flex;flex-direction:column}
     if (usageSignature === signature) return;
     usageSignature = signature;
     const focused = document.activeElement?.className === 'token-row' ? document.activeElement.value : null;
+    const totals = {all:0, deepseek:0, codex:0};
     const rows = tasks.map(task => {
       const row = node('button', undefined, 'token-row');
       row.type = 'button';
@@ -1133,6 +1303,15 @@ dialog[open]{display:flex;flex-direction:column}
       const counts = node('span', undefined, 'token-amount');
       counts.append(node('strong', amount));
       if (split) counts.append(node('span', split, 'token-sub'));
+      const bySource = {};
+      totals.all += task.token_usage?.total_tokens || 0;
+      for (const entry of task.token_usage?.breakdown || []) {
+        if (entry.total_tokens != null) bySource[entry.provider] = (bySource[entry.provider] || 0) + entry.total_tokens;
+      }
+      totals.deepseek += bySource.deepseek || 0;
+      totals.codex += bySource.codex || 0;
+      if (Object.keys(bySource).length) counts.append(node('span', Object.entries(bySource)
+        .map(([key, n]) => providerNames[key] + ' ' + formatTokens(n)).join(' · '), 'token-sub'));
       if (pending) counts.append(node('span', pending, 'token-pending token-sub'));
       row.append(info, counts);
       row.addEventListener('click', () => {
@@ -1141,6 +1320,15 @@ dialog[open]{display:flex;flex-direction:column}
       });
       return row;
     });
+    const summary = $('usage-summary');
+    summary.hidden = !totals.all;
+    summary.replaceChildren(...Object.entries(totals).map(([key, value]) => {
+      const stat = node('div');
+      stat.append(node('small', providerNames[key] || '近期合计'), node('strong', formatTokens(value)));
+      return stat;
+    }));
+    const historical = totals.all - totals.deepseek - totals.codex;
+    if (historical > 0) summary.append(node('span', '合计含 ' + formatTokens(historical) + ' 个未区分来源的历史 Token', 'token-sub'));
     $('token-history').replaceChildren(...(rows.length ? rows : [node('div', '暂无任务记录', 'sidebar-empty')]));
     rows.find(row => row.value === focused)?.focus({preventScroll:true});
   }
@@ -1171,10 +1359,18 @@ dialog[open]{display:flex;flex-direction:column}
     else if (limit === undefined) tokenFeedback('当前服务尚未加载 Token 管理，请重启服务并刷新页面。', true);
     else if (limit === null) tokenFeedback('无法读取当前额度，请重新设置。', true);
   }
-  $('nav-settings').addEventListener('click', () => {
+  $('nav-settings').addEventListener('click', async () => {
     loadTokenSettings();
+    $('settings-tabs').hidden = !state.status?.model_management || !isAuthed();
+    editingRoles = null;
+    modelFeedback('');
+    settingsTab(false);
     $('settings').showModal();
     renderTokenHistory();
+    if (!$('settings-tabs').hidden && !savingModels) {
+      await loadModels();
+      if (!$('model-pane').hidden && !editingRoles) renderModelSettings();
+    }
   });
   $('settings-close').addEventListener('click', () => $('settings').close());
   $('token-unlimited').addEventListener('click', () => setLimitMode(false));
@@ -1226,6 +1422,7 @@ dialog[open]{display:flex;flex-direction:column}
   }
 
   function controls() {
+    taskPicker();
     const authed = isAuthed();
     const actor = currentActor();
     const allowed = Boolean(actor);
@@ -2124,12 +2321,29 @@ dialog[open]{display:flex;flex-direction:column}
     const agentRow = node('div', undefined, 'msg-row assistant');
     const agentMeta = node('div', undefined, 'msg-meta');
     agentMeta.append(node('span', 'Super-Agent'), badge(task.status));
+    if (task.execution_model) {
+      const route = task.execution_model;
+      agentMeta.append(node('span', providerNames[route.provider] + (route.model ? ' · ' + route.model : ''), 'token-sub'));
+    }
     if (task.token_usage) {
       const {amount, split, pending} = tokenSummary(task.token_usage);
       agentMeta.append(node('span', [amount, split, pending].filter(Boolean).join(' · '), 'task-tokens'));
     }
     if (task.cancel_requested && ['queued','running'].includes(task.status)) agentMeta.append(node('span', '已请求取消'));
     const agentBubble = node('div', undefined, 'msg-bubble');
+    if (task.token_usage?.breakdown?.length) {
+      const usage = node('details', undefined, 'usage-detail');
+      usage.open = Boolean(body.querySelector('.usage-detail')?.open);
+      usage.append(node('summary', 'Token 用量明细'));
+      for (const record of task.token_usage.breakdown) {
+        const {amount, split, pending} = tokenSummary(record);
+        const row = node('div', undefined, 'usage-line');
+        row.append(node('span', (modelSettings?.labels?.[record.role] || record.role) + ' · ' + providerNames[record.provider]),
+                   node('span', [amount, split, pending].filter(Boolean).join(' · ')));
+        usage.append(row);
+      }
+      agentBubble.append(usage);
+    }
 
     const progress = bundle.progress;
     if (progress) {
@@ -2394,7 +2608,9 @@ dialog[open]{display:flex;flex-direction:column}
         .map(thread => ({ ...thread, id:'thread:' + thread.id }));
       const settingsReady = !state.status || status.authenticated !== state.status.authenticated ||
         (status.executor_task_tokens === undefined) !== (state.status.executor_task_tokens === undefined);
+      const refreshModels = settingsReady || !modelSettings || status.mode !== state.status?.mode;
       state.status = status;
+      if (refreshModels && status.model_management && isAuthed()) await loadModels();
       if (settingsReady && $('settings').open) loadTokenSettings();
       if (status.project_selection_enabled) await loadProjects();
       else state.projects = [];
@@ -2461,6 +2677,10 @@ dialog[open]{display:flex;flex-direction:column}
       state.draftKey = threadKey;
     }
     const payload = { source:'manual', external_id:'manual-' + unique, repository:state.status.repository, actor, kind:reqKind, thread_key:threadKey, text:taskText, addressed:true };
+    if (!$('task-provider').hidden && !$('task-provider').disabled && modelSettings?.per_task) {
+      payload.executor_provider = $('task-provider').value;
+      providerDrafts.delete(draftSlot());
+    }
     if (state.projectId) payload.project_id = state.projectId;
     const item = {
       id: unique, text: taskText, actor, threadKey, payload,

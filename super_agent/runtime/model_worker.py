@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 from .. import __version__
 from .worker_budget import BudgetExceeded, WorkerBudget
+from ..adapters.codex_cli import CodexClient
 
 _USER_AGENT = f"Super-Agent/{__version__}"
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
@@ -188,6 +189,8 @@ class OpenAICompatibleChatClient:
                     raise ModelWorkerError("worker model response is not a JSON object")
                 if budget:
                     budget.settle(reservation, parsed.get("usage"))
+                elif getattr(self, "usage_observer", None):
+                    self.usage_observer(parsed.get("usage"))
                 result = self._parse_message(parsed)
                 if result["finish_reason"] == "length" and not result["tool_calls"]:
                     raise ModelOutputTruncated("worker model output was truncated at max_tokens", result)
@@ -274,6 +277,7 @@ def run_tool_loop(
     cancelled: Callable[[], bool] | None = None,
     log: Callable[[str], None] | None = None,
     budget: WorkerBudget | None = None,
+    review_client=None,
     repeat_limit: int = 0,
     stall_limit: int = 0,
     context_manager: Any | None = None,
@@ -319,10 +323,17 @@ def run_tool_loop(
 
         def run():
             try:
-                options = {"budget": budget} if budget else {}
-                if type(client) is OpenAICompatibleChatClient:
+                reviewer = review_client or client
+                review_budget = budget
+                if isinstance(budget, WorkerBudget):
+                    from copy import copy
+                    review_budget = copy(budget)
+                    review_budget.role = "context_review"
+                    review_budget.provider = "codex" if isinstance(reviewer, CodexClient) else "deepseek"
+                options = {"budget": review_budget} if review_budget else {}
+                if type(reviewer) is OpenAICompatibleChatClient:
                     options["retry"] = False
-                answer = client.complete(request, [], **options)
+                answer = reviewer.complete(request, [], **options)
                 future.set_result(answer if isinstance(answer, dict) else {})
             except Exception:
                 # Optional work must never block the task or mutate its state.
@@ -362,7 +373,7 @@ def run_tool_loop(
             try:
                 prior = steps
                 limits = {}
-                if (isinstance(budget, WorkerBudget) and type(client) is OpenAICompatibleChatClient
+                if (isinstance(budget, WorkerBudget) and type(client) in (OpenAICompatibleChatClient, CodexClient)
                         and any(m.get("tool_calls") for m in messages)):
                     available = budget.task_byte_limit(client.max_tokens)
                     if available is not None:

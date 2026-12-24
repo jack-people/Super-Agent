@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from ..adapters.models import HttpJsonModelGateway, parse_slow_path_output
+from .. import model_management as models
 from ..domain.mandates import clamp_permissions, effective_permission_ceiling
 from ..ports.models import ModelGateway, SlowPathInput
 from .batch_collector import BatchCollector, BatchingPolicy
@@ -234,7 +235,11 @@ class EvaluationPipeline:
         if fast.decision != "defer":
             return fast
         if self.model_gateway is not None or getattr(config, "evaluator_mode", "rules") == "model_gateway":
-            gateway = self._batched_gateway(self.model_gateway or HttpJsonModelGateway(config), config)
+            role = "tool_planner" if session is not None else "router"
+            client = self.model_gateway or models.gateway(config, role, HttpJsonModelGateway)
+            gateway = self._batched_gateway(client, config)
+            if isinstance(gateway, BatchCollector) and self.model_gateway is None:
+                gateway = gateway.bind(client, role)
             model_eval = ModelBackedSemanticEvaluator(gateway, fallback_evaluator=self.rules_path)
             proposal = model_eval.evaluate(
                 event,

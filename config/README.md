@@ -31,13 +31,23 @@ The Flash example sets evaluator_thinking to false and executor_thinking to true
 
 Direct-model tasks default to unlimited cumulative tokens (`executor_task_tokens: 0`). To set a shared per-task limit, open **设置 → Token 管理**, select **设置上限**, enter a positive integer and save. Choose **不限制** and save to remove the limit. This setting overrides the configuration file for workers using the same state directory. It persists in `task-token-limit` and takes effect when execution starts, retries or resumes. A running execution keeps its original limit. Changing the limit preserves previously recorded usage and leaves the model context window unchanged.
 
-**任务用量** lists recent sidebar tasks individually. Open any task to see its usage next to the execution status. Each task accumulates provider-confirmed input and output tokens from direct worker requests across attempts, even when all limits are disabled. Unconfirmed requests are shown separately. Older ledger entries may have only a total. Tasks without records show no usage data. Calls outside the direct worker, including routing, planning and independent verification, are outside this ledger.
+**任务用量** lists recent sidebar tasks individually. Open a task for a breakdown by provider and role. The total includes confirmed inputs and outputs across retries, approved planning drafts and other calls attributable to this task. Shared routing batches and standalone answers without a task ID have no individual task attribution. Unconfirmed requests are shown separately. Older ledger entries may have only a total.
 
 Cost limits are independent. The example sets USD 0.10 per task (`executor_task_usd`) and USD 1.00 per host calendar day (`executor_daily_usd`) for direct workers sharing the same state directory. Set a limit to zero to disable it.
 
 Each attempt reserves the UTF-8 request size plus a margin and the maximum response length before sending. Provider usage replaces the reservation. Missing usage, interrupted requests and failed retries retain their reservations. Estimates use executor_input_usd_per_million and executor_output_usd_per_million for every token, without cache discounts. Update both for the chosen model and pricing. These are conservative estimates, not provider billing controls. The local worker-budget.sqlite ledger persists across retries and restarts.
 
 executor_repeat_limit stops identical consecutive rounds of tools and results. executor_stall_limit stops consecutive rounds where all tools fail. Zero disables either detector. Stops preserve partial changes and report blocked with a reason and usage estimates. Review the work before continuing.
+
+## Model selection
+
+Open **设置 → 模型管理** to set the default worker and independently configure requirements, routing, router tool planning, context review, step verification, test generation, delivery review, thread summaries, memory extraction and the semantic watchdog. Existing feature switches and approval requirements still apply. The DeepSeek option uses the corresponding configured HTTP connection and credentials. Leave the ID empty to use the configured model. Both providers retain separate model IDs when switching. The settings file in the state directory contains only backend selections and model IDs.
+
+In direct-model mode, select DeepSeek or Codex in the composer to override the worker for a manual task. The approved task keeps its selection for queued execution and retries. A running assignment keeps its settings. Changing the worker leaves the other roles independent. Context review follows the worker by default.
+
+Codex requires a recent native `codex` executable on the service account's PATH and a working CLI login. Check `codex login status` on the execution host. The dashboard detects the binary and suggests IDs from the local catalog if available. Actual access depends on the CLI account. Use a trusted local installation and choose only roles whose data you want sent to that account. See [Codex authentication](https://developers.openai.com/codex/auth/) and [non-interactive mode](https://developers.openai.com/codex/noninteractive/).
+
+Each Codex request uses an ephemeral read-only CLI turn with structured output. Codex chooses tool calls. Super-Agent applies the existing permissions, sandbox, checkpoints and verification. Execution and context review share the per-task reservation limit. A CLI turn can use more than its reservation. Other roles contribute to displayed totals without reducing the worker's quota. Codex consumption uses the CLI's usage report and has no DeepSeek dollar estimate.
 
 ## Execution book (v2 planning, Flash execution)
 

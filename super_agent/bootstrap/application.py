@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -81,6 +82,7 @@ class Application:
                 config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
             self.store = create_store(self.state_dir, database_url)
             self.store.local_state_dir = self.state_dir
+            self.store.model_settings_dir = self.budget_dir
             # Stage E: project registry service shared by the HTTP layer.
             self.projects = ProjectService(self.store, config, self.state_dir)
             self.context_store = (ContextStore(self.store)
@@ -110,6 +112,7 @@ class Application:
                 owner_id = (getattr(config, "memory_background_owner_id", "") or "memory-background").strip()
                 decision_agent = MemoryDecisionAgent(
                     background_gateway,
+                    model_config=config if model_gateway is None else None, model_dir=self.budget_dir,
                     repository=config.repository,
                     owner_id=owner_id,
                     scope="resident",
@@ -185,12 +188,24 @@ class Application:
         return save_task_token_limit(self.budget_dir, value)
 
     def with_token_usage(self, tasks):
+        routes = {}
+        triggers = [task["event_id"] for task in tasks if task.get("event_id")]
+        if triggers:
+            with self.store.tx(write=False) as db:
+                rows = db.execute("SELECT trigger_id,plan_json FROM evaluations WHERE trigger_id IN ("
+                                  + ",".join("?" for _ in triggers) + ")", triggers).fetchall()
+            for row in rows:
+                try:
+                    routes[row["trigger_id"]] = json.loads(row["plan_json"] or "{}").get("execution_model")
+                except (ValueError, TypeError, AttributeError):
+                    continue
         try:
             usage = task_token_usage(self.budget_dir / "worker-budget.sqlite", [t["id"] for t in tasks])
         except (OSError, sqlite3.Error):
             usage = None
         for task in tasks:
             task["token_usage"] = usage.get(task["id"]) if usage is not None else {"unavailable": True}
+            task["execution_model"] = routes.get(task.get("event_id"))
         return tasks
 
     @property

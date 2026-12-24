@@ -4,6 +4,7 @@ from datetime import date
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 import sqlite3
+import logging
 import time
 import uuid
 
@@ -34,26 +35,61 @@ def save_task_token_limit(directory, value):
     return value
 
 
+def record_model_usage(path, task_id, entries, config):
+    """Record calls outside the execution quota without charging a reservation twice."""
+    if not entries or not task_id:
+        return
+    try:
+        ledger = WorkerBudget(path, task_id, config)
+        with closing(ledger._connect()) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS model_activity (task TEXT, role TEXT, provider TEXT,"
+                       " inputs INTEGER, outputs INTEGER)")
+            db.execute("CREATE INDEX IF NOT EXISTS activity_task ON model_activity(task)")
+            db.executemany("INSERT INTO model_activity VALUES(?,?,?,?,?)",
+                           [(task_id, *entry) for entry in entries])
+    except (BudgetExceeded, sqlite3.Error, OSError):
+        logging.getLogger(__name__).warning("Unable to record auxiliary model usage")
+
+
 def task_token_usage(path, task_ids):
     """Read a dashboard page in one query. Reservations are never consumption."""
     if not task_ids or not path.is_file():
         return {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         # Older ledgers retained only the combined amount for settled requests.
-        has_split = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='charge_usage'").fetchone()
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        has_split = "charge_usage" in tables
         split = "sum(u.prompt_tokens), sum(u.completion_tokens)" if has_split else "NULL, NULL"
         join = "LEFT JOIN charge_usage u ON u.id=c.id AND c.pending=0" if has_split else ""
+        source = "s.provider, s.role" if "charge_source" in tables else "NULL, NULL"
+        if "charge_source" in tables:
+            join += " LEFT JOIN charge_source s ON s.id=c.id"
+        placeholders = ','.join('?' for _ in task_ids)
         rows = db.execute(f"""
-            SELECT c.task, sum(CASE WHEN c.pending=0 THEN c.tokens END), sum(c.pending), {split}
+            SELECT c.task, sum(CASE WHEN c.pending=0 THEN c.tokens END), sum(c.pending), {split}, {source}
             FROM charges c {join}
-            WHERE c.task IN ({','.join('?' for _ in task_ids)}) GROUP BY c.task
-        """, task_ids)
+            WHERE c.task IN ({placeholders}) GROUP BY c.task, 6, 7
+        """, task_ids).fetchall()
+        if 'model_activity' in tables:
+            rows.extend(db.execute(f"""
+                SELECT task, sum(inputs+outputs), count(*)-count(inputs), sum(inputs), sum(outputs), provider, role
+                FROM model_activity WHERE task IN ({placeholders}) GROUP BY task, provider, role
+            """, task_ids))
         usage = {}
-        for task_id, total, pending, inputs, outputs in rows:
-            if inputs is None or inputs + outputs != total:
-                inputs = outputs = None
-            usage[task_id] = dict(total_tokens=total, prompt_tokens=inputs,
-                                  completion_tokens=outputs, unconfirmed_requests=pending)
+        for task_id, total, pending, inputs, outputs, provider, role in rows:
+            item = usage.setdefault(task_id, dict(total_tokens=None, prompt_tokens=0,
+                                                   completion_tokens=0, unconfirmed_requests=0))
+            item["unconfirmed_requests"] += pending
+            if total is not None:
+                item["total_tokens"] = (item["total_tokens"] or 0) + total
+                item["prompt_tokens"] += inputs or 0
+                item["completion_tokens"] += outputs or 0
+            if provider:
+                item.setdefault("breakdown", []).append(dict(provider=provider, role=role,
+                    total_tokens=total, prompt_tokens=inputs, completion_tokens=outputs, unconfirmed_requests=pending))
+        for item in usage.values():
+            if item["prompt_tokens"] + item["completion_tokens"] != item["total_tokens"]:
+                item["prompt_tokens"] = item["completion_tokens"] = None
         return usage
 
 
@@ -66,10 +102,12 @@ class BudgetExceeded(Exception):
 class WorkerBudget:
     INPUT_MARGIN = 256
 
-    def __init__(self, path, task_id, config):
+    def __init__(self, path, task_id, config, *, provider=None, role="executor"):
         self.path = Path(path)
         self.task_id = task_id
         self.config = config
+        self.provider = provider
+        self.role = role
         self.require_existing = bool(getattr(config, "cross_node_enabled", False))
         if self.require_existing:
             try:
@@ -109,6 +147,8 @@ class WorkerBudget:
             raise BudgetExceeded("shared_budget_ledger_unavailable") from exc
 
     def _price(self, inputs, outputs):
+        if self.provider == "codex":
+            return 0  # Subscription usage has no DeepSeek API price.
         c = self.config
         cost = (Decimal(str(c.executor_input_usd_per_million)) * inputs
                 + Decimal(str(c.executor_output_usd_per_million)) * outputs)
@@ -151,8 +191,13 @@ class WorkerBudget:
                 raise BudgetExceeded("task_usd")
             if c.executor_daily_usd and daily + charge > round(c.executor_daily_usd * 1e9):
                 raise BudgetExceeded("daily_usd")
-            return db.execute("INSERT INTO charges(task,day,tokens,nano_usd,pending) VALUES(?,?,?,?,1)",
-                              (self.task_id, day, inputs + max_output, charge)).lastrowid
+            row = db.execute("INSERT INTO charges(task,day,tokens,nano_usd,pending) VALUES(?,?,?,?,1)",
+                             (self.task_id, day, inputs + max_output, charge)).lastrowid
+            if self.provider:
+                db.execute("CREATE TABLE IF NOT EXISTS charge_source"
+                           " (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, role TEXT NOT NULL)")
+                db.execute("INSERT INTO charge_source VALUES(?,?,?)", (row, self.provider, self.role))
+            return row
 
     def settle(self, reservation, usage):
         # Unknown charges (lost response, missing usage or crash) retain the reservation.

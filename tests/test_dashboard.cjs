@@ -73,6 +73,15 @@ function mountDashboard(initialAuthed, options = {}) {
     project_selection_enabled: Boolean(options.projects)
   };
   if (options.oldServer) delete status.executor_task_tokens;
+  if (options.models) {
+    status.mode = 'direct_model';
+    status.model_management = true;
+  }
+  const models = {
+    codex_available:true, per_task:true, labels:{executor:'任务执行', planner:'需求分析与规划'},
+    roles:{executor:{provider:'deepseek', deepseek:'', codex:''}, planner:{provider:'deepseek', deepseek:'', codex:''}},
+    defaults:{executor:'deepseek-flash', planner:'deepseek-plan'}
+  };
   let projects = (options.projects || []).map(p => ({ ...p }));
   let tasks = (options.initialTasks || []).map(t => ({ ...t }));
   let threads = (options.initialThreads || []).map(t => ({ ...t }));
@@ -215,6 +224,12 @@ function mountDashboard(initialAuthed, options = {}) {
     if (fetchOptions.method === 'POST') {
       const payload = JSON.parse(fetchOptions.body);
       if (!status.authenticated) return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
+      if (url === '/api/settings/models') {
+        posts.push({ url, payload });
+        if (options.saveError) return result({error:'保存失败'}, 400);
+        models.roles = payload.roles;
+        return result(models);
+      }
       if (url === '/api/settings/tokens') {
         posts.push({ url, payload });
         if (options.saveError) return result({ error: '保存失败' }, 500);
@@ -273,6 +288,7 @@ function mountDashboard(initialAuthed, options = {}) {
       candidates: ['gate', 'interaction'], proposed: 'progress', decision_ms: 3
     }] });
     if (url === '/api/status') return result(status);
+    if (url === '/api/settings/models') return result(models);
     if (url.startsWith('/api/fs/dirs')) {
       const qIndex = url.indexOf('?');
       const params = new URLSearchParams(qIndex >= 0 ? url.slice(qIndex + 1) : '');
@@ -886,5 +902,33 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.posts.length, authed ? 1 : 0);
     assert.equal(get('token-feedback').className, 'invalid');
   }
-  console.log('PASS dashboard: intake, receipts, recovery, clarification, rounds, review, auth, deletion, projects, navigation, themes, mobile, token management');
+  {
+    const page = mountDashboard(true, {models:true, holdReceipts:true});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    assert.equal(get('task-provider').hidden, false);
+    assert.equal(get('task-provider').value, 'deepseek');
+    await get('nav-settings').click();
+    await get('tab-models').click();
+    assert.equal(get('model-pane').hidden, false);
+    const [worker, planner] = get('model-rows').querySelectorAll('.model-row');
+    worker.children[1].value = 'codex';
+    await worker.children[1].fire('change');
+    worker.children[2].value = 'test-codex';
+    await worker.children[2].fire('input');
+    planner.children[2].value = 'deepseek-analysis';
+    await planner.children[2].fire('input');
+    await get('model-form').requestSubmit();
+    const saved = page.posts.at(-1).payload.roles;
+    assert.equal(saved.executor.codex, 'test-codex');
+    assert.equal(saved.planner.deepseek, 'deepseek-analysis');
+    assert.equal(get('task-provider').value, 'codex');
+    await get('settings-close').click();
+    get('task-provider').value = 'deepseek';
+    await get('task-provider').fire('change');
+    await send(page, '用当前选择执行');
+    assert.equal(page.posts.at(-1).payload.executor_provider, 'deepseek');
+    assert.equal(get('task-provider').value, 'codex');
+  }
+  console.log('PASS dashboard: intake, receipts, recovery, clarification, rounds, review, auth, deletion, projects, navigation, themes, mobile, token and model management');
 })().catch(error => { console.error(error); process.exitCode = 1; });

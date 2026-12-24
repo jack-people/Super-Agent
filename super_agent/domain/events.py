@@ -29,6 +29,10 @@ def validate_event(data):
     if type(data.get("addressed")) is not bool:
         raise UserError("addressed must be boolean")
     result = {key: data[key] for key in ("source", "external_id", "repository", "actor", "kind", "text", "addressed")}
+    if "executor_provider" in data:
+        if data["source"] != "manual" or data["executor_provider"] not in ("deepseek", "codex"):
+            raise UserError("执行来源只能在手动任务中选择 DeepSeek 或 Codex。")
+        result["executor_provider"] = data["executor_provider"]
     thread_key = data.get("thread_key")
     if thread_key is not None:
         if not isinstance(thread_key, str) or not thread_key.strip() or len(thread_key) > 300:

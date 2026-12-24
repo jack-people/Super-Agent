@@ -14,6 +14,7 @@ from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
 from ..infrastructure.work_items import attach
 from . import work_items, requirements
+from .. import model_management as models
 from .projects import bind_thread
 from .decision import decide, resolve_dispatch
 from .intent import extract_resume_extra, local_intent
@@ -289,9 +290,18 @@ class Router:
         return "找不到唯一可取消的任务。请在原任务话题操作，或提供你发起的任务 ID。"
 
     def receive(self, data, *, on_admitted=None):
+        with models.model_session(getattr(self.store, "model_settings_dir", None), self.config) as session:
+            result = self._receive(data, on_admitted=on_admitted)
+            if not result["duplicate"] and result.get("task_id"):
+                session.store(result["task_id"], session.entries)
+            return result
+
+    def _receive(self, data, *, on_admitted=None):
         started = perf_counter()
         model_calls = 0
         event = validate_event(data)
+        if "executor_provider" in event and self.config.executor_mode != "direct_model":
+            raise UserError("当前执行模式不支持按任务选择模型。")
         payload = json.dumps(event, ensure_ascii=False, sort_keys=True)
         event_id = uuid.uuid4().hex
         thread_key = event.get("thread_key")
@@ -390,6 +400,16 @@ class Router:
                     eff_prev = revise_previous if revise_previous is not None else previous
                     evaluated = requirements.route(self.config, revise_event, eff_prev, event_id, intent,
                                                    planner=self.planner, allow_project_context=allow_project_context)
+                    state = getattr(evaluated, "requirements", None)
+                    if state and state.get("status") in ("draft", "approved"):
+                        ctx = models.current()
+                        prior = eff_prev if eff_prev and eff_prev.get("status") == "draft" and intent not in (
+                            "fresh", "restart") else {}
+                        choice = prior.get("execution_model")
+                        if not choice or event.get("executor_provider") not in (None, choice["provider"]):
+                            choice = ctx.choose("executor", event.get("executor_provider"))
+                        state["execution_model"] = choice
+                        state["planning_usage"] = [*prior.get("planning_usage", []), *ctx.entries]
                     paths.append("worker")
                 elif recovery_decision is not None and recovery_decision.allowed_action in ("clarify", "confirm_link", "progress"):
                     paths.append("recovery")
@@ -766,6 +786,13 @@ class Router:
             eval_model = getattr(evaluated, "model", "rule-based-fast-slow-pipeline")
             eval_conf = getattr(evaluated, "confidence", 1.0)
             plan_obj = {"intent": intent or evaluated.decision, "proposal": evaluated.decision}
+            if creates_ticket and self.config.executor_mode == "direct_model":
+                approval = getattr(evaluated, "requirements", None) or {}
+                ctx = models.current()
+                plan_obj["execution_model"] = (approval.get("execution_model") or
+                                                ctx.choose("executor", event.get("executor_provider")))
+                if "planning_usage" in approval:
+                    ctx.entries = approval["planning_usage"]
             if getattr(evaluated, "requirements", None) and (
                     evaluated.requirements["status"] != "approved" or creates_ticket):
                 plan_obj["requirements"] = evaluated.requirements
@@ -884,7 +911,7 @@ class Router:
         gateway = getattr(self.evaluator, "model_gateway", None) if allow_model else None
         if allow_model and gateway is None and getattr(self.config, "evaluator_mode", "rules") == "model_gateway":
             from ..adapters.models import HttpJsonModelGateway
-            gateway = HttpJsonModelGateway(self.config)
+            gateway = models.gateway(self.config, "summary", HttpJsonModelGateway)
         older_events = events[:-threshold] if len(events) > threshold else events
         rolling = ThreadContextBuilder.summarize_older_events(
             older_events, tickets=tickets, existing_summary=previous.strip(), gateway=gateway,

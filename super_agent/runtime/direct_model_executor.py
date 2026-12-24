@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from ..application import execution_book as book
+from .. import model_management as models
+from ..adapters.codex_cli import CodexClient
 from ..application.requirements import approved, render
 from ..domain.clock import now
 from ..domain.mandates import verify_mandate
@@ -229,7 +231,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         from ..adapters.models import HttpJsonModelGateway
         from ..config import post_approval_model
         model = post_approval_model(self.config)
-        return HttpJsonModelGateway(replace(self.config, evaluator_model=model))
+        return models.gateway(replace(self.config, evaluator_model=model), "step_verifier", HttpJsonModelGateway)
 
     def set_budget_path(self, path: Path):
         self.budget_path = path
@@ -488,6 +490,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
     def execute(self, task, workspace: Path, *, heartbeat, cancelled, stopping, poll_inbox=None,
                 ack_inbox=None):
+        directory = self.budget_path.parent if hasattr(self, "budget_path") else None
+        with models.model_session(directory, self.config, task["id"], deadline=self._task_deadline(),
+                                  cancelled=lambda: stopping.is_set() or cancelled()) as session:
+            return self._execute_task(task, workspace, heartbeat, cancelled, stopping, poll_inbox, ack_inbox, session)
+
+    def _execute_task(self, task, workspace, heartbeat, cancelled, stopping, poll_inbox, ack_inbox, session):
         # Keep the original assignment, deadline, budget ledger and worktree across corrections.
         reviews = []
         budget_config = self.config
@@ -495,7 +503,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
             limit = task_token_limit(self.budget_path.parent, self.config.executor_task_tokens)
             if limit != self.config.executor_task_tokens:
                 budget_config = replace(self.config, executor_task_tokens=limit)
-        state = {"deadline": self._task_deadline(), "reviews": reviews, "totals": {}, "inspected": set(),
+        choice = task.get("execution_model") or session.choose("executor")
+        chat = models.worker_client(self.config, "executor", self.chat_client, worker_chat, choice)
+        state = {"deadline": session.deadline, "reviews": reviews, "totals": {}, "inspected": set(),
+                 "chat": chat, "review_client": models.worker_client(self.config, "context_review", chat, worker_chat),
+                 "execution_model": choice,
                  "budget_config": budget_config,
                  "events": list(task.get("follow_up_events") or []),
                  "sandbox_start_policy": normalize_sandbox_start_policy(
@@ -541,7 +553,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
         ledger = None
         budget_config = state_for_review["budget_config"]
         # The HTTP client reports actual usage even with every quota disabled.
-        if (isinstance(self.chat_client, OpenAICompatibleChatClient) or budget_config.executor_task_tokens
+        chat = state_for_review["chat"]
+        if (isinstance(chat, (OpenAICompatibleChatClient, CodexClient)) or budget_config.executor_task_tokens
                 or budget_config.executor_task_usd or budget_config.executor_daily_usd):
             # Workers allocate <state>/workspaces/<task>/<attempt> across retries and continuations.
             # The ledger object is created only after resume verification so a missing
@@ -560,7 +573,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if legacy_file.exists():
                 store.import_legacy_sqlite(legacy_file)
             owner = str(task.get("assignment_id") or f"{task['id']}:{task.get('attempt', 0)}")
-            settings = settings_from_config(self.config, client=self.chat_client)
+            settings = settings_from_config(self.config, client=chat)
             jit_manager = JITContextManager(
                 store, settings,
                 task_id=task["id"], owner=owner,
@@ -664,7 +677,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         net_policy = getattr(self.config, "opensandbox_network_policy", "deny_all")
         sb_timeout = self.config.opensandbox_timeout_seconds
         max_steps = int(getattr(self.config, "executor_max_steps", 24))
-        model_name = getattr(self.chat_client, "model", "") or getattr(self.config, "executor_model", "") or getattr(self.config, "evaluator_model", "")
+        model_name = getattr(chat, "model", "") or self.config.executor_model or self.config.evaluator_model
 
         policy = state_for_review.get("sandbox_start_policy") or normalize_sandbox_start_policy(
             getattr(self.config, "direct_model_sandbox_start", "eager"))
@@ -1652,12 +1665,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return fresh
 
             if ledger is not None:
-                budget = WorkerBudget(ledger, task["id"], budget_config)
+                budget = WorkerBudget(ledger, task["id"], budget_config,
+                                      provider=state_for_review["execution_model"]["provider"])
             with self._command_heartbeat(heartbeat):
                 try:
                     mark_timing("model_loop_start")
                     loop_result = run_tool_loop(
-                        client=self.chat_client,
+                        client=chat, review_client=state_for_review["review_client"],
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
                         tools=tools,
@@ -1916,6 +1930,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "return_code": returncode,
             "completion_error": completion_error,
             "model": model_name,
+            "execution_model": state_for_review["execution_model"],
             **totals,
             "budget": usage,
             "context_management": jit_enabled,
@@ -1977,6 +1992,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if revisions:
             summary += f" 已按验证意见返工 {revisions} 次。"
         extra_meta = {
+            "execution_model": state_for_review["execution_model"],
             "worktree": str(repo_worktree),
             "branch": branch,
             "changed_files": git_changes["changed_files"],

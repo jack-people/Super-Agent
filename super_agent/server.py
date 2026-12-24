@@ -111,7 +111,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     or not app.engine.config.local_dashboard_access):
                 return False
             if path in ("/api/status", "/api/route-traces", "/api/events", "/api/sidebar/delete",
-                        "/api/settings/tokens"):
+                        "/api/settings/tokens", "/api/settings/models"):
                 return True
             if path == "/api/receipts" or path.startswith("/api/receipts/"):
                 return True
@@ -306,12 +306,19 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         # Receipt delivery is asynchronous and not measured here.
                         trace.pop("receipt_ms", None)
                     self.send(200, {"traces": traces[::-1]})
+                elif path == "/api/settings/models":
+                    if not self.local_dashboard(path) and not self.is_authenticated():
+                        self.send(401, {"error": "authentication required"})
+                        return
+                    from .model_management import settings
+                    self.send(200, settings(app.budget_dir, app.engine.config))
                 elif path == "/api/status":
                     config = app.engine.config
                     memory_scheduler = getattr(app, "memory_scheduler", None)
                     self.send(200, {"mode": config.executor_mode, "runtime_role": getattr(config, "runtime_role", "all"), "database_backend": app.store.backend, "repository": config.repository,
                                     "executor_modes": app.executor_modes,
                                     "executor_task_tokens": app.get_task_token_limit(),
+                                    "model_management": True,
                                     "allowed_actors": list(config.allowed_actors), "workers": config.workers,
                                     "auto_accept": config.auto_accept, "max_attempts": config.max_attempts,
                                     "evaluator_mode": config.evaluator_mode, "evaluator_provider": config.evaluator_provider,
@@ -504,7 +511,12 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 if path == "/api/auth/logout":
                     self.send(200, {"authenticated": False}, extra_headers=[("Set-Cookie", self.session_cookie_header(clear=True))])
                     return
-                if path == "/api/settings/tokens":
+                if path == "/api/settings/models":
+                    from .model_management import save_settings
+                    if set(data) != {"roles"}:
+                        raise UserError("请仅提供各环节的模型选择。")
+                    self.send(200, save_settings(app.budget_dir, app.engine.config, data["roles"]))
+                elif path == "/api/settings/tokens":
                     if set(data) != {"executor_task_tokens"}:
                         raise UserError("请仅提供单任务 Token 上限。")
                     self.send(200, {"executor_task_tokens": app.set_task_token_limit(data["executor_task_tokens"])})

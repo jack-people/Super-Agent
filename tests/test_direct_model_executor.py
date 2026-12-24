@@ -406,6 +406,77 @@ class DirectModelExecutorTests(unittest.TestCase):
                 self.assertEqual(item["target_tokens"], 111360)
                 self.assertEqual(item["pressure_threshold"], 89088)
 
+    def test_codex_execution_follows_approval_and_keeps_sandbox_and_independent_review(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+        from super_agent import model_management
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            cfg = self._config(repo, evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, verifier_model="deepseek-verify")
+            state = root / "state"
+            app = Application(state, cfg)
+            old = app.workers.executor.client
+            sandbox = app.workers.executor.client = LocalSandboxClient()
+            if hasattr(old, "close"):
+                old.close()
+            cli_calls, api_calls = [], []
+
+            def codex(args, **opts):
+                cli_calls.append(opts["stdin"].read().decode())
+                calls = [] if len(cli_calls) > 1 else [
+                    dict(name="write_file", arguments=json.dumps(dict(path="notes.md", content="v1")))]
+                msg = dict(content="" if calls else "submit", tool_calls=calls)
+                events = [dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(msg))),
+                          dict(type="turn.completed", usage=dict(input_tokens=100, output_tokens=8))]
+                opts["stdout"].write(b"".join(json.dumps(evt).encode() + b"\n" for evt in events))
+                self.assertEqual(args[args.index("--model") + 1], "test-codex")
+                return Mock(returncode=0, poll=lambda: 0)
+
+            def http(request, **opts):
+                api_calls.append(json.loads(request.data)["model"])
+                text = json.dumps(_draft()) if len(api_calls) == 1 else _verdict(_judgment(ref="file:notes.md"))
+                return BytesIO(json.dumps(dict(choices=[dict(message=dict(content=text))],
+                                               usage=dict(prompt_tokens=40, completion_tokens=6))).encode())
+
+            try:
+                with patch("super_agent.adapters.codex_cli.executable", return_value="codex"), \
+                        patch("super_agent.adapters.codex_cli.Popen", side_effect=codex), \
+                        patch("urllib.request.urlopen", side_effect=http):
+                    roles = model_management.settings(state, cfg)["roles"]
+                    roles["executor"] = dict(roles["executor"], codex="test-codex")
+                    roles["planner"] = dict(roles["planner"], deepseek="deepseek-plan")
+                    model_management.save_settings(state, cfg, roles)
+                    request = self.event(thread_key="model-selection")
+                    draft = app.engine.receive(dict(request, executor_provider="codex"))
+                    self.assertEqual(draft["decision"], "clarify")
+                    self.assertIsNone(app.engine.claim(worker_id="early"))
+                    self.assertFalse(cli_calls)
+                    approval = draft["clarification_prompt"].split("「")[-1].split("」")[0]
+                    created = app.engine.receive(dict(request, external_id="approve", text=approval))
+                    self.assertEqual(created["decision"], "accepted", created)
+                    roles["executor"]["codex"] = "future-default"
+                    model_management.save_settings(state, cfg, roles)
+                    claimed = app.engine.claim(worker_id="codex-worker")
+                    self.assertEqual(claimed["execution_model"], dict(provider="codex", model="test-codex"))
+                    app.workers.execute(claimed)
+                    task = app.with_token_usage([app.store.task(created["task_id"])["task"]])[0]
+                    self.assertEqual(task["status"], "ready_for_review", task["error"])
+                    self.assertEqual(task["execution_model"], claimed["execution_model"])
+                    self.assertEqual(len(cli_calls), 2)
+                    self.assertIn("write_file", cli_calls[1])
+                    self.assertEqual(api_calls, ["deepseek-plan", "deepseek-verify"])
+                    self.assertEqual(task["token_usage"]["total_tokens"], 308)
+                    self.assertEqual({r["role"] for r in task["token_usage"]["breakdown"]},
+                                     {"planner", "executor", "verifier"})
+                    self.assertFalse((repo / "notes.md").exists())
+                    self.assertEqual((Path(json.loads(task["result"])["worktree"]) / "notes.md").read_text(), "v1")
+            finally:
+                app.close()
+                sandbox.close()
+
     def test_approved_workflow_in_every_context_and_revision(self):
         with TemporaryDirectory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",

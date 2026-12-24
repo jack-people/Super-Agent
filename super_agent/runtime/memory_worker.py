@@ -23,8 +23,10 @@ class MemoryDecisionAgent:
 
     def __init__(self, gateway: Any, *, repository: str, owner_id: str,
                  project_id: str | None = None, scope: str = "project",
-                 max_tokens: int = 700):
+                 max_tokens: int = 700, model_config=None, model_dir=None):
         self.gateway = gateway
+        self.model_config = model_config
+        self.model_dir = model_dir
         self.repository = repository
         self.owner_id = owner_id
         self.project_id = project_id
@@ -44,7 +46,13 @@ class MemoryDecisionAgent:
                        "content": "...", "memory_key": "...", "source_event_seq": 1,
                        "evidence_refs": ["info:<id>"]},
         }, ensure_ascii=False, sort_keys=True)
-        complete = getattr(self.gateway, "complete_text", None)
+        client = self.gateway
+        if self.model_config is not None:
+            from ..model_management import ModelSession, gateway
+            from ..adapters.models import HttpJsonModelGateway
+            session = ModelSession(self.model_dir, self.model_config, packet.get("task_id"))
+            client = gateway(self.model_config, "memory", HttpJsonModelGateway, session=session)
+        complete = getattr(client, "complete_text", None)
         if not callable(complete):
             raise MemoryDecisionError("memory gateway must implement complete_text")
         raw = complete(system, user, max_tokens=self.max_tokens)

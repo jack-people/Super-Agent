@@ -199,6 +199,8 @@ class HttpJsonModelGateway:
                 parsed = json.loads(raw)
                 if not isinstance(parsed, dict):
                     raise ValueError("LLM endpoint response is not a JSON object")
+                if getattr(self, "usage_observer", None):
+                    self.usage_observer(parsed.get("usage") or parsed.get("usageMetadata"))
                 return parsed
             except urllib.error.HTTPError as exc:
                 try:

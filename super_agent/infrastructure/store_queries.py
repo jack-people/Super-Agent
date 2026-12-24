@@ -176,6 +176,9 @@ class StoreQueries:
             plan = entry.pop("clarification_plan")
             if entry["decision"] == "clarify":
                 entry["clarification_prompt"] = clarification_from_plan(plan, entry["reason"])
+                draft = json.loads(plan or "{}").get("requirements") or {}
+                if draft.get("execution_model"):
+                    entry["execution_model"] = draft["execution_model"]
             if plan or entry["decision"] == "answered":
                 entry["final_answer"] = json.loads(plan or "{}").get("final_answer", "")
             try:

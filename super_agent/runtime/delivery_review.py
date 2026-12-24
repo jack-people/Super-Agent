@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 import re
 
 from ..adapters.models import HttpJsonModelGateway
+from .. import model_management as models
 from ..tools.cli.testing import snapshot
 from .acceptance import (assess, excerpt, finish_review, follow_up, judge_batch,
                          judgement_problem, parse_model_json)
@@ -222,8 +223,11 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
             for path in manifest_paths[:100]
         ],
     }
-    gateway = HttpJsonModelGateway(replace(config, evaluator_model=model))
-    checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews)
+    review_config = replace(config, evaluator_model=model)
+    gateway = models.gateway(review_config, "verifier", HttpJsonModelGateway)
+    result["model"] = getattr(gateway, "model_name", model)
+    generator = models.gateway(review_config, "test_generator", HttpJsonModelGateway)
+    checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, previews)
     if plan.get("cases"):
         from .step_verifier import verify_step_cases
         verifier = case_verifier or verify_step_cases
