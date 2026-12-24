@@ -377,9 +377,24 @@ async function send(page, text) {
 }
 async function complete(page, ms = 2500) { await page.advance(ms); await page.settle(); }
 
+async function scenario(test, run) {
+  const started = performance.now();
+  let status = 'failed';
+  try {
+    await run();
+    status = 'passed';
+  } finally {
+    if (process.env.RUNNER_TEMP) {
+      const seconds = (performance.now() - started) / 1000;
+      const file = path.join(process.env.RUNNER_TEMP, 'sa-dashboard.jsonl');
+      fs.appendFileSync(file, JSON.stringify({test, status, seconds}) + '\n');
+    }
+  }
+}
+
 (async () => {
   // 1. Immediate acknowledgement, non-blocking composer, ordered follow-up while processing.
-  {
+  await scenario('async_intake', async () => {
     const page = mountDashboard(true, { holdReceipts: true });
     await page.settle();
     const field = page.elements.get('task-text');
@@ -421,10 +436,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.ok(contains(page.elements.get('detail-body'), '补充一条说明'));
     assert.ok(!contains(page.elements.get('detail-body'), '已收到，正在处理…'), 'pending bubbles are replaced by persisted events');
     assert.match(page.elements.get('submit-feedback').textContent, /已记录补充要求/);
-  }
+  });
 
   // 2. Synchronous (immediate) final result is still handled.
-  {
+  await scenario('immediate_receipt', async () => {
     const page = mountDashboard(true);
     await page.settle();
     await send(page, '默认任务');
@@ -432,10 +447,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('chat-title').textContent, '默认任务');
     assert.equal(page.elements.get('chat-status').textContent, '排队中');
     assert.match(page.elements.get('submit-feedback').textContent, /已发送：/);
-  }
+  });
 
   // 3. Follow-up in an active conversation uses the same thread and shows answers.
-  {
+  await scenario('active_followup', async () => {
     const page = mountDashboard(true, { initialTasks: [{ id: 'task-1', thread_id: 'th-1', thread_title: '默认任务', title: '默认任务', actor: 'local-user', status: 'ready_for_review' }], initialThreads: [{ id: 'th-1', external_key: 'web:task-1', title: '默认任务', status: 'active', has_tasks: true }] });
     await page.settle();
     await page.elements.get('task-list').querySelector('.conv-item').click();
@@ -448,10 +463,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.posts[0].payload.thread_key, 'web:task-1');
     assert.match(page.elements.get('submit-feedback').textContent, /已答复/);
     assert.ok(contains(page.elements.get('detail-body'), '当前进度：已完成 2/3。'));
-  }
+  });
 
   // 4. Clarification flow: clarify, answer, task created, history preserved.
-  {
+  await scenario('clarification', async () => {
     const page = mountDashboard(true, { clarifyFirst: true });
     await page.settle();
     await send(page, '测试');
@@ -466,10 +481,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('chat-status').textContent, '排队中');
     assert.ok(contains(page.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
     assert.equal(page.elements.get('task-list').children.length, 1);
-  }
+  });
 
   // 5. Lost POST response is recovered through the receipt endpoint without resending.
-  {
+  await scenario('lost_response', async () => {
     const page = mountDashboard(true, { disconnectOnce: true, holdReceipts: true });
     await page.settle();
     await send(page, '网络中断测试');
@@ -481,10 +496,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('submit-error').hidden, true);
     assert.equal(page.elements.get('chat-status').textContent, '排队中');
     assert.equal(page.elements.get('chat-title').textContent, '网络中断测试');
-  }
+  });
 
   // 6. Rejected message shows the error and restores the composer text.
-  {
+  await scenario('rejected_message', async () => {
     const page = mountDashboard(true, { rejectText: '禁止' });
     await page.settle();
     const field = page.elements.get('task-text');
@@ -493,10 +508,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.match(page.elements.get('submit-error').textContent, /被拒绝/);
     assert.equal(field.value, '禁止操作');
     assert.equal(page.posts.length, 1);
-  }
+  });
 
   // 7. Rounds, history state and sidebar deletion.
-  {
+  await scenario('history_deletion', async () => {
     const history = { state: null, replaceState(state) { this.state = state; } };
     const page = mountDashboard(true, { rounds: true, history });
     await page.settle();
@@ -531,10 +546,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.posts.at(-1).url, '/api/sidebar/delete');
     assert.equal(page.posts.at(-1).payload.kind, 'conversation');
     assert.equal(page.elements.get('task-list').children.length, 1);
-  }
+  });
 
   // 8. Review/delivery controls and pause/resume.
-  {
+  await scenario('review_delivery', async () => {
     const page = mountDashboard(true, { actors: ['other-user', 'local-user'], initialTasks: [{
       id: 'reviewed', actor: 'local-user', thread_id: 'one', title: 'Review', status: 'ready_for_review',
       result: JSON.stringify({ snapshot_id: 'snap', snapshot_sha256: 'snapshot-digest' })
@@ -559,8 +574,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('chat-status').textContent, '已验收');
     await btn('打开文件夹').click();
     assert.ok(page.elements.get('action-feedback').textContent.includes('out/example'));
-  }
-  {
+  });
+  await scenario('amend_pause_resume', async () => {
     const page = mountDashboard(true, { clarifyFirst: true });
     await page.settle();
     await send(page, '测试');
@@ -578,10 +593,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await page.settle();
     assert.equal(page.posts.at(-1).url, '/api/tasks/task-1/resume');
     assert.equal(page.elements.get('chat-status').textContent, '排队中');
-  }
+  });
 
   // 9. Authentication gating and removed legacy controls.
-  {
+  await scenario('authentication', async () => {
     const locked = mountDashboard(false);
     await locked.settle();
     locked.elements.get('task-text').value = 'disabled without local access or session';
@@ -609,10 +624,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.ok(!html.includes('发送中…'), 'no blocking "sending" button label remains');
     assert.ok(!html.includes('正在发送，等待受理'), 'no waiting-for-admission copy remains');
     assert.ok(!html.includes('仍在等待处理结果'), 'no long-running blocking copy remains');
-  }
+  });
 
   // 10. Sidebar deletion of a clarification-only thread.
-  {
+  await scenario('delete_clarification', async () => {
     const page = mountDashboard(true, { clarifyFirst: true });
     await page.settle();
     await send(page, '删除测试');
@@ -630,10 +645,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.posts.at(-1).payload.kind, 'thread');
     assert.equal(list.children.length, 0);
     assert.equal(page.elements.get('chat-title').textContent, '新对话');
-  }
+  });
 
   // 11. Stage E T26: project selection + per-project receipt isolation.
-  {
+  await scenario('project_receipts', async () => {
     const projects = [
       { id: 'proj-a', display_name: '项目 A', status: 'active' },
       { id: 'proj-b', display_name: '项目 B', status: 'active' },
@@ -661,10 +676,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.ok(!contains(page.elements.get('detail-body'), 'A 项目的需求'), "project A's result never renders in project B");
     assert.equal(page.elements.get('submit-feedback').textContent, '');
     assert.equal(page.elements.get('chat-title').textContent, '新对话', 'project B conversation stays clean');
-  }
+  });
 
   // 12. Stage E T29: switching back to project A still finds its own receipt.
-  {
+  await scenario('switch_project', async () => {
     const projects = [{ id: 'proj-a', display_name: '项目 A', status: 'active' }];
     const page = mountDashboard(true, { projects });
     await page.settle();
@@ -676,10 +691,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(page.elements.get('chat-title').textContent, '在 A 中完成需求');
     const lastPost = page.posts[0];
     assert.equal(lastPost.payload.project_id, 'proj-a');
-  }
+  });
 
   // Drafts stay attached to the current project and conversation until sent.
-  {
+  await scenario('project_drafts', async () => {
     const page = mountDashboard(true, { projects: [
       { id:'proj-a', display_name:'项目 A', status:'active' },
       { id:'proj-b', display_name:'项目 B', status:'active' }
@@ -705,9 +720,9 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await send(page, field.value);
     assert.equal(page.posts[0].payload.project_id, 'proj-a');
     assert.equal(page.posts[0].payload.thread_key, 'existing-a');
-  }
+  });
   // Thread-only clarifications omit the project in the sidebar response.
-  {
+  await scenario('thread_project', async () => {
     const page = mountDashboard(true, { clarifyFirst:true, projects:[
       {id:'proj-a', display_name:'项目 A', status:'active'},
       {id:'proj-b', display_name:'项目 B', status:'active'}
@@ -730,9 +745,9 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await send(page, field.value);
     assert.equal(page.posts.at(-1).payload.project_id, 'proj-a');
     assert.equal(page.posts.at(-1).payload.thread_key, page.posts[0].payload.thread_key);
-  }
+  });
   // Native selection, cancellation, and web fallback.
-  {
+  await scenario('folder_picker', async () => {
     const picker = { path: '' };
     const page = mountDashboard(true, { picker });
     await page.settle();
@@ -746,8 +761,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await page.elements.get('local-project-submit').click();
     assert.equal(page.posts[0].payload.root_ref, picker.path);
     assert.equal(page.posts[0].payload.initialize_git, undefined);
-  }
-  {
+  });
+  await scenario('project_registration', async () => {
     const projects = [{ id: 'proj-a', display_name: '项目 A', status: 'active' }];
     const page = mountDashboard(true, { projects });
     await page.settle();
@@ -773,10 +788,10 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(dialog.open, false, 'dialog closes after creation');
     assert.match(page.elements.get('project-feedback').textContent, /已打开本地工作区/);
     assert.equal(page.elements.get('project-select').value, 'proj-local');
-  }
+  });
 
   // Navigation uses the latest round, and shortcuts only add editable text.
-  {
+  await scenario('navigation', async () => {
     const page = mountDashboard(true, { initialTasks: [
       {id:'old', thread_id:'one', status:'ready_for_review', created_at:'2026-01-01'},
       {id:'new', thread_id:'one', title:'修复导出', status:'running', created_at:'2026-01-02'},
@@ -817,8 +832,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(get('theme').value, 'dark');
     await get('appearance').click();
     assert.equal(get('theme').value, 'light');
-  }
-  {
+  });
+  await scenario('mobile_sidebar', async () => {
     const page = mountDashboard(true, { width:390, projects:[] });
     await page.settle();
     const get = id => page.elements.get(id);
@@ -837,8 +852,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(latest.project_id, 'proj-new');
     assert.equal(latest.kind, 'issue');
     assert.notEqual(latest.thread_key, page.posts[0].payload.thread_key);
-  }
-  {
+  });
+  await scenario('token_usage', async () => {
     const page = mountDashboard(true, {
       initialTasks: [
         {id:'t1', title:'第一轮', status:'running', thread_id:'common',
@@ -881,8 +896,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await first.click();
     assert.equal(get('settings').open, false);
     assert.ok(contains(get('detail-body'), '12,050 Token · 输入 12,000 · 输出 50 · 1 次请求未确认'));
-  }
-  {
+  });
+  await scenario('legacy_settings', async () => {
     const page = mountDashboard(true, {oldServer:true});
     await page.settle();
     const get = id => page.elements.get(id);
@@ -891,8 +906,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     assert.equal(get('token-apply').disabled, true);
     await get('token-form').requestSubmit();
     assert.equal(page.posts.length, 0);
-  }
-  for (const authed of [true, false]) {
+  });
+  for (const authed of [true, false]) await scenario('token_save_' + (authed ? 'error' : 'locked'), async () => {
     const page = mountDashboard(authed, {saveError:true});
     await page.settle();
     const get = id => page.elements.get(id);
@@ -901,8 +916,8 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await get('token-form').requestSubmit();
     assert.equal(page.posts.length, authed ? 1 : 0);
     assert.equal(get('token-feedback').className, 'invalid');
-  }
-  {
+  });
+  await scenario('model_management', async () => {
     const page = mountDashboard(true, {models:true, holdReceipts:true});
     const get = id => page.elements.get(id);
     await page.settle();
@@ -929,6 +944,6 @@ async function complete(page, ms = 2500) { await page.advance(ms); await page.se
     await send(page, '用当前选择执行');
     assert.equal(page.posts.at(-1).payload.executor_provider, 'deepseek');
     assert.equal(get('task-provider').value, 'codex');
-  }
+  });
   console.log('PASS dashboard: intake, receipts, recovery, clarification, rounds, review, auth, deletion, projects, navigation, themes, mobile, token and model management');
 })().catch(error => { console.error(error); process.exitCode = 1; });

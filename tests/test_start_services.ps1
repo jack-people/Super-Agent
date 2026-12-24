@@ -9,6 +9,23 @@ class SuperAgentFakeWebException : System.Exception {
     SuperAgentFakeWebException([int]$code) : base("HTTP $code") { $this.Response = [SuperAgentFakeResponse]::new($code) }
 }
 
+function Invoke-ServiceTest {
+    param([string]$CaseName, [scriptblock]$Body)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $outcome = 'failed'
+    try {
+        & $Body
+        $outcome = 'passed'
+    } finally {
+        $watch.Stop()
+        if ($env:RUNNER_TEMP) {
+            $row = @{ test = $CaseName; status = $outcome; seconds = $watch.Elapsed.TotalSeconds }
+            $file = Join-Path $env:RUNNER_TEMP 'sa-services.jsonl'
+            [IO.File]::AppendAllText($file, ($row | ConvertTo-Json -Compress) + [Environment]::NewLine)
+        }
+    }
+}
+
 $helper = Join-Path $PSScriptRoot '..\scripts\start-services.ps1'
 $testDir = Join-Path ([IO.Path]::GetTempPath()) ('sa-service-tests-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $testDir
@@ -20,13 +37,13 @@ try {
     $stub = Join-Path $testDir 'server-python.ps1'
     Set-Content -LiteralPath $stub -Value '$global:LASTEXITCODE = 0'
 
-    & {
+    Invoke-ServiceTest 'reuse_postgres' {
         . $helper
         function Test-SuperAgentTcp { return $true }
         function Start-Service { throw 'Existing PostgreSQL must be reused' }
         Start-SuperAgentPostgres 'postgresql://example@127.0.0.1:8001/example'
     }
-    & {
+    Invoke-ServiceTest 'start_postgres' {
         . $helper
         $script:checks = 0
         $script:starts = 0
@@ -36,7 +53,7 @@ try {
         Start-SuperAgentPostgres 'postgresql://example@127.0.0.1:8001/example' -TimeoutSeconds 1
         if ($script:starts -ne 1) { throw 'Stopped PostgreSQL was not started exactly once' }
     }
-    & {
+    Invoke-ServiceTest 'remote_postgres' {
         . $helper
         function Test-SuperAgentTcp { throw 'Remote database connections belong to the database driver' }
         function Start-Service { throw 'Remote database must not start a local service' }
@@ -45,7 +62,7 @@ try {
         Start-SuperAgentPostgres 'postgresql://127.0.0.1/example?host=db.example.invalid'
         Start-SuperAgentPostgres 'postgresql://one.example.invalid:5432,two.example.invalid:5432/example'
     }
-    & {
+    Invoke-ServiceTest 'simulation' {
         . $helper
         function Start-SuperAgentPostgres {}
         function Start-SuperAgentSandbox { throw 'Simulation must not start OpenSandbox' }
@@ -53,7 +70,7 @@ try {
         Set-Content -LiteralPath $config -Value '{"executor_mode":"simulation"}'
         Start-SuperAgentDependencies -Config $config -PythonExe $stub
     }
-    & {
+    Invoke-ServiceTest 'direct_model' {
         . $helper
         $script:directStarted = $false
         function Start-SuperAgentPostgres {}
@@ -63,14 +80,14 @@ try {
         Start-SuperAgentDependencies -Config $config -PythonExe $stub
         if (-not $script:directStarted) { throw 'direct_model must start OpenSandbox' }
     }
-    & {
+    Invoke-ServiceTest 'reuse_sandbox' {
         . $helper
         function Start-SuperAgentDocker {}
         function Test-SuperAgentSandbox { return $true }
         function Start-Process { throw 'Healthy OpenSandbox must be reused' }
         Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -StateDir $testDir
     }
-    & {
+    Invoke-ServiceTest 'docker_hidden' {
         . $helper
         $script:checks = 0
         $script:starts = 0
@@ -86,7 +103,7 @@ try {
         Start-SuperAgentDocker -TimeoutSeconds 1
         if ($script:starts -ne 1) { throw 'Stopped Docker Desktop was not started exactly once' }
     }
-    & {
+    Invoke-ServiceTest 'sandbox_hidden' {
         . $helper
         $script:checks = 0
         $script:starts = 0
@@ -102,7 +119,7 @@ try {
         Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 1
         if ($script:starts -ne 1) { throw 'Missing OpenSandbox was not started exactly once' }
     }
-    & {
+    Invoke-ServiceTest 'readiness_timeout' {
         . $helper
         function Start-SuperAgentDocker {}
         function Test-SuperAgentSandbox { return $false }
@@ -113,7 +130,7 @@ try {
         catch { $failed = $_.Exception.Message -like 'OpenSandbox Server did not become ready*' }
         if (-not $failed) { throw 'Sandbox readiness failure must stop startup' }
     }
-    & {
+    Invoke-ServiceTest 'probe_http_error' {
         . $helper
         function Invoke-WebRequest {
             param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
@@ -122,7 +139,7 @@ try {
         if (Test-SuperAgentSandbox 'http://127.0.0.1:8080' 'test-key') { throw 'HTTP 500 must not be reported as ready' }
         if ($script:SuperAgentSandboxProbe.Detail -ne 'HTTP 500') { throw 'HTTP 500 detail was not reported' }
     }
-    & {
+    Invoke-ServiceTest 'probe_timeout' {
         . $helper
         function Invoke-WebRequest {
             param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
@@ -131,7 +148,7 @@ try {
         if (Test-SuperAgentSandbox 'http://127.0.0.1:8080' 'test-key') { throw 'Timed out probe must not be reported as ready' }
         if ($script:SuperAgentSandboxProbe.Detail -notlike 'no HTTP response*') { throw 'Probe timeout detail was not reported' }
     }
-    & {
+    Invoke-ServiceTest 'auth_rejection' {
         . $helper
         function Invoke-WebRequest {
             param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
@@ -142,7 +159,7 @@ try {
         catch { $rejected = $_.Exception.Message -like 'OpenSandbox rejected authentication*' }
         if (-not $rejected) { throw 'Rejected authentication must stop startup' }
     }
-    & {
+    Invoke-ServiceTest 'stale_detection' {
         . $helper
         function Get-SuperAgentSandboxPortOwners { return @(11, 22) }
         function Get-CimInstance {
@@ -154,7 +171,7 @@ try {
         $stale = Get-SuperAgentStaleSandboxProcess -Port 8080
         if (-not $stale -or $stale.Id -ne 22) { throw 'Only the OpenSandbox server process may be restarted' }
     }
-    & {
+    Invoke-ServiceTest 'guarded_detection' {
         . $helper
         function Get-SuperAgentSandboxPortOwners { return @(12, 23) }
         function Get-CimInstance {
@@ -165,7 +182,7 @@ try {
         $guarded = Get-SuperAgentStaleSandboxProcess -Port 8080
         if (-not $guarded -or $guarded.Id -ne 23) { throw 'Guarded server detection failed' }
     }
-    & {
+    Invoke-ServiceTest 'replace_stale' {
         . $helper
         $script:checks = 0
         $script:starts = 0
@@ -189,7 +206,7 @@ try {
         Start-SuperAgentSandbox -Settings ([pscustomobject]@{}) -PythonExe $stub -SandboxPython $stub -StateDir $testDir -TimeoutSeconds 1
         if ($script:stopped -ne 1 -or $script:starts -ne 1) { throw 'Unresponsive OpenSandbox server was not restarted exactly once' }
     }
-    & {
+    Invoke-ServiceTest 'unknown_listener' {
         . $helper
         function Start-SuperAgentDocker {}
         function Test-SuperAgentSandbox {
@@ -208,7 +225,7 @@ try {
         }
         if (-not $failed) { throw 'Occupied port with an unknown listener must report the probe detail without stopping it' }
     }
-    & {
+    Invoke-ServiceTest 'stop_denied' {
         . $helper
         function Start-SuperAgentDocker {}
         function Test-SuperAgentSandbox { return $false }
@@ -223,7 +240,7 @@ try {
         catch { $failed = $_.Exception.Message -like 'The OpenSandbox API is not ready*PID 4242*could not be stopped*' }
         if (-not $failed) { throw 'Unstoppable stale server must stop startup with its PID' }
     }
-    & {
+    Invoke-ServiceTest 'remote_sandbox' {
         . $helper
         function Test-SuperAgentSandbox { return $false }
         function Start-SuperAgentDocker { throw 'Remote sandbox must not start Docker' }
