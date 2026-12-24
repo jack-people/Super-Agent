@@ -62,12 +62,16 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 
 需要为当前运行环境补装项目和 PostgreSQL 依赖时，执行 `install.ps1 -Extras postgres -CurrentRuntime`。默认安装仍使用项目虚拟环境。
 
-运行 run.ps1 时，启动脚本会按所选配置准备依赖，并在应用启动前等待服务就绪。
+再次执行 `run.ps1` 会**重启同一状态目录、同一角色的 Super-Agent 主服务**。脚本先检查配置、状态锁和目标端口。端口由无关进程监听时会报告 PID 并中止。确认数据库和配套服务就绪后，脚本再核对原主进程及其飞书接收器，等待它们退出并检查锁与端口，最后按这次的参数启动。只改 `-Port` 仍会重启同一主服务。要保留两个独立实例，请分别指定不同的 `-StateDir` 和 `-Port`，并隔离各自的数据和集成配置。
+
+新版会收到本机会话内的退出信号，按正常流程关闭。等待超过 `-ServiceTimeout`（默认 120 秒）时脚本会停止启动，等原进程退出后可重试。**首次重启不支持退出信号的旧版本会直接结束已核实的旧进程**，可能中断任务，建议先确认任务已完成。无需手动删除 `host.lock` 或 `feishu.lock`。单独运行的 `worker` 不参与主服务重启。
+
+配套服务的启动检查如下。
 
 - PostgreSQL 使用本机连接地址且端口尚未监听时，尝试启动指定的 Windows 服务，再等待端口就绪，并用 `psql` 验证账号和密码。
 - 本机 OpenSandbox 配置会检查 Docker Engine，必要时启动已安装的 Docker Desktop 并等待。
 - OpenSandbox Server 尚未运行时，使用现有 ~/.sandbox.toml 隐藏启动，等待带认证的 /sandboxes 接口返回正常。
-- 已运行的服务直接复用；模拟配置与 SQLite 不会额外启动相应服务。远程沙箱进行 API 检查；远程或复杂 PostgreSQL 配置交由数据库驱动在应用初始化时解析和验证。远端服务由对应主机管理。
+- 已就绪的 PostgreSQL、Docker 和 OpenSandbox 直接复用。模拟配置与 SQLite 不会额外启动相应服务。远程沙箱进行 API 检查，远程或复杂 PostgreSQL 配置交由数据库驱动在应用初始化时解析和验证。远端服务由对应主机管理。
 - 服务启动失败、认证失败或等待超时，会在应用接收任务前报错。OpenSandbox 启动日志保存在状态目录的 service-logs 下。
 
 首次使用需已安装并配置对应服务。沙箱运行时优先使用本机独立的 Super-Agent/opensandbox-server 虚拟环境，也可通过 SandboxPython 参数指定；若未找到独立运行时，会尝试项目 Python。该运行时需安装 opensandbox-server==1.3.0。

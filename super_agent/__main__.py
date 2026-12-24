@@ -25,8 +25,9 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--role", choices=("all", "control-plane", "worker"), default=None, help="runtime role: all (default), control-plane, or worker")
     parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
+    parser.add_argument("--windows-startup-check", choices=("prepare", "recheck"), help=argparse.SUPPRESS)
     args = parser.parse_args()
-    app = server = feishu_process = None
+    app = server = feishu_process = stop_event = None
     stopping = threading.Event()
     try:
         config_path = args.config
@@ -39,13 +40,32 @@ def main():
         if args.role:
             values["runtime_role"] = args.role
         config = Config(**values)
+        if not 0 <= args.port <= 65535:
+            raise UserError("port must be between 0 and 65535")
+        if config.runtime_role != "worker":
+            token = os.environ.get("SUPER_AGENT_TOKEN") or secrets.token_urlsafe(32)
+            if len(token) < 16 or len(token) > 256 or not token.isascii() or not all(c.isalnum() or c in "-_" for c in token):
+                raise UserError("SUPER_AGENT_TOKEN must contain 16-256 ASCII letters, digits, - or _")
+        if args.windows_startup_check:
+            if os.name != "nt":
+                raise UserError("Windows launcher checks require Windows")
+            from .infrastructure.windows_processes import startup_owners
+            owners = startup_owners(args.state_dir, args.port, config)
+            # Validate the receiver before displacing a live instance. Avoid importing
+            # its SDK on every lock recheck or twice on an ordinary cold start.
+            if args.windows_startup_check == "prepare" and config.feishu_enabled and any(owners.values()):
+                from .adapters.feishu import check_dependencies
+                check_dependencies()
+            print(json.dumps(owners))
+            return
         if config.feishu_enabled and config.runtime_role != "worker":
             from .adapters.feishu import check_dependencies
             check_dependencies()
-        if not 0 <= args.port <= 65535:
-            raise UserError("port must be between 0 and 65535")
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stopping.set())
+        if os.name == "nt" and config.runtime_role != "worker":
+            from .infrastructure.windows_processes import HostStopEvent
+            stop_event = HostStopEvent()
         app = Application(args.state_dir, config, database_url=args.database_url, start_in_simulation=args.config is None)
         config = app.engine.config
         for dependency in app.dependency_probe.unhealthy():
@@ -69,9 +89,6 @@ def main():
             while not stopping.wait(0.5):
                 pass
         else:
-            token = os.environ.get("SUPER_AGENT_TOKEN") or secrets.token_urlsafe(32)
-            if len(token) < 16 or len(token) > 256 or not token.isascii() or not all(c.isalnum() or c in "-_" for c in token):
-                raise UserError("SUPER_AGENT_TOKEN must contain 16-256 ASCII letters, digits, - or _")
             server = make_server(app, args.port, token, os.environ.get("SUPER_AGENT_WEBHOOK_SECRET", ""), host=args.host)
             app.start()
             if config.feishu_enabled:
@@ -99,7 +116,7 @@ def main():
                 print(f"Dashboard (auto-login): http://127.0.0.1:{server.server_port}/?token={token}", flush=True)
                 print(f"Local API token (API / fallback): {token}", flush=True)
             print("Simulation is default. Local process execution is opt-in and is not a security sandbox. Ctrl+C to stop.", flush=True)
-            while not stopping.is_set():
+            while not stopping.is_set() and not (stop_event and stop_event.is_set()):
                 if feishu_process is not None and feishu_process.poll() is not None:
                     raise UserError("Feishu receiver exited; check application credentials and event permissions")
                 server.handle_request()
@@ -117,6 +134,8 @@ def main():
             server.server_close()
         if app:
             app.close()
+        if stop_event:
+            stop_event.close()
 
 
 if __name__ == "__main__":

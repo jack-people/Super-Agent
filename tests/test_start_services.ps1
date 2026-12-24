@@ -37,6 +37,61 @@ try {
     $stub = Join-Path $testDir 'server-python.ps1'
     Set-Content -LiteralPath $stub -Value '$global:LASTEXITCODE = 0'
 
+    Invoke-ServiceTest 'restart_windows_host' {
+        Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')
+        try {
+            & python -B -m unittest discover -s tests -p test_windows_startup.py
+            if ($LASTEXITCODE -ne 0) { throw 'Windows launcher regression failed' }
+        } finally { Pop-Location }
+    }
+    Invoke-ServiceTest 'reject_unknown_host' {
+        . $helper
+        function Get-Process { [pscustomobject]@{Handle=1; HasExited=$false} }
+        function Get-CimInstance { [pscustomobject]@{Name='python.exe'; CommandLine='python -m super_agent_other'} }
+        $failed = $false
+        try { Get-SuperAgentVerifiedProcess -ProcessId 42 -Module 'super_agent' }
+        catch { $failed = $_.Exception.Message -like 'Cannot verify PID 42*' }
+        if (-not $failed) { throw 'Do not terminate a different Python module' }
+    }
+    Invoke-ServiceTest 'reject_unrelated_receiver' {
+        . $helper
+        function Get-Process { [pscustomobject]@{Handle=1; HasExited=$false} }
+        function Get-CimInstance {
+            [pscustomobject]@{Name='python.exe'; CommandLine='python -B -m super_agent.adapters.feishu'; ParentProcessId=12}
+        }
+        $failed = $false
+        try { Get-SuperAgentVerifiedProcess -ProcessId 42 -Module 'super_agent.adapters.feishu' -ParentId 11 }
+        catch { $failed = $_.Exception.Message -like 'Cannot verify PID 42*' }
+        if (-not $failed) { throw 'Do not stop another host receiver' }
+    }
+    Invoke-ServiceTest 'restart_legacy_host' {
+        . $helper
+        $script:stopped = @()
+        $owners = [pscustomobject]@{host=2147483611; feishu=2147483612}
+        function Get-SuperAgentVerifiedProcess {
+            param($ProcessId)
+            $fake = [pscustomobject]@{Id=$ProcessId; HasExited=$false}
+            $fake | Add-Member ScriptMethod Kill { $script:stopped += $this.Id }
+            $fake | Add-Member ScriptMethod WaitForExit { return $true }
+            $fake | Add-Member ScriptMethod Dispose {}
+            $fake
+        }
+        function Get-SuperAgentStartupOwners {
+            if ($script:stopped.Count -eq 0) { return $owners }
+            return [pscustomobject]@{host=$null; feishu=$null}
+        }
+        Stop-SuperAgentHost -Owners $owners -TimeoutSeconds 1
+        if (($script:stopped -join ',') -ne '2147483611,2147483612') { throw 'Expected legacy host and receiver to stop' }
+    }
+    Invoke-ServiceTest 'owner_changed' {
+        . $helper
+        function Get-SuperAgentVerifiedProcess { return $null }
+        function Get-SuperAgentStartupOwners { [pscustomobject]@{host=32; feishu=$null} }
+        $failed = $false
+        try { Stop-SuperAgentHost -Owners ([pscustomobject]@{host=31; feishu=$null}) -TimeoutSeconds 1 }
+        catch { $failed = $_.Exception.Message -like '*ownership changed*' }
+        if (-not $failed) { throw 'A replacement process must not be stopped' }
+    }
     Invoke-ServiceTest 'reuse_postgres' {
         . $helper
         function Test-SuperAgentTcp { return $true }

@@ -1,4 +1,80 @@
 # Dependency preparation shared by the Windows launchers.
+function Get-SuperAgentStartupOwners {
+    param([string]$PythonExe, [string[]]$LaunchArgs, [switch]$Prepare)
+    $phase = if ($Prepare) { 'prepare' } else { 'recheck' }
+    $json = & $PythonExe @LaunchArgs --windows-startup-check $phase
+    if ($LASTEXITCODE -ne 0 -or -not $json) {
+        throw 'Super-Agent startup check failed. Check the state directory, port and configuration above.'
+    }
+    return ($json | ConvertFrom-Json -ErrorAction Stop)
+}
+
+function Get-SuperAgentVerifiedProcess {
+    param([int]$ProcessId, [string]$Module, [int]$ParentId = 0)
+    $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $process) { return $null }
+    # Hold a handle across verification and shutdown so a reused PID cannot be targeted.
+    $null = $process.Handle
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop
+    $pattern = '^\s*(?:"[^"]+"|\S+)\s+(?:-[BuEOsI]+\s+)*-m\s+"?' + [regex]::Escape($Module) + '"?(?:\s|$)'
+    if ($process.HasExited) { return $null }
+    if ($info.Name -notmatch '^pythonw?(?:3(?:\.\d+)?)?\.exe$' -or $info.CommandLine -notmatch $pattern -or
+        ($ParentId -and $info.ParentProcessId -ne $ParentId)) {
+        throw "Cannot verify PID $ProcessId as $Module for this state directory. No process was stopped."
+    }
+    if ($Module -eq 'super_agent.adapters.feishu' -and -not $ParentId -and
+        (Get-Process -Id $info.ParentProcessId -ErrorAction SilentlyContinue)) {
+        throw "Feishu receiver PID $ProcessId has a different live parent. Stop that host first."
+    }
+    return $process
+}
+
+function Stop-SuperAgentHost {
+    param([object]$Owners, [string]$PythonExe, [string[]]$LaunchArgs, [int]$TimeoutSeconds)
+    $main = $receiver = $signal = $null
+    try {
+        if ($Owners.host) {
+            $main = Get-SuperAgentVerifiedProcess -ProcessId $Owners.host -Module 'super_agent'
+        }
+        if ($Owners.feishu) {
+            $receiver = Get-SuperAgentVerifiedProcess -ProcessId $Owners.feishu -Module 'super_agent.adapters.feishu' -ParentId $Owners.host
+        }
+        $current = Get-SuperAgentStartupOwners -PythonExe $PythonExe -LaunchArgs $LaunchArgs
+        if (($current.host -and ($current.host -ne $Owners.host -or -not $main)) -or
+            ($current.feishu -and ($current.feishu -ne $Owners.feishu -or -not $receiver))) {
+            throw 'Super-Agent state ownership changed during startup. Retry the launcher.'
+        }
+        if ($current.host -and -not $main.HasExited) {
+            Write-Host "Restarting Super-Agent (PID $($main.Id))..."
+            if ([Threading.EventWaitHandle]::TryOpenExisting("Local\SuperAgent.Stop.$($main.Id)", [ref]$signal)) {
+                $null = $signal.Set()
+            } else {
+                # Hosts predating the local stop event cannot drain on Windows.
+                Write-Warning 'Stopping the verified legacy host without graceful shutdown.'
+                $main.Kill()
+            }
+            if (-not $main.WaitForExit($TimeoutSeconds * 1000)) {
+                throw "Super-Agent PID $($main.Id) is still shutting down. Wait for active work to finish and retry."
+            }
+        }
+        if ($current.feishu -and -not $receiver.HasExited) {
+            Write-Host "Stopping the previous Feishu receiver (PID $($receiver.Id))..."
+            $receiver.Kill()
+            if (-not $receiver.WaitForExit($TimeoutSeconds * 1000)) {
+                throw "Feishu receiver PID $($receiver.Id) is still running. Check it before retrying."
+            }
+        }
+        $remaining = Get-SuperAgentStartupOwners -PythonExe $PythonExe -LaunchArgs $LaunchArgs
+        if ($remaining.host -or $remaining.feishu) {
+            throw 'The state directory is still in use. No second instance was launched.'
+        }
+    } finally {
+        if ($signal) { $signal.Dispose() }
+        if ($receiver) { $receiver.Dispose() }
+        if ($main) { $main.Dispose() }
+    }
+}
+
 function Test-SuperAgentTcp {
     param([string]$HostName, [int]$Port)
     $client = [System.Net.Sockets.TcpClient]::new()

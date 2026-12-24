@@ -37,12 +37,18 @@ $pythonExe = Get-SuperAgentPython -ProjectRoot $PSScriptRoot
 $dependencyConfig = $Config
 if (-not $dependencyConfig -and (Test-Path -LiteralPath 'config.local.json')) { $dependencyConfig = 'config.local.json' }
 . (Join-Path $PSScriptRoot 'scripts\start-services.ps1')
+$arguments = @('-m', 'super_agent', '--port', "$Port", '--state-dir', $StateDir)
+if ($Config) { $arguments += @('--config', $Config) }
 
 # Preserve the caller's connection environment, including on failed startup.
 $previousUrl = $env:SUPER_AGENT_DATABASE_URL
 $previousPassword = $env:PGPASSWORD
 $previousTimeout = $env:PGCONNECT_TIMEOUT
 try {
+    $owners = $null
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+        $owners = Get-SuperAgentStartupOwners -PythonExe $pythonExe -LaunchArgs $arguments -Prepare
+    }
     if ($Database -eq 'sqlite') {
         $env:SUPER_AGENT_DATABASE_URL = $null
     } else {
@@ -76,8 +82,10 @@ try {
         Write-Host "PostgreSQL readiness check: PASS ($target)" -ForegroundColor Green
     }
     Start-SuperAgentDependencies -Config $dependencyConfig -PythonExe $pythonExe -StateDir $StateDir -PostgresService $PostgresService -SandboxPython $SandboxPython -TimeoutSeconds $ServiceTimeout
-    $arguments = @('-m', 'super_agent', '--port', "$Port", '--state-dir', $StateDir)
-    if ($Config) { $arguments += @('--config', $Config) }
+    # Keep the existing host running until the replacement's dependencies are ready.
+    if ($owners.host -or $owners.feishu) {
+        Stop-SuperAgentHost -Owners $owners -PythonExe $pythonExe -LaunchArgs $arguments -TimeoutSeconds $ServiceTimeout
+    }
     & $pythonExe @arguments
     $result = $LASTEXITCODE
 } finally {
