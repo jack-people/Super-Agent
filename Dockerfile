@@ -8,6 +8,7 @@ COPY pyproject.toml setup.py MANIFEST.in README.md LICENSE ./
 COPY super_agent ./super_agent
 COPY web ./web
 RUN if [ -n "$INSTALL_EXTRAS" ]; then pip install ".[$INSTALL_EXTRAS]"; else pip install .; fi \
+    && python -c "from super_agent.web_api.host import WebServer" \
     && useradd --create-home --uid 10001 agent \
     && mkdir -p /var/lib/super-agent && chown agent:agent /var/lib/super-agent
 USER agent

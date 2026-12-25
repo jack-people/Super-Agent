@@ -5,7 +5,8 @@ param(
     [string]$PostgresService = "postgresql-x64-19",
     [string]$SandboxPython = "",
     [ValidateRange(1, 600)][int]$ServiceTimeout = 120,
-    [ValidateSet("postgres", "sqlite")][string]$Database = "postgres"
+    [ValidateSet("postgres", "sqlite")][string]$Database = "postgres",
+    [ValidateSet("auto", "fastapi", "legacy")][string]$WebBackend
 )
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
@@ -39,6 +40,7 @@ if (-not $dependencyConfig -and (Test-Path -LiteralPath 'config.local.json')) { 
 . (Join-Path $PSScriptRoot 'scripts\start-services.ps1')
 $arguments = @('-m', 'super_agent', '--port', "$Port", '--state-dir', $StateDir)
 if ($Config) { $arguments += @('--config', $Config) }
+if ($WebBackend) { $arguments += @('--web-backend', $WebBackend) }
 
 # Preserve the caller's connection environment, including on failed startup.
 $previousUrl = $env:SUPER_AGENT_DATABASE_URL

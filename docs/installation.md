@@ -54,7 +54,20 @@ sh install.sh
 
 Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。ZIP 解压目录会提示跳过钩子安装，不影响应用安装；已有自定义钩子时会保留并明确报错，集成方式见 [推送安全说明](push-security.md)。
 
-安装可选依赖可运行 sh install.sh postgres,opensandbox。普通模拟运行只需要 Python。
+安装可选依赖可运行 sh install.sh postgres,opensandbox。基础安装包含 FastAPI、Pydantic 和 Uvicorn。
+
+## Web 入口与回退
+
+默认在 `127.0.0.1:8765` 启动。安装后的 `auto` 优先运行 FastAPI，直接从缺少 Web 依赖的源码环境启动时沿用旧入口。启动信息中的 `Web` 显示实际选择。独立 Worker 不启动 HTTP 服务。
+
+| 入口 | Windows | Python |
+| --- | --- | --- |
+| 强制 FastAPI，缺依赖即报错 | `./run.ps1 -WebBackend fastapi` | `python -m super_agent --web-backend fastapi` |
+| 回退到旧 HTTP 入口 | `./run.ps1 -WebBackend legacy` | `python -m super_agent --web-backend legacy` |
+
+也可设置 `SUPER_AGENT_WEB_BACKEND`，命令行参数优先。切换前停止当前实例，沿用相同配置、数据库和状态目录。切换不需要迁移数据或重发消息。使用 `--port 0` 时以终端显示的实际端口为准。
+
+参见[内部接口兼容清单](internal-http-routes.md)。在本机回环监听时，登录后或携带 API 令牌可读取 `/openapi.json`。不开放交互调试页面和对外 v1 服务。
 
 ## Windows 启动时自动准备配套服务
 
@@ -97,7 +110,7 @@ PostgresService 参数默认 postgresql-x64-19，可按实际服务名修改。�
 python -m pip wheel --no-deps --wheel-dir dist .
 ```
 
-将 dist 中的 .whl 文件复制到目标机器，用 python -m pip install 文件路径 安装。默认运行无额外依赖。可选集成依赖需要提前准备。wheel 包含网页资源，可从任意工作目录启动。
+将 dist 中的 .whl 文件复制到目标机器，用 python -m pip install 文件路径 安装。离线部署需同时准备 Web 依赖及所需的可选集成依赖。wheel 包含网页资源，可从任意工作目录启动。
 
 服务默认在当前工作目录创建 log 作为状态目录；首次以默认目录启动时，会从旧 data 目录一次性导入数据库、收件箱、通知、执行器模式与快照，历史 Git 工作树仍留在原处。项目根目录的 config.local.json 会被 run.ps1 自动作为 --config 传入；也可通过 --state-dir 和 --config 显式指定其它位置。已有实例若以 --state-dir data 启动，会继续使用 data，不会自动迁移。
 

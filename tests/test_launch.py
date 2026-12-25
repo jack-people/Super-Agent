@@ -27,7 +27,7 @@ class LaunchTests(unittest.TestCase):
         # Exercise the wildcard policy without exposing a test server outside loopback.
         with patch("super_agent.server.ThreadingHTTPServer",
                    side_effect=lambda address, handler: ThreadingHTTPServer(("127.0.0.1", 0), handler)):
-            server = make_server(app, 0, os.urandom(16).hex(), host="0.0.0.0")
+            server = make_server(app, 0, os.urandom(16).hex(), host="0.0.0.0", backend="legacy")
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         self.addCleanup(thread.join, 5)

@@ -36,7 +36,9 @@ FEATURES = (
     (".github/workflows/* .github/actions/* scripts/ci_*.py", "ci_changes ci_tests push_guard"),
     ("scripts/*push* scripts/check_secrets.py", "push_guard"),
     ("scripts/backup/*", "backup_sqlite"),
-    ("web/* tests/test_dashboard.cjs super_agent/server.py", "launch sidebar_api delivery direct_answers"),
+    ("web/* tests/test_dashboard.cjs super_agent/server.py super_agent/web_api/*",
+     "launch sidebar_api delivery direct_answers fastapi"),
+    ("super_agent/web_api/*", "async_intake channel_scope full_duplex feishu github_and_notifications"),
     ("config/* super_agent/config.py super_agent/core.py super_agent/bootstrap/* super_agent/__*.py",
      "launch storage_layout model_gateways worker_controls repository_contract"),
     ("super_agent/domain/* super_agent/ports/*", "authorization_chain channel_scope repository_contract"),
@@ -105,7 +107,9 @@ def select(paths, prefix=""):
             continue
         if name.lower().endswith(".md"):
             docs.append(path)
-        elif name.startswith("web/") or name in {"tests/test_dashboard.cjs", "super_agent/server.py"}:
+            if name == "docs/internal-http-routes.md":
+                checks.add("related")
+        elif name.startswith(("web/", "super_agent/web_api/")) or name in {"tests/test_dashboard.cjs", "super_agent/server.py"}:
             checks.update({"frontend", "related"})
         elif name.startswith(("docker/", "compose.", "Dockerfile")) or name == ".dockerignore":
             checks.add("docker")
@@ -156,6 +160,8 @@ def related_tests(paths, prefix, checks):
             name = path
         else:
             continue
+        if name == "docs/internal-http-routes.md":
+            result.add("test_fastapi")
         if name.lower().endswith(".md") or name.startswith(".plan/"):
             continue
         for patterns, modules in FEATURES:

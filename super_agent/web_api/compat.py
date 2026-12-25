@@ -1,0 +1,121 @@
+"""Adapters preserving the channel, settings and maintenance protocols."""
+from fastapi import APIRouter, Request, Response
+
+from . import operations
+from .schema import query
+
+router = APIRouter(prefix="/api", tags=["integrations"])
+
+
+@router.post("/feishu/events")
+def feishu(request: Request, response: Response, data: dict) -> dict:
+    response.status_code, result = operations.feishu(request.app.state.runtime, data)
+    return result
+
+
+@router.post("/github/webhook")
+def webhook(request: Request, data: dict) -> dict:
+    return operations.github(request.app.state.runtime, data, request.headers)
+
+
+@router.post("/github/poll")
+def poll(request: Request, data: dict) -> dict:
+    return request.app.state.runtime.github_poller.poll_once()
+
+
+@router.post("/evaluator/test")
+def evaluate(request: Request, data: dict) -> dict:
+    return operations.evaluate(request.app.state.runtime, data)
+
+
+@router.get("/settings/models")
+def models(request: Request) -> dict:
+    from ..model_management import settings
+    app = request.app.state.runtime
+    return settings(app.budget_dir, app.engine.config)
+
+
+def register_setting(name):
+    @router.post(f"/settings/{name}", name=f"configure_{name}")
+    def configure(request: Request, data: dict) -> dict:
+        return operations.settings(request.app.state.runtime, name, data)
+
+
+for setting in ("model-library", "models", "tokens", "executor-mode"):
+    register_setting(setting)
+
+
+@router.get("/memory")
+def memories(request: Request) -> dict[str, list[dict]]:
+    params = query(request)
+    return {"memories": request.app.state.runtime.memory.list(
+        status=params.get("status", [None])[0], query=params.get("q", [None])[0])}
+
+
+@router.post("/memory", responses={201: {"model": dict}})
+def remember(request: Request, response: Response, data: dict) -> dict:
+    response.status_code, result = operations.remember(request.app.state.runtime, data)
+    return result
+
+
+def register_review(action):
+    @router.post("/memory/{entry_id}/" + action, name=f"memory_{action}")
+    def review(request: Request, entry_id: str, data: dict) -> dict:
+        return getattr(request.app.state.runtime.memory, action)(entry_id)
+
+
+for review_action in ("approve", "reject", "revoke", "archive", "forget"):
+    register_review(review_action)
+
+
+@router.get("/notifications")
+def notifications(request: Request) -> dict[str, list[dict]]:
+    status = query(request).get("status", [None])[0]
+    return {"notifications": request.app.state.runtime.store.notifications(status=status)}
+
+
+@router.post("/notifications/dispatch")
+def notify(request: Request, data: dict) -> dict:
+    return operations.notify(request.app.state.runtime)
+
+
+@router.post("/notifications/{delivery_id}/retry")
+def retry(request: Request, delivery_id: str, data: dict) -> dict:
+    app = request.app.state.runtime
+    requeued = app.store.requeue_outbound_delivery(delivery_id)
+    app.outbox.dispatch_once()
+    return requeued
+
+
+@router.get("/metrics")
+def metrics(request: Request) -> dict:
+    app = request.app.state.runtime
+    scheduler = getattr(app, "memory_scheduler", None)
+    return {**app.rsi.snapshot(), "memory": app.memory.recall_metrics(),
+            "memory_background": scheduler.status() if scheduler else {"enabled": False, "running": False}}
+
+
+@router.get("/metrics/history")
+def history(request: Request) -> dict[str, list[dict]]:
+    return {"history": request.app.state.runtime.rsi.history()}
+
+
+@router.post("/metrics/capture", status_code=201)
+def capture(request: Request, data: dict) -> dict:
+    return request.app.state.runtime.rsi.capture()
+
+
+@router.get("/rsi/experiments")
+def experiments(request: Request) -> dict[str, list[dict]]:
+    return {"experiments": request.app.state.runtime.rsi.experiments()}
+
+
+@router.post("/rsi/experiments", status_code=201)
+def experiment(request: Request, data: dict) -> dict:
+    return operations.experiment(request.app.state.runtime, data)
+
+
+@router.post("/rsi/experiments/{experiment_id}/evaluate")
+def evaluate_experiment(request: Request, experiment_id: str, data: dict) -> dict:
+    return request.app.state.runtime.rsi.evaluate(
+        experiment_id, data.get("baseline_metrics"), data.get("variant_metrics"), data.get("notes", ""))

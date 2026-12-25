@@ -1,0 +1,253 @@
+"""Real loopback HTTP checks. Each adapter gets its own state and consumers."""
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+from tempfile import TemporaryDirectory
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from super_agent.core import Application, Config, UserError
+from super_agent.server import make_server, web_backend
+from super_agent.web_api.access import SECURITY_HEADERS
+from super_agent.web_api.asgi import create_app
+
+EVENT = dict(source="manual", external_id="check-1", actor="local-user", repository="example/demo",
+             kind="issue", addressed=True, text="Add protocol tests", thread_key="web:check-1")
+ROUTES = Path(__file__).resolve().parents[1] / "docs" / "internal-http-routes.md"
+
+
+class WebTests(unittest.TestCase):
+    def setUp(self):
+        self.token = secrets.token_hex(16)
+        self.secret = secrets.token_hex(16)
+        self.auth = {"X-Super-Agent-Token": self.token}
+
+    def launch(self, backend="fastapi", local=False):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        runtime = Application(Path(temp.name), Config(local_dashboard_access=local))
+        self.addCleanup(runtime.close)
+        server = make_server(runtime, 0, self.token, self.secret, backend=backend)
+        self.addCleanup(server.server_close)
+        if backend == "fastapi":
+            server.start()
+        else:
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+            thread.start()
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(server.shutdown)
+        return server, runtime
+
+    def request(self, server, path, data=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            if data is None:
+                conn.request("GET", path, headers=headers or {})
+            else:
+                raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+                conn.request("POST", path, raw, {"Content-Type": "application/json", **(headers or {})})
+            response = conn.getresponse()
+            body = response.read()
+            for name, value in SECURITY_HEADERS.items():
+                self.assertEqual(response.getheader(name), value, (path, name))
+            if response.getheader("Content-Type", "").startswith("application/json"):
+                body = json.loads(body)
+            return response.status, body, response.headers
+        finally:
+            conn.close()
+
+    def test_openapi_inventory_and_auth(self):
+        server, _ = self.launch(local=True)
+        self.assertEqual(self.request(server, "/openapi.json")[0], 401)
+        self.assertEqual(self.request(server, "/openapi.json", headers={
+            **self.auth, "Forwarded": "for=127.0.0.1"})[0], 401)
+        status, spec, _ = self.request(server, "/openapi.json", headers=self.auth)
+        self.assertEqual(status, 200)
+        paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
+        expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
+        self.assertEqual(len(expected), 60)
+        self.assertEqual(paths, expected)
+        self.assertNotIn(self.token, json.dumps(spec))
+        with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:
+            self.request(server, "/?token=" + self.token)
+            self.request(server, "/api/receipts/" + self.secret, headers=self.auth)
+        self.assertIn("/api/receipts/{receipt_id}", str(logs.output))
+        self.assertNotIn(self.token, str(logs.output))
+        self.assertNotIn(self.secret, str(logs.output))
+        self.assertIn("202", spec["paths"]["/api/events"]["post"]["responses"])
+        for path in ("/docs", "/redoc", "/v1/tasks", "/api/status/"):
+            self.assertEqual(self.request(server, path)[0], 404)
+
+    def test_two_isolated_http_adapters(self):
+        old, _ = self.launch("legacy")
+        new, _ = self.launch()
+
+        def compare(path, data=None, headers=None, status=200):
+            a, b = [self.request(s, path, data, headers) for s in (old, new)]
+            self.assertEqual(a[:2], b[:2], path)
+            self.assertEqual(b[0], status, path)
+            for key in ("Content-Type", "Location", "Set-Cookie"):
+                self.assertEqual(a[2].get(key), b[2].get(key), key)
+            return b
+
+        compare("/")
+        self.assertIsNone(compare("/?token=wrong", status=302)[2].get("Set-Cookie"))
+        redirect = compare("/?token=" + self.token, status=302)
+        login = compare("/api/auth/session", {"token": self.token})
+        self.assertEqual(login[2]["Set-Cookie"], redirect[2]["Set-Cookie"])
+        cookie = {"Cookie": login[2]["Set-Cookie"].split(";")[0]}
+        self.assertIn("HttpOnly", login[2]["Set-Cookie"])
+        self.assertTrue(compare("/api/status", headers=cookie)[1]["authenticated"])
+        self.assertIn("Max-Age=0", compare("/api/auth/logout", {}, cookie)[2]["Set-Cookie"])
+        for path in ("/api/sidebar", "/api/tasks", "/api/events", "/api/threads", "/api/assignments",
+                     "/api/notifications", "/api/memory", "/api/metrics/history", "/api/rsi/experiments",
+                     "/api/route-traces", "/api/recovery/choices/unknown"):
+            compare(path, headers=self.auth)
+        for path in ("/api/route-traces", "/api/receipts", "/api/settings/models", "/api/fs/dirs"):
+            compare(path, status=401)
+        for header in ({"Origin": "https://example.org"}, {"Host": "example.org"},
+                       {"Sec-Fetch-Site": "cross-site"}):
+            compare("/api/events", EVENT, {**header, **self.auth}, 403)
+        compare("/api/events", EVENT, status=401)
+        compare("/api/auth/session", {"token": 123}, status=401)
+        for invalid in (b"", b"{", b"[]", b"null", {}, dict(EVENT, addressed=1),
+                        dict(EVENT, expected_revision=True), dict(EVENT, text="x" * 12001)):
+            compare("/api/events", invalid, self.auth, 400)
+        compare("/api/events", EVENT, {**self.auth, "Content-Type": "text/plain"}, 400)
+        compare("/api/events", b"x" * 65537, self.auth, 400)
+        compare("/api/feishu/events", {}, self.auth, 404)
+        raw = b'{ "action": "ignored" }\n'
+        signed = {"X-GitHub-Delivery": "probe", "X-GitHub-Event": "ping",
+                  "X-Hub-Signature-256": "sha256=" + hmac.new(self.secret.encode(), raw, hashlib.sha256).hexdigest()}
+        compare("/api/github/webhook", raw, signed)
+        compare("/api/github/webhook", b"{", signed, 401)
+        for server in (old, new):
+            code, result, _ = self.request(server, "/api/events", EVENT, self.auth)
+            self.assertEqual((code, result["decision"]), (200, "accepted"))
+            task = "/api/tasks/" + result["task_id"]
+            self.assertEqual(self.request(server, task)[0], 200)
+            self.assertEqual(self.request(server, task + "/stream?once=yes")[1].count(b"event: snapshot"), 1)
+            self.assertEqual(self.request(server, task + "/cancel", {}, self.auth)[0], 200)
+            async_headers = {**self.auth, "X-Super-Agent-Async": "true"}
+            event = dict(EVENT, external_id="check-2", thread_key="web:check-2")
+            code, received, _ = self.request(server, "/api/events", event, async_headers)
+            self.assertEqual((code, received["decision"]), (202, "received"))
+            duplicate = self.request(server, "/api/events", event, async_headers)[1]
+            self.assertTrue(duplicate["duplicate"])
+            self.assertEqual(received["receipt_id"], duplicate["receipt_id"])
+            receipt = "/api/receipts/" + received["receipt_id"]
+            self.assertEqual(self.request(server, receipt, headers=self.auth)[0], 200)
+            self.assertEqual(self.request(server, receipt + "?actor=other", headers=self.auth)[0], 404)
+            self.assertEqual(self.request(server, "/api/events", dict(event, text="conflict"), self.auth)[0], 409)
+
+    def test_forwarded_and_wildcard_never_grant_local_access(self):
+        server, app = self.launch(local=True)
+        self.assertTrue(self.request(server, "/api/status")[1]["authenticated"])
+        forwarded = {"X-Forwarded-For": "127.0.0.1"}
+        self.assertFalse(self.request(server, "/api/status", headers=forwarded)[1]["authenticated"])
+        self.assertEqual(self.request(server, "/api/events", EVENT, forwarded)[0], 401)
+        wildcard = create_app(app, "0.0.0.0", server.server_port, self.token)
+        self.assertFalse(wildcard.state.access.local_dashboard("/api/events", "127.0.0.1"))
+        with patch.object(app.dependency_probe, "snapshot", side_effect=RuntimeError(self.secret)):
+            response = self.request(server, "/api/dependencies")
+            self.assertEqual(response[:2], (500, {"error": "internal server error"}))
+
+    def test_disconnect_shutdown_and_rebind(self):
+        server, app = self.launch()
+        result = app.engine.receive(EVENT)
+        tid = result["thread_id"]
+        path = f"/api/threads/{tid}/stream"
+        self.assertTrue(self.request(server, path + "?max_events=0")[1].startswith(b"event: snapshot"))
+        for shutdown in (False, True):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            self.addCleanup(conn.close)
+            conn.request("GET", path)
+            response = conn.getresponse()
+            self.addCleanup(response.close)
+            self.assertEqual(response.readline(), b"event: snapshot\n")
+            self.assertIn(tid, app.event_bus._subscribers)
+            if shutdown:
+                server.server_close()
+                self.assertIn(b"data:", response.read())
+            response.close()
+            conn.close()
+            deadline = time.monotonic() + 3
+            while tid in app.event_bus._subscribers and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertNotIn(tid, app.event_bus._subscribers)
+        restarted = make_server(app, server.server_port, self.token, backend="fastapi")
+        self.addCleanup(restarted.server_close)
+        restarted.start()
+        self.assertEqual(self.request(restarted, "/api/status")[0], 200)
+        with self.assertRaises(OSError):
+            make_server(app, server.server_port, self.token, backend="fastapi")
+
+    def test_cli_starts_one_runtime_and_passes_live_port_to_receiver(self):
+        from super_agent import __main__ as cli
+
+        with TemporaryDirectory() as temp:
+            config = Path(temp) / "receiver.json"
+            config.write_text(json.dumps({
+                "feishu_enabled": True, "allowed_actors": ["feishu:ou_owner"],
+                "feishu_allowed_chats": ["oc_team"], "outbound_channels": ["local_sink", "feishu_app"],
+            }), encoding="utf-8")
+            runtime = Mock(state_dir=Path(temp))
+            runtime.dependency_probe.unhealthy.return_value = []
+            receiver = Mock()
+            receiver.poll.return_value = None
+            signals = {}
+
+            def build(directory, cfg, **kwargs):
+                runtime.engine.config = cfg
+                return runtime
+
+            def receive(*args, env, **kwargs):
+                url = env["SUPER_AGENT_FEISHU_LOCAL_URL"]
+                self.assertRegex(url, r"^http://127\.0\.0\.1:[1-9]\d*$")
+                conn = http.client.HTTPConnection("127.0.0.1", int(url.rsplit(":", 1)[1]), timeout=5)
+                try:
+                    conn.request("GET", "/")
+                    self.assertEqual(conn.getresponse().status, 200)
+                finally:
+                    conn.close()
+                signals[cli.signal.SIGTERM]()
+                return receiver
+
+            args = ["super_agent", "--config", str(config), "--state-dir", temp,
+                    "--port", "0", "--web-backend", "fastapi"]
+            # Clearing the process environment loses empty Git configuration values on Windows.
+            launcher_os = SimpleNamespace(name=os.name, environ={"SUPER_AGENT_TOKEN": self.token})
+            with (patch.object(cli, "os", launcher_os),
+                  patch.object(cli.sys, "argv", args), patch("builtins.print"),
+                  patch.object(cli, "Application", side_effect=build),
+                  patch.object(cli.signal, "signal", side_effect=signals.__setitem__),
+                  patch("super_agent.adapters.feishu.check_dependencies"),
+                  patch.object(cli, "subprocess") as process):
+                process.Popen.side_effect = receive
+                cli.main()
+            runtime.start.assert_called_once_with()
+            runtime.close.assert_called_once_with()
+            receiver.terminate.assert_called_once_with()
+            receiver.wait.assert_called_once_with(timeout=5)
+
+    def test_selection_and_failed_start_release_port(self):
+        self.assertEqual(web_backend("auto"), "fastapi")
+        with patch("super_agent.server.find_spec", return_value=None):
+            self.assertEqual(web_backend("auto"), "legacy")
+        with self.assertRaises(UserError):
+            web_backend("other")
+        server = make_server(None, 0, self.token, backend="fastapi")
+        self.addCleanup(server.server_close)
+        with patch.object(server._server, "serve", side_effect=RuntimeError(self.secret)):
+            with self.assertRaisesRegex(UserError, "^FastAPI listener failed to start$"):
+                server.start()
+        replacement = make_server(None, server.server_port, self.token, backend="legacy")
+        replacement.server_close()

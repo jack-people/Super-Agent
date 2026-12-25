@@ -1,0 +1,94 @@
+# 内部 Web 接口兼容清单
+
+下表依据迁移前的 [HTTP 处理器](../super_agent/server.py) 整理。每行对应一个方法和路径。FastAPI 保留原有字段、状态码和权限约定。读操作也可能改变状态，不对生产请求做双写或影子回放。
+
+## 请求边界
+
+- 所有请求检查 Host（localhost 或 127.0.0.1 加实际端口）、Origin 和 Sec-Fetch-Site。拒绝跨站请求并返回 403。转发头不授予本机访问权。
+- “读”沿用原有无需会话的查询范围。“凭据”要求 X-Super-Agent-Token 或 super_agent_session Cookie。“本机”在凭据之外允许显式启用的本机控制台，要求监听端和对端均为回环。“登录”使用正文令牌。“签名”使用 X-Hub-Signature-256 验证原始字节，另需 X-GitHub-Delivery 和 X-GitHub-Event。
+- POST 要求 Content-Type 为 application/json，Content-Length 在 0 到 65,536 字节之间，拒绝 Transfer-Encoding。认证失败返回 401，错误的 JSON 或业务输入返回 400，未找到返回 404，回执冲突返回 409，未处理异常只返回通用 500。应用错误均使用 error 字段。
+- 异步头 X-Super-Agent-Async 可取 1、true 或 yes。回执范围包括 actor、project_id 和 thread_key。任务与回执按现有授权检查。工作项通过话题、任务与恢复选择返回。
+
+## 两个入口的差异
+
+| 事项 | FastAPI | 旧入口 |
+| --- | --- | --- |
+| HTTP 连接 | Uvicorn 使用 HTTP/1.1，普通请求可复用连接，SSE 可分块传输 | 标准库使用 HTTP/1.0 |
+| JSON 格式 | 保留对象字段与 UTF-8，序列化空格可变 | 原序列化格式 |
+| 接口说明 | 本机回环且提供有效令牌或会话后可读 `GET /openapi.json`，独立于下表 | 无 |
+| 路径与请求头 | 拒绝路径中编码的斜线和重复的认证等关键头，不做尾部斜线跳转 | 沿用原路径匹配 |
+| 非法 HTTP 报文 | 协议解析器可在路由前直接拒绝，应用的 JSON 错误约定适用于已解析请求 | 由标准库解析器处理 |
+| 访问记录 | 可通过 Python 日志 `super_agent.web_api.asgi` 的 INFO 级别查看请求 ID、访问类别、路由模板、状态码和响应开始耗时 | 关闭请求日志 |
+
+两种入口共享认证、收件、回执查询和任务存储。带 Forwarded 或 X-Forwarded-* 的请求都不能使用免登录本机权限。SSE 统一补齐安全响应头。网页地址、端口及调用方式见[安装和回退说明](installation.md)。
+
+## 逐路由对照
+
+| 方法 | 路径 | 认证 | 请求字段与头 | 原响应及兼容结果 | 调用者 |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/` | 读 | token 可选 | 200 HTML 或 302 回到 /，有效令牌设置 Cookie | 浏览器 |
+| POST | `/api/auth/session` | 登录 | token | 200 authenticated 及会话 Cookie，401 令牌无效 | 网页 |
+| POST | `/api/auth/logout` | 凭据 | 空对象 | 200 authenticated=false 并清 Cookie | 网页 |
+| GET | `/api/status` | 读 | 无 | 200 模式、存储、路由、模型、代理及 authenticated | 网页、启动探测 |
+| GET | `/api/dependencies` | 读 | 无 | 200 healthy 与 dependencies | 运维 |
+| GET | `/api/route-traces` | 本机 | 无 | 200 traces 倒序，去掉 receipt_ms | 网页 |
+| GET | `/api/sidebar` | 读 | 无 | 200 tasks、threads | 网页 |
+| POST | `/api/sidebar/delete` | 本机 | kind、id | 200 删除结果，400 非法对象 | 网页 |
+| GET | `/api/projects` | 读 | actor、source、repository | 200 projects，未授权为空数组 | 网页 |
+| POST | `/api/projects` | 本机 | 查询 actor，正文 repository、display_name、request_id | 201 项目摘要，400 非法项目或作用域 | 网页 |
+| POST | `/api/projects/register` | 本机 | 查询 actor，正文 root_ref、repository、display_name | 201 已注册项目，400 路径或授权错误 | 网页 |
+| GET | `/api/fs/dirs` | 本机 | path | 200 目录信息，400 非法路径 | 网页 |
+| POST | `/api/fs/pick` | 本机 | 查询 actor，空对象 | 200 path 或 unavailable，400 无可信用户 | 网页 |
+| GET | `/api/recovery/candidates` | 读 | actor、project_id、source、repository | 200 candidates，最多 5 项 | 网页 |
+| GET | `/api/recovery/choices/{choice_id}` | 读 | actor、project_id、source | 200 outcome 为 resolved 或 denied | 网页 |
+| GET | `/api/tasks` | 读 | 无 | 200 tasks 含用量 | 网页 |
+| GET | `/api/tasks/{task_id}` | 读 | 路径 task_id | 200 任务、进度与用量，404 未找到 | 网页 |
+| GET | `/api/threads` | 读 | 无 | 200 threads | 网页 |
+| GET | `/api/threads/{thread_id}` | 读 | 路径 thread_id | 200 话题详情，404 未找到 | 网页 |
+| GET | `/api/assignments` | 读 | 无 | 200 assignments | 本机客户端 |
+| GET | `/api/assignments/{assignment_id}/events` | 读 | 路径 assignment_id | 200 events，读取会推进确认游标 | Worker |
+| GET | `/api/events` | 读 | 无 | 200 events | 本机客户端 |
+| POST | `/api/events` | 本机 | source=manual、external_id、actor、repository、kind、text、addressed 及话题等可选字段，支持异步头 | 200 路由结果或 202 持久回执，400、404、409 | 网页、本机客户端 |
+| GET | `/api/receipts` | 本机 | source、external_id 及范围 | 200 回执，400 缺少参数，404 无权或不存在 | 网页 |
+| GET | `/api/receipts/{receipt_id}` | 本机 | 路径 receipt_id 及范围 | 200 回执，404 无权或不存在 | 网页 |
+| POST | `/api/tasks/{task_id}/cancel` | 本机 | 空对象 | 200 取消结果，404 未找到 | 网页 |
+| POST | `/api/tasks/{task_id}/pause` | 本机 | 空对象 | 200 暂停结果，400 状态不符 | 网页 |
+| POST | `/api/tasks/{task_id}/resume` | 本机 | 空对象 | 200 恢复结果，400 状态不符 | 网页 |
+| POST | `/api/tasks/{task_id}/retry` | 本机 | 空对象 | 200 重试结果，400 状态不符 | 网页 |
+| GET | `/api/threads/{thread_id}/jobs` | 读 | 路径 thread_id | 200 jobs，404 未找到 | 网页 |
+| POST | `/api/threads/{thread_id}/jobs` | 凭据 | command、label、cwd、timeout、simulated_steps、notify_thread、task_id | 202 作业，400 参数错误 | 本机客户端 |
+| POST | `/api/jobs/{job_id}/cancel` | 凭据 | 空对象 | 200 取消结果，404 未找到 | 本机客户端 |
+| GET | `/api/threads/{thread_id}/stream` | 读 | once、max_events | 200 SSE，404 未找到 | 网页 |
+| GET | `/api/tasks/{task_id}/stream` | 读 | once、max_events | 200 SSE，404 未找到话题 | 网页 |
+| POST | `/api/tasks/{task_id}/delivery` | 本机 | action 及交付参数 | 200 JSON 或 delivery.zip，400、404 | 网页 |
+| POST | `/api/feishu/events` | 凭据 | 飞书事件、thread_key | 200 路由结果，400 范围错误，404 禁用 | 飞书接收器 |
+| POST | `/api/github/webhook` | 签名 | GitHub 原始事件及签名头 | 200 路由结果或 ignored，401 验签失败，404 禁用 | GitHub |
+| POST | `/api/github/poll` | 凭据 | 空对象 | 200 轮询结果 | 本机客户端 |
+| POST | `/api/evaluator/test` | 凭据 | 事件样本，可省略字段 | 200 dry_run 与评估详情 | 本机客户端 |
+| GET | `/api/settings/models` | 本机 | 无 | 200 模型和角色配置 | 网页 |
+| POST | `/api/settings/models` | 本机 | roles | 200 配置，400 非法设置 | 网页 |
+| POST | `/api/settings/model-library` | 本机 | action、profile | 200 模型库结果，400 非法设置 | 网页 |
+| POST | `/api/settings/tokens` | 本机 | executor_task_tokens | 200 用量上限，400 非法上限 | 网页 |
+| POST | `/api/settings/executor-mode` | 凭据 | mode | 200 mode，400 不可切换 | 网页 |
+| GET | `/api/memory` | 读 | status、q | 200 memories | 本机客户端 |
+| POST | `/api/memory` | 凭据 | repository、kind、title、content、scope、来源和 decision 等 | 201 提案或 200 决策，400 校验失败 | 本机客户端 |
+| POST | `/api/memory/{entry_id}/approve` | 凭据 | 空对象 | 200 批准结果 | 本机客户端 |
+| POST | `/api/memory/{entry_id}/reject` | 凭据 | 空对象 | 200 拒绝结果 | 本机客户端 |
+| POST | `/api/memory/{entry_id}/revoke` | 凭据 | 空对象 | 200 撤销结果 | 本机客户端 |
+| POST | `/api/memory/{entry_id}/archive` | 凭据 | 空对象 | 200 归档结果 | 本机客户端 |
+| POST | `/api/memory/{entry_id}/forget` | 凭据 | 空对象 | 200 遗忘结果 | 本机客户端 |
+| GET | `/api/notifications` | 读 | status | 200 notifications | 本机客户端 |
+| POST | `/api/notifications/dispatch` | 凭据 | 空对象 | 200 发件统计 | 本机客户端 |
+| POST | `/api/notifications/{delivery_id}/retry` | 凭据 | 空对象 | 200 重试结果 | 本机客户端 |
+| GET | `/api/metrics` | 读 | 无 | 200 指标和记忆状态 | 运维 |
+| GET | `/api/metrics/history` | 读 | 无 | 200 history | 运维 |
+| POST | `/api/metrics/capture` | 凭据 | 空对象 | 201 指标快照 | 运维 |
+| GET | `/api/rsi/experiments` | 读 | 无 | 200 experiments | 运维 |
+| POST | `/api/rsi/experiments` | 凭据 | name、hypothesis、baseline_version、variant | 201 实验摘要 | 运维 |
+| POST | `/api/rsi/experiments/{experiment_id}/evaluate` | 凭据 | baseline_metrics、variant_metrics、notes | 200 评估结果 | 运维 |
+
+## 传输差异
+
+- FastAPI 入口使用 HTTP/1.1。旧入口使用 HTTP/1.0。日期、连接复用、流式分块、JSON 空白和字段顺序不参与比对。两端保留 no-store、nosniff 和页面安全策略。
+- 新入口关闭自动补斜杠和交互文档，不注册对外 v1。新增的 `GET /openapi.json` 只对有凭据的本机回环请求开放。协议层无法解析的 HTTP 帧可能在进入应用前直接返回 400。
+- [对照测试](../tests/test_fastapi.py) 核对清单覆盖率、真实端口、认证、关键路径及故障清理。两套服务分别使用独立状态目录。

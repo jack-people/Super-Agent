@@ -12,7 +12,7 @@ import threading
 
 from . import __version__
 from .core import Application, Config, UserError
-from .server import make_server
+from .server import make_server, web_backend
 
 
 def main():
@@ -23,6 +23,9 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=Path("log"))
     parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1", help="listen address; use 0.0.0.0 inside a container")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--web-backend", choices=("auto", "fastapi", "legacy"),
+                        default=os.environ.get("SUPER_AGENT_WEB_BACKEND", "auto"),
+                        help="use FastAPI when installed, or explicitly select the rollback listener")
     parser.add_argument("--role", choices=("all", "control-plane", "worker"), default=None, help="runtime role: all (default), control-plane, or worker")
     parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
     parser.add_argument("--windows-startup-check", choices=("prepare", "recheck"), help=argparse.SUPPRESS)
@@ -43,6 +46,12 @@ def main():
         if not 0 <= args.port <= 65535:
             raise UserError("port must be between 0 and 65535")
         if config.runtime_role != "worker":
+            backend = web_backend(args.web_backend)
+            if backend == "fastapi" and args.windows_startup_check != "recheck":
+                try:
+                    from .web_api.host import WebServer  # Validate before replacing a live host.
+                except ImportError:
+                    raise UserError("Install the Web dependencies or select --web-backend legacy") from None
             token = os.environ.get("SUPER_AGENT_TOKEN") or secrets.token_urlsafe(32)
             if len(token) < 16 or len(token) > 256 or not token.isascii() or not all(c.isalnum() or c in "-_" for c in token):
                 raise UserError("SUPER_AGENT_TOKEN must contain 16-256 ASCII letters, digits, - or _")
@@ -89,8 +98,11 @@ def main():
             while not stopping.wait(0.5):
                 pass
         else:
-            server = make_server(app, args.port, token, os.environ.get("SUPER_AGENT_WEBHOOK_SECRET", ""), host=args.host)
+            server = make_server(app, args.port, token, os.environ.get("SUPER_AGENT_WEBHOOK_SECRET", ""),
+                                 host=args.host, backend=backend)
             app.start()
+            if backend == "fastapi":
+                server.start()
             if config.feishu_enabled:
                 environment = dict(os.environ)
                 environment.update({
@@ -105,7 +117,7 @@ def main():
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
             print(f"{product} | {mode_label} | http://127.0.0.1:{server.server_port}", flush=True)
-            print(f"Repository: {config.repository} | Role: {config.runtime_role} | Workers: {config.workers} | Channels: {', '.join(config.outbound_channels)}", flush=True)
+            print(f"Repository: {config.repository} | Role: {config.runtime_role} | Workers: {config.workers} | Channels: {', '.join(config.outbound_channels)} | Web: {backend}", flush=True)
             if config.github_polling_enabled:
                 print(f"GitHub Poller: ENABLED ({', '.join(config.github_poll_events)}, every {config.github_poll_interval}s)", flush=True)
             print(f"State directory: {app.state_dir}", flush=True)

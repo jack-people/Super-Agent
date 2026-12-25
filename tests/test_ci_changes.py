@@ -20,6 +20,8 @@ class ChangeTests(unittest.TestCase):
             (["docker/image", "compose.yaml", "Dockerfile"], {"docker"}),
             (["install.ps1", "install.sh"], {"install", "docker", "services", "related"}),
             (["super_agent/server.py"], {"frontend", "related"}),
+            (["super_agent/web_api/dashboard.py"], {"frontend", "related"}),
+            (["docs/internal-http-routes.md"], {"docs", "related"}),
             (["README.md", "web/index.html", "install.sh"],
              {"docs", "frontend", "install", "docker", "services", "related"}),
             (["web/index.html", "tests/test_worker.py"], {"frontend", "related"}),
@@ -69,6 +71,8 @@ class ChangeTests(unittest.TestCase):
             self.assertNotIn("test_p1_concurrency", modules)
         self.assertEqual(plan("push", ["tests/test_memory_stage3.py"])[3], ["test_memory_stage3"])
         self.assertEqual(plan("push", ["README.md"])[3], [])
+        self.assertEqual(plan("push", ["docs/internal-http-routes.md"])[3], ["test_fastapi"])
+        self.assertIn("test_fastapi", plan("push", ["super_agent/web_api/asgi.py"])[3])
         self.assertEqual(plan("push", ["other/feature.py"], "Super-Agent/")[3], [])
 
     def test_declared_modules_exist(self):

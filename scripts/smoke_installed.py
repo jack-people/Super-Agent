@@ -15,7 +15,7 @@ def main():
         env.pop("PYTHONPATH", None)
         env.pop("SUPER_AGENT_DATABASE_URL", None)
         process = subprocess.Popen(
-            [sys.executable, "-u", "-m", "super_agent", "--port", "0"],
+            [sys.executable, "-u", "-m", "super_agent", "--web-backend", "fastapi", "--port", "0"],
             cwd=directory, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8",
