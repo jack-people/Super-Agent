@@ -1,4 +1,5 @@
 """Router: deterministic event admission, Slow Path orchestration, and Thread continuity."""
+from ..infrastructure import journal
 import json
 import re
 import uuid
@@ -299,7 +300,8 @@ class Router:
         return "找不到唯一可取消的任务。请在原任务话题操作，或提供你发起的任务 ID。"
 
     def receive(self, data, *, on_admitted=None, intake=None):
-        with models.model_session(getattr(self.store, "model_settings_dir", None), self.config) as session:
+        with journal.bind(journal.Scope(self.store, uuid.uuid4().hex, "internal")), \
+                models.model_session(getattr(self.store, "model_settings_dir", None), self.config) as session:
             result = self._receive(data, on_admitted=on_admitted, intake=intake)
             if not result["duplicate"] and result.get("task_id"):
                 session.store(result["task_id"], session.entries)
@@ -314,7 +316,13 @@ class Router:
         if "executor_provider" in event:
             models.current().choose("executor", event["executor_provider"])
         payload = json.dumps(event, ensure_ascii=False, sort_keys=True)
-        event_id = uuid.uuid4().hex
+        scope = journal.current()
+        event_id = scope.trace
+        scope.actor, scope.channel, scope.repository = event["actor"], event["source"], event["repository"]
+        scope.project = event.get("project_id")
+        if intake:
+            scope.trace = scope.receipt = intake.claim["receipt_id"]
+            scope.generation = intake.claim.get("generation")
         thread_key = event.get("thread_key")
         intent, argument = local_intent(event)
         extra_text = extract_resume_extra(event["text"], argument) if intent == "resume" and argument else ""
@@ -340,6 +348,12 @@ class Router:
                 proj = self._authorized_project(db, event) if needs_context else None
                 project_denied = proj is False
                 thread = None if project_denied else (self._find_thread(db, thread_key, event=event) if needs_context else None)
+                scope.thread = thread["id"] if thread else None
+                scope.project = event.get("project_id")
+                if scope.thread and not scope.project:
+                    binding = db.execute("SELECT project_id FROM thread_bindings WHERE thread_id=?",
+                                         (scope.thread,)).fetchone()
+                    scope.project = binding["project_id"] if binding else None
                 key_conflict = bool(
                     not project_denied and needs_context and thread is None and thread_key
                     and (
@@ -568,6 +582,7 @@ class Router:
             stamp = now()
             final_answer = ""
             clarification = action.question or evaluated.clarification_prompt
+            outbound_ids = []
             work_id = task_id = resume_source = None
             base_commit = ""
             resume_authorization = None
@@ -797,26 +812,29 @@ class Router:
                 verb = "reopened" if decision == "reopened" else "accepted"
                 self.store.log(db, task_id, f"Router {verb}: {reason}. Executor mode: {self.config.executor_mode}.")
                 topic = "ticket.reopened" if decision == "reopened" else "ticket.created"
+                outbound_ids.append(uuid.uuid4().hex)
                 db.execute(
                     "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
-                    (uuid.uuid4().hex, topic, task_id, json.dumps({"ticket_id": task_id, "thread_id": thread_id}), "pending", stamp),
+                    (outbound_ids[-1], topic, task_id, json.dumps({"ticket_id": task_id, "thread_id": thread_id}), "pending", stamp),
                 )
             elif decision == "continued" and task_id:
                 for recipient in sorted({item[2] for item in recipients} or {task_id}):
                     directives.deliver(db, self.store, recipient, event, event_id,
                                        intake.claim["receipt_id"] if intake else None,
                                        observation=observation)
+                outbound_ids.append(uuid.uuid4().hex)
                 db.execute(
                     "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
-                    (uuid.uuid4().hex, "thread.event", thread_id, json.dumps({"thread_id": thread_id, "event_id": event_id, "ticket_id": task_id}), "pending", stamp),
+                    (outbound_ids[-1], "thread.event", thread_id, json.dumps({"thread_id": thread_id, "event_id": event_id, "ticket_id": task_id}), "pending", stamp),
                 )
                 self.store.log(db, task_id, f"Thread received follow-up event {event_id}; it is available to the active subscription.")
             elif decision == "clarify" and thread_id:
                 question = clarification or "请明确要执行的下一项操作。"
+                outbound_ids.append(uuid.uuid4().hex)
                 db.execute(
                     "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                     (
-                        uuid.uuid4().hex,
+                        outbound_ids[-1],
                         "thread.clarification_needed",
                         thread_id,
                         json.dumps({
@@ -834,9 +852,10 @@ class Router:
 
             if decision == "answered" or final_answer:
                 final_answer = redact_sensitive_text(final_answer or evaluated.final_answer, max_chars=2000)
+                outbound_ids.append(uuid.uuid4().hex)
                 db.execute(
                     "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
-                    (uuid.uuid4().hex, "thread.answered", thread_id, json.dumps({
+                    (outbound_ids[-1], "thread.answered", thread_id, json.dumps({
                         "thread_id": thread_id, "thread_key": thread_key,
                         "repository": event["repository"], "title": event["text"].splitlines()[0][:120],
                         "final_answer": final_answer, "progress_query": evaluated.decision == "progress",
@@ -938,6 +957,24 @@ class Router:
                 out["final_answer"] = final_answer
             if intake:
                 intake.complete(db, event, event_id, out)
+            scope = journal.current()
+            scope.task, scope.thread, scope.project = task_id, thread_id, effective_project_id
+            if decision == "rejected" or eval_model == "scope-gate":
+                scope.event(db, "router.rejected", event_id)
+            else:
+                generated = event["source"] == "manual" and event["external_id"].startswith("watchdog-nudge-")
+                received, _ = scope.event(db, "watchdog.input" if generated else "router.input", event_id, event)
+                chosen, _ = scope.event(db, "router.decision", event_id, {
+                    "decision": decision, "intent": intent, "reason": reason, "work_id": work_id,
+                    "plan": plan_obj, "task_id": task_id,
+                }, parent=received)
+                if task_id:
+                    journal.attach_usage(db, scope, chosen, models.current().entries)
+                if final_answer or out.get("clarification_prompt"):
+                    scope.event(db, "router.answer", event_id, final_answer or out["clarification_prompt"],
+                                parent=chosen)
+                for outbound in outbound_ids:
+                    scope.event(db, "outbox.queued", outbound, parent=chosen)
             return out
 
     def _refresh_summary(self, thread_id, event_id, *, allow_model=True):

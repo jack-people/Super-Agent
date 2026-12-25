@@ -9,6 +9,14 @@ import time
 import uuid
 
 from ..domain.errors import UserError
+from ..infrastructure.capture import attempt_id
+
+
+def _link_attempt(db, table):
+    # Called under the SQLite writer lock. Old rows deliberately retain NULL.
+    if not any(row[1] == "attempt_id" for row in db.execute(f"PRAGMA table_info({table})")):
+        db.execute(f"ALTER TABLE {table} ADD COLUMN attempt_id TEXT")
+    db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_attempt ON {table}(attempt_id)")
 
 
 def task_token_limit(directory, default):
@@ -42,11 +50,14 @@ def record_model_usage(path, task_id, entries, config):
     try:
         ledger = WorkerBudget(path, task_id, config)
         with closing(ledger._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS model_activity (task TEXT, role TEXT, provider TEXT,"
                        " inputs INTEGER, outputs INTEGER)")
             db.execute("CREATE INDEX IF NOT EXISTS activity_task ON model_activity(task)")
-            db.executemany("INSERT INTO model_activity VALUES(?,?,?,?,?)",
-                           [(task_id, *entry) for entry in entries])
+            _link_attempt(db, "model_activity")
+            db.executemany("INSERT INTO model_activity(task,role,provider,inputs,outputs,attempt_id) "
+                           "VALUES(?,?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING",
+                           [(task_id, *entry[:4], entry[4] if len(entry) > 4 else None) for entry in entries])
     except (BudgetExceeded, sqlite3.Error, OSError):
         logging.getLogger(__name__).warning("Unable to record auxiliary model usage")
 
@@ -191,8 +202,9 @@ class WorkerBudget:
                 raise BudgetExceeded("task_usd")
             if c.executor_daily_usd and daily + charge > round(c.executor_daily_usd * 1e9):
                 raise BudgetExceeded("daily_usd")
-            row = db.execute("INSERT INTO charges(task,day,tokens,nano_usd,pending) VALUES(?,?,?,?,1)",
-                             (self.task_id, day, inputs + max_output, charge)).lastrowid
+            _link_attempt(db, "charges")
+            row = db.execute("INSERT INTO charges(task,day,tokens,nano_usd,pending,attempt_id) VALUES(?,?,?,?,1,?)",
+                             (self.task_id, day, inputs + max_output, charge, attempt_id())).lastrowid
             if self.provider:
                 db.execute("CREATE TABLE IF NOT EXISTS charge_source"
                            " (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, role TEXT NOT NULL)")

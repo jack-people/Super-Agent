@@ -11,6 +11,7 @@ Also strips `<think>...</think>` blocks and Markdown fences before JSON decoding
 """
 from __future__ import annotations
 
+from ..infrastructure import capture
 import json
 import os
 import re
@@ -145,7 +146,7 @@ class CallableModelGateway:
 
 class _VendorHttpError(RuntimeError):
     def __init__(self, status: int, body: str):
-        super().__init__(f"LLM vendor HTTP {status}: {body[:400]}")
+        super().__init__(f"LLM vendor HTTP {status}")
         self.status = status
         self.body = body
 
@@ -198,21 +199,23 @@ class HttpJsonModelGateway:
                 if hasattr(self, "custom_key"):
                     from ..model_library import open_request
                     opener = open_request
-                with opener(req, timeout=timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw)
-                if not isinstance(parsed, dict):
-                    raise ValueError("LLM endpoint response is not a JSON object")
-                if getattr(self, "usage_observer", None):
-                    self.usage_observer(parsed.get("usage") or parsed.get("usageMetadata"))
-                return parsed
+                with capture.send(self, body) as attempt_log:
+                    with opener(req, timeout=timeout) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace")
+                    parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("LLM endpoint response is not a JSON object")
+                    attempt_log.data = parsed
+                    attempt_log.usage = parsed.get("usage") or parsed.get("usageMetadata")
+                    if getattr(self, "usage_observer", None):
+                        self.usage_observer(parsed.get("usage") or parsed.get("usageMetadata"))
+                    return parsed
             except urllib.error.HTTPError as exc:
                 try:
                     err_body = exc.read(2048).decode("utf-8", errors="replace")[:500]
-                    if hasattr(self, "custom_key"):
-                        # Keep the compatibility retry hint, never echo vendor error details.
-                        hints = ("response_format", "temperature", "json_object", "unsupported")
-                        err_body = "unsupported" if any(h in err_body.lower() for h in hints) else ""
+                    # Keep the compatibility retry hint, never echo vendor error details.
+                    hints = ("response_format", "temperature", "json_object", "unsupported")
+                    err_body = "unsupported" if any(h in err_body.lower() for h in hints) else ""
                 except Exception:
                     err_body = ""
                 finally:
@@ -323,6 +326,7 @@ class HttpJsonModelGateway:
 
         raise ValueError("Unrecognized LLM gateway response structure")
 
+    @capture.transport
     def evaluate_trigger(self, prompt_bundle: dict[str, Any], slow_input: SlowPathInput) -> dict[str, Any] | str:
         if not self.endpoint:
             raise RuntimeError(
@@ -378,6 +382,7 @@ class HttpJsonModelGateway:
             raise OutputTruncated()
         return self._extract_response_content(response)
 
+    @capture.transport
     def complete_text(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 384) -> str:
         """Lightweight plain-text completion used for semantic Thread summary compression."""
         if not self.endpoint:

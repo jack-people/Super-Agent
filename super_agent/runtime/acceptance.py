@@ -1,4 +1,5 @@
 """Versioned acceptance criteria and evidence-bound, whole-round review."""
+from ..infrastructure import capture
 import json
 import re
 from typing import Any
@@ -58,7 +59,7 @@ def judge_batch(gateway, evidence, criteria, visible, reads, cancelled):
     )
     while not cancelled():
         payload = dict(evidence, criteria=criteria, reads_remaining=2-len(reads))
-        raw = gateway.complete_text(prompt, json.dumps(payload, ensure_ascii=False), max_tokens=1600)
+        raw = capture.invoke("verifier", gateway.complete_text, prompt, json.dumps(payload, ensure_ascii=False), max_tokens=1600)
         try:
             data = parse_model_json(raw)
         except ValueError:

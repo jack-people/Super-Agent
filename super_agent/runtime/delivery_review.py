@@ -1,4 +1,5 @@
 """Inspect a fixed snapshot and finish all independent checks before returning feedback."""
+from ..infrastructure import capture, journal
 from dataclasses import replace
 import hashlib
 import json
@@ -31,7 +32,14 @@ sys.exit(bool(failures))
 
 
 def _run(client, sid, profile, argv):
-    response = client.run_command(sid, argv, "/workspace", 90)
+    tool = capture.Tool("verification.run", {"argv": argv, "profile": profile}, model=False)
+    tool.start()
+    try:
+        response = client.run_command(sid, argv, "/workspace", 90)
+    except Exception as exc:
+        tool.finish({"error_type": type(exc).__name__}, "unknown")
+        raise
+    tool.finish(response)
     code = response["exit_code"]
     output = str(response.get("stdout", "")) + "\n" + str(response.get("stderr", ""))
     if type(code) is not int:
@@ -72,7 +80,7 @@ def _functional_case(gateway, plan, criterion, previews):
     last_error = None
     for _ in range(2):
         try:
-            raw = gateway.complete_text(prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000)
+            raw = capture.invoke("test_generator", gateway.complete_text, prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000)
             data = parse_model_json(raw)
         except Exception as exc:  # noqa: BLE001 - one bounded retry for malformed model output
             last_error = exc
@@ -167,6 +175,7 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
                     records.append({"profile": profile + "_cleanup", "status": "error",
                                     "output": "验证沙箱清理失败，需要检查残留资源"})
         records.append(record)
+    journal.note("verification.delivery", records)
     return records
 
 

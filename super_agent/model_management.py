@@ -168,11 +168,14 @@ class ModelSession:
             outputs = data.get("completion_tokens", data.get("output_tokens", data.get("candidatesTokenCount")))
             if not (type(inputs) is int and 0 <= inputs < 2**53 and type(outputs) is int and 0 <= outputs < 2**53):
                 inputs = outputs = None
-            entry = (role, provider, inputs, outputs)
+            from .infrastructure.capture import attempt_id
+            entry = (role, provider, inputs, outputs, attempt_id())
             if self.task_id:
                 self.store(self.task_id, [entry])
             else:
                 self.entries.append(entry)
+        record.journal_role = role
+        record.journal_task = self.task_id
         return record
 
     def store(self, task_id, entries):

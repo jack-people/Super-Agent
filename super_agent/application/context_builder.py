@@ -1,6 +1,7 @@
 """Sanitized Thread context assembly, dynamic Token Budget allocation, event extraction, and Router prompt builder."""
 from __future__ import annotations
 
+from ..infrastructure import capture
 from dataclasses import dataclass
 import json
 import math
@@ -394,7 +395,7 @@ class ThreadContextBuilder:
         )
         usr_prompt = "\n".join(transcript_lines)
         try:
-            llm_summary = gateway.complete_text(sys_prompt, usr_prompt, max_tokens=300)
+            llm_summary = capture.invoke("summary", gateway.complete_text, sys_prompt, usr_prompt, max_tokens=300)
             cleaned = redact_sensitive_text(str(llm_summary or "").strip(), max_chars=max_chars)
             if cleaned:
                 return cleaned

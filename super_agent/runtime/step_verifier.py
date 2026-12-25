@@ -6,6 +6,7 @@ reported as unsupported and can never pass.
 """
 from __future__ import annotations
 
+from ..infrastructure import capture, journal
 import json
 from pathlib import PurePosixPath
 
@@ -70,7 +71,7 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict)
     last_error = None
     for _ in range(2):
         try:
-            raw = gateway.complete_text(prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000)
+            raw = capture.invoke("step_verifier", gateway.complete_text, prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000)
             data = parse_model_json(raw)
         except Exception as exc:  # noqa: BLE001 - one bounded retry for malformed model output
             last_error = exc
@@ -205,6 +206,7 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
             continue
         results.append(_record(case_id, "unsupported", current_snapshot,
                                f"当前环境缺少 {profile} 检查适配器", profile=profile))
+    journal.note("verification.steps", results)
     return results
 
 

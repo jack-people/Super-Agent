@@ -5,10 +5,13 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import threading
+import logging
+import time
 from typing import Any
 
 from ..adapters.channels import create_channels_from_config
 from ..domain.clock import now
+from ..infrastructure import journal, journal_consumer
 from ..ports.repositories import Repository
 from .reporting import ReportFormatter, RestrainedReportingPolicy
 
@@ -81,15 +84,19 @@ class OutboxDispatcher:
             adapter = self.channel_map.get(item["channel"])
             if adapter is None:
                 continue
+            if hasattr(self.store, "tx"):
+                with self.store.tx() as db:
+                    journal.delivery(db, item["id"], "started")
             try:
                 receipt = adapter.deliver(item)
-                if receipt.delivered:
-                    self.store.complete_outbound_delivery(item["id"])
-                    sent += 1
-                else:
-                    self._record_failure(item, receipt.detail or "channel returned delivered=False")
             except Exception as exc:
-                self._record_failure(item, f"{type(exc).__name__}: {exc}")
+                self._record_failure(item, type(exc).__name__)
+                continue
+            if receipt.delivered:
+                self.store.complete_outbound_delivery(item["id"])
+                sent += 1
+            else:
+                self._record_failure(item, receipt.detail or "channel returned delivered=False")
         return sent
 
     def _record_failure(self, item: dict[str, Any], error_text: str) -> str:
@@ -122,10 +129,18 @@ class OutboxDispatcher:
             self.thread.join(timeout=max(2.0, self.poll_interval + 1))
 
     def _loop(self):
+        next_maintenance = 0
         while not self.stop_event.is_set():
             try:
                 self.dispatch_once()
             except Exception:
                 # Pending records remain durable and will be retried on the next poll.
                 pass
+            if time.monotonic() >= next_maintenance and hasattr(self.store, "model_settings_dir"):
+                next_maintenance = time.monotonic() + 300
+                try:
+                    journal_consumer.recover(self.store)
+                    journal_consumer.reconcile(self.store, self.store.model_settings_dir / "worker-budget.sqlite")
+                except Exception:
+                    logging.getLogger(__name__).warning("Interaction maintenance deferred")
             self.stop_event.wait(self.poll_interval)

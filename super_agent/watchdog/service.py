@@ -1,6 +1,7 @@
 """Independent Watchdog for heartbeats, progress stalls, semantic soft loops, goal drift, and gentle nudges."""
 from __future__ import annotations
 
+from ..infrastructure import capture, journal
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -337,7 +338,8 @@ class Watchdog:
         }, ensure_ascii=False, indent=2)
 
         try:
-            raw = gw.complete_text(sys_prompt, usr_prompt, max_tokens=220)
+            with journal.for_task(self.store, assignment.get("ticket_id"), assignment.get("id")):
+                raw = capture.invoke("watchdog", gw.complete_text, sys_prompt, usr_prompt, max_tokens=220)
             parsed = _extract_json_object(raw)
         except Exception:
             return None
@@ -486,6 +488,7 @@ class Watchdog:
                     th = db.execute("SELECT external_key FROM threads WHERE id=?", (thread_id,)).fetchone()
                     thread_key = th["external_key"] if th else None
 
+                scope = journal.task_scope(db, self.store, task["id"], assignment["id"], task["attempt"])
                 if can_nudge:
                     next_nudge = cur_nudges + 1
                     nudge_msg = self._build_nudge_message(diag_text, llm_diag, next_nudge, max_nudges)
@@ -500,6 +503,8 @@ class Watchdog:
                         f"Watchdog action: NUDGE ({next_nudge}/{max_nudges}); assignment={assignment['id']}; reason={diag_text}.",
                         "warning",
                     )
+                    scope.event(db, "watchdog.nudge", f"{assignment['id']}:{next_nudge}",
+                                {"reason": diag_text, "message": nudge_msg})
                     post_tx_nudge = {
                         "external_id": f"watchdog-nudge-{assignment['id']}-{next_nudge}",
                         "repository": task["repository"],
@@ -625,10 +630,15 @@ class Watchdog:
                     actions_taken, next_step = describe_watchdog_action(action, retry_after_seconds)
                     public_reason = redact_sensitive_text(str(task_err or assignment_err or ""), max_chars=240)
                     dedupe_token = normalize_error_signature(f"{failure_category}:{assignment_err}")[:120]
+                    outbound = uuid.uuid4().hex
+                    decision_event, _ = scope.event(db, "watchdog.action", outbound,
+                                                    {"action": action, "reason": public_reason,
+                                                     "task_status": task_status})
+                    scope.event(db, "outbox.queued", outbound, parent=decision_event)
                     db.execute(
                         "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                         (
-                            uuid.uuid4().hex,
+                            outbound,
                             "watchdog.action",
                             task["id"],
                             json.dumps({

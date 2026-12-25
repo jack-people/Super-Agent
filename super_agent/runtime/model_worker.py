@@ -9,6 +9,8 @@ Zero third-party dependencies; uses urllib like the other model gateways.
 """
 from __future__ import annotations
 
+from ..infrastructure import capture
+from contextvars import copy_context
 import json
 from concurrent.futures import Future
 from threading import Thread
@@ -164,6 +166,7 @@ class OpenAICompatibleChatClient:
             payload["tool_choice"] = "auto"
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
+    @capture.transport
     def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
                  *, budget: WorkerBudget | None = None, retry: bool = True) -> dict[str, Any]:
         if not self.endpoint:
@@ -177,43 +180,44 @@ class OpenAICompatibleChatClient:
         url = self.resolve_url()
         last_error: Exception | None = None
         for attempt in range(3):
-            reservation = budget.reserve(len(body), self.max_tokens) if budget else None
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             try:
-                opener = urllib.request.urlopen
-                if getattr(self, "profile_id", None):
-                    from ..model_library import open_request
-                    opener = open_request
-                with opener(req, timeout=self.timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                try:
-                    parsed = json.loads(raw)
-                except ValueError as exc:
-                    raise ModelWorkerError("worker model response is not valid JSON") from exc
-                if not isinstance(parsed, dict):
-                    raise ModelWorkerError("worker model response is not a JSON object")
-                if budget:
-                    budget.settle(reservation, parsed.get("usage"))
-                elif getattr(self, "usage_observer", None):
-                    self.usage_observer(parsed.get("usage"))
-                result = self._parse_message(parsed)
-                if result["finish_reason"] == "length" and not result["tool_calls"]:
-                    raise ModelOutputTruncated("worker model output was truncated at max_tokens", result)
-                return result
+                with capture.send(self, body, budget) as attempt_log:
+                    reservation = budget.reserve(len(body), self.max_tokens) if budget else None
+                    opener = urllib.request.urlopen
+                    if getattr(self, "profile_id", None):
+                        from ..model_library import open_request
+                        opener = open_request
+                    with opener(req, timeout=self.timeout) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace")
+                    try:
+                        parsed = json.loads(raw)
+                    except ValueError as exc:
+                        raise ModelWorkerError("worker model response is not valid JSON") from exc
+                    if not isinstance(parsed, dict):
+                        raise ModelWorkerError("worker model response is not a JSON object")
+                    attempt_log.data, attempt_log.usage = parsed, parsed.get("usage")
+                    if budget:
+                        try:
+                            budget.settle(reservation, parsed.get("usage"))
+                        except OSError as exc:
+                            # An accounting error after a response is never a transport retry.
+                            raise ModelWorkerError("worker budget settlement unavailable") from exc
+                    elif getattr(self, "usage_observer", None):
+                        self.usage_observer(parsed.get("usage"))
+                    result = self._parse_message(parsed)
+                    if result["finish_reason"] == "length" and not result["tool_calls"]:
+                        raise ModelOutputTruncated("worker model output was truncated at max_tokens", result)
+                    return result
             except urllib.error.HTTPError as exc:
-                try:
-                    err_body = "" if getattr(self, "profile_id", None) else exc.read().decode("utf-8", errors="replace")[:400]
-                except Exception:
-                    err_body = ""
-                finally:
-                    exc.close()
+                exc.close()
                 if retry and exc.code in _TRANSIENT_HTTP_CODES and attempt < 2:
-                    last_error = ModelWorkerError(f"worker model HTTP {exc.code}: {err_body}")
+                    last_error = ModelWorkerError(f"worker model HTTP {exc.code}")
                     time.sleep(0.5 * (attempt + 1))
                     continue
-                raise ModelWorkerError(f"worker model HTTP {exc.code}: {err_body}") from exc
+                raise ModelWorkerError(f"worker model HTTP {exc.code}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                last_error = ModelWorkerError(f"worker model transport error: {type(exc).__name__}: {exc}")
+                last_error = ModelWorkerError(f"worker model transport error: {type(exc).__name__}")
                 if retry and attempt < 2:
                     time.sleep(0.5 * (attempt + 1))
                     continue
@@ -339,14 +343,14 @@ def run_tool_loop(
                 options = {"budget": review_budget} if review_budget else {}
                 if type(reviewer) is OpenAICompatibleChatClient:
                     options["retry"] = False
-                answer = reviewer.complete(request, [], **options)
+                answer = capture.invoke('context_review', reviewer.complete, request, [], **options)
                 future.set_result(answer if isinstance(answer, dict) else {})
             except Exception:
                 # Optional work must never block the task or mutate its state.
                 future.set_result({})
 
         try:
-            Thread(target=run, name="context-review", daemon=True).start()
+            Thread(target=copy_context().run, args=(run,), name="context-review", daemon=True).start()
         except RuntimeError:
             return None
         steps += 1  # Reserve the call immediately, even if it outlives this loop.
@@ -444,7 +448,7 @@ def run_tool_loop(
             if live_state and live_state() != authority:
                 continue
             mark_timing("model_request")
-            reply = client.complete(request_messages, request_tools, **({"budget": budget} if budget else {}))
+            reply = capture.invoke('executor', client.complete, request_messages, request_tools, **({"budget": budget} if budget else {}))
             mark_timing("model_response")
         except ModelOutputTruncated as exc:
             mark_timing("model_truncated")
@@ -493,9 +497,15 @@ def run_tool_loop(
         completion_tokens += reply.get("completion_tokens", 0)
         content = reply.get("content", "")
         calls = reply.get("tool_calls") or []
+        proposals = [capture.Tool(call["name"], call.get("arguments"), proposal=call.get("id"),
+                                  step=str(context_manager.state.current_step.get("id") or "S1")
+                                  if context_manager else None, permission=version_at_request)
+                     for call in calls]
         # Discard a stale final answer as well as stale actions. The provider
         # turn has already been charged; no unpaired call enters the session.
         if ((live_state and live_state() != authority) or (context_version and context_version() != snapshot)):
+            for proposal in proposals:
+                proposal.finish({"code": "STALE_RESPONSE"})
             if log is not None:
                 log(f"[step {steps}] discarded stale response after task or authorization change")
             continue
@@ -507,6 +517,8 @@ def run_tool_loop(
             if context_manager.state.instruction_version != version_at_request:
                 continue
         if summary_only and calls:
+            for proposal in proposals:
+                proposal.finish({"code": "SUMMARY_ONLY"})
             # A non-compliant provider may still return calls. Never dispatch
             # them or retain an unpaired assistant turn. Charge the attempted turn.
             if summary_retried:
@@ -553,7 +565,8 @@ def run_tool_loop(
         all_failed = True
         completion_requested = False
         executed_side_effects: list[str] = []
-        for call in calls:
+        for call, proposal in zip(calls, proposals):
+            intent = None
             name = call["name"]
             if poll_inbox is not None:
                 try:
@@ -698,8 +711,10 @@ def run_tool_loop(
                         context_manager.confirm_side_effect(intent["intent_key"], {"ok": False, "applied": False},
                                                             call_id=call["id"])
                 if result is None:
+                    proposal.start((intent or {}).get("intent_key"))
                     try:
-                        result = execute_tool(name, args)
+                        with proposal.dispatch():
+                            result = execute_tool(name, args)
                         if side_effect:
                             executed_side_effects.append(name)
                         if intent and intent.get("intent_key"):
@@ -717,6 +732,7 @@ def run_tool_loop(
                     except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
                         result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
             result = str(result)
+            proposal.finish(result, intent=(intent or {}).get("intent_key"))
             recorded_obs: dict[str, Any] | None = None
             recorded_step = ""
             if context_manager is not None:

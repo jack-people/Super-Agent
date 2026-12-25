@@ -10,7 +10,7 @@ INTERACTION_TABLES = (
     "interaction_events", "interaction_contents", "event_relations",
     "model_calls", "model_call_attempts", "tool_calls", "consumer_offsets",
     "consumer_results", "interaction_counters", "interaction_versions",
-    "memory_heads", "memory_evidence", "memory_reviews",
+    "memory_heads", "memory_evidence", "memory_reviews", "interaction_bodies", "model_usage",
 )
 
 DDL = (
@@ -34,6 +34,14 @@ DDL = (
         relation TEXT NOT NULL, fragment TEXT NOT NULL DEFAULT '', version BIGINT NOT NULL DEFAULT 1,
         PRIMARY KEY(origin_id,target_id,relation,fragment,version), CHECK(origin_id<>target_id))""",
     "CREATE INDEX IF NOT EXISTS relations_target ON event_relations(target_id,relation)",
+    "CREATE INDEX IF NOT EXISTS interaction_content_event ON interaction_contents(interaction_id)",
+    "CREATE INDEX IF NOT EXISTS interaction_source_lookup ON interaction_events(source_key,kind)",
+    "CREATE INDEX IF NOT EXISTS interaction_feed ON interaction_events(recorded_at,interaction_id)",
+    "CREATE INDEX IF NOT EXISTS interaction_expiry ON interaction_contents(expires_at)",
+    """CREATE TABLE IF NOT EXISTS interaction_bodies (
+        content_ref TEXT NOT NULL, version BIGINT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(content_ref,version),
+        FOREIGN KEY(content_ref,version) REFERENCES interaction_contents(content_ref,version))""",
     """CREATE TABLE IF NOT EXISTS model_calls (
         call_id TEXT PRIMARY KEY, interaction_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
         model_role TEXT NOT NULL, operation TEXT NOT NULL, legacy_role TEXT, template_version TEXT,
@@ -43,11 +51,17 @@ DDL = (
         attempt_no INTEGER NOT NULL, provider TEXT NOT NULL, model_version TEXT,
         status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, elapsed_ms BIGINT,
         input_manifest_ref TEXT, output_ref TEXT, usage_ref TEXT, UNIQUE(call_id,attempt_no))""",
+    "CREATE INDEX IF NOT EXISTS attempt_recovery ON model_call_attempts(status,started_at)",
+    """CREATE TABLE IF NOT EXISTS model_usage (
+        attempt_id TEXT PRIMARY KEY REFERENCES model_call_attempts(attempt_id),
+        input_tokens BIGINT, output_tokens BIGINT, ledger TEXT, reconciliation TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS tool_calls (
         tool_call_id TEXT PRIMARY KEY, interaction_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
         call_id TEXT REFERENCES model_calls(call_id), tool_name TEXT NOT NULL, args_ref TEXT,
         intent_ref TEXT, permission_version TEXT, step_id TEXT, status TEXT NOT NULL,
         result_ref TEXT, snapshot_ref TEXT, artifact_ref TEXT)""",
+    "CREATE INDEX IF NOT EXISTS tool_recovery ON tool_calls(status,interaction_id)",
+    "CREATE INDEX IF NOT EXISTS model_recovery ON model_calls(status,interaction_id)",
     """CREATE TABLE IF NOT EXISTS consumer_offsets (
         consumer TEXT NOT NULL, mode TEXT NOT NULL, policy_version TEXT NOT NULL, partition_key TEXT NOT NULL,
         cursor BIGINT NOT NULL DEFAULT 0, lease_owner TEXT, lease_generation BIGINT NOT NULL DEFAULT 0,
@@ -87,10 +101,10 @@ def scope_id(repository, scope, subject, owner):
 
 def record(db, *, source, key, kind, scopes=(), repository=None, owner=None, project=None,
            task=None, thread=None, occurred_at=None, epoch="live", trace_id=None, revision=1,
-           principal=None, receipt=None):
+           principal=None, receipt=None, recorded_at=None):
     """Return the original ID on replay, without ever minting a newer version."""
     identity = uuid.uuid4().hex
-    stamp = now()
+    stamp = recorded_at or now()
     inserted = db.execute(
         "INSERT INTO interaction_events(interaction_id,trace_id,kind,occurred_at,recorded_at,"
         "source,source_key,source_revision,source_epoch,repository,owner_id,project_id,task_id,thread_id,"

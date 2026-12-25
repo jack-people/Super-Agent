@@ -1,4 +1,5 @@
 """Worker analysis and approval ledger. Only a matching human reply can create a write task."""
+from ..infrastructure import capture
 import hashlib
 import json
 import re
@@ -101,13 +102,14 @@ def analyze(config, inputs, *, planner=None, allow_project_context=True):
         planner = planner_gateway(config)
     if planner is not None:
         inputs.setdefault("capabilities", list(book.ALLOWED_PROFILES))
-        response_text = planner.complete_text(
+        response_text = capture.invoke("planner", planner.complete_text,
             PLANNER_PROMPT, json.dumps(inputs, ensure_ascii=False), max_tokens=4096,
         )
         text = str(response_text or "").strip()
     else:
         from ..model_management import worker_client
-        response = worker_client(config, "planner", None, worker_chat).complete([
+        client = worker_client(config, "planner", None, worker_chat)
+        response = capture.invoke("planner", client.complete, [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
         ])

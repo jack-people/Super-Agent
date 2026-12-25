@@ -207,6 +207,21 @@ class ModelLibraryTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertTrue(self.calls[0][2]["tools"])
         self.assertEqual(task["token_usage"]["total_tokens"], 58)
+        with app.store.tx(write=False) as db:
+            calls = db.execute(
+                "SELECT c.model_role,a.provider,a.status,u.input_tokens,u.output_tokens FROM model_calls c "
+                "JOIN model_call_attempts a ON a.call_id=c.call_id JOIN model_usage u ON u.attempt_id=a.attempt_id "
+                "JOIN interaction_events e ON e.interaction_id=c.interaction_id WHERE e.task_id=?",
+                (created["task_id"],)).fetchall()
+            bodies = [r["body"] for r in db.execute("SELECT body FROM interaction_bodies")]
+            actions = [r["kind"] for r in db.execute(
+                "SELECT kind FROM interaction_events WHERE assignment_id=?", (claimed["assignment_id"],))]
+        self.assertEqual(sum(r["input_tokens"] + r["output_tokens"] for r in calls), 58)
+        self.assertEqual([r["provider"] for r in calls if r["model_role"] == "executor"], [profile["id"]]*2)
+        self.assertIn("tool.authorized", actions)
+        self.assertIn("tool.returned", actions)
+        self.assertIn("execution.ready_for_review", actions)
+        self.assertFalse(any(self.key in body or self.url in body for body in bodies))
         self.assertNotIn(self.key, json.dumps(task))
         self.assertNotIn(self.url, json.dumps(task))
         self.assertFalse((repo / "notes.md").exists())

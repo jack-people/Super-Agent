@@ -1,4 +1,5 @@
 """Bounded, provider-neutral JSON tool protocol for addressed model requests."""
+from ..infrastructure import capture
 import json
 from time import monotonic
 from urllib.error import URLError
@@ -105,7 +106,10 @@ def plan_with_tools(gateway, bundle, slow_input, session):
         session.calls += 1
         stage = "gateway"
         try:
-            raw = gateway.evaluate_trigger(prompt, slow_input)
+            if getattr(gateway, "collects_batch", False) is True:
+                raw = gateway.evaluate_trigger(prompt, slow_input)
+            else:
+                raw = capture.invoke("tool_planner", gateway.evaluate_trigger, prompt, slow_input)
             if monotonic() >= session.deadline:
                 break
             stage = "json"

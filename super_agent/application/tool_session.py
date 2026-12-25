@@ -1,4 +1,5 @@
 """One request's capability registry. All lookups are scoped by the original event."""
+from ..infrastructure import capture
 import json
 from dataclasses import dataclass
 from time import monotonic
@@ -110,18 +111,24 @@ class ToolSession:
         tool = self.tools.get(name)
         entry = {"tool": name if tool else "unknown", "ok": False}
         self.audit.append(entry)
+        invocation = capture.Tool(entry["tool"], arguments)
         if not tool:
+            invocation.finish(None, "blocked")
             return "Unavailable tool. Use the listed capabilities."
+        invocation.start()
         try:
             result = tool.invoke(**arguments)
             text = redact_sensitive_text(json.dumps(result, ensure_ascii=False), max_chars=2000)
             entry["ok"] = name != "run" or result["exit_code"] == 0
+            invocation.finish(result, "succeeded" if entry["ok"] else "failed")
             if entry["ok"] and name in ("files", "read", "run"):
                 self.inspected.add(arguments["id"])
             return text
         except (ValueError, TypeError, KeyError, FileNotFoundError):
+            invocation.finish(None, "blocked")
             return "Invalid arguments, ambiguous target, unavailable snapshot or permission denied. Check tasks or ask."
         except Exception:
+            invocation.finish(None, "unknown")
             return "Tool unavailable. Do not claim success."
 
     def can_delegate(self):

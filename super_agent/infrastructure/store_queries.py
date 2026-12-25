@@ -6,7 +6,7 @@ import uuid
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.events import clarification_from_plan
-from . import memory_versions
+from . import journal, memory_versions
 
 
 class StoreQueries:
@@ -330,7 +330,9 @@ class StoreQueries:
 
     def acknowledge_outbox(self, event_id):
         with self.tx() as db:
-            db.execute("UPDATE outbox SET status='published',published_at=? WHERE id=? AND status='pending'", (now(), event_id))
+            if db.execute("UPDATE outbox SET status='published',published_at=? WHERE id=? AND status='pending'",
+                          (now(), event_id)).rowcount:
+                journal.outbound(db, event_id, "outbox.published")
 
     def enqueue_outbound_delivery(
         self,
@@ -366,6 +368,8 @@ class StoreQueries:
                     stamp, stamp if status == "delivered" else None,
                 ),
             )
+            journal.outbound(db, outbox_id, "delivery." + status,
+                             {"id": delivery_id, "channel": channel, "body": rendered_body})
             return delivery_id, False
 
     def due_outbound_deliveries(self, now_iso, channel=None, limit=50):
@@ -387,20 +391,24 @@ class StoreQueries:
     def complete_outbound_delivery(self, delivery_id):
         stamp = now()
         with self.tx() as db:
-            db.execute(
+            updated = db.execute(
                 "UPDATE outbound_deliveries SET status='delivered', attempts=attempts+1, "
-                "delivered_at=?, last_error=NULL, next_retry_at=NULL WHERE id=?",
+                "delivered_at=?, last_error=NULL, next_retry_at=NULL WHERE id=? AND status='pending'",
                 (stamp, delivery_id),
             )
+            if updated.rowcount:
+                journal.delivery(db, delivery_id, "confirmed")
 
     def fail_outbound_delivery(self, delivery_id, error, next_retry_at):
         with self.tx() as db:
             row = db.execute(
-                "SELECT attempts, max_attempts FROM outbound_deliveries WHERE id=?",
+                "SELECT attempts, max_attempts, status FROM outbound_deliveries WHERE id=?",
                 (delivery_id,),
             ).fetchone()
             if not row:
                 raise KeyError(delivery_id)
+            if row["status"] != "pending":
+                return row["status"]
             attempts = int(row["attempts"] or 0) + 1
             max_attempts = int(row["max_attempts"] or 3)
             new_status = "dead_letter" if attempts >= max_attempts else "pending"
@@ -409,6 +417,7 @@ class StoreQueries:
                 "UPDATE outbound_deliveries SET status=?, attempts=?, last_error=?, next_retry_at=? WHERE id=?",
                 (new_status, attempts, str(error)[:1000], retry_at, delivery_id),
             )
+            journal.delivery(db, delivery_id, "failed")
             return new_status
 
     def requeue_outbound_delivery(self, delivery_id):

@@ -1,3 +1,4 @@
+from ..infrastructure import journal
 import json
 import logging
 import os
@@ -405,7 +406,8 @@ class Workers:
             # inside the executor is a real failure and must never replay work.
             # Completion trust comes from the assignment id verified in the
             # transaction, never from the thread that happens to call finish().
-            return self.executor.execute(current_task, directory, **executor_kwargs)
+            with journal.for_task(self.engine.store, current_task["id"], assignment_id, current_task["attempt"]):
+                return self.executor.execute(current_task, directory, **executor_kwargs)
 
         # Drain any follow-up events that arrived between claim() and execute()
         drain_subscription()

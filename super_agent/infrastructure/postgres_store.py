@@ -183,6 +183,8 @@ class PostgresStore(StoreQueries):
                            "VALUES(9,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(10,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
+                db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
+                           "VALUES(11,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
             self._backfill_legacy_tasks()
 
     def _backfill_legacy_tasks(self, db=None):

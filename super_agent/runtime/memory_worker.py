@@ -7,6 +7,7 @@ memory-event lease before committing a result.
 """
 from __future__ import annotations
 
+from ..infrastructure import capture, journal
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 from threading import Event, Lock, Thread, current_thread
@@ -61,7 +62,7 @@ class MemoryDecisionAgent:
         complete = getattr(client, "complete_text", None)
         if not callable(complete):
             raise MemoryDecisionError("memory gateway must implement complete_text")
-        raw = complete(system, user, max_tokens=self.max_tokens)
+        raw = capture.invoke("memory", complete, system, user, max_tokens=self.max_tokens)
         try:
             parsed = json.loads(str(raw))
         except (TypeError, ValueError) as exc:
@@ -176,6 +177,10 @@ class MemoryExtractionWorker:
         return {**packet, "processed": 0, "dry_run": True, "decisions": decisions, "outcome": outcome}
 
     def process_task(self, task_id: str) -> dict[str, Any]:
+        with journal.for_task(getattr(self.context_store, "store", None), task_id):
+            return self._process_task(task_id)
+
+    def _process_task(self, task_id):
         if self.trials is not None:
             return self._trial(task_id)
         packet = self.memory.prepare_context_batch(

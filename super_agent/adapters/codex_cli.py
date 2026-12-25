@@ -1,4 +1,5 @@
 """Noninteractive Codex transport. Workspace operations go through the worker's tool dispatcher."""
+from ..infrastructure import capture
 from contextlib import contextmanager
 from functools import lru_cache
 import json
@@ -172,6 +173,7 @@ class CodexClient:
         return (_INSTRUCTIONS + json.dumps({"messages": messages, "tools": tools or [],
                 "output_token_budget": max_tokens or self.max_tokens}, ensure_ascii=False, separators=(",", ":"))).encode()
 
+    @capture.transport
     def complete(self, messages, tools=None, *, budget=None, retry=False, max_tokens=None):
         from ..runtime.model_worker import ModelWorkerError
         binary = executable()
@@ -199,61 +201,70 @@ class CodexClient:
             if self.requested_model:
                 args.extend(["--model", self.requested_model])
             args.append("-")
-            reservation = budget.reserve(len(body), self.max_tokens) if budget else None
-            def report(usage):
-                if budget:
-                    budget.settle(reservation, usage)
-                elif self.observe:
-                    self.observe(usage)
-            try:
-                with TemporaryFile() as stream, TemporaryFile() as prompt:
-                    prompt.write(body)
-                    prompt.seek(0)
-                    proc = Popen(args, cwd=tmp, env=env, stdin=prompt, stdout=stream,
-                                 stderr=subprocess.DEVNULL, shell=False,
-                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    try:
-                        while proc.poll() is None:
-                            if self.cancelled and self.cancelled():
-                                raise ModelWorkerError("Codex 请求已取消。")
-                            if time.monotonic() >= end:
-                                raise ModelWorkerError("Codex 请求超时。")
-                            if os.fstat(stream.fileno()).st_size > 16 * 1024 * 1024:
-                                raise ModelWorkerError("Codex 输出超过限制。")
-                            try:
-                                proc.wait(timeout=0.25)
-                            except subprocess.TimeoutExpired:
-                                pass
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                            proc.wait()
-                    stream.seek(0)
-                    data, usage = _read_events(stream, report)
-                    if proc.returncode or not isinstance(data, dict) or not isinstance(data.get("content"), str):
-                        raise ValueError("invalid response")
-                    if not usage and self.observe and not budget:
-                        self.observe({})
-                    names = {t["function"]["name"] for t in tools or []}
-                    calls = data["tool_calls"]
-                    if not isinstance(calls, list) or len(calls) > 64:
-                        raise ValueError("invalid tool list")
-                    for call in calls:
-                        if (not isinstance(call, dict) or call["name"] not in names
-                                or not isinstance(call["arguments"], str)
-                                or not isinstance(json.loads(call["arguments"]), dict)):
-                            raise ValueError("invalid tool call")
-                        call["id"] = "call_" + uuid.uuid4().hex
-                    return dict(content=data["content"], tool_calls=calls, reasoning_content=None,
-                                finish_reason="tool_calls" if calls else "stop", **usage)
-            except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
-                raise ModelWorkerError("Codex 调用失败，请检查 CLI 版本、登录状态、模型权限和结构化输出。") from exc
+            manifest = {"instructions": _INSTRUCTIONS, "stdin": json.loads(body.decode()[len(_INSTRUCTIONS):]),
+                        "internal_prompt": "unknown"}
+            with capture.send(self, manifest, budget) as attempt_log:
+                reservation = budget.reserve(len(body), self.max_tokens) if budget else None
+                def report(usage):
+                    attempt_log.usage = usage
+                    if budget:
+                        budget.settle(reservation, usage)
+                    elif self.observe:
+                        self.observe(usage)
+                try:
+                    with TemporaryFile() as stream, TemporaryFile() as prompt:
+                        prompt.write(body)
+                        prompt.seek(0)
+                        proc = Popen(args, cwd=tmp, env=env, stdin=prompt, stdout=stream,
+                                     stderr=subprocess.DEVNULL, shell=False,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        try:
+                            while proc.poll() is None:
+                                if self.cancelled and self.cancelled():
+                                    attempt_log.status = "cancelled"
+                                    raise ModelWorkerError("Codex 请求已取消。")
+                                if time.monotonic() >= end:
+                                    attempt_log.status = "unknown"
+                                    raise ModelWorkerError("Codex 请求超时。")
+                                if os.fstat(stream.fileno()).st_size > 16 * 1024 * 1024:
+                                    raise ModelWorkerError("Codex 输出超过限制。")
+                                try:
+                                    proc.wait(timeout=0.25)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                                proc.wait()
+                        stream.seek(0)
+                        data, usage = _read_events(stream, report)
+                        if proc.returncode or not isinstance(data, dict) or not isinstance(data.get("content"), str):
+                            raise ValueError("invalid response")
+                        if not usage and self.observe and not budget:
+                            self.observe({})
+                        names = {t["function"]["name"] for t in tools or []}
+                        calls = data["tool_calls"]
+                        if not isinstance(calls, list) or len(calls) > 64:
+                            raise ValueError("invalid tool list")
+                        for call in calls:
+                            if (not isinstance(call, dict) or call["name"] not in names
+                                    or not isinstance(call["arguments"], str)
+                                    or not isinstance(json.loads(call["arguments"]), dict)):
+                                raise ValueError("invalid tool call")
+                            call["id"] = "call_" + uuid.uuid4().hex
+                        attempt_log.data = data
+                        return dict(content=data["content"], tool_calls=calls, reasoning_content=None,
+                                    finish_reason="tool_calls" if calls else "stop", **usage)
+                except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+                    raise ModelWorkerError("Codex 调用失败，请检查 CLI 版本、登录状态、模型权限和结构化输出。") from exc
 
+    @capture.transport
     def complete_text(self, system_prompt, user_prompt, *, max_tokens=384):
         reply = self.complete([{"role": "system", "content": system_prompt},
                                {"role": "user", "content": user_prompt}], max_tokens=max_tokens)
         return reply["content"]
 
+    @capture.transport
     def evaluate_trigger(self, prompt_bundle, slow_input):
         return self.complete_text(prompt_bundle["system_prompt"], prompt_bundle["user_prompt"],
                                   max_tokens=prompt_bundle.get("max_tokens_override", self.max_tokens))

@@ -1,11 +1,11 @@
-# 数据库 Schema 说明（V10）
+# 数据库 Schema 说明（V11）
 
 本文对应包版本 **0.7.0**。数据库 Schema 版本：
 
 | 存储 | 版本标记 | 当前值 |
 | --- | --- | --- |
-| SQLite | `PRAGMA user_version` | 10 |
-| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 10 |
+| SQLite | `PRAGMA user_version` | 11 |
+| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 11 |
 | 即时上下文与交互日志（SQLite/PostgreSQL 共用表） | `ctx_schema_version.version` | 6 |
 
 默认 SQLite 状态库为 `log/super-agent.sqlite`（WAL 模式）；飞书收件库 `log/feishu-inbox.sqlite` 与 Worker 共享预算账本 `log/worker-budget.sqlite` 为独立 SQLite 库。PostgreSQL 通过 `SUPER_AGENT_DATABASE_URL` 配置，业务数据使用主库，共享预算账本在跨节点模式下仍为共享目录中的 `worker-budget.sqlite`。
@@ -16,12 +16,13 @@
 - `migrate_context_schema(db, backend)` 依次登记上下文版本 5 和 6。首次升级到 6 会为原有记忆建立基线。升级前备份并停止旧写入进程，避免旧版本绕过来源校验。PostgreSQL 与 SQLite 共用表结构，使用 `?` 占位符由适配层转换。
 - V9 增加持久网页收件表。首次升级前停止新请求、排空旧进程的内存队列并备份主库。旧版未入库的请求无法从数据库恢复。旧 SQLite 进程不支持读取 V9，不要混用新旧写入进程。回退时保留新库并单独核对升级后的回执。
 - V10 新增 `task_directives`。升级前备份主库并停止所有旧写入进程和 Worker，避免旧进程忽略新限制。旧回执继续可查。旧订阅沿用原游标，不推断历史指令已经应用。离线迁移包含指令、工作集、检查点、工具意图及会话记录，已有外部快照仍需单独迁移和核对。
+- V11 复用交互日志结构，增加交互正文、按尝试计量和查询索引。停写后同时备份主库与 Worker 预算库，升级所有写入端。预算表在首次写入时增加可空的尝试 ID。旧行保留空值，无法仅凭时间、模型和用量推断关联。离线迁移脚本按外键顺序复制日志与正文。
 - 旧即时上下文独立库 `jit-context.sqlite` 只做单向导入，不覆盖主库已有记录。
 - 迁移只新增表/列与索引，不删除历史列；业务代码对旧记录保持兼容（例如旧格式 `ctx_info.object_id` 仍可按原 ID 读取，新写入实例带任务/来源/版本作用域）。
 
 ## 2. 表分组
 
-启用 FTS5 的新建 SQLite 库共 73 张表（含内部影子表）。
+启用 FTS5 的新建 SQLite 库共 75 张表（含内部影子表）。
 
 ### 调度与交互（控制面）
 - `events`、`threads`、`thread_events`、`tickets`、`tasks`、`mandates`、`evaluations`、`assignments`、`assignment_attempts`、`subscriptions`、`outbox`、`outbound_deliveries`、`artifacts`、`logs`、`rsi_experiments`、`rsi_metrics`
@@ -81,7 +82,7 @@
 
 明确的处理失败按 30、60 秒退避，共尝试至多 3 次。调用超时、发起调用后租约过期或重试耗尽时，该任务的试运行暂停在 `needs_review`。排查时按任务和策略读取进度表，以 `lease_token` 对应结果表的 `attempt_id`。确认供应商的执行与计量状态后，可由维护人员通过 `MemoryTrials(context_store, policy).resolve(task_id, token, retry=False)` 关闭该范围。仅在确认允许再次调用后使用 `retry=True`。旧令牌不能修改新的处理范围。
 
-### 交互日志和记忆来源（13 张表）
+### 交互日志和记忆来源（15 张表）
 
 | 表 | 用途 |
 | --- | --- |
@@ -89,10 +90,19 @@
 | `interaction_contents`、`event_relations` | 保存带版本、可见性和保留策略的内容引用，以及更正、撤销、归档和遗忘关系。 |
 | `interaction_counters`、`interaction_versions` | 在原始事实保存事务中按固定次序锁定范围，分配版本并记录映射。 |
 | `memory_heads`、`memory_evidence`、`memory_reviews` | 串行化同一记忆键的首次写入与修订，记录证据、失效边界和需复核的冲突。 |
-| `model_calls`、`model_call_attempts`、`tool_calls` | 为逻辑调用、实际尝试和工具执行预留关联及计量字段。 |
-| `consumer_offsets`、`consumer_results` | 为不同消费者、模式、策略版本和分区预留进度、租约代次和幂等结果。 |
+| `model_calls`、`model_call_attempts`、`model_usage` | 逻辑调用、真实尝试与用量。重试共用调用 ID，每次发送使用独立尝试 ID，费用只按尝试核对。 |
+| `tool_calls` | 关联模型、步骤、权限版本、意图与结果。工具提议、进入执行路径、分派授权、实际返回和提供给模型的结果各有记录。 |
+| `interaction_bodies` | 按引用与版本保存受控 JSON 正文。摘要与长度对应脱敏后的内容。过期后删除正文，保留元数据、引用和计量。 |
+| `consumer_offsets`、`consumer_results` | 按消费者、模式、策略版本与仓库隔离。每条事实独立领取、续接或重试，完成计数仅作统计。 |
 
-当前接入点包括符合条件的 `ctx_info` 首次写入、上下文候选和记忆操作。日志仅引用原内容并记录校验值，内容可用性仍受原表保留策略限制。私有推理、系统提示类通知和注入的记忆不参与自动学习。模型、工具和渠道的全量采集尚未启用，正式与试运行消费者仍使用原有进度表。
+#### 交互时间线与计量
+
+- 网页按回执 ID 关联，直接入口按业务事件 ID 关联。Worker 从数据库恢复归属、分派 ID 与代次。规划可早于批准，批准时由尝试 ID 补充任务归属和 `accounted_to` 关系，原始链路保留。调用跨越 HTTP 重试或兼容回退时只汇总 `model_usage`。CLI 仅记录宿主可见内容，未报告的用量为空。
+- 合并路由按身份、来源、项目、权限与模型配置隔离。批次正文与用量留在独立链路，成员通过 `member` 关系保留各自片段。不要按成员数重复分摊整个批次用量。工具进入调度后仍可能被权限检查拦截，`tool.authorized` 表示通过注册表检查，重试各有单独结果。
+- 任务结果与发件记录在结算事务内写入。`outbox.published` 表示发件箱已发布，`delivery.confirmed` 仅代表渠道适配器确认，用户是否已读未知。故障后优先查验渠道、沙箱、意图和账单，禁止为了补录日志自动重放操作。
+- 内部查询使用 [journal.timeline](../super_agent/infrastructure/journal.py)，传入可信的调用人、来源、仓库、项目与链路标识，重新核对项目授权。默认仅返回元数据。仅受信任且有正文读取权限的服务可设置 `bodies=True`。无公开查询或下载接口。关闭 SessionLog 不影响这条链路。
+- 日志默认排除凭据字段、常见密钥格式和内部推理。每条脱敏 JSON 最多保存 1 MiB，超出仅保留校验信息和 `oversize`，正文异常标记为 `missing`。读取时按 14 天有效期限制。发件服务每 5 分钟清理最多 200 条过期正文，并检查超 1 小时仍未结束的调用或工具，结果不明时保留 `unknown`。元数据、业务原件和备份另行管理。部署前按每日事实数 × 平均正文大小 × 14 估算基本存储，并预留索引、备份及积压空间。限制主库及备份访问，恢复后先核对过期、撤销和账本状态。
+- [Consumer](../super_agent/infrastructure/journal_consumer.py) 直接扫描已提交的交互事件并排除已完成对象。调用方在短事务中领取，处理结束后在新事务中核对代次，提交本地副作用及回执。外部目标仍需按事件 ID 去重。记忆读者仅选择用户入口，排除模型、监控和记忆输出。现有自动提取与试运行继续使用原有证据和进度表。
 
 任务内 `seq` 仅用于领取与恢复。范围键由仓库、作用域、主体和规范化的所有者组成，常驻偏好以用户为主体，项目和任务分别使用项目 ID 和任务 ID。后台处理以任务绑定为准，再次核对证据状态和原始归属。旧版本无法覆盖新值。同版本同内容可重试，冲突、缺失归属和无法确定单一来源的情况记录在 `memory_reviews`，供人工复核。人工更正可携带 `expected_interaction_id` 指定被更正版本，若当前版本已变化则拒绝写入。
 
@@ -100,7 +110,7 @@
 
 ### 独立 SQLite 库
 - `log/feishu-inbox.sqlite`：飞书收件箱与去重记录（2 张表）
-- `log/worker-budget.sqlite`：Worker 共享预算账本（`charges` 等，1 张表）；跨节点模式要求账本位于共享目录并已初始化，缺失时阻断执行且不会新建。
+- `log/worker-budget.sqlite` 保存预留、实际消耗与辅助模型活动。跨节点模式要求共享目录中的账本已初始化。主库和账本分别提交，按 `attempt_id` 核对。主库 `model_usage.reconciliation` 记录匹配、单侧缺失、账本单侧结算、不一致或待核查。无任务调用可保持 `unassigned`。定期核对只读预算账本，不补扣、不放款。
 
 ## 3. 备份、恢复与回滚
 

@@ -1,6 +1,7 @@
 """Two-stage event evaluation: deterministic Fast Path plus replaceable Slow Path."""
 from __future__ import annotations
 
+from ..infrastructure import capture
 from dataclasses import dataclass, replace
 
 from ..adapters.models import HttpJsonModelGateway, parse_slow_path_output
@@ -132,7 +133,10 @@ class ModelBackedSemanticEvaluator:
         raw_output = None
         try:
             if session is None:
-                raw_output = self.gateway.evaluate_trigger(prompt_bundle, slow_input)
+                if getattr(self.gateway, "collects_batch", False) is True:
+                    raw_output = self.gateway.evaluate_trigger(prompt_bundle, slow_input)
+                else:
+                    raw_output = capture.invoke("router", self.gateway.evaluate_trigger, prompt_bundle, slow_input)
             else:
                 raw_output = plan_with_tools(self.gateway, prompt_bundle, slow_input, session)
             parsed = parse_slow_path_output(raw_output, default_model=getattr(self.gateway, "model_name", "model-gateway"))

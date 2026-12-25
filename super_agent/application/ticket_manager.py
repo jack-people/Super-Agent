@@ -1,4 +1,5 @@
 """Ticket lifecycle: cancellation, bounded retry, recovery, Thread anchor writeback, and finalization."""
+from ..infrastructure import journal
 import json
 import uuid
 from contextlib import nullcontext
@@ -440,8 +441,13 @@ class TicketManager:
                 "sha256": result_obj.get("sha256"),
                 "mode": result_obj.get("mode"),
             }
+            outbound = uuid.uuid4().hex
             db.execute(
                 "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
-                (uuid.uuid4().hex, "ticket.status_changed", task_id, json.dumps(outbox_payload, ensure_ascii=False), "pending", stamp),
+                (outbound, "ticket.status_changed", task_id, json.dumps(outbox_payload, ensure_ascii=False), "pending", stamp),
             )
+            scope = journal.task_scope(db, self.store, task_id, assignment_id, row["attempt"])
+            outcome, _ = scope.event(db, "execution." + status, outbound,
+                                     {"result": result_obj, "error": error, "attempt": row["attempt"]})
+            scope.event(db, "outbox.queued", outbound, parent=outcome)
         return status

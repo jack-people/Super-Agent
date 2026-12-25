@@ -9,6 +9,7 @@ from typing import Any
 from .builtin.artifacts import archive, cached_execute
 from .base import validate_arguments
 from .context import ToolContext
+from ..infrastructure import capture
 from .permissions import check_tool_access
 from .result import (
     CANCELLED,
@@ -69,6 +70,7 @@ class ToolDispatcher:
                 output_chars=0,
             )
         timeout = min(float(tool.timeout_seconds), remaining)
+        dispatch = capture.authorized(name, arguments, context.permissions)
         result, exc, timed_out = self._run_with_timeout(cached_execute, (context, tool, arguments), timeout)
         if name == "apply_patch" and timed_out:
             context.extras["patch_timeout"] = True
@@ -88,6 +90,7 @@ class ToolDispatcher:
         if name != "read_artifact" and not result.artifact_id and self._output_size(result) > tool.max_output_chars:
             from .result import serialize_for_model
             result.artifact_id = archive(context, serialize_for_model(result), tool.required_permissions)
+        capture.returned(dispatch, result)
         bounded = bound_result(result, tool.max_output_chars)
         bounded.duration_ms = result.duration_ms
         return self._finish(context, name, started, bounded, output_chars=self._output_size(bounded))
