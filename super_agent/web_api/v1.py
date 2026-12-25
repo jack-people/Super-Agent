@@ -1,4 +1,5 @@
 """Independent loopback API. This listener has no dashboard routes or cookie authentication."""
+from ..infrastructure.traffic import Overloaded, Request as Capacity
 import asyncio
 import json
 import logging
@@ -36,7 +37,7 @@ ERRORS = {
     409: ("conflict", "Idempotency key already used for a different request."),
     413: ("too_large", "Request exceeds the size limit."),
     422: ("invalid_request", "Invalid request fields, headers or encoding."),
-    429: ("busy", "Too many concurrent requests."),
+    429: ("busy", "Request capacity exceeded."),
     503: ("unavailable", "Service temporarily unavailable."),
 }
 
@@ -96,11 +97,11 @@ class Task(Contract):
     summary: Summary | None = None
 
 
-def error(request, status):
+def error(request, status, retry_after=1):
     code, message = ERRORS[status]
     headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
     if status in (429, 503):
-        headers["Retry-After"] = "1"
+        headers["Retry-After"] = str(retry_after)
     return JSONResponse({"code": code, "message": message, "request_id": request.state.request_id,
                          "retryable": status in (429, 503)}, status_code=status, headers=headers)
 
@@ -133,10 +134,18 @@ class Boundary:
     def __init__(self, app, runtime, port):
         self.app, self.runtime, self.port = app, runtime, port
         self.slots = asyncio.Semaphore(LIMIT)
+        self.read_slots = asyncio.Semaphore(LIMIT)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        capacity = Capacity(self.runtime.traffic, scope["method"], scope["path"], "v1")
+        try:
+            await self.dispatch(scope, receive, send, capacity)
+        finally:
+            capacity.close()
+
+    async def dispatch(self, scope, receive, send, capacity):
         request = Request(scope, receive)
         request.state.request_id = uuid.uuid4().hex
         start = time.monotonic()
@@ -147,6 +156,7 @@ class Boundary:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
+                capacity.status = message["status"]
                 headers = MutableHeaders(scope=message)
                 headers.update(SECURITY_HEADERS)
                 headers["X-Request-ID"] = request.state.request_id
@@ -166,14 +176,17 @@ class Boundary:
                     or any(len(headers.getlist(h)) > 1 for h in (
                         "content-length", "content-type", "idempotency-key", "host"))):
                 raise service.Failure(422)
-            if self.slots.locked():
+            slots = self.slots if request.method == "POST" else self.read_slots
+            if slots.locked():
+                self.runtime.traffic.count("concurrency_rejections")
                 raise service.Failure(429)
-            async with self.slots:
+            async with slots:
                 auth = await bearer(request)
                 if not auth or not accounts.TOKEN.fullmatch(auth.credentials):
                     raise service.Failure(401)
                 request.state.digest = accounts.fingerprint(auth.credentials)
                 subject = await run_in_threadpool(service.authenticate, self.runtime, request.state.digest)
+                capacity.admit(subject)
                 if request.method == "POST":
                     raw = await _read(request)
                     pending = True
@@ -192,6 +205,10 @@ class Boundary:
                     await self.app(scope, receive, secured)
             return
         except ClientDisconnect:
+            return
+        except Overloaded as exc:
+            if not started:
+                await error(request, exc.status, exc.retry_after)(scope, receive, secured)
             return
         except service.Failure as exc:
             status = exc.status

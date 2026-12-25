@@ -1,6 +1,7 @@
 """Durable manual intake. The process-local event is only a wake-up hint."""
 from __future__ import annotations
 
+from ..infrastructure.traffic import Overloaded, bind_project, count_event
 from dataclasses import dataclass
 import json
 import logging
@@ -163,6 +164,28 @@ class MessageInbox:
             raise ReceiptUnavailable()
         return resolved
 
+    def _capacity(self, db, event):
+        # PostgreSQL serializes the final admission check, SQLite already holds BEGIN IMMEDIATE.
+        traffic = getattr(self.store, "traffic", None)
+        if not traffic:
+            return
+        traffic.ensure_writable()
+        self.store.lock_event_key(db, "capacity", "message_inbox")
+        cfg = self.engine.config
+        row = db.execute(
+            "SELECT count(*) AS total, count(CASE WHEN actor=? THEN 1 END) AS client_count, "
+            "count(CASE WHEN project_id=? THEN 1 END) AS project_count FROM ("
+            "SELECT actor,project_id FROM message_inbox WHERE status IN ('queued','processing','needs_review') "
+            "UNION ALL SELECT actor,project_id FROM tasks WHERE status='queued') pending",
+            (event["actor"], event.get("project_id"))).fetchone()
+        if row["total"] >= cfg.inbox_max_pending:
+            traffic.count("queue_rejections")
+            raise Overloaded(503)
+        if (row["client_count"] >= cfg.inbox_client_max_pending or
+                row["project_count"] >= cfg.inbox_project_max_pending):
+            traffic.count("queue_rejections")
+            raise Overloaded()
+
     def _insert(self, db, event, thread_id, existing):
         key = event.get("thread_key")
         topic = receipts.encode([event["repository"], "thread" if key else "message", key or event["external_id"]])
@@ -175,6 +198,8 @@ class MessageInbox:
                 (topic,)).fetchone()
             if prior and (prior["actor"], prior["project_id"]) != (event["actor"], event.get("project_id")):
                 raise ReceiptUnavailable()
+        if not existing:
+            self._capacity(db, event)
         row = receipts.insert(db, event, topic, thread_id,
                               historical_at=existing["created_at"] if existing else None)
         if existing:
@@ -205,10 +230,12 @@ class MessageInbox:
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
             event, thread_id = _resolve(db, self.engine.config, event)
+            bind_project(event.get("project_id"))
             row = receipts.by_key(db, event["source"], event["external_id"])
             if row:
                 self._authorize(db, row)
                 _check_match(row, event)
+                count_event(self.store, "duplicate_hits")
                 return _public(db, row, duplicate=True)
             existing = _decided(db, event)
             if existing:
@@ -220,6 +247,8 @@ class MessageInbox:
             row = self._insert(db, event, thread_id, existing)
             if not existing:
                 directives.restrict(db, self.engine, row, event)
+            else:
+                count_event(self.store, "duplicate_hits")
             return _public(db, row, duplicate=bool(existing))
 
     def wake(self):
@@ -239,6 +268,10 @@ class MessageInbox:
         if receipt["status"] == "processing":
             # A fresh, unblocked sync request may execute inline. Retries only
             # wait for the existing owner, never enter the evaluator twice.
+            traffic = getattr(self.store, "traffic", None)
+            if traffic and not traffic.model_allowed("router"):
+                self.wake()
+                return 202, receipt
             claim = None if duplicate else self.repository.claim(rid)
             if claim:
                 self._dispatch(claim)
@@ -277,6 +310,8 @@ class MessageInbox:
             thread = Router._find_thread(db, thread_key, event=event)
             if not thread or thread["id"] != row["thread_id"]:
                 raise ReceiptUnavailable()
+
+        bind_project(row["project_id"])
 
     def get(self, receipt_id, **scope):
         with self.store.tx(write=False) as db:
@@ -332,6 +367,7 @@ class MessageInbox:
             try:
                 self.repository.renew(claim)
             except Exception:
+                count_event(self.store, "inbox_lease_failures")
                 return  # The commit guard remains authoritative.
 
     def _dispatch(self, claim):
@@ -397,6 +433,9 @@ class MessageInbox:
         self._wake.set()
 
     def run_once(self):
+        traffic = getattr(self.store, "traffic", None)
+        if traffic and not traffic.model_allowed("router"):
+            return False
         claim = self.repository.claim()
         if not claim:
             return False

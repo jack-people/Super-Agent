@@ -1,4 +1,5 @@
 """Internal ASGI boundary. Reject unauthorized and oversized requests before parsing."""
+from ..infrastructure.traffic import Overloaded, Request as Capacity
 import asyncio
 import logging
 import threading
@@ -57,6 +58,8 @@ class Boundary:
         credentials = self.access.authenticated(headers)
         request.state.credentials = credentials
         request.state.authorized = credentials or self.access.local_dashboard(path, peer)
+        if path in ("/api/metrics", "/api/metrics/history", "/api/alerts") and not credentials:
+            return error(401, "authentication required")
         if path == "/openapi.json" and not (request.state.loopback and credentials):
             return error(401, "authentication required")
         if request.method == "POST":
@@ -65,7 +68,7 @@ class Boundary:
                     return error(404, "GitHub webhook disabled")
             elif path != "/api/auth/session" and not request.state.authorized:
                 return error(401, "valid session or X-Super-Agent-Token required")
-        elif (path in ("/api/settings/models", "/api/fs/dirs", "/api/route-traces", "/api/receipts")
+        elif (path in ("/api/settings/models", "/api/fs/dirs", "/api/route-traces", "/api/receipts", "/api/dependencies")
               or path.startswith(("/api/receipts/", "/api/timeline/")) or path == "/api/timeline"
               or path.endswith("/stream")) and not request.state.authorized:
             return error(401, "authentication required")
@@ -74,6 +77,13 @@ class Boundary:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        capacity = Capacity(self.access.app.traffic, scope["method"], scope["path"], "internal")
+        try:
+            await self.dispatch(scope, receive, send, capacity)
+        finally:
+            capacity.close()
+
+    async def dispatch(self, scope, receive, send, capacity):
 
         start = time.monotonic()
         started = False
@@ -82,6 +92,7 @@ class Boundary:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
+                capacity.status = message["status"]
                 headers = MutableHeaders(scope=message)
                 headers.update(SECURITY_HEADERS)
                 if logger.isEnabledFor(logging.INFO):
@@ -99,6 +110,7 @@ class Boundary:
             denial = self.authorize(request)
             if denial:
                 return await denial(scope, receive, secured_send)
+            capacity.admit(request.client.host if request.client else "unknown")
             if request.method == "POST":
                 size = body_length(request.headers)
                 raw = await asyncio.wait_for(read_body(request, size), timeout=5)
@@ -127,6 +139,9 @@ class Boundary:
             response = error(409, self.access.error_message(exc))
         except ReceiptUnavailable:
             response = error(404, "receipt not found")
+        except Overloaded as exc:
+            response = error(exc.status, "capacity unavailable")
+            response.headers["Retry-After"] = str(exc.retry_after)
         except DatabaseUnavailable:
             response = error(503, "database temporarily unavailable")
             response.headers["Retry-After"] = "1"
@@ -174,7 +189,7 @@ async def http_error(request, exc):
 def create_app(runtime, host, port, token, webhook_secret=""):
     api = FastAPI(title="Super-Agent internal", docs_url=None, redoc_url=None,
                   openapi_url=None, redirect_slashes=False,
-                  responses={code: {"model": Error} for code in (400, 401, 403, 404, 409, 500, "default")})
+                  responses={code: {"model": Error} for code in (400, 401, 403, 404, 409, 429, 500, 503, "default")})
     access = Access(runtime, host, token, webhook_secret)
     api.state.runtime = runtime
     api.state.access = access
@@ -184,6 +199,20 @@ def create_app(runtime, host, port, token, webhook_secret=""):
     api.add_exception_handler(HTTPException, http_error)
     for router in (dashboard.router, work.router, compat.router, stream.router, timeline.router):
         api.include_router(router)
+
+    @api.get("/health/live")
+    async def live():
+        return {"live": True}
+
+    @api.get("/health/ready")
+    async def ready():
+        if runtime.monitor.ready():
+            return {"ready": True}
+        return JSONResponse({"ready": False}, status_code=503, headers={"Retry-After": "1"})
+
+    @api.get("/api/alerts")
+    async def alerts():
+        return runtime.monitor.alerts()
 
     @api.get("/openapi.json", include_in_schema=False)
     def schema():

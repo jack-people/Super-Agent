@@ -1,4 +1,5 @@
 """Adapters preserving the channel, settings and maintenance protocols."""
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, Request, Response
 
 from . import operations, queries, schema
@@ -99,8 +100,11 @@ def retry(request: Request, delivery_id: str, data: dict) -> dict:
 
 
 @router.get("/metrics")
-def metrics(request: Request) -> dict:
-    return queries.metrics(request.app.state.runtime, query(request))
+async def metrics(request: Request) -> dict:
+    runtime, params = request.app.state.runtime, query(request)
+    if params.get("scope") in (["database"], ["runtime"]):
+        return queries.metrics(runtime, params)
+    return await run_in_threadpool(queries.metrics, runtime, params)
 
 
 @router.get("/metrics/history")

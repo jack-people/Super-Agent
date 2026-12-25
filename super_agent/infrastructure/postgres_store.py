@@ -203,6 +203,9 @@ class PostgresStore(StoreQueries):
     def database_metrics(self):
         return self._pool.metrics()
 
+    def monitor_tx(self):
+        return self._pool.transaction(write=False, timeout=0.25)
+
     def check_database(self, timeout):
         with self._pool.transaction(write=False, timeout=timeout) as db:
             db.execute("SELECT 1").fetchone()

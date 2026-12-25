@@ -1,4 +1,5 @@
 """Read-only projections of the interaction journal with a separate access audit."""
+from ..infrastructure.traffic import bind_project
 from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
@@ -31,6 +32,7 @@ class Viewer:
             "actor": self.actor, "source": self.channel, "repository": self.repository, "project_id": project
         }) is False:
             raise KeyError
+        bind_project(project)
         return project
 
     def task(self, db, task_id):

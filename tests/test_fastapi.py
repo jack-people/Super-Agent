@@ -73,7 +73,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 63)
+        self.assertEqual(len(expected), 66)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:
@@ -111,7 +111,7 @@ class WebTests(unittest.TestCase):
                      "/api/notifications", "/api/memory", "/api/metrics/history", "/api/rsi/experiments",
                      "/api/route-traces", "/api/recovery/choices/unknown"):
             compare(path, headers=self.auth)
-        for path in ("/api/route-traces", "/api/receipts", "/api/settings/models", "/api/fs/dirs"):
+        for path in ("/api/route-traces", "/api/receipts", "/api/settings/models", "/api/fs/dirs", "/api/dependencies"):
             compare(path, status=401)
         for header in ({"Origin": "https://example.org"}, {"Host": "example.org"},
                        {"Sec-Fetch-Site": "cross-site"}):

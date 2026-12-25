@@ -13,10 +13,15 @@ import uuid
 from ..domain.clock import now
 from ..model_roles import OPERATIONS
 from . import journal
+from .traffic import Overloaded
 
 _CALL = ContextVar("logical_model_call", default=None)
 _ATTEMPT = ContextVar("model_attempt", default=None)
 _TOOL = ContextVar("tool_invocation", default=None)
+
+
+class SendDeferred(Overloaded):
+    """Admission failed before this logical call made any transport attempt."""
 
 
 def attempt_id():
@@ -26,7 +31,7 @@ def attempt_id():
 def _status(error):
     if error is None:
         return "succeeded"
-    if type(error).__name__ == "BudgetExceeded":
+    if isinstance(error, Overloaded) or type(error).__name__ == "BudgetExceeded":
         return "blocked"
     if isinstance(error, HTTPError):
         return "failed"
@@ -78,6 +83,40 @@ def send(client, payload, budget=None, *, request_bytes=None):
     if not call:
         yield result
         return
+    traffic = getattr(call.scope.store, "traffic", None)
+    try:
+        permit = traffic.before_model(call.role) if traffic else None
+    except Overloaded as exc:
+        if call.attempt:
+            raise
+        raise SendDeferred(exc.status, exc.retry_after) from None
+    entered = False
+    try:
+        with _send(call, result, client, payload, budget, request_bytes) as response:
+            entered = True
+            started = monotonic()
+            error = None
+            try:
+                yield response
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                status = response.status or _status(error)
+                if traffic and status != "blocked":
+                    traffic.model_finished(permit, (monotonic() - started) * 1000, status,
+                                           error.code if isinstance(error, HTTPError) else None,
+                                           *_usage(response.usage))
+                elif traffic:
+                    traffic.cancel_trial(permit)
+    finally:
+        if traffic and not entered:
+            traffic.cancel_trial(permit)
+            traffic.count("attempt_not_started")
+
+
+@contextmanager
+def _send(call, result, client, payload, budget, request_bytes):
     scope = call.scope
     accounting = getattr(scope.store, "budget_ledger", None)
     pooled = getattr(accounting, "postgres", False) is True

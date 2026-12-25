@@ -1,3 +1,4 @@
+from ..infrastructure.traffic import count_event
 from ..infrastructure import journal
 import json
 import logging
@@ -107,7 +108,7 @@ class Workers:
                     status=status,
                 )
             except Exception:
-                pass
+                count_event(self.engine.store, "heartbeat_failures")
 
     def loop(self):
         worker_id = threading.current_thread().name
@@ -116,6 +117,11 @@ class Workers:
         retry_delay = 1
         try:
             while not self.stop.is_set():
+                traffic = getattr(self.engine.store, "traffic", None)
+                if traffic and (not traffic.executor_available or not traffic.model_allowed("executor")):
+                    self.stop.wait(1)
+                    self._touch_worker_node(worker_id)
+                    continue
                 with self.engine.execution_operation():
                     try:
                         task = self.engine.claim(worker_id=worker_id)
@@ -288,11 +294,22 @@ class Workers:
                 return True
             return False
 
+        def renew_lease(method, *args, **kwargs):
+            try:
+                ok = method(*args, **kwargs)
+            except Exception:
+                count_event(self.engine.store, "worker_lease_failures")
+                raise
+            if ok is False:
+                count_event(self.engine.store, "worker_lease_failures")
+            return ok
+
         def heartbeat(output_bytes: int = 0, force_progress: bool = False):
             nonlocal hb_ticks
             if assignment_id:
                 hb_ticks += 1
-                alive = self.engine.heartbeat(task["id"], assignment_id, output_bytes=output_bytes, force_progress=force_progress)
+                alive = renew_lease(self.engine.heartbeat, task["id"], assignment_id,
+                                    output_bytes=output_bytes, force_progress=force_progress)
                 if alive is False:
                     # The assignment is no longer the current owner (superseded,
                     # ended or the task left running). Stop this worker before it
@@ -308,7 +325,7 @@ class Workers:
                 # together. A lost lease / drifted epoch stops new work; the
                 # executor's guarded write paths re-check the live lease as well.
                 renew = getattr(self.executor, "renew_context_lease", None)
-                if callable(renew) and not renew(str(task["id"]), str(assignment_id)):
+                if callable(renew) and not renew_lease(renew, str(task["id"]), str(assignment_id)):
                     lease_lost.set()
                     try:
                         with self.engine.store.tx() as db:

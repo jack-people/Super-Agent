@@ -86,6 +86,8 @@ class Contract:
                     self.assertEqual(set(value), {"code", "message", "request_id", "retryable"})
                     self.assertEqual(value["request_id"], response.headers["X-Request-ID"])
                     self.assertEqual(value["retryable"], response.status in (429, 503))
+                    if response.status in (429, 503):
+                        self.assertGreaterEqual(int(response.headers["Retry-After"]), 1)
                 elif data:
                     self.assertEqual(response.headers["Location"], value["location"])
             return value
@@ -343,6 +345,29 @@ class SQLiteAPI(Contract, unittest.TestCase):
             v1_admin.main(args + ["revoke", self.b])
             self.request(ack["location"], token=self.marker, expect=401)
 
+    def test_project_capacity_is_shared_but_reads_and_other_projects_continue(self):
+        other = self.create_project()
+        accounts.configure(self.store, self.b, self.second, [self.project, other], accounts.SCOPES, self.expires)
+        config = replace(self.config, inbox_project_max_pending=1)
+        with patch.object(self.app.inbox, "wake"), patch.object(self.app.engine, "config", config):
+            first = self.request(POST, self.body, expect=202)
+            self.request(POST, self.body, token=self.second, expect=429)
+            self.assertEqual(first, self.request(POST, self.body, expect=202))
+            self.assertEqual(self.request(first["location"])["status"], "queued")
+            self.request(POST, dict(self.body, project_id=other), token=self.second, expect=202)
+            self.assertEqual(self.app.traffic.snapshot()["events"]["duplicate_hits"], 1)
+        self.assertNotIn(self.project, str(self.app.monitor.snapshot()))
+
+    def test_rate_by_credential_and_project(self):
+        self.app.traffic.config = replace(self.config, http_submit_per_minute=1)
+        accounts.configure(self.store, self.b, self.second, [self.project], accounts.SCOPES, self.expires)
+        with patch.object(self.app.inbox, "wake"):
+            first = self.request(POST, self.body, expect=202)
+            self.request(POST, self.body, expect=429)
+            self.request(POST, self.body, token=self.second, expect=429)
+            self.assertEqual(self.request(first["location"])["status"], "queued")
+            self.assertFalse(self.app.traffic.active)
+
     def test_overload_is_retryable(self):
         from super_agent.application import service_api
 
@@ -354,6 +379,8 @@ class SQLiteAPI(Contract, unittest.TestCase):
             release.wait(8)
             return submit(*args)
 
+        with patch.object(self.app.inbox, "wake"):
+            prior = self.request(POST, self.body, key="previous-" + self.key, expect=202)
         with patch("super_agent.web_api.v1.LIMIT", 1):
             server = make_v1_server(self.app, 0)
             self.addCleanup(server.server_close)
@@ -363,6 +390,7 @@ class SQLiteAPI(Contract, unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(5))
                 self.assertTrue(self.request(POST, self.body, server=server, expect=429)["retryable"])
+                self.assertEqual(self.request(prior["location"], server=server)["status"], "queued")
             finally:
                 release.set()
             self.assertTrue(first.result()["receipt_id"])

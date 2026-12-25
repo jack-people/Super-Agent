@@ -47,7 +47,7 @@
 | POST | `/api/auth/session` | 登录 | token | 200 authenticated 及会话 Cookie，401 令牌无效 | 网页 |
 | POST | `/api/auth/logout` | 凭据 | 空对象 | 200 authenticated=false 并清 Cookie | 网页 |
 | GET | `/api/status` | 读 | 无 | 200 模式、存储、路由、模型、代理及 authenticated | 网页、启动探测 |
-| GET | `/api/dependencies` | 读 | 无 | 200 healthy 与 dependencies | 运维 |
+| GET | `/api/dependencies` | 本机 | 无 | 200 healthy 与 dependencies | 运维 |
 | GET | `/api/route-traces` | 本机 | 无 | 200 traces 倒序，去掉 receipt_ms | 网页 |
 | GET | `/api/sidebar` | 读 | 无 | 200 tasks、threads | 网页 |
 | POST | `/api/sidebar/delete` | 本机 | kind、id | 200 删除结果，400 非法对象 | 网页 |
@@ -100,8 +100,11 @@
 | GET | `/api/notifications` | 读 | status | 200 notifications | 本机客户端 |
 | POST | `/api/notifications/dispatch` | 凭据 | 空对象 | 200 发件统计 | 本机客户端 |
 | POST | `/api/notifications/{delivery_id}/retry` | 凭据 | 空对象 | 200 重试结果 | 本机客户端 |
-| GET | `/api/metrics` | 读 | 可选 `scope=database` | 200 指标、[预算账本](postgresql-budget.md)和记忆状态，指定范围时只返回[数据库指标](postgresql-pool.md)，无需借用连接 | 运维 |
-| GET | `/api/metrics/history` | 读 | 无 | 200 history | 运维 |
+| GET | `/health/live` | 读 | 无 | 200 进程存活 | 运维 |
+| GET | `/health/ready` | 读 | 无 | 200 就绪或 503 暂不可用 | 运维 |
+| GET | `/api/alerts` | 凭据 | 无 | 200 活动告警和最近状态变化 | 运维 |
+| GET | `/api/metrics` | 凭据 | 可选 `scope=database` 或 `scope=runtime` | 200 指标、[预算账本](postgresql-budget.md)和记忆状态，指定范围时只返回[数据库指标](postgresql-pool.md)或[运行快照](service-operations.md)，无需借用连接 | 运维 |
+| GET | `/api/metrics/history` | 凭据 | 无 | 200 history | 运维 |
 | POST | `/api/metrics/capture` | 凭据 | 空对象 | 201 指标快照 | 运维 |
 | GET | `/api/rsi/experiments` | 读 | 无 | 200 experiments | 运维 |
 | POST | `/api/rsi/experiments` | 凭据 | name、hypothesis、baseline_version、variant | 201 实验摘要 | 运维 |

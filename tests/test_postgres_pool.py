@@ -279,9 +279,17 @@ class PostgresPoolTests(unittest.TestCase):
             self.assertEqual(stream.status, 200)
             self.assertEqual(stream.readline().strip(), b"event: snapshot")
             self.assertEqual(app.store.database_metrics()["active"], 0)
+            app.monitor.refresh()
+            self.assertEqual(get("/health/ready").status, 200)
             self.assertEqual(get("/api/tasks").status, 200)
             with app.store.tx():
                 before = app.store.database_metrics()["requests_num"]
+                self.assertEqual(get("/health/live").status, 200)
+                self.assertEqual(get("/health/ready").status, 503)
+                cached = json.loads(get("/api/metrics?scope=runtime").read())["runtime"]
+                self.assertFalse(cached["ready"])
+                self.assertGreaterEqual(cached["sse_connections"], 1)
+                self.assertEqual(get("/api/alerts").status, 200)
                 body = get("/api/metrics?scope=database").read()
                 stats = json.loads(body)["database"]
                 self.assertEqual((stats["active"], stats["requests_num"]), (1, before))
@@ -291,6 +299,7 @@ class PostgresPoolTests(unittest.TestCase):
                 self.assertEqual(failure.status, 503)
                 self.assertEqual(failure.getheader("Retry-After"), "1")
                 self.assertNotIn(self.dsn.encode(), failure.read())
+            self.assertEqual(get("/health/ready").status, 200)
             self.assertTrue(json.loads(get("/api/metrics").read())["database"]["acquire_timeouts"])
             self.assertTrue(app.dependency_probe._check_postgres(1).healthy)
             stream.close()

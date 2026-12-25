@@ -33,6 +33,9 @@ QUICK = ("test_ci_changes", "test_project_layout", "test_limits", "test_super_ag
 # Indirect dependencies and integration tests which exercise a feature through the application.
 # Patterns are project-relative. Values are test module names without the test_ prefix.
 FEATURES = (
+    ("super_agent/application/health.py super_agent/infrastructure/operational_metrics.py "
+     "super_agent/infrastructure/traffic.py super_agent/web_api/* super_agent/server.py "
+     "super_agent/application/inbox.py super_agent/infrastructure/capture.py", "operations"),
     (".github/workflows/* .github/actions/* scripts/ci_*.py", "ci_changes ci_tests push_guard"),
     ("scripts/*push* scripts/check_secrets.py", "push_guard"),
     ("scripts/backup/*", "backup_sqlite"),

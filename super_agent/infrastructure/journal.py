@@ -1,6 +1,7 @@
 """Internal interaction journal. No public access to prompts or other tenants' data."""
 from __future__ import annotations
 
+from .traffic import count_event
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -93,7 +94,7 @@ def _encode(value):
     return data, hashlib.sha256(raw).hexdigest(), len(raw), state
 
 
-def _body(db, event_id, value):
+def _body(db, event_id, value, store=None):
     ref = "body:" + event_id
     # An unavailable optional body must not roll back a completed external action.
     db.execute("SAVEPOINT journal_body")
@@ -104,7 +105,11 @@ def _body(db, event_id, value):
                               (ref, event_id, digest, size, stamp(RETENTION_DAYS*86400), state)).rowcount
         if inserted and body is not None:
             db.execute("INSERT INTO interaction_bodies VALUES(?,1,?)", (ref, body))
+            traffic = getattr(store, "traffic", None)
+            if traffic:
+                traffic.count("journal_body_bytes_written", size)
     except Exception:
+        count_event(store, "journal_write_failures")
         db.execute("ROLLBACK TO SAVEPOINT journal_body")
         db.execute("INSERT INTO interaction_contents VALUES(?,1,?,'',0,'restricted','interaction',NULL,'missing') "
                    "ON CONFLICT(content_ref,version) DO NOTHING",
@@ -140,7 +145,7 @@ class Scope:
         if parent:
             db.execute("INSERT INTO event_relations(origin_id,target_id,relation,fragment) VALUES(?,?,?,?) "
                        "ON CONFLICT DO NOTHING", (identity, parent, relation, fragment))
-        ref = _body(db, identity, body) if body is not None else None
+        ref = _body(db, identity, body, self.store) if body is not None else None
         return identity, ref
 
 
@@ -182,6 +187,7 @@ def after(scope, write):
         with scope.store.tx() as db:
             write(db)
     except Exception:
+        count_event(scope.store, "journal_write_failures")
         _LOG.warning("Incomplete interaction result. Reconciliation required.")
 
 

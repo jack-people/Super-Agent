@@ -1,5 +1,6 @@
 """Ticket lifecycle: cancellation, bounded retry, recovery, Thread anchor writeback, and finalization."""
 from ..infrastructure import journal
+from ..infrastructure.traffic import bind_project
 import json
 import uuid
 from contextlib import nullcontext
@@ -19,9 +20,10 @@ class TicketManager:
 
     def cancel(self, task_id):
         with self.store.tx() as db:
-            row = db.execute("SELECT status,cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
+            row = db.execute("SELECT status,cancel_requested,project_id FROM tasks WHERE id=?", (task_id,)).fetchone()
             if row is None:
                 raise KeyError(task_id)
+            bind_project(row["project_id"])
             if row["status"] == "cancelled" or row["cancel_requested"]:
                 return {"ok": True}
             if row["status"] not in ("queued", "running", "paused", "pausing"):
@@ -59,6 +61,7 @@ class TicketManager:
                 raise KeyError(task_id)
             if task["repository"] != self.config.repository or task["actor"] not in self.config.allowed_actors:
                 raise UserError("任务授权已变更。")
+            bind_project(task["project_id"])
             if task["cancel_requested"]:
                 raise UserError("已取消或正在取消，无法暂停或恢复。")
             status = task["status"]

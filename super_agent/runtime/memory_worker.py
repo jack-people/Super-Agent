@@ -7,6 +7,7 @@ memory-event lease before committing a result.
 """
 from __future__ import annotations
 
+from ..infrastructure.traffic import memory_mode
 from ..infrastructure import capture, journal
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
@@ -170,15 +171,48 @@ class MemoryExtractionWorker:
                 details["candidate_seqs"] = [d["source_event_seq"] for d in decisions]
         except Exception as exc:
             # A transport exception may mean the provider has already charged us.
-            retry = not calling or isinstance(exc, MemoryDecisionError)
+            retry = not calling or isinstance(exc, (MemoryDecisionError, capture.SendDeferred))
+            traffic = getattr(getattr(self.context_store, "store", None), "traffic", None)
+            if traffic:
+                traffic.count("memory_shadow_retry_requested" if retry else "memory_shadow_unknown")
             trials.finish(task_id, token, "retry" if retry else "unknown", details)
             raise
         trials.finish(task_id, token, outcome, details)
         return {**packet, "processed": 0, "dry_run": True, "decisions": decisions, "outcome": outcome}
 
     def process_task(self, task_id: str) -> dict[str, Any]:
-        with journal.for_task(getattr(self.context_store, "store", None), task_id):
-            return self._process_task(task_id)
+        store = getattr(self.context_store, "store", None)
+        traffic = getattr(store, "traffic", None)
+        mode = "shadow" if self.dry_run else "publish"
+        prefix = "memory_" + mode + "_"
+        if traffic and not traffic.model_allowed("memory"):
+            traffic.count(prefix + "paused")
+            return {"ok": True, "processed": 0, "decisions": [], "events": [], "skipped": []}
+        token = memory_mode.set(mode)
+        try:
+            with journal.for_task(store, task_id):
+                packet = self._process_task(task_id)
+        except Exception:
+            if traffic:
+                traffic.count(prefix + "failed")
+            raise
+        finally:
+            memory_mode.reset(token)
+        if traffic:
+            events = packet.get("events") or []
+            skipped = packet.get("skipped") or []
+            if events or skipped:
+                traffic.count(prefix + "batches")
+                traffic.count(prefix + "evidence", len(events))
+            for item in skipped:
+                reason = item.get("reason")
+                if reason not in ("missing_or_invalid_source", "ineligible_information_type", "history_budget"):
+                    reason = "other"
+                traffic.count(prefix + reason)
+            for decision in packet.get("decisions") or []:
+                outcome = "candidate" if decision.get("dry_run") else "applied" if decision.get("applied") else "ignored"
+                traffic.count(prefix + outcome)
+        return packet
 
     def _process_task(self, task_id):
         if self.trials is not None:

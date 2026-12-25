@@ -1,4 +1,5 @@
 """Public commands and projections. No transport, dashboard or raw task responses."""
+from ..infrastructure.traffic import bind_project, count_event
 import json
 import re
 import uuid
@@ -61,6 +62,7 @@ def submit(runtime, digest, key, project_id, instruction):
         project = accounts.project(db, actor, project_id, config.repository)
         if not project or account["client_id"] != client:
             raise Failure(404)
+        bind_project(project_id)
         prior = db.execute(
             "SELECT m.*,r.binding_version FROM api_v1_requests r JOIN message_inbox m ON m.receipt_id=r.receipt_id "
             "WHERE r.client_id=? AND r.project_id=? AND r.key_digest=?", (client, project_id, key_hash)).fetchone()
@@ -72,6 +74,7 @@ def submit(runtime, digest, key, project_id, instruction):
             if json.loads(prior["payload"])["text"] != instruction:
                 raise Failure(409)
             row = prior
+            count_event(store, "duplicate_hits")
         else:
             event = _proposal(validate_event({
                 "source": "manual", "kind": "issue", "addressed": True, "external_id": external,
@@ -105,6 +108,7 @@ def _request(db, config, digest, identity, *, task=False):
     grant = accounts.project(db, actor, row["project_id"], config.repository)
     if not grant or grant["binding_version"] != row["binding_version"]:
         raise Failure(404)
+    bind_project(row["project_id"])
     return row, actor
 
 

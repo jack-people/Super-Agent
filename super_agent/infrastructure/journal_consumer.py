@@ -100,6 +100,9 @@ def recover(store, *, older_than=3600):
             db.execute("DELETE FROM interaction_bodies WHERE content_ref=?", (row["content_ref"],))
             db.execute("UPDATE interaction_contents SET redaction_state='expired' WHERE content_ref=?",
                        (row["content_ref"],))
+    traffic = getattr(store, "traffic", None)
+    if traffic and expired:
+        traffic.count("journal_contents_expired", len(expired))
     return len(attempts)
 
 

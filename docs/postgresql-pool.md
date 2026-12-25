@@ -29,7 +29,7 @@
 
 ## 查看运行指标
 
-从控制台服务读取 `GET /api/metrics`，新增的 `database` 字段随现有指标快照保存。单独请求 `GET /api/metrics?scope=database` 只读本进程的内存计数，即使业务连接全部占用也无需排队借连接。这个接口不执行探活查询。SQLite 仅报告后端和是否启用连接池。外部 v1 服务不提供内部指标接口。
+使用控制台会话或 X-Super-Agent-Token 读取 `GET /api/metrics`，其中 `database` 字段随现有指标快照保存。单独请求 `GET /api/metrics?scope=database` 只读本进程的内存计数，即使业务连接全部占用也无需排队借连接。这个接口不执行探活查询。SQLite 仅报告后端和是否启用连接池。外部 v1 服务不提供内部指标接口。详见[健康检查和运行监控](service-operations.md)。
 
 | 观察项 | 指标与诊断 |
 | --- | --- |

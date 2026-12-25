@@ -1,6 +1,7 @@
 """Shared dashboard queries, including scope checks used by both HTTP transports."""
 from ..domain.errors import UserError
 from ..application.progress import report
+from ..infrastructure.traffic import bind_project
 
 
 def scope_actor(app, query: dict) -> str | None:
@@ -100,6 +101,8 @@ def lookup_choice(app, choice_id: str, query: dict) -> dict | None:
 
 
 def metrics(app, params):
+    if params.get("scope") == ["runtime"]:
+        return {"runtime": app.monitor.snapshot()}
     if params.get("scope") == ["database"]:
         # Diagnostic path must work even if every database connection is busy.
         return {"database": app.store.database_metrics()}
@@ -112,6 +115,7 @@ def metrics(app, params):
         except Exception:
             budget = {"backend": "postgresql", "unavailable": True}
     return {**app.rsi.snapshot(), "budget": budget, "memory": app.memory.recall_metrics(),
+            "runtime": app.monitor.snapshot(),
             "memory_background": scheduler.status() if scheduler else {"enabled": False, "running": False}}
 
 
@@ -155,6 +159,7 @@ def traces(app):
 def task_detail(app, task_id):
     with app.store.tx(write=False) as db:
         bundle = app.store.task(task_id)
+        bind_project(bundle["task"].get("project_id"))
         bundle["progress"] = report(db, task_id)
     app.with_token_usage([bundle["task"]])
     return bundle

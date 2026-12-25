@@ -220,6 +220,27 @@ class Config:
     postgres_budget_ledger_id: str = ""
     memory_shadow_daily_calls: int = 100
     memory_shadow_daily_tokens: int = 1_000_000
+    # Per-process admission. Queue limits are enforced under a database lock.
+    http_submit_per_minute: int = 120
+    http_read_per_minute: int = 1200
+    http_control_per_minute: int = 120
+    http_max_concurrent: int = 12
+    http_max_per_client: int = 8
+    http_max_per_project: int = 8
+    http_max_streams: int = 32
+    http_streams_per_client: int = 8
+    http_streams_per_project: int = 8
+    inbox_max_pending: int = 1000
+    inbox_project_max_pending: int = 200
+    inbox_client_max_pending: int = 100
+    monitor_interval_seconds: int = 5
+    monitor_queue_age_seconds: int = 60
+    monitor_worker_stale_seconds: int = 90
+    monitor_disk_min_mb: int = 128
+    monitor_error_percent: int = 10
+    monitor_latency_ms: int = 3000
+    model_failure_threshold: int = 5
+    model_cooldown_seconds: int = 60
 
     def __post_init__(self):
         from uuid import UUID
@@ -229,7 +250,16 @@ class Config:
                 raise ValueError
         except ValueError:
             raise UserError("postgres_budget_ledger_id must be a canonical UUID or empty") from None
-        for name, low, high in (("memory_shadow_daily_calls", 1, 2**31 - 1),
+        for name in ("http_submit_per_minute", "http_read_per_minute", "http_control_per_minute",
+                     "http_max_concurrent", "http_max_per_client", "http_max_per_project",
+                     "http_max_streams", "http_streams_per_client", "http_streams_per_project",
+                     "inbox_max_pending", "inbox_project_max_pending", "inbox_client_max_pending",
+                     "monitor_queue_age_seconds", "monitor_worker_stale_seconds", "monitor_disk_min_mb",
+                     "monitor_latency_ms", "model_failure_threshold", "model_cooldown_seconds"):
+            if type(getattr(self, name)) is not int or not 1 <= getattr(self, name) <= 10**7:
+                raise UserError(f"{name} must be a positive integer up to 10000000")
+        for name, low, high in (("monitor_interval_seconds", 1, 300), ("monitor_error_percent", 1, 100),
+                                ("memory_shadow_daily_calls", 1, 2**31 - 1),
                                 ("memory_shadow_daily_tokens", 1, 2**53 - 1),
                                 ("postgres_pool_min_size", 0, 1024), ("postgres_pool_max_size", 1, 1024),
                                 ("postgres_pool_max_waiting", 1, 65536), ("postgres_statement_timeout_ms", 1, 2147483647),

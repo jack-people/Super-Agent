@@ -1,6 +1,7 @@
 """HTTP API with optional direct loopback dashboard access and signed GitHub intake."""
 from __future__ import annotations
 
+from .infrastructure.traffic import Overloaded, Request as Capacity
 from importlib.util import find_spec
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -161,13 +162,46 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
             finally:
                 app.event_bus.unsubscribe(thread_id, sub_q)
 
+        def send_response(self, code, message=None):
+            if hasattr(self, "capacity"):
+                self.capacity.status = code
+            super().send_response(code, message)
+
         def do_GET(self):
-            if not self.boundary():
-                return
+            self.dispatch(self.get_request)
+
+        def do_POST(self):
+            self.dispatch(self.post_request)
+
+        def dispatch(self, action):
             path = urlsplit(self.path).path
-            if path.endswith("/stream") and not self.local_dashboard(path) and not self.is_authenticated():
+            self.capacity = Capacity(app.traffic, self.command, path, "internal")
+            try:
+                if not self.boundary():
+                    return
+                if path in ("/api/metrics", "/api/metrics/history", "/api/alerts") and not self.is_authenticated():
+                    return self.send(401, {"error": "authentication required"})
+                action(path)
+            except Overloaded as exc:
+                self.send(exc.status, {"error": "capacity unavailable"},
+                          extra_headers=[("Retry-After", str(exc.retry_after))])
+            finally:
+                self.capacity.close()
+
+        def get_request(self, path):
+            if ((path.endswith("/stream") or path == "/api/dependencies")
+                    and not self.local_dashboard(path) and not self.is_authenticated()):
                 self.send(401, {"error": "authentication required"})
                 return
+            self.capacity.admit(self.client_address[0])
+            if path == "/health/live":
+                return self.send(200, {"live": True})
+            if path == "/health/ready":
+                ready = app.monitor.ready()
+                return self.send(200 if ready else 503, {"ready": ready},
+                                 extra_headers=[] if ready else [("Retry-After", "1")])
+            if path == "/api/alerts":
+                return self.send(200, app.monitor.alerts())
             try:
                 if path == "/":
                     query = parse_qs(urlsplit(self.path).query)
@@ -287,6 +321,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 self.send(400, {"error": access.error_message(exc)})
             except KeyError:
                 self.send(404, {"error": "task not found"})
+            except Overloaded:
+                raise
             except Exception:
                 self.send(500, {"error": "internal server error"})
 
@@ -297,10 +333,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 raise UserError("incomplete request body")
             return raw
 
-        def do_POST(self):
-            if not self.boundary():
-                return
-            path = urlsplit(self.path).path
+        def post_request(self, path):
             webhook = path == "/api/github/webhook"
             auth_session = path == "/api/auth/session"
             if webhook:
@@ -310,6 +343,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
             elif not auth_session and not self.local_dashboard(path) and not self.is_authenticated():
                 self.send(401, {"error": "valid session or X-Super-Agent-Token required"})
                 return
+            self.capacity.admit(self.client_address[0])
             try:
                 raw = self.body()
                 if webhook:
@@ -455,6 +489,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 self.send(404, {"error": "task not found"})
             except (TypeError, AttributeError):
                 self.send(400, {"error": "malformed event payload"})
+            except Overloaded:
+                raise
             except Exception:
                 self.send(500, {"error": "internal server error"})
 

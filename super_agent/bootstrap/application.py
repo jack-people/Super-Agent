@@ -1,3 +1,5 @@
+from ..application.health import ServiceMonitor
+from ..infrastructure.traffic import Traffic
 from dataclasses import replace
 import json
 import os
@@ -83,6 +85,7 @@ class Application:
             self.store.local_state_dir = self.state_dir
             self.store.model_settings_dir = self.budget_dir
             self.ledger = self.store.budget_ledger = budget_ledger(self.store, config, self.budget_dir)
+            self.traffic = self.store.traffic = Traffic(config)
             # Stage E: project registry service shared by the HTTP layer.
             self.projects = ProjectService(self.store, config, self.state_dir)
             self.context_store = (ContextStore(self.store)
@@ -174,6 +177,7 @@ class Application:
                 state_dir=self.state_dir,
             )
             self.github_poller = GitHubPoller(self.engine, config, client=github_client)
+            self.monitor = ServiceMonitor(self)
         except BaseException:
             try:
                 if hasattr(self, "store"):
@@ -272,9 +276,11 @@ class Application:
             self.workers.start()
         if self.memory_scheduler is not None:
             self.memory_scheduler.start()
+        self.monitor.start()
 
     def close(self):
         try:
+            self.monitor.close()
             self._stop_services()
         finally:
             try:
