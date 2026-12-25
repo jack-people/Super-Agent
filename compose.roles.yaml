@@ -1,0 +1,74 @@
+# Standalone, single-host example. The v1 listener stays inside the API network namespace.
+name: super-agent-roles
+x-runtime: &runtime
+  build:
+    context: .
+    args:
+      INSTALL_EXTRAS: postgres
+  environment:
+    SUPER_AGENT_DATABASE_URL: postgresql://super_agent_app@db:5432/super_agent
+    PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+  healthcheck:
+    disable: true
+  depends_on:
+    initialize:
+      condition: service_completed_successfully
+  volumes:
+    - runtime:/var/lib/super-agent
+    - type: bind
+      source: ${SUPER_AGENT_ROLE_CONFIG:?Set SUPER_AGENT_ROLE_CONFIG to a JSON file}
+      target: /etc/role.json
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  db:
+    image: postgres:19
+    environment:
+      POSTGRES_USER: super_agent_app
+      POSTGRES_DB: super_agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "super_agent_app", "-d", "super_agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  initialize:
+    <<: *runtime
+    volumes: []
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["--initialize-db"]
+
+  api:
+    <<: *runtime
+    volumes:
+      - type: bind
+        source: ${SUPER_AGENT_API_CONFIG:?Set SUPER_AGENT_API_CONFIG to a JSON file}
+        target: /etc/api.json
+        read_only: true
+        bind:
+          create_host_path: false
+    command: ["--role", "api", "--config", "/etc/api.json", "--state-dir", "/var/lib/super-agent", "--api-v1-port", "8766"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client as h; c=h.HTTPConnection('127.0.0.1',8766,timeout=3); c.request('GET','/health/live'); assert c.getresponse().status==200"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  coordinator:
+    <<: *runtime
+    command: ["--role", "coordinator", "--config", "/etc/role.json", "--state-dir", "/var/lib/super-agent"]
+
+  worker:
+    <<: *runtime
+    command: ["--role", "worker", "--config", "/etc/role.json", "--state-dir", "/var/lib/super-agent"]
+
+volumes:
+  data:
+  runtime:

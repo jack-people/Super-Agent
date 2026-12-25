@@ -1,5 +1,6 @@
 """Run with python -m super_agent, then open the printed local URL."""
 import argparse
+from contextlib import ExitStack
 from dataclasses import asdict
 import json
 import os
@@ -11,7 +12,9 @@ import sys
 import threading
 
 from . import __version__
+from .roles import DASHBOARD, ROLES
 from .core import Application, Config, UserError
+from .domain.errors import DatabaseUnavailable
 from .server import make_server, web_backend
 
 
@@ -27,7 +30,8 @@ def main():
     parser.add_argument("--web-backend", choices=("auto", "fastapi", "legacy"),
                         default=os.environ.get("SUPER_AGENT_WEB_BACKEND", "auto"),
                         help="use FastAPI when installed, or explicitly select the rollback listener")
-    parser.add_argument("--role", choices=("all", "control-plane", "worker"), default=None, help="runtime role: all (default), control-plane, or worker")
+    parser.add_argument("--role", choices=ROLES, default=None, help="override the configured service role")
+    parser.add_argument("--initialize-db", action="store_true", help="prepare PostgreSQL and exit without services")
     parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
     parser.add_argument("--windows-startup-check", choices=("prepare", "recheck"), help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -48,7 +52,28 @@ def main():
         config = Config(**values)
         if not 0 <= args.port <= 65535:
             raise UserError("port must be between 0 and 65535")
-        if config.runtime_role != "worker":
+        role = config.runtime_role
+        if args.initialize_db:
+            if args.windows_startup_check or not (args.database_url or "").startswith(("postgresql://", "postgres://")):
+                raise UserError("--initialize-db requires PostgreSQL and runs separately from startup")
+            from .infrastructure.postgres_store import PostgresStore
+            try:
+                PostgresStore(args.database_url, config=config).close()
+            except Exception:
+                raise UserError("PostgreSQL initialization failed. Check connectivity and schema permissions.") from None
+            print("PostgreSQL schema ready", flush=True)
+            return
+        if role == "api":
+            if args.host != "127.0.0.1" or args.web_backend == "legacy":
+                raise UserError("Standalone v1 requires loopback and FastAPI")
+            if not (args.database_url or "").startswith(("postgresql://", "postgres://")):
+                raise UserError("The api role requires a prepared PostgreSQL database")
+            try:
+                from .web_api.v1 import make_v1_server
+            except ImportError:
+                raise UserError("Install the Web dependencies to enable API v1") from None
+            port = args.port if config.api_v1_port is None else config.api_v1_port
+        if role in DASHBOARD:
             backend = web_backend(args.web_backend)
             if config.api_v1_port and config.api_v1_port == args.port:
                 raise UserError("The internal and external ports must differ")
@@ -68,15 +93,19 @@ def main():
             if os.name != "nt":
                 raise UserError("Windows launcher checks require Windows")
             from .infrastructure.windows_processes import startup_owners
-            owners = startup_owners(args.state_dir, args.port, config)
+            owners = startup_owners(args.state_dir, port if role == "api" else args.port, config)
+            if (role in ("api", "coordinator") and args.database_url
+                    and args.windows_startup_check == "prepare" and owners["host"]):
+                from .infrastructure.postgres_store import PostgresStore
+                PostgresStore(args.database_url, config=config, migrate=False).close()
             # Validate the receiver before displacing a live instance. Avoid importing
             # its SDK on every lock recheck or twice on an ordinary cold start.
-            if args.windows_startup_check == "prepare" and config.feishu_enabled and any(owners.values()):
+            if role in DASHBOARD and args.windows_startup_check == "prepare" and config.feishu_enabled and any(owners.values()):
                 from .adapters.feishu import check_dependencies
                 check_dependencies()
             print(json.dumps(owners))
             return
-        if config.feishu_enabled and config.runtime_role != "worker":
+        if config.feishu_enabled and role in DASHBOARD:
             from .adapters.feishu import check_dependencies
             check_dependencies()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -84,6 +113,15 @@ def main():
         if os.name == "nt" and config.runtime_role != "worker":
             from .infrastructure.windows_processes import HostStopEvent
             stop_event = HostStopEvent()
+        if role == "api":
+            from .bootstrap.api import ApiRuntime
+            app = ApiRuntime(args.state_dir, config, args.database_url)
+            external = make_v1_server(app, port)
+            external.start()
+            print(f"API v1: http://127.0.0.1:{external.server_port}/api/v1 | role=api", flush=True)
+            while not stopping.is_set() and not (stop_event and stop_event.is_set()):
+                external.handle_request()
+            return
         app = Application(args.state_dir, config, database_url=args.database_url, start_in_simulation=args.config is None)
         config = app.engine.config
         for dependency in app.dependency_probe.unhealthy():
@@ -97,7 +135,12 @@ def main():
         else:
             mode_label = "LOCAL PROCESS (UNSANDBOXED)"
 
-        if config.runtime_role == "worker":
+        if role == "coordinator":
+            app.start()
+            print(f"{product} | COORDINATOR | role=coordinator | Backend: {app.store.backend}", flush=True)
+            while not stopping.wait(0.3) and not (stop_event and stop_event.is_set()):
+                app.check_running()
+        elif role == "worker":
             app.start()
             print(f"{product} | WORKER ({mode_label}) | role=worker", flush=True)
             print(f"Repository: {config.repository} | Workers: {config.workers} | Backend: {app.store.backend}", flush=True)
@@ -143,11 +186,14 @@ def main():
                 print(f"Local API token (API / fallback): {token}", flush=True)
             print("Simulation is default. Local process execution is opt-in and is not a security sandbox. Ctrl+C to stop.", flush=True)
             while not stopping.is_set() and not (stop_event and stop_event.is_set()):
+                app.check_running()
                 if feishu_process is not None and feishu_process.poll() is not None:
                     raise UserError("Feishu receiver exited; check application credentials and event permissions")
                 if external:
                     external.check_running()
                 server.handle_request()
+    except DatabaseUnavailable:
+        parser.exit(1, "Database unavailable. Check connectivity and coordinator ownership.\n")
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(1, f"Startup error: {exc}\n")
     finally:
@@ -158,14 +204,15 @@ def main():
             except subprocess.TimeoutExpired:
                 feishu_process.kill()
                 feishu_process.wait()
-        if external:
-            external.server_close()
-        if server:
-            server.server_close()
-        if app:
-            app.close()
-        if stop_event:
-            stop_event.close()
+        with ExitStack() as cleanup:
+            if stop_event:
+                cleanup.callback(stop_event.close)
+            if app:
+                cleanup.callback(app.close)
+            if server:
+                cleanup.callback(server.server_close)
+            if external:
+                cleanup.callback(external.server_close)
 
 
 if __name__ == "__main__":

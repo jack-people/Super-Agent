@@ -128,7 +128,82 @@ class Delivery:
         self.complete(db, event, _decided(db, event)["id"], result)
 
 
-class MessageInbox:
+class ServiceIntake:
+    """The standalone API gets this writer only, with no claim or dispatch path."""
+
+    def __init__(self, store, config):
+        self.store = store
+        self.config = config
+
+    def wake(self):
+        # Independent consumers poll committed receipts. No local thread to signal.
+        pass
+
+    def _capacity(self, db, event):
+        # PostgreSQL serializes the final admission check, SQLite already holds BEGIN IMMEDIATE.
+        traffic = getattr(self.store, "traffic", None)
+        if not traffic:
+            return
+        traffic.ensure_writable()
+        self.store.lock_event_key(db, "capacity", "message_inbox")
+        cfg = self.config
+        row = db.execute(
+            "SELECT count(*) AS total, count(CASE WHEN actor=? THEN 1 END) AS client_count, "
+            "count(CASE WHEN project_id=? THEN 1 END) AS project_count FROM ("
+            "SELECT actor,project_id FROM message_inbox WHERE status IN ('queued','processing','needs_review') "
+            "UNION ALL SELECT actor,project_id FROM tasks WHERE status='queued') pending",
+            (event["actor"], event.get("project_id"))).fetchone()
+        if row["total"] >= cfg.inbox_max_pending:
+            traffic.count("queue_rejections")
+            raise Overloaded(503)
+        if cfg.runtime_role == "api" and row["total"] >= cfg.api_offline_max_pending:
+            from ..infrastructure.coordinator import available
+            if not available(db, cfg.repository):
+                traffic.count("coordinator_unavailable")
+                raise Overloaded(503)
+        if (row["client_count"] >= cfg.inbox_client_max_pending or
+                row["project_count"] >= cfg.inbox_project_max_pending):
+            traffic.count("queue_rejections")
+            raise Overloaded()
+
+    def _insert(self, db, event, thread_id, existing):
+        key = event.get("thread_key")
+        topic = receipts.encode([event["repository"], "thread" if key else "message", key or event["external_id"]])
+        self.store.lock_thread_key(db, "inbox:" + topic)
+        if key:
+            # Cover the interval before Router creates the first thread binding.
+            prior = db.execute(
+                "SELECT actor,project_id FROM message_inbox WHERE ordering_key=? "
+                "AND status IN ('queued','processing','needs_review') ORDER BY sequence LIMIT 1",
+                (topic,)).fetchone()
+            if prior and (prior["actor"], prior["project_id"]) != (event["actor"], event.get("project_id")):
+                raise ReceiptUnavailable()
+        if not existing:
+            self._capacity(db, event)
+        row = receipts.insert(db, event, topic, thread_id,
+                              historical_at=existing["created_at"] if existing else None)
+        if existing:
+            result = Router._duplicate(db, event, existing["payload"])
+            receipts.transition(db, row, "completed", result=result, event_id=existing["id"])
+            row = receipts.by_id(db, row["receipt_id"])
+        return row
+
+    def insert_service_request(self, db, event):
+        """Caller owns the event lock and commits the service mapping in this transaction."""
+        event, thread = _resolve(db, self.config, event)
+        if (thread or not event["actor"].startswith(service_accounts.PREFIX)
+                or not event["external_id"].startswith(service_accounts.PREFIX)
+                or not event["thread_key"].startswith(service_accounts.PREFIX)
+                or receipts.by_key(db, event["source"], event["external_id"]) or _decided(db, event)):
+            raise ReceiptUnavailable()
+        return self._insert(db, event, None, None)
+
+
+class MessageInbox(ServiceIntake):
+    @property
+    def config(self):
+        return self.engine.config
+
     def __init__(self, engine, *, lease_seconds=60, sync_wait=1.0, max_records=None):
         # The legacy max_records option no longer evicts durable idempotency keys.
         self.engine = engine
@@ -163,60 +238,6 @@ class MessageInbox:
         if resolved.get("project_id") != event.get("project_id"):
             raise ReceiptUnavailable()
         return resolved
-
-    def _capacity(self, db, event):
-        # PostgreSQL serializes the final admission check, SQLite already holds BEGIN IMMEDIATE.
-        traffic = getattr(self.store, "traffic", None)
-        if not traffic:
-            return
-        traffic.ensure_writable()
-        self.store.lock_event_key(db, "capacity", "message_inbox")
-        cfg = self.engine.config
-        row = db.execute(
-            "SELECT count(*) AS total, count(CASE WHEN actor=? THEN 1 END) AS client_count, "
-            "count(CASE WHEN project_id=? THEN 1 END) AS project_count FROM ("
-            "SELECT actor,project_id FROM message_inbox WHERE status IN ('queued','processing','needs_review') "
-            "UNION ALL SELECT actor,project_id FROM tasks WHERE status='queued') pending",
-            (event["actor"], event.get("project_id"))).fetchone()
-        if row["total"] >= cfg.inbox_max_pending:
-            traffic.count("queue_rejections")
-            raise Overloaded(503)
-        if (row["client_count"] >= cfg.inbox_client_max_pending or
-                row["project_count"] >= cfg.inbox_project_max_pending):
-            traffic.count("queue_rejections")
-            raise Overloaded()
-
-    def _insert(self, db, event, thread_id, existing):
-        key = event.get("thread_key")
-        topic = receipts.encode([event["repository"], "thread" if key else "message", key or event["external_id"]])
-        self.store.lock_thread_key(db, "inbox:" + topic)
-        if key:
-            # Cover the interval before Router creates the first thread binding.
-            prior = db.execute(
-                "SELECT actor,project_id FROM message_inbox WHERE ordering_key=? "
-                "AND status IN ('queued','processing','needs_review') ORDER BY sequence LIMIT 1",
-                (topic,)).fetchone()
-            if prior and (prior["actor"], prior["project_id"]) != (event["actor"], event.get("project_id")):
-                raise ReceiptUnavailable()
-        if not existing:
-            self._capacity(db, event)
-        row = receipts.insert(db, event, topic, thread_id,
-                              historical_at=existing["created_at"] if existing else None)
-        if existing:
-            result = Router._duplicate(db, event, existing["payload"])
-            receipts.transition(db, row, "completed", result=result, event_id=existing["id"])
-            row = receipts.by_id(db, row["receipt_id"])
-        return row
-
-    def insert_service_request(self, db, event):
-        """Caller owns the event lock and commits the service mapping in this transaction."""
-        event, thread = _resolve(db, self.engine.config, event)
-        if (thread or not event["actor"].startswith(service_accounts.PREFIX)
-                or not event["external_id"].startswith(service_accounts.PREFIX)
-                or not event["thread_key"].startswith(service_accounts.PREFIX)
-                or receipts.by_key(db, event["source"], event["external_id"]) or _decided(db, event)):
-            raise ReceiptUnavailable()
-        return self._insert(db, event, None, None)
 
     def accept(self, data):
         """Durable transaction boundary. A caller can lose the response and safely retry."""

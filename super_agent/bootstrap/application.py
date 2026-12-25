@@ -1,4 +1,5 @@
 from ..application.health import ServiceMonitor
+from ..roles import COORDINATION, EXECUTION
 from ..infrastructure.traffic import Traffic
 from dataclasses import replace
 import json
@@ -50,6 +51,11 @@ class Application:
         github_client=None,
         start_in_simulation=False,
     ):
+        if config.runtime_role == "api":
+            raise UserError("Use ApiRuntime for the isolated API")
+        self._started = self._closed = False
+        self._coordination_lock = None
+        self._database_url = database_url
         if config.cross_node_enabled:
             preflight = cross_node_preflight(config, dsn=database_url or "")
             if not preflight["ok"]:
@@ -57,8 +63,8 @@ class Application:
         self.state_dir = state_dir.resolve()
         self.budget_dir = Path(config.shared_state_dir) if config.cross_node_enabled else self.state_dir
         role = getattr(config, "runtime_role", "all")
-        if role == "control-plane":
-            lock_name = "control-plane.lock"
+        if role in ("control-plane", "coordinator"):
+            lock_name = role + ".lock"
         elif role == "worker":
             lock_name = f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}.lock"
         else:
@@ -82,7 +88,11 @@ class Application:
                     saved_mode = ""
                 default_mode = "simulation" if start_in_simulation else config.executor_mode
                 config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
-            self.store = create_store(self.state_dir, database_url, config=config)
+            if role in ("coordinator", "worker") and database_url:
+                from ..infrastructure.postgres_store import PostgresStore
+                self.store = PostgresStore(database_url, config=config, migrate=False)
+            else:
+                self.store = create_store(self.state_dir, database_url, config=config)
             self.store.local_state_dir = self.state_dir
             self.store.model_settings_dir = self.budget_dir
             self.ledger = self.store.budget_ledger = budget_ledger(self.store, config, self.budget_dir)
@@ -103,7 +113,8 @@ class Application:
             self.store.memory_config = config
             self.memory_scheduler = None
             background_gateway = model_gateway
-            if background_gateway is None and config.memory_enabled and config.memory_background_enabled:
+            memory_host = role in COORDINATION and config.memory_enabled and config.memory_background_enabled
+            if memory_host and background_gateway is None:
                 # Keep the scheduler independent from the request evaluator,
                 # but reuse the configured provider when one is available.
                 from ..adapters.models import HttpJsonModelGateway
@@ -111,7 +122,7 @@ class Application:
                         and getattr(config, "evaluator_endpoint", "")):
                     background_gateway = HttpJsonModelGateway(config)
             use_log = config.memory_background_source == "journal"
-            if (config.memory_enabled and config.memory_background_enabled
+            if (memory_host
                     and (use_log or self.context_store is not None)
                     and background_gateway is not None
                     and callable(getattr(background_gateway, "complete_text", None))):
@@ -263,28 +274,53 @@ class Application:
             return mode
 
     def start(self):
-        role = getattr(self.engine.config, "runtime_role", "all")
-        if role in ("all", "control-plane"):
-            self.jobs.recover_interrupted()
+        if self._closed:
+            raise UserError("Application has already stopped")
+        if self._started:
+            return
+        self._started = True
+        try:
+            self._start_services()
+        except BaseException:
+            self.close()
+            raise
+
+    def _start_services(self):
+        config = self.engine.config
+        role = config.runtime_role
+        if role in COORDINATION:
+            if self.store.backend == "postgresql":
+                from ..infrastructure.coordinator import Coordinator
+                self.store.coordinator = Coordinator(self._database_url, config)
+            else:
+                self._coordination_lock = StateLock(self.state_dir, "coordination.lock")
+            # PostgreSQL jobs lack an execution-owner proof. Do not interrupt
+            # every running job when starting another process or after a crash.
+            if self.store.backend == "sqlite" and role != "coordinator":
+                self.jobs.recover_interrupted()
             self.store.expire_stale_subscriptions()
+            if role != "all":
+                self.event_bus.start_cross_process_sync()
             self.inbox.start()
-        if role == "all":
+        if role in EXECUTION:
             self.workers.start()
+        if role in COORDINATION:
             self.outbox.start()
             self.watchdog.start()
             self.github_poller.start()
-        elif role == "control-plane":
-            self.event_bus.start_cross_process_sync()
-            self.outbox.start()
-            self.watchdog.start()
-            self.github_poller.start()
-        elif role == "worker":
-            self.workers.start()
-        if self.memory_scheduler is not None:
-            self.memory_scheduler.start()
+            if self.memory_scheduler is not None:
+                self.memory_scheduler.start()
         self.monitor.start()
 
+    def check_running(self):
+        owner = getattr(self.store, "coordinator", None)
+        if owner and owner.lost:
+            raise UserError("Coordinator ownership lost. Stop this host before restarting.")
+
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         try:
             self.monitor.close()
             self._stop_services()
@@ -292,6 +328,8 @@ class Application:
             try:
                 self.store.close()
             finally:
+                if self._coordination_lock:
+                    self._coordination_lock.close()
                 self.lock.close()
 
     def _stop_services(self):

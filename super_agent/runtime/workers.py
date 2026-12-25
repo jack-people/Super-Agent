@@ -85,7 +85,9 @@ class Workers:
             executor.set_snapshot_dir(self.snapshot_dir)
 
     def start(self):
-        self.engine.recover()
+        # A detached worker cannot infer that other workers stopped when it restarted.
+        if getattr(self.engine.config, "runtime_role", "all") == "all":
+            self.engine.recover()
         for i in range(self.engine.config.workers):
             thread = threading.Thread(target=self.loop, name=f"agent-worker-{i + 1}", daemon=False)
             thread.start()

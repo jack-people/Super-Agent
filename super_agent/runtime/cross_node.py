@@ -196,7 +196,7 @@ def cross_node_preflight(config: Any, *, runtime_root: Path | None = None,
     role = str(getattr(config, "runtime_role", "all") or "all")
     checks: dict[str, Any] = {
         "cross_node_enabled": {"ok": enabled, "reason": "" if enabled else "cross_node_disabled"},
-        "runtime_role": {"ok": role in ("all", "control-plane", "worker"), "reason": "", "role": role},
+        "runtime_role": {"ok": role in ("all", "control-plane", "coordinator", "worker"), "reason": "", "role": role},
     }
     if not enabled:
         return {"ok": False, "status": "blocked", "blocked": ["cross_node_enabled"],

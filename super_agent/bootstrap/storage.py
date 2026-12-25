@@ -39,7 +39,7 @@ def prepare_storage(state):
             and any((old / name).is_file() for name in ("host.lock", "super-agent.sqlite", "executor-mode", "feishu-inbox.sqlite"))):
         with ExitStack() as stack:
             # Do not fork a live host's event inbox or SQLite journal.
-            for name in ("host.lock", "control-plane.lock", "feishu.lock"):
+            for name in ("host.lock", "control-plane.lock", "coordinator.lock", "feishu.lock"):
                 stack.callback(StateLock(old, name).close)
             for name in ("super-agent.sqlite", "feishu-inbox.sqlite", "notifications.jsonl", "executor-mode"):
                 _copy_once(old / name, state / name)

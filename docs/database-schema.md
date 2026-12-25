@@ -12,7 +12,7 @@ SQLite 状态库默认为 `log/super-agent.sqlite`（WAL 模式）。飞书收�
 
 ## 1. 迁移与兼容
 
-- 启动时自动执行增量迁移，迁移前的旧库无需手工建表；V4 增加 `memory_entries`、FTS5 与滚动摘要，V5 增加 `background_jobs`、`realtime_events`、`threads.last_snapshot_id`，V6 增加 `worker_nodes` 与 `assignments.nudge_count`/`last_nudge_at`，V7 增加项目/工作项与 `ctx_*` 表，V8 增加 `tasks.current_assignment_id`、项目绑定字段与基线迁移表。
+- 默认合并模式在启动时自动执行增量迁移，旧库无需手工建表。V4 增加 `memory_entries`、FTS5 与滚动摘要，V5 增加 `background_jobs`、`realtime_events`、`threads.last_snapshot_id`，V6 增加 `worker_nodes` 与 `assignments.nudge_count`/`last_nudge_at`，V7 增加项目/工作项与 `ctx_*` 表，V8 增加 `tasks.current_assignment_id`、项目绑定字段与基线迁移表。
 - `migrate_context_schema(db, backend)` 依次登记上下文版本 5 和 6。首次升级到 6 会为原有记忆建立基线。升级前备份并停止旧写入进程，避免旧版本绕过来源校验。PostgreSQL 与 SQLite 共用表结构，使用 `?` 占位符由适配层转换。
 - V9 增加持久网页收件表。首次升级前停止新请求、排空旧进程的内存队列并备份主库。旧版未入库的请求无法从数据库恢复。旧 SQLite 进程不支持读取 V9，不要混用新旧写入进程。回退时保留新库并单独核对升级后的回执。
 - V10 新增 `task_directives`。升级前备份主库并停止所有旧写入进程和 Worker，避免旧进程忽略新限制。旧回执继续可查。旧订阅沿用原游标，不推断历史指令已经应用。离线迁移包含指令、工作集、检查点、工具意图及会话记录，已有外部快照仍需单独迁移和核对。
@@ -125,6 +125,12 @@ SQLite 状态库默认为 `log/super-agent.sqlite`（WAL 模式）。飞书收�
 | `api_v1_requests` | 以客户端 ID、项目 ID 和幂等键摘要为联合主键，唯一关联原始回执，记录受理时的项目绑定版本与授权版本。 |
 
 两张表在启动时幂等创建，并随 SQLite 到 PostgreSQL 的离线迁移复制。恢复旧备份可能恢复当时的授权和令牌摘要。重新开放入口或启动消费前应核对授权、重放撤销并按需轮换凭据。详见[服务账号操作说明](api-v1.md)。
+
+### 协调进程登记（仅 PostgreSQL）
+
+`runtime_coordinator` 保存一个数据库范围内的活动实例、仓库、持有代次、数据库会话 PID、就绪标记和心跳有效期。是否有效还取决于专用会话锁。恢复备份中的旧行不会恢复该锁。协调事务提交前核对持有权，下一任启动时递增代次。独立 API 和 Worker 不写此表。
+
+原有合并主机和带网页的控制面继续执行增量迁移。首次拆分部署先执行 `--initialize-db`，再启动 `api`、`coordinator` 和 `worker`。这三个角色连接 PostgreSQL 时检查已部署的主库结构。请参阅[独立部署说明](service-roles.md)。
 
 ## 3. 备份、恢复与回滚
 

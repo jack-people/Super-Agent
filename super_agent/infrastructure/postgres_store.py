@@ -10,10 +10,28 @@ from .projects import migrate_projects
 from .work_items import migrate_work_items
 
 
+def check_schema(db):
+    """Check the deployed schema without running even idempotent DDL."""
+    row = db.execute(
+        "SELECT max(version) AS v, count(*) AS n, NOT pg_is_in_recovery() AS primary_ok, "
+        "(SELECT max(version) FROM ctx_schema_version) AS ctx "
+        "FROM super_agent_schema_migrations WHERE version>=2").fetchone()
+    if not row["primary_ok"] or (row["v"], row["n"], row["ctx"]) != (13, 12, 6):
+        raise UserError("Incompatible PostgreSQL schema or read-only replica")
+    names = ("runtime_coordinator", "api_v1_clients", "api_v1_requests", "message_inbox",
+             "interaction_events", "interaction_versions", "interaction_counters", "memory_log_sources",
+             "projects", "project_access", "tasks", "tickets", "thread_bindings", "threads", "events",
+             "evaluations")
+    found = db.execute("SELECT count(*) AS n FROM pg_catalog.pg_tables "
+                       "WHERE schemaname=current_schema() AND tablename=ANY(?)", (list(names),)).fetchone()
+    if found["n"] != len(names):
+        raise UserError("Missing PostgreSQL tables. Run --initialize-db before starting split services")
+
+
 class PostgresStore(StoreQueries):
     backend = "postgresql"
 
-    def __init__(self, dsn: str, *, config=None):
+    def __init__(self, dsn: str, *, config=None, migrate=True):
         try:
             from .postgres_pool import PostgresPool
         except ImportError as exc:
@@ -21,11 +39,18 @@ class PostgresStore(StoreQueries):
         if config is None:
             from ..config import Config
             config = Config()
+        self.coordinator = None
         self._pool = PostgresPool(dsn, config)
         try:
-            self._migrate()
-        except BaseException:
+            if migrate:
+                self._migrate()
+            else:
+                with self.tx(write=False) as db:
+                    check_schema(db)
+        except BaseException as exc:
             self.close()
+            if not migrate and isinstance(exc, Exception) and not isinstance(exc, UserError):
+                raise UserError("Cannot open prepared PostgreSQL database. Check --initialize-db and connectivity") from None
             raise
 
     def lock_event_key(self, db, source, external_id):
@@ -144,6 +169,7 @@ class PostgresStore(StoreQueries):
         from ..runtime.context.storage import migrate_context_schema
         from .inbox_store import migrate_inbox
         from .budget_schema import migrate_budget
+        from .coordinator import DDL as coordination_ddl
 
         with self.tx() as db:
             # Serialize schema initialization across runtimes, including on an empty database.
@@ -154,6 +180,7 @@ class PostgresStore(StoreQueries):
             self._backfill_legacy_tasks(db)
             migrate_inbox(db)
             migrate_budget(db)
+            db.execute(coordination_ddl)
             for version in range(2, 14):
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(?,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING", (version,))
@@ -189,6 +216,8 @@ class PostgresStore(StoreQueries):
         migrate_projects(db, "postgres")
 
     def tx(self, *, write=True):
+        if write and self.coordinator and not self._pool.in_transaction():
+            return self.coordinator.transaction(self._pool)
         return self._pool.transaction(write=write)
 
     def independent_tx(self):
@@ -211,4 +240,8 @@ class PostgresStore(StoreQueries):
             db.execute("SELECT 1").fetchone()
 
     def close(self):
-        self._pool.close()
+        try:
+            self._pool.close()
+        finally:
+            if self.coordinator:
+                self.coordinator.close()

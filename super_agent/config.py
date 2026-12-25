@@ -1,3 +1,4 @@
+from .roles import ROLES
 from dataclasses import dataclass, field
 import math
 import re
@@ -233,6 +234,7 @@ class Config:
     http_streams_per_client: int = 8
     http_streams_per_project: int = 8
     inbox_max_pending: int = 1000
+    api_offline_max_pending: int = 64
     inbox_project_max_pending: int = 200
     inbox_client_max_pending: int = 100
     monitor_interval_seconds: int = 5
@@ -260,7 +262,7 @@ class Config:
                      "monitor_latency_ms", "model_failure_threshold", "model_cooldown_seconds"):
             if type(getattr(self, name)) is not int or not 1 <= getattr(self, name) <= 10**7:
                 raise UserError(f"{name} must be a positive integer up to 10000000")
-        for name, low, high in (("monitor_interval_seconds", 1, 300), ("monitor_error_percent", 1, 100),
+        for name, low, high in (("api_offline_max_pending", 0, 10**7), ("monitor_interval_seconds", 1, 300), ("monitor_error_percent", 1, 100),
                                 ("memory_shadow_daily_calls", 1, 2**31 - 1),
                                 ("memory_shadow_daily_tokens", 1, 2**53 - 1),
                                 ("postgres_pool_min_size", 0, 1024), ("postgres_pool_max_size", 1, 1024),
@@ -674,8 +676,12 @@ class Config:
         for item in required_checks:
             if not isinstance(item, str) or not item.strip() or len(item) > 80:
                 raise UserError("context_required_checks entries must be non-empty strings of at most 80 characters")
-        if self.runtime_role not in ("all", "control-plane", "worker"):
-            raise UserError("runtime_role must be all, control-plane, or worker")
+        if self.runtime_role not in ROLES:
+            raise UserError("runtime_role must be one of " + ", ".join(ROLES))
+        if self.runtime_role == "api" and self.workspace_mode != "isolated":
+            raise UserError("standalone API requires an isolated workspace")
+        if self.runtime_role == "coordinator" and self.feishu_enabled:
+            raise UserError("Feishu requires the loopback dashboard. Use control-plane or all.")
         if not isinstance(self.artifact_store_dir, str) or len(self.artifact_store_dir) > 500 or "\x00" in self.artifact_store_dir:
             raise UserError("artifact_store_dir must be a path string of at most 500 characters")
         if isinstance(self.cross_process_event_poll_interval, bool) or not isinstance(self.cross_process_event_poll_interval, (int, float)) or math.isnan(self.cross_process_event_poll_interval) or not 0.05 <= self.cross_process_event_poll_interval <= 30.0:

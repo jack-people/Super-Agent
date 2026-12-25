@@ -6,6 +6,9 @@ param(
     [string]$SandboxPython = "",
     [ValidateRange(1, 600)][int]$ServiceTimeout = 120,
     [ValidateSet("postgres", "sqlite")][string]$Database = "postgres",
+    [ValidateSet("all", "control-plane", "api", "coordinator", "worker")][string]$Role,
+    [ValidateRange(0, 65535)][int]$ApiV1Port,
+    [switch]$InitializeDb,
     [ValidateSet("auto", "fastapi", "legacy")][string]$WebBackend
 )
 $ErrorActionPreference = "Stop"
@@ -40,6 +43,13 @@ if (-not $dependencyConfig -and (Test-Path -LiteralPath 'config.local.json')) { 
 . (Join-Path $PSScriptRoot 'scripts\start-services.ps1')
 $arguments = @('-m', 'super_agent', '--port', "$Port", '--state-dir', $StateDir)
 if ($Config) { $arguments += @('--config', $Config) }
+if ($Role) { $arguments += @('--role', $Role) }
+if ($PSBoundParameters.ContainsKey('ApiV1Port')) { $arguments += @('--api-v1-port', "$ApiV1Port") }
+if ($InitializeDb) { $arguments += '--initialize-db' }
+$effectiveRole = $Role
+if (!$effectiveRole -and $dependencyConfig) {
+    $effectiveRole = (Get-Content -LiteralPath $dependencyConfig -Raw | ConvertFrom-Json).runtime_role
+}
 if ($WebBackend) { $arguments += @('--web-backend', $WebBackend) }
 
 # Preserve the caller's connection environment, including on failed startup.
@@ -48,9 +58,6 @@ $previousPassword = $env:PGPASSWORD
 $previousTimeout = $env:PGCONNECT_TIMEOUT
 try {
     $owners = $null
-    if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
-        $owners = Get-SuperAgentStartupOwners -PythonExe $pythonExe -LaunchArgs $arguments -Prepare
-    }
     if ($Database -eq 'sqlite') {
         $env:SUPER_AGENT_DATABASE_URL = $null
     } else {
@@ -83,7 +90,12 @@ try {
         }
         Write-Host "PostgreSQL readiness check: PASS ($target)" -ForegroundColor Green
     }
-    Start-SuperAgentDependencies -Config $dependencyConfig -PythonExe $pythonExe -StateDir $StateDir -PostgresService $PostgresService -SandboxPython $SandboxPython -TimeoutSeconds $ServiceTimeout
+    if (-not $InitializeDb -and [Environment]::OSVersion.Platform -eq 'Win32NT') {
+        $owners = Get-SuperAgentStartupOwners -PythonExe $pythonExe -LaunchArgs $arguments -Prepare
+    }
+    if (-not $InitializeDb -and $effectiveRole -ne 'api') {
+        Start-SuperAgentDependencies -Config $dependencyConfig -PythonExe $pythonExe -StateDir $StateDir -PostgresService $PostgresService -SandboxPython $SandboxPython -TimeoutSeconds $ServiceTimeout
+    }
     # Keep the existing host running until the replacement's dependencies are ready.
     if ($owners.host -or $owners.feishu) {
         Stop-SuperAgentHost -Owners $owners -PythonExe $pythonExe -LaunchArgs $arguments -TimeoutSeconds $ServiceTimeout

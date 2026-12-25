@@ -96,13 +96,17 @@ def startup_owners(state, port, config):
     if config.runtime_role == "worker":
         return {"host": None, "feishu": None}
     state = state.resolve()
-    name = "control-plane.lock" if config.runtime_role == "control-plane" else "host.lock"
+    if config.runtime_role == "coordinator":
+        return {"host": lock_owner(state / "coordinator.lock"), "feishu": None}
+    name = {"control-plane": "control-plane.lock", "api": "api.lock"}.get(config.runtime_role, "host.lock")
     host = lock_owner(state / name)
     listeners = listener_pids(port) if port else set()
     if listeners - {host}:
         owners = ", ".join(map(str, sorted(listeners)))
         raise UserError(f"Port {port} is in use by another process (PID {owners}). "
                         "Choose a different -Port or stop that listener first.")
+    if config.runtime_role == "api":
+        return {"host": host, "feishu": None}
     # An old host may have launched a receiver even if the new config disables it.
     receiver = lock_owner(state / "feishu.lock") if host or config.feishu_enabled else None
     return {"host": host, "feishu": receiver}

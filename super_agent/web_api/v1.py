@@ -135,6 +135,7 @@ class Boundary:
         self.app, self.runtime, self.port = app, runtime, port
         self.slots = asyncio.Semaphore(LIMIT)
         self.read_slots = asyncio.Semaphore(LIMIT)
+        self.probe_slot = asyncio.Semaphore(1)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -170,6 +171,23 @@ class Boundary:
             if (direct_peer(headers, request.client.host if request.client else "") != "127.0.0.1"
                     or boundary_error(headers, self.port) or "origin" in headers):
                 raise service.Failure(403)
+            if (getattr(self.runtime, "readiness", None) and request.method == "GET"
+                    and request.url.path in ("/health/live", "/health/ready")
+                    and not scope.get("query_string") and b"%" not in scope.get("raw_path", b"")
+                    and len(headers.getlist("content-length")) <= 1
+                    and headers.get("content-length", "0") == "0"
+                    and "transfer-encoding" not in headers):
+                result = {"live": True}
+                if request.url.path == "/health/ready":
+                    if self.probe_slot.locked():
+                        raise service.Failure(503)
+                    async with self.probe_slot:
+                        state = await run_in_threadpool(self.runtime.readiness)
+                    result = {"ready": state["ready"], "coordinator": state["coordinator"],
+                              "backlog": bool(state["pending"])}
+                response = (JSONResponse(result) if result.get("ready", True)
+                            else JSONResponse(result, 503, headers={"Retry-After": "1"}))
+                return await response(scope, receive, secured)
             if len(headers.getlist("authorization")) != 1:
                 raise service.Failure(401)
             if (scope.get("query_string") or b"%" in scope.get("raw_path", b"")

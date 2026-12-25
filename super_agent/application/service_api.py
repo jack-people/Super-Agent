@@ -28,9 +28,13 @@ def authorize(db, config, digest, scope=None):
     return actor, account
 
 
+def _config(runtime):
+    return runtime.config if hasattr(runtime, "config") else runtime.engine.config
+
+
 def authenticate(runtime, digest):
     with runtime.store.tx(write=False) as db:
-        actor, _ = authorize(db, runtime.engine.config, digest)
+        actor, _ = authorize(db, _config(runtime), digest)
         return receipts.digest(actor)[:12]
 
 
@@ -50,7 +54,7 @@ def _proposal(event):
 
 def submit(runtime, digest, key, project_id, instruction):
     """Admission and the client-to-receipt mapping have one durable commit point."""
-    store, config, inbox = runtime.store, runtime.engine.config, runtime.inbox
+    store, config, inbox = runtime.store, _config(runtime), runtime.inbox
     with store.tx() as db:
         actor, account = authorize(db, config, digest, "tasks:submit")
         client = account["client_id"]
@@ -134,7 +138,7 @@ def _public_text(text):
 
 
 def receipt(runtime, digest, identity):
-    config = runtime.engine.config
+    config = _config(runtime)
     with runtime.store.tx(write=False) as db:
         row, actor = _request(db, config, digest, identity)
         result = {"receipt_id": identity, "status": row["status"]}
@@ -167,7 +171,7 @@ def receipt(runtime, digest, identity):
 
 
 def task(runtime, digest, identity):
-    config = runtime.engine.config
+    config = _config(runtime)
     with runtime.store.tx(write=False) as db:
         row, actor = _request(db, config, digest, identity, task=True)
         current = _task(db, row, actor, config.repository)

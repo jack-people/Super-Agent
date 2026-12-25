@@ -58,7 +58,7 @@ class ServiceMonitor:
             if not all(t and t.is_alive() for t in (self.app.inbox._thread, self.app.watchdog.thread,
                                                    self.app.outbox.thread)):
                 return False
-        if self.role != "control-plane":
+        if self.role in ("all", "worker"):
             return any(t.is_alive() for t in self.app.workers.threads)
         return True
 
@@ -151,6 +151,10 @@ class ServiceMonitor:
         except Exception:
             issues["dependency_probe_failed"] = "critical" if self.role == "worker" else "warning"
             self.app.traffic.executor_available = False
+        owner = getattr(self.app.store, "coordinator", None)
+        if owner and not owner.heartbeat(not any(v == "critical" for v in issues.values())):
+            self.app.traffic.writable = False
+            issues["coordinator_lost"] = "critical"
         self._warnings(sample, issues)
         self._publish(sample, issues)
 

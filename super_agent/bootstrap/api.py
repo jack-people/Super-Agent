@@ -1,0 +1,50 @@
+"""Small v1 runtime. No internal HTTP host, workspace initialization, evaluator or consumer."""
+from pathlib import Path
+
+from ..application.inbox import ServiceIntake
+from ..domain.errors import UserError
+from ..infrastructure.coordinator import available
+from ..infrastructure.postgres_store import PostgresStore, check_schema
+from ..infrastructure.process_lock import StateLock
+from ..infrastructure.traffic import Traffic
+
+
+class ApiRuntime:
+    def __init__(self, state_dir, config, database_url):
+        if config.runtime_role != "api" or not (database_url or "").startswith(("postgres://", "postgresql://")):
+            raise UserError("The api role requires a prepared PostgreSQL database")
+        self.state_dir = Path(state_dir).resolve()
+        self.config = config
+        self.lock = StateLock(self.state_dir, "api.lock")
+        try:
+            self.traffic = Traffic(config)
+            self.store = PostgresStore(database_url, config=config, migrate=False)
+            self.store.traffic = self.traffic
+            self.inbox = ServiceIntake(self.store, config)
+        except BaseException:
+            self.lock.close()
+            raise
+
+    def readiness(self):
+        # Short bounded checks on demand, with no background poller.
+        try:
+            with self.store.monitor_tx() as db:
+                db.execute("SET LOCAL statement_timeout='750ms'")
+                check_schema(db)
+                online = available(db, self.config.repository)
+                depth = db.execute(
+                    "SELECT count(*) AS n FROM (SELECT receipt_id FROM message_inbox "
+                    "WHERE status IN ('queued','processing','needs_review') UNION ALL "
+                    "SELECT id FROM tasks WHERE status='queued') pending").fetchone()["n"]
+                limit = self.config.inbox_max_pending
+                if not online:
+                    limit = min(limit, self.config.api_offline_max_pending)
+                return {"ready": depth < limit, "coordinator": online, "pending": depth}
+        except Exception:
+            return {"ready": False, "coordinator": False, "pending": None}
+
+    def close(self):
+        try:
+            self.store.close()
+        finally:
+            self.lock.close()
