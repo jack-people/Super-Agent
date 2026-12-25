@@ -147,8 +147,8 @@ class WorkerBudget:
             raise BudgetExceeded("shared_budget_ledger_unavailable") from exc
 
     def _price(self, inputs, outputs):
-        if self.provider == "codex":
-            return 0  # Subscription usage has no DeepSeek API price.
+        if self.provider == "codex" or (self.provider or "").startswith("custom-"):
+            return 0  # Other providers have no configured DeepSeek API price.
         c = self.config
         cost = (Decimal(str(c.executor_input_usd_per_million)) * inputs
                 + Decimal(str(c.executor_output_usd_per_million)) * outputs)

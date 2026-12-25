@@ -1,4 +1,5 @@
 import json
+import re
 
 from .errors import UserError
 
@@ -30,8 +31,10 @@ def validate_event(data):
         raise UserError("addressed must be boolean")
     result = {key: data[key] for key in ("source", "external_id", "repository", "actor", "kind", "text", "addressed")}
     if "executor_provider" in data:
-        if data["source"] != "manual" or data["executor_provider"] not in ("deepseek", "codex"):
-            raise UserError("执行来源只能在手动任务中选择 DeepSeek 或 Codex。")
+        provider = data["executor_provider"]
+        if data["source"] != "manual" or not isinstance(provider, str) or not re.fullmatch(
+                r"deepseek|codex|custom-[0-9a-f]{32}", provider):
+            raise UserError("只有手动任务可以指定已配置的执行模型。")
         result["executor_provider"] = data["executor_provider"]
     thread_key = data.get("thread_key")
     if thread_key is not None:

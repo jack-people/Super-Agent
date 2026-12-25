@@ -10,6 +10,8 @@ python scripts/install_push_guard.py --repo /path/to/checkout --secrets-dir /pat
 
 secrets-dir 指向存放本机 config.local.json 或 .env.local 的目录。路径只保存在本地 Git 配置中。普通 git push 会先运行检查器。新建检出运行项目安装脚本即可启用，也可以使用上述命令单独安装。
 
+推送检查也拦截本机的 `.codex/`、`auth.json`、`models_cache.json`、`model-settings.json`、`model-library.json` 和 `model-keys/`。模型连接信息留在服务状态目录，密钥文件留在运行服务的用户目录。请勿把密钥复制到模型名称、文档或测试数据里。
+
 ## 同步推送
 
 完成提交后，在任一包含本工具的项目目录运行下面的命令。private 指向 Agent 仓库根目录，public 指向 Super-Agent 仓库根目录。

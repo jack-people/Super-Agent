@@ -2,6 +2,12 @@ __pycache__/
 *.py[cod]
 data/
 /log/
+.codex/
+.super-agent/model-keys/
+model-library.json
+model-settings.json
+models_cache.json
+auth.json
 /out/
 /workspaces/
 /.idea/

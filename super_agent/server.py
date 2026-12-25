@@ -111,7 +111,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     or not app.engine.config.local_dashboard_access):
                 return False
             if path in ("/api/status", "/api/route-traces", "/api/events", "/api/sidebar/delete",
-                        "/api/settings/tokens", "/api/settings/models"):
+                        "/api/settings/tokens", "/api/settings/models", "/api/settings/model-library"):
                 return True
             if path == "/api/receipts" or path.startswith("/api/receipts/"):
                 return True
@@ -511,7 +511,12 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                 if path == "/api/auth/logout":
                     self.send(200, {"authenticated": False}, extra_headers=[("Set-Cookie", self.session_cookie_header(clear=True))])
                     return
-                if path == "/api/settings/models":
+                if path == "/api/settings/model-library":
+                    from .model_management import manage
+                    if set(data) != {"action", "profile"}:
+                        raise UserError("请提供操作类型和模型信息。")
+                    self.send(200, manage(app.budget_dir, app.engine.config, data["action"], data["profile"]))
+                elif path == "/api/settings/models":
                     from .model_management import save_settings
                     if set(data) != {"roles"}:
                         raise UserError("请仅提供各环节的模型选择。")

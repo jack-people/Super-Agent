@@ -65,6 +65,18 @@ class SidebarApiTests(unittest.TestCase):
                         self.assertEqual(models["roles"]["executor"]["provider"], "deepseek")
                         self.assertNotIn("endpoint", json.dumps(models))
                         self.assertNotIn("api_key", json.dumps(models))
+                        library_url = "/api/settings/model-library"
+                        custom = dict(name="Local", model="local:one", kind="api",
+                                      base_url="http://127.0.0.1:11434/v1")
+                        for action in ("discover", "verify", "save", "remove"):
+                            self.assertEqual(request(library_url, dict(action=action, profile=custom))[0], 401)
+                        status, updated = request(library_url, dict(action="save", profile=custom), True)
+                        self.assertEqual(status, 200)
+                        profile = updated["profiles"][0]
+                        self.assertFalse(profile["has_key"])
+                        self.assertNotIn("slot", profile)
+                        self.assertEqual(request(library_url, dict(action="save",
+                            profile=dict(custom, command="unsupported")), True)[0], 400)
                         roles = models["roles"]
                         roles["planner"]["deepseek"] = "custom-plan"
                         self.assertEqual(request(endpoint, {"roles": roles}, True)[0], 200)
@@ -82,6 +94,9 @@ class SidebarApiTests(unittest.TestCase):
                         ledger = WorkerBudget(root / "worker-budget.sqlite", tid, app.engine.config)
                         ledger.settle(ledger.reserve(200, 100), dict(prompt_tokens=50, completion_tokens=15))
                     else:
+                        self.assertEqual(request(endpoint)[1]["profiles"], [profile])
+                        self.assertEqual(request(library_url, dict(action="remove",
+                            profile={"id": profile["id"]}))[1]["profiles"], [])
                         self.assertEqual(request(endpoint)[1]["roles"]["planner"]["deepseek"], "custom-plan")
                         self.assertEqual(request(endpoint, {"roles": roles})[0], 200)
                         self.assertEqual(request("/api/status")[1]["executor_task_tokens"], 50000)

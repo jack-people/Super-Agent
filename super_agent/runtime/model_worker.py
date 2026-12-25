@@ -179,7 +179,11 @@ class OpenAICompatibleChatClient:
             reservation = budget.reserve(len(body), self.max_tokens) if budget else None
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                opener = urllib.request.urlopen
+                if getattr(self, "profile_id", None):
+                    from ..model_library import open_request
+                    opener = open_request
+                with opener(req, timeout=self.timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
                 try:
                     parsed = json.loads(raw)
@@ -197,7 +201,7 @@ class OpenAICompatibleChatClient:
                 return result
             except urllib.error.HTTPError as exc:
                 try:
-                    err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                    err_body = "" if getattr(self, "profile_id", None) else exc.read().decode("utf-8", errors="replace")[:400]
                 except Exception:
                     err_body = ""
                 finally:
@@ -329,7 +333,8 @@ def run_tool_loop(
                     from copy import copy
                     review_budget = copy(budget)
                     review_budget.role = "context_review"
-                    review_budget.provider = "codex" if isinstance(reviewer, CodexClient) else "deepseek"
+                    review_budget.provider = getattr(reviewer, "profile_id", None) or (
+                        "codex" if isinstance(reviewer, CodexClient) else "deepseek")
                 options = {"budget": review_budget} if review_budget else {}
                 if type(reviewer) is OpenAICompatibleChatClient:
                     options["retry"] = False

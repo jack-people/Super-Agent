@@ -1,5 +1,6 @@
 """Noninteractive Codex transport. Workspace operations go through the worker's tool dispatcher."""
 from contextlib import contextmanager
+from functools import lru_cache
 import json
 import logging
 import os
@@ -14,10 +15,39 @@ import time
 import uuid
 
 
+@lru_cache(maxsize=1)
+def _desktop_cli():
+    """Look up the signed Windows Store package without touching the login profile."""
+    shell = Path(os.environ.get("SystemRoot", "")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not shell.is_absolute() or not shell.is_file():
+        return None
+    query = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+             "Get-AppxPackage -Name OpenAI.Codex | Where-Object {"
+             "$_.Name -eq 'OpenAI.Codex' -and $_.SignatureKind -eq 'Store' -and $_.Status -eq 'Ok'"
+             "} | Select-Object -First 1 -ExpandProperty InstallLocation")
+    try:
+        result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", query],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=7, check=True,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        root = Path(result.stdout.decode("utf-8-sig").strip())
+        binary = root / "app/resources/codex.exe"
+        if root.is_absolute() and binary.is_file():
+            return str(binary)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def executable():
     # Do not launch .cmd wrappers or resolve an executable relative to a task directory.
     name = "codex.exe" if os.name == "nt" else "codex"
     folders = [p for p in os.get_exec_path() if os.path.isabs(p)]
+    if os.name == "nt":
+        for folder in folders:
+            path = Path(folder) / name
+            if path.is_file():
+                return str(path)
+        return _desktop_cli()
     return shutil.which(name, path=os.pathsep.join(folders)) if folders else None
 
 

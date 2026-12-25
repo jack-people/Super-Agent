@@ -375,12 +375,13 @@ dialog::backdrop{background:#10111844}
 dialog[open]{display:flex;flex-direction:column}
 #trace-panel,#preferences{width:min(440px,94vw)}
 #settings{width:min(636px,94vw)}
-#task-provider{background:transparent;border:0;border-radius:6px;padding:4px 2px;color:var(--text-secondary);font-size:13px}
+#task-provider{background:transparent;border:0;border-radius:6px;padding:4px 2px;color:var(--text-secondary);font-size:13px;max-width:170px;text-overflow:ellipsis}
+#task-provider option{background:var(--bg);color:var(--text)}
 #task-provider:hover{background:var(--surface-muted)}
 #settings .settings-tabs{display:flex;padding:0 18px;gap:22px;border-bottom:1px solid var(--line)}
 .settings-tabs button{padding:12px 0 10px;color:var(--muted);border-bottom:2px solid transparent}
 .settings-tabs button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);font-weight:600}
-.model-row{display:grid;align-items:center;grid-template-columns:1.1fr 118px 1.55fr;gap:9px;padding:10px 0;border-bottom:1px solid var(--line)}
+.model-row{display:grid;align-items:center;grid-template-columns:1.1fr 1.2fr 1.55fr;gap:9px;padding:10px 0;border-bottom:1px solid var(--line)}
 .model-row select,.model-row input{width:100%;padding:6px 8px;font-size:13px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface)}
 .model-row input::placeholder{color:var(--muted);opacity:1}
 .model-row input:disabled{opacity:.6;background:var(--surface-subtle)}
@@ -390,6 +391,35 @@ dialog[open]{display:flex;flex-direction:column}
 #model-feedback{color:var(--success);overflow-wrap:anywhere}
 #model-feedback.invalid{color:var(--danger)}
 #model-actions{padding:12px 18px;border-top:1px solid var(--line)}
+.model-stack{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:10px 0 18px}
+.model-entry,.library-controls,.profile-buttons{display:flex;gap:9px;align-items:center}
+.model-entry{padding:12px}
+.model-entry+.model-entry{border-top:1px solid var(--line)}
+.model-entry>div{min-width:0;flex:1}
+.model-entry strong,.model-entry small{display:block;overflow-wrap:anywhere}
+.model-entry small{color:var(--muted);font-size:12px;margin-top:2px}
+.model-entry .model-mark{font:600 12px var(--mono);width:34px;height:34px;flex:none;display:grid;place-items:center;background:var(--surface-muted);color:var(--text-secondary);border-radius:9px}
+.model-entry .model-mark.api{background:var(--accent-soft);color:var(--accent)}
+.model-switch{width:32px;height:19px;padding:3px;background:var(--line-strong);border-radius:20px;flex:none}
+.model-switch:before{content:"";display:block;width:13px;height:13px;background:white;border-radius:50%;box-shadow:var(--shadow-sm)}
+.model-switch[aria-checked=true]{background:var(--accent)}
+.model-switch[aria-checked=true]:before{transform:translateX(13px)}
+.model-entry .btn{padding:4px 8px}
+#model-form{border-top:1px solid var(--line);padding-top:18px}
+#profile-editor fieldset{display:grid;grid-template-columns:1fr 1fr;gap:15px;border:none;margin:0;padding:0;min-width:0}
+#profile-editor label{display:block;font-weight:500;font-size:13px;min-width:0}
+#profile-editor input:not([type=checkbox]),#profile-editor select,#library-search{width:100%;margin-top:6px;color:var(--text);background:var(--surface);border:1px solid var(--line-strong);border-radius:8px;padding:8px 10px;font-size:13px}
+#profile-editor .wide{grid-column:1/-1}
+#profile-editor .profile-hint{font-weight:400;display:block;color:var(--muted);font-size:12px;margin:5px 0 0}
+#profile-editor .profile-buttons{justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:14px}
+#profile-remove{margin-right:auto}
+#profile-message{font-size:13px;color:var(--success);overflow-wrap:anywhere}
+#profile-message.invalid{color:var(--danger)}
+#profile-message:empty{display:none}
+.library-controls input{flex:1}
+.library-controls .btn{margin-top:6px}
+#library-list:empty{display:none}
+#usage-summary small{overflow-wrap:anywhere}
 .usage-detail{font-size:13px;margin-top:8px;color:var(--text-secondary)}
 .usage-line{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
 #settings h3{font-size:15px;margin:0 0 8px}
@@ -476,7 +506,12 @@ dialog[open]{display:flex;flex-direction:column}
   .chat-main{border:0}
 }
 @media (max-width:640px){
-  .model-row{grid-template-columns:minmax(0,1fr) 118px;gap:6px}
+  .model-row{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:6px}
+  #profile-editor fieldset{grid-template-columns:minmax(0,1fr);gap:12px}
+  .model-entry .model-mark{display:none}
+  .model-entry{padding:10px;gap:7px}
+  .model-entry .badge{font-size:11px;padding:1px 5px}
+  #profile-editor .profile-buttons .btn{padding:6px 8px}
   .model-row input{grid-column:1/-1}
   #task-provider{font-size:12px;max-width:94px}
   .token-row{padding-inline:0;gap:8px;font-size:13px}
@@ -692,14 +727,55 @@ dialog[open]{display:flex;flex-direction:column}
     <button id="tab-models" aria-pressed="false" aria-controls="model-pane">模型管理</button>
   </nav>
   <div class="dialog-body" id="model-pane" hidden>
-    <div class="model-status"><strong>默认执行模型</strong><span id="codex-status" class="badge"></span></div>
-    <p>可输入模型 ID 或从建议中选择。确认需求后锁定执行模型，重试沿用原选择。选择 Codex 会把该环节的内容发给本机 CLI 使用的账号。</p>
+    <div id="model-main">
+    <div class="model-status"><strong>我的模型</strong><button id="library-add" class="btn primary">＋ 添加模型</button></div>
+    <p>添加自己的 API 或本地模型。启用后，可在任务输入框和下方各环节中选择。</p>
+    <input type="search" id="library-search" aria-label="搜索模型" placeholder="搜索名称或模型 ID" hidden>
+    <div class="model-stack" id="library-list"></div>
     <form id="model-form">
+      <div class="model-status"><strong>环节分配</strong><span class="token-sub">可单独为每个环节选模型</span></div>
+      <p>“任务执行”是新任务的默认模型。确认需求后锁定执行模型，重试沿用原选择。</p>
       <datalist id="deepseek-ids"></datalist>
       <datalist id="codex-ids"></datalist>
       <div id="model-rows"></div>
     </form>
-    <p style="margin:14px 0 0">留空使用配置文件或 Codex CLI 默认模型。修改模型不会开启已关闭的功能。</p>
+    <p style="margin:14px 0 0">内置模型 ID 留空时使用原配置。修改模型不会开启已关闭的功能。</p>
+    </div>
+    <form id="profile-editor" autocomplete="off" hidden>
+      <div class="model-status"><button type="button" id="profile-back" class="btn">‹ 返回模型库</button><strong id="profile-heading">添加模型</strong></div>
+      <fieldset id="profile-fields">
+        <label>接入方式<select id="profile-kind">
+          <option value="api">OpenAI 兼容 API</option><option value="ollama">Ollama 本地服务</option>
+          <option value="lmstudio">LM Studio 本地服务</option><option value="codex">Codex CLI</option>
+        </select></label>
+        <label>显示名称<input id="profile-alias" maxlength="60" placeholder="留空使用模型 ID"></label>
+        <label class="wide" id="profile-url-field">服务地址 · Base URL
+          <input id="profile-url" type="url" maxlength="500" placeholder="https://api.example.com/v1" spellcheck="false">
+          <span class="profile-hint">使用 Chat Completions 接口。远程服务需使用 HTTPS，本机可以使用 HTTP。</span>
+        </label>
+        <div class="wide" id="profile-key-field">
+          <label>API Key<input id="profile-key" type="password" autocomplete="new-password" maxlength="4096" placeholder="无需认证的服务可留空"></label>
+          <span class="profile-hint">由服务账户保存在项目目录外，保存后不会回显。更换服务地址需要重新授权。</span>
+          <label id="profile-clear-field" hidden><input id="profile-clear" type="checkbox"> 清除已保存的密钥</label>
+        </div>
+        <div id="profile-cli" class="wide profile-hint" hidden>使用运行 Super-Agent 的本机 Codex CLI 登录。所选环节的内容会发送给该账号对应的服务。</div>
+        <div class="wide"><label for="profile-model">模型 ID</label>
+          <div class="library-controls"><input id="profile-model" list="profile-options" maxlength="120" required placeholder="手动填写或获取模型列表" spellcheck="false">
+            <button type="button" class="btn" id="profile-discover">获取模型</button></div>
+          <datalist id="profile-options"></datalist>
+          <select id="profile-select" aria-label="选择获取的模型" hidden></select>
+        </div>
+        <label>上下文窗口 · Token<input id="profile-window" type="number" min="1024" max="2147483647" step="1" placeholder="自动识别"></label>
+        <label style="align-self:center"><input type="checkbox" id="profile-enabled" checked> 启用此模型</label>
+        <div class="wide profile-hint">请确认服务可信。验证会发送一条简短测试消息，可能产生少量费用。执行任务还需要模型支持工具调用。</div>
+        <div id="profile-message" role="status" class="wide"></div>
+        <div class="wide profile-buttons">
+          <button id="profile-remove" type="button" class="btn danger" hidden>删除</button>
+          <button id="profile-verify" type="button" class="btn">验证连接</button>
+          <button id="profile-save" class="btn primary" type="submit">保存模型</button>
+        </div>
+      </fieldset>
+    </form>
   </div>
   <div id="model-actions" class="setting-line" hidden>
     <span id="model-feedback" role="status"></span>
@@ -1150,9 +1226,26 @@ dialog[open]{display:flex;flex-direction:column}
   $('profile').addEventListener('click', () => $('preferences').showModal());
   $('preferences-close').addEventListener('click', () => $('preferences').close());
 
-  let modelSettings = null, editingRoles = null, savingModels = false;
+  let modelSettings = null, editingRoles = null, savingModels = false, editingProfile = null;
+  let libraryBusy = false, editorVersion = 0;
   const providerNames = {deepseek:'DeepSeek', codex:'Codex', inherit:'跟随执行模型'};
   const providerDrafts = new Map();
+  const modelProfiles = () => modelSettings?.profiles || [];
+  const findProfile = id => modelProfiles().find(p => p.id === id);
+  function modelLabel(id) {
+    return providerNames[id] || findProfile(id)?.name || '已移除的模型 · ' + id.slice(-6);
+  }
+  function fillSources(select, inherit = false) {
+    const keys = [...(inherit ? ['inherit'] : []), 'deepseek', 'codex',
+                  ...modelProfiles().filter(p => p.enabled).map(p => p.id)];
+    select.replaceChildren(...keys.map(key => {
+      const option = node('option', modelLabel(key));
+      option.value = key;
+      option.disabled = (key === 'codex' || findProfile(key)?.kind === 'codex') && !modelSettings.codex_available;
+      return option;
+    }));
+  }
+  let taskSources = '';
   function taskPicker() {
     const picker = $('task-provider');
     picker.hidden = !modelSettings?.per_task || state.status?.mode !== 'direct_model' || !isAuthed();
@@ -1162,13 +1255,201 @@ dialog[open]{display:flex;flex-direction:column}
     const active = task && ['queued','running','pausing','paused'].includes(task.status);
     const draft = state.detailBundle?.thread?.status === 'awaiting_clarification'
       ? state.detailBundle.thread_events?.slice().reverse().find(e => e.execution_model)?.execution_model : null;
-    picker.value = (active ? task.execution_model?.provider : providerDrafts.get(draftSlot()) || draft?.provider)
+    const selected = (active ? task.execution_model?.provider : providerDrafts.get(draftSlot()) || draft?.provider)
       || modelSettings.roles.executor.provider;
+    const known = ['deepseek','codex'].includes(selected) || findProfile(selected)?.enabled;
+    const missing = !known && (active || draft?.provider === selected) ? selected : '';
+    const signature = JSON.stringify([modelSettings.codex_available, modelProfiles(), missing]);
+    if (taskSources !== signature) {
+      fillSources(picker);
+      if (missing) {
+        const unavailable = node('option', '模型不可用');
+        unavailable.disabled = true;
+        unavailable.value = missing;
+        picker.append(unavailable);
+      }
+      taskSources = signature;
+    }
+    picker.value = known || missing ? selected : modelSettings.roles.executor.provider;
     picker.disabled = Boolean(active);
-    $('task-codex').disabled = !modelSettings.codex_available;
     picker.title = active ? '正在执行的任务沿用原模型' : '本次任务执行模型 · ' +
-      (modelSettings.roles.executor[picker.value] || (picker.value === 'codex' ? 'CLI 默认模型' : modelSettings.defaults.executor));
+      (findProfile(picker.value)?.model || modelSettings.roles.executor[picker.value] ||
+       (picker.value === 'codex' ? 'CLI 默认模型' : modelSettings.defaults.executor));
   }
+  function renderLibrary() {
+    const data = modelSettings;
+    $('library-add').disabled = libraryBusy || !data;
+    $('library-search').hidden = modelProfiles().length < 4;
+    const query = $('library-search').hidden ? '' : $('library-search').value.trim().toLowerCase();
+    const entries = [];
+    function addEntry(name, subtitle, mark, profile, status) {
+      if (!(name + ' ' + subtitle).toLowerCase().includes(query)) return;
+      const row = node('div', undefined, 'model-entry');
+      const info = node('div');
+      info.append(node('strong', name), node('small', subtitle));
+      row.append(node('span', mark, 'model-mark' + (profile ? ' api' : '')), info);
+      if (!profile) {
+        row.append(node('span', status, 'badge' + (mark === 'CLI' && data.codex_available ? ' accepted' : '')));
+      } else {
+        const edit = node('button', '编辑', 'btn');
+        edit.setAttribute('aria-label', '编辑 ' + name);
+        edit.addEventListener('click', () => openEditor(profile));
+        const toggle = node('button', undefined, 'model-switch');
+        toggle.setAttribute('role', 'switch');
+        toggle.setAttribute('aria-label', '启用 ' + name);
+        toggle.setAttribute('aria-checked', String(profile.enabled));
+        toggle.addEventListener('click', () => {
+          const {has_key, ...fields} = profile;
+          return libraryAction('save', {...fields, enabled:!profile.enabled}, false);
+        });
+        edit.disabled = toggle.disabled = libraryBusy;
+        row.append(edit, toggle);
+      }
+      entries.push(row);
+    }
+    addEntry('DeepSeek', data.roles.executor.deepseek || data.defaults.executor || '使用现有服务配置', 'DS', null, '内置');
+    addEntry('Codex', '使用本机 CLI 登录 · 任务内容会发送至该账号', 'CLI', null,
+             data.codex_available ? '已检测到 CLI' : '未检测到 CLI');
+    for (const p of modelProfiles()) {
+      const kind = p.kind === 'codex' ? 'Codex CLI' : p.has_key ? 'API · 已配置密钥' : 'API · 无密钥';
+      addEntry(p.name, p.model + ' · ' + kind, p.kind === 'codex' ? 'CLI' : 'API', p);
+    }
+    $('library-list').replaceChildren(...(entries.length ? entries : [node('div','没有匹配的模型','sidebar-empty')]));
+  }
+  const presets = {ollama:'http://127.0.0.1:11434/v1', lmstudio:'http://127.0.0.1:1234/v1'};
+  function profileFeedback(msg = '', invalid = false) {
+    $('profile-message').className = 'wide' + (invalid ? ' invalid' : '');
+    $('profile-message').textContent = msg;
+  }
+  function clearChoices() {
+    $('profile-options').replaceChildren();
+    $('profile-select').replaceChildren();
+    $('profile-select').hidden = true;
+    profileFeedback();
+  }
+  function setEditorKind(reset) {
+    const kind = $('profile-kind').value;
+    const cli = kind === 'codex';
+    $('profile-url-field').hidden = $('profile-key-field').hidden = cli;
+    $('profile-cli').hidden = !cli;
+    $('profile-url').required = !cli;
+    $('profile-clear-field').hidden = !editingProfile?.has_key;
+    if (reset) {
+      $('profile-url').value = presets[kind] || '';
+      $('profile-key').value = '';
+      $('profile-clear').checked = false;
+      $('profile-model').value = '';
+    }
+    $('profile-key').disabled = $('profile-clear').checked;
+    clearChoices();
+  }
+  function openEditor(p = null) {
+    if (libraryBusy) return;
+    editorVersion++;
+    editingProfile = p;
+    $('model-main').hidden = $('model-actions').hidden = true;
+    $('profile-editor').hidden = false;
+    $('profile-heading').textContent = p ? '编辑模型' : '添加模型';
+    $('profile-kind').value = Object.keys(presets).find(k => presets[k] === p?.base_url) || p?.kind || 'api';
+    $('profile-alias').value = p?.name || '';
+    $('profile-url').value = p?.base_url || '';
+    $('profile-key').value = '';
+    $('profile-key').placeholder = p?.has_key ? '已保存，留空保持不变' : '无需认证的服务可留空';
+    $('profile-clear').checked = false;
+    $('profile-window').value = p?.window || '';
+    $('profile-model').value = p?.model || '';
+    $('profile-enabled').checked = p?.enabled ?? true;
+    $('profile-remove').hidden = !p;
+    setEditorKind(false);
+    $('model-pane').scrollTop = 0;
+    $('profile-kind').focus();
+  }
+  function closeEditor() {
+    editorVersion++;
+    editingProfile = null;
+    $('profile-key').value = '';
+    $('profile-editor').hidden = true;
+    $('model-main').hidden = false;
+    $('model-actions').hidden = $('model-pane').hidden;
+    clearChoices();
+  }
+  function profileDraft() {
+    const cli = $('profile-kind').value === 'codex';
+    return {id:editingProfile?.id || '', name:$('profile-alias').value.trim(), kind:cli ? 'codex' : 'api',
+      base_url:cli ? '' : $('profile-url').value.trim(), model:$('profile-model').value.trim(),
+      key:cli ? '' : $('profile-key').value.trim(), clear_key:cli || $('profile-clear').checked,
+      window:Number($('profile-window').value || 0), enabled:$('profile-enabled').checked};
+  }
+  async function libraryAction(action, profile, editor = true) {
+    if (libraryBusy || !isAuthed()) return;
+    const version = editorVersion;
+    const feedback = editor ? profileFeedback : modelFeedback;
+    libraryBusy = $('profile-fields').disabled = true;
+    $('model-apply').disabled = true;
+    feedback(action === 'verify' ? '正在验证连接…' : '正在处理…');
+    try {
+      const result = await api('/api/settings/model-library', {action, profile}, {timeoutMs:50000});
+      if (action === 'save' || action === 'remove') {
+        modelSettings = result;
+        if (editingRoles) {
+          for (const [role, spec] of Object.entries(editingRoles)) {
+            if (!providerNames[spec.provider] && !findProfile(spec.provider)?.enabled)
+              editingRoles[role] = {...result.roles[role]};
+          }
+        }
+        usageSignature = '';
+        taskPicker();
+        if (version === editorVersion) {
+          closeEditor();
+          modelFeedback(action === 'remove' ? '已删除模型' : '已保存，可在任务或环节中选择');
+        }
+      } else if (version === editorVersion && action === 'discover') {
+        const names = result.models || [];
+        const options = () => names.map(name => { const opt = node('option',name); opt.value = name; return opt; });
+        $('profile-options').replaceChildren(...options());
+        const placeholder = node('option', '选择获取的模型');
+        placeholder.value = '';
+        $('profile-select').replaceChildren(placeholder, ...options());
+        $('profile-select').hidden = !names.length;
+        feedback(names.length ? '已获取 ' + names.length + ' 个模型' : '未找到候选模型，请手动填写 ID。');
+      } else if (version === editorVersion) feedback('连接成功，模型已返回文本。');
+    } catch (err) {
+      if (version === editorVersion) feedback(err.message, true);
+    } finally {
+      libraryBusy = $('profile-fields').disabled = false;
+      if (modelSettings) renderModelSettings();
+    }
+  }
+  $('library-add').addEventListener('click', () => openEditor());
+  $('library-search').addEventListener('input', renderLibrary);
+  $('profile-back').addEventListener('click', closeEditor);
+  $('profile-kind').addEventListener('change', () => setEditorKind(true));
+  $('profile-url').addEventListener('input', () => {
+    $('profile-key').value = '';
+    clearChoices();
+  });
+  $('profile-key').addEventListener('input', clearChoices);
+  $('profile-model').addEventListener('input', () => profileFeedback());
+  $('profile-select').addEventListener('change', () => {
+    if ($('profile-select').value) $('profile-model').value = $('profile-select').value;
+    profileFeedback();
+  });
+  $('profile-clear').addEventListener('change', () => {
+    $('profile-key').value = '';
+    $('profile-key').disabled = $('profile-clear').checked;
+    clearChoices();
+  });
+  $('profile-verify').addEventListener('click', () => libraryAction('verify', profileDraft()));
+  $('profile-discover').addEventListener('click', () => libraryAction('discover', profileDraft()));
+  $('profile-editor').addEventListener('submit', event => {
+    event.preventDefault();
+    return libraryAction('save', profileDraft());
+  });
+  $('profile-remove').addEventListener('click', () => {
+    if (editingProfile && window.confirm('删除此模型和已保存的密钥？引用此模型的待执行任务将无法继续。'))
+      return libraryAction('remove', {id:editingProfile.id});
+  });
+  $('settings').addEventListener('close', closeEditor);
   $('task-provider').addEventListener('change', () => {
     providerDrafts.set(draftSlot(), $('task-provider').value);
     taskPicker();
@@ -1178,6 +1459,7 @@ dialog[open]{display:flex;flex-direction:column}
     $('model-feedback').className = invalid ? 'invalid' : '';
   }
   function settingsTab(models) {
+    closeEditor();
     $('tab-models').setAttribute('aria-pressed', String(models));
     $('tab-tokens').setAttribute('aria-pressed', String(!models));
     $('token-pane').hidden = models;
@@ -1199,11 +1481,10 @@ dialog[open]{display:flex;flex-direction:column}
   }
   function renderModelSettings() {
     const data = modelSettings;
-    $('model-apply').disabled = !isAuthed() || !data || savingModels;
+    $('model-apply').disabled = !isAuthed() || !data || savingModels || libraryBusy;
     if (!data) { $('model-rows').replaceChildren(); return; }
     if (!editingRoles) editingRoles = JSON.parse(JSON.stringify(data.roles));
-    $('codex-status').textContent = data.codex_available ? '已检测到 Codex CLI' : '未检测到 Codex CLI';
-    $('codex-status').className = 'badge ' + (data.codex_available ? 'accepted' : 'blocked');
+    renderLibrary();
     const sections = {planner:'需求与路由', context_review:'执行与验收', summary:'对话与后台'};
     for (const [key, candidates] of [['deepseek', Object.values(data.defaults)], ['codex', data.codex_models || []]]) {
       const options = [...new Set(candidates.filter(Boolean))].map(name => {
@@ -1220,21 +1501,17 @@ dialog[open]{display:flex;flex-direction:column}
       const row = node('div', undefined, 'model-row');
       const select = node('select');
       select.setAttribute('aria-label', label + '来源');
-      for (const key of (role === 'context_review' ? ['inherit','deepseek','codex'] : ['deepseek','codex'])) {
-        const option = node('option', providerNames[key]);
-        option.value = key;
-        option.disabled = key === 'codex' && !data.codex_available;
-        select.append(option);
-      }
+      fillSources(select, role === 'context_review');
       select.value = spec.provider;
       const field = node('input');
       field.maxLength = 120;
       field.autocomplete = 'off';
       field.setAttribute('aria-label', label + '模型 ID');
       function showModel() {
-        field.disabled = spec.provider === 'inherit' || savingModels;
+        const profile = findProfile(spec.provider);
+        field.disabled = Boolean(profile) || spec.provider === 'inherit' || savingModels;
         field.setAttribute('list', spec.provider + '-ids');
-        field.value = spec[spec.provider] || '';
+        field.value = profile?.model || spec[spec.provider] || '';
         field.placeholder = spec.provider === 'inherit' ? '与本次执行相同' :
           spec.provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '配置文件默认模型';
       }
@@ -1253,7 +1530,7 @@ dialog[open]{display:flex;flex-direction:column}
   }
   $('model-form').addEventListener('submit', async event => {
     event.preventDefault();
-    if (savingModels || !editingRoles || !isAuthed()) return;
+    if (savingModels || libraryBusy || !editingRoles || !isAuthed()) return;
     savingModels = true;
     renderModelSettings();
     modelFeedback('正在保存…');
@@ -1308,10 +1585,9 @@ dialog[open]{display:flex;flex-direction:column}
       for (const entry of task.token_usage?.breakdown || []) {
         if (entry.total_tokens != null) bySource[entry.provider] = (bySource[entry.provider] || 0) + entry.total_tokens;
       }
-      totals.deepseek += bySource.deepseek || 0;
-      totals.codex += bySource.codex || 0;
+      for (const [key, n] of Object.entries(bySource)) totals[key] = (totals[key] || 0) + n;
       if (Object.keys(bySource).length) counts.append(node('span', Object.entries(bySource)
-        .map(([key, n]) => providerNames[key] + ' ' + formatTokens(n)).join(' · '), 'token-sub'));
+        .map(([key, n]) => modelLabel(key) + ' ' + formatTokens(n)).join(' · '), 'token-sub'));
       if (pending) counts.append(node('span', pending, 'token-pending token-sub'));
       row.append(info, counts);
       row.addEventListener('click', () => {
@@ -1324,10 +1600,10 @@ dialog[open]{display:flex;flex-direction:column}
     summary.hidden = !totals.all;
     summary.replaceChildren(...Object.entries(totals).map(([key, value]) => {
       const stat = node('div');
-      stat.append(node('small', providerNames[key] || '近期合计'), node('strong', formatTokens(value)));
+      stat.append(node('small', key === 'all' ? '近期合计' : modelLabel(key)), node('strong', formatTokens(value)));
       return stat;
     }));
-    const historical = totals.all - totals.deepseek - totals.codex;
+    const historical = totals.all - Object.entries(totals).reduce((n, [k,v]) => k === 'all' ? n : n + v, 0);
     if (historical > 0) summary.append(node('span', '合计含 ' + formatTokens(historical) + ' 个未区分来源的历史 Token', 'token-sub'));
     $('token-history').replaceChildren(...(rows.length ? rows : [node('div', '暂无任务记录', 'sidebar-empty')]));
     rows.find(row => row.value === focused)?.focus({preventScroll:true});
@@ -1363,6 +1639,7 @@ dialog[open]{display:flex;flex-direction:column}
     loadTokenSettings();
     $('settings-tabs').hidden = !state.status?.model_management || !isAuthed();
     editingRoles = null;
+    $('library-search').value = '';
     modelFeedback('');
     settingsTab(false);
     $('settings').showModal();
@@ -2323,7 +2600,7 @@ dialog[open]{display:flex;flex-direction:column}
     agentMeta.append(node('span', 'Super-Agent'), badge(task.status));
     if (task.execution_model) {
       const route = task.execution_model;
-      agentMeta.append(node('span', providerNames[route.provider] + (route.model ? ' · ' + route.model : ''), 'token-sub'));
+      agentMeta.append(node('span', (route.label || modelLabel(route.provider)) + (route.model ? ' · ' + route.model : ''), 'token-sub'));
     }
     if (task.token_usage) {
       const {amount, split, pending} = tokenSummary(task.token_usage);
@@ -2338,7 +2615,7 @@ dialog[open]{display:flex;flex-direction:column}
       for (const record of task.token_usage.breakdown) {
         const {amount, split, pending} = tokenSummary(record);
         const row = node('div', undefined, 'usage-line');
-        row.append(node('span', (modelSettings?.labels?.[record.role] || record.role) + ' · ' + providerNames[record.provider]),
+        row.append(node('span', (modelSettings?.labels?.[record.role] || record.role) + ' · ' + modelLabel(record.provider)),
                    node('span', [amount, split, pending].filter(Boolean).join(' · ')));
         usage.append(row);
       }

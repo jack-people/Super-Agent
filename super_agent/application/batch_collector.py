@@ -251,7 +251,8 @@ class BatchCollector:
                 payload=payload or {},
                 tokens=estimate_tokens(str(prompt_bundle.get("user_prompt") or "")),
                 boundary=(event.get("repository"), tuple(slow_input.permission_ceiling), event.get("actor"),
-                          role, getattr(client, "provider", None), getattr(client, "model_name", None)),
+                          role, getattr(client, "provider", None), getattr(client, "model_name", None),
+                          getattr(client, "profile_id", None), getattr(client, "profile_version", None)),
                 client=client,
                 thread_key=event.get("thread_key"),
             )

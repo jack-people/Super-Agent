@@ -302,6 +302,8 @@ class Router:
         event = validate_event(data)
         if "executor_provider" in event and self.config.executor_mode != "direct_model":
             raise UserError("当前执行模式不支持按任务选择模型。")
+        if "executor_provider" in event:
+            models.current().choose("executor", event["executor_provider"])
         payload = json.dumps(event, ensure_ascii=False, sort_keys=True)
         event_id = uuid.uuid4().hex
         thread_key = event.get("thread_key")

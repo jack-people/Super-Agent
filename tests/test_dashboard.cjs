@@ -224,6 +224,14 @@ function mountDashboard(initialAuthed, options = {}) {
     if (fetchOptions.method === 'POST') {
       const payload = JSON.parse(fetchOptions.body);
       if (!status.authenticated) return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
+      if (url === '/api/settings/model-library') {
+        const {action, profile} = payload;
+        if (action === 'discover') return result({models:['demo-local:1']});
+        if (action === 'verify') return result({ok:true});
+        const {key, clear_key, ...fields} = profile;
+        models.profiles = action === 'remove' ? [] : [{...fields, id:'custom-' + '1'.repeat(32), has_key:Boolean(key)}];
+        return result(models);
+      }
       if (url === '/api/settings/models') {
         posts.push({ url, payload });
         if (options.saveError) return result({error:'保存失败'}, 400);
@@ -916,6 +924,40 @@ async function scenario(test, run) {
     await get('token-form').requestSubmit();
     assert.equal(page.posts.length, authed ? 1 : 0);
     assert.equal(get('token-feedback').className, 'invalid');
+  });
+  await scenario('custom_model_library', async () => {
+    const page = mountDashboard(true, {models:true, holdReceipts:true});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('nav-settings').click();
+    await get('tab-models').click();
+    await get('library-add').click();
+    get('profile-kind').value = 'ollama';
+    await get('profile-kind').fire('change');
+    assert.equal(get('profile-url').value, 'http://127.0.0.1:11434/v1');
+    await get('profile-discover').click();
+    get('profile-select').value = get('profile-select').children[1].value;
+    await get('profile-select').fire('change');
+    assert.equal(get('profile-model').value, 'demo-local:1');
+    get('profile-alias').value = 'Local model';
+    get('profile-key').value = 'temporary';
+    await get('profile-verify').click();
+    assert.match(get('profile-message').textContent, /连接成功/);
+    await get('profile-editor').requestSubmit();
+    assert.equal(get('profile-key').value, '');
+    const id = 'custom-' + '1'.repeat(32);
+    assert.equal(get('task-provider').children.at(-1).value, id);
+    const [worker] = get('model-rows').querySelectorAll('.model-row');
+    worker.children[1].value = id;
+    await worker.children[1].fire('change');
+    assert.equal(worker.children[2].value, 'demo-local:1');
+    assert.equal(worker.children[2].disabled, true);
+    await get('model-form').requestSubmit();
+    assert.equal(page.posts.at(-1).payload.roles.executor.provider, id);
+    await get('settings-close').click();
+    await send(page, '用本地模型执行');
+    assert.equal(page.posts.at(-1).payload.executor_provider, id);
+    assert.doesNotMatch(JSON.stringify(page.posts), /temporary|11434/);
   });
   await scenario('model_management', async () => {
     const page = mountDashboard(true, {models:true, holdReceipts:true});

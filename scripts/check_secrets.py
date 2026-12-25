@@ -29,7 +29,8 @@ FIXTURES = {
 }
 SENSITIVE_NAME = re.compile(r"(?:key|token|secret|password)$", re.I)
 PLACEHOLDER = re.compile(r"replace|example|placeholder|<[^>]+>", re.I)
-BLOCKED_FILES = {"config.local.json", ".env", ".env.local", "id_rsa", "id_ed25519"}
+BLOCKED_FILES = {"config.local.json", ".env", ".env.local", "id_rsa", "id_ed25519",
+                 "model-library.json", "model-settings.json", "models_cache.json", "auth.json"}
 
 
 def git(repo, *args):
@@ -86,7 +87,9 @@ def local_values(directory):
 
 def inspect_content(path, content, known):
     findings = []
-    if Path(path).name in BLOCKED_FILES or (Path(path).name.startswith(".env.") and not path.endswith(".example")):
+    parts = path.replace("\\", "/").casefold().split("/")
+    if (parts[-1] in BLOCKED_FILES or ".codex" in parts or "model-keys" in parts
+            or (parts[-1].startswith(".env.") and not parts[-1].endswith(".example"))):
         findings.append((0, "local-credential-file"))
     for value in known:
         offset = content.find(value)

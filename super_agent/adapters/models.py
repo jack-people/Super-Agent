@@ -194,7 +194,11 @@ class HttpJsonModelGateway:
         for attempt in range(2):
             req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                opener = urllib.request.urlopen
+                if hasattr(self, "custom_key"):
+                    from ..model_library import open_request
+                    opener = open_request
+                with opener(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw)
                 if not isinstance(parsed, dict):
@@ -204,7 +208,11 @@ class HttpJsonModelGateway:
                 return parsed
             except urllib.error.HTTPError as exc:
                 try:
-                    err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                    err_body = exc.read(2048).decode("utf-8", errors="replace")[:500]
+                    if hasattr(self, "custom_key"):
+                        # Keep the compatibility retry hint, never echo vendor error details.
+                        hints = ("response_format", "temperature", "json_object", "unsupported")
+                        err_body = "unsupported" if any(h in err_body.lower() for h in hints) else ""
                 except Exception:
                     err_body = ""
                 finally:
@@ -321,7 +329,7 @@ class HttpJsonModelGateway:
                 "HttpJsonModelGateway endpoint is not configured; set config.evaluator_endpoint "
                 "or inject a custom ModelGateway."
             )
-        api_key = os.environ.get(self.api_key_env, "").strip()
+        api_key = self.custom_key if hasattr(self, "custom_key") else os.environ.get(self.api_key_env, "").strip()
         limit = prompt_bundle.get("max_tokens_override")
         url, headers, payload = self._build_request(prompt_bundle, api_key, strict_json=self.json_mode,
                                                     max_tokens_override=limit)
@@ -374,7 +382,7 @@ class HttpJsonModelGateway:
         """Lightweight plain-text completion used for semantic Thread summary compression."""
         if not self.endpoint:
             raise RuntimeError("HttpJsonModelGateway endpoint is not configured.")
-        api_key = os.environ.get(self.api_key_env, "").strip()
+        api_key = self.custom_key if hasattr(self, "custom_key") else os.environ.get(self.api_key_env, "").strip()
         bundle = {"system_prompt": system_prompt, "user_prompt": user_prompt}
         bounded_tokens = min(self.max_tokens, max(64, int(max_tokens)))
         url, headers, payload = self._build_request(
