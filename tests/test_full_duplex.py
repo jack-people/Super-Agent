@@ -299,7 +299,11 @@ class FullDuplexTests(unittest.TestCase):
                 self.assertEqual(code, 202)
                 code, cancelled = _req("POST", f"/api/jobs/{slow_job['id']}/cancel", {})
                 self.assertEqual(code, 200)
-                self.assertEqual(cancelled["status"], "cancelled")
+                self.assertTrue(cancelled["cancel_requested"])
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and app.jobs.get_job(slow_job["id"])["status"] == "running":
+                    time.sleep(0.05)
+                self.assertEqual(app.jobs.get_job(slow_job["id"])["status"], "cancelled")
             finally:
                 app.event_bus.close()
                 server.shutdown()

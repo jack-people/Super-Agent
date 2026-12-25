@@ -41,7 +41,8 @@ def snapshot(app, thread_id):
                    for row in data["events"]],
         "tickets": [_fields(row, "id thread_id status created_at updated_at execution_status attempt")
                     for row in data["tickets"]],
-        "jobs": [{**_fields(row, "id status started_at finished_at exit_code"), "label": label(row.get("label")),
+        "jobs": [{**_fields(row, "id status started_at finished_at exit_code generation cancel_requested recovery_required"),
+                  "label": label(row.get("label")),
                   "output_lines": [label(line) for line in row.get("output_lines", [])[-12:]]}
                  for row in jobs],
     }
@@ -52,7 +53,8 @@ def event(app, thread_id, item):
         raise KeyError
     name = item.get("type")
     if name not in ("thread.event", "worker.progress", "followup.injected", "task.status", "watchdog.action",
-                    "job.started", "job.output", "job.completed", "job.failed", "job.cancelled", "job.timed_out"):
+                    "job.started", "job.output", "job.completed", "job.failed", "job.cancelled", "job.timed_out",
+                    "job.cancel_requested", "job.recovered", "job.needs_review", "job.interrupted"):
         return None
     if name == "thread.event":
         _checked_thread(app, thread_id)
@@ -60,7 +62,7 @@ def event(app, thread_id, item):
         check_stream(app, thread_id)
     payload = item.get("payload") or {}
     data = _fields(payload, "job_id task_id thread_id status decision kind count seqs assignment_id "
-                   "output_bytes force_progress cancel_requested exit_code started_at mode")
+                   "output_bytes force_progress cancel_requested exit_code started_at mode generation")
     if name.startswith("job."):
         for key in ("line", "label"):
             if key in payload:

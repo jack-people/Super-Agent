@@ -74,7 +74,7 @@
 | POST | `/api/tasks/{task_id}/retry` | 本机 | 空对象 | 200 重试结果，400 状态不符 | 网页 |
 | GET | `/api/threads/{thread_id}/jobs` | 读 | 路径 thread_id | 200 jobs，404 未找到 | 网页 |
 | POST | `/api/threads/{thread_id}/jobs` | 凭据 | command、label、cwd、timeout、simulated_steps、notify_thread、task_id | 202 作业，400 参数错误 | 本机客户端 |
-| POST | `/api/jobs/{job_id}/cancel` | 凭据 | 空对象 | 200 取消结果，404 未找到 | 本机客户端 |
+| POST | `/api/jobs/{job_id}/cancel` | 凭据 | 空对象 | 200 [取消请求及当前状态](job-recovery.md)，待执行者确认，404 未找到 | 本机客户端 |
 | GET | `/api/timeline` | 本机 | 单个范围、limit、cursor | 200 分页元数据、用量和验证状态 | 网页 |
 | GET | `/api/timeline/{interaction_id}/body` | 凭据与正文权限 | 单个范围 | 200 已脱敏正文或缺失原因，403 未开放 | 网页 |
 | GET | `/api/timeline/export` | 凭据与导出权限 | 单个范围、limit、cursor | 200 timeline.json 元数据，403 未开放 | 网页 |

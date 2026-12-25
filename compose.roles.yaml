@@ -65,6 +65,13 @@ services:
     <<: *runtime
     command: ["--role", "coordinator", "--config", "/etc/role.json", "--state-dir", "/var/lib/super-agent"]
 
+  # Start this optional service after checking the primary. It gets its own
+  # writable state directory and the same read-only role configuration.
+  standby:
+    <<: *runtime
+    profiles: ["failover"]
+    command: ["--role", "coordinator", "--standby", "--config", "/etc/role.json", "--state-dir", "/var/lib/super-agent/standby"]
+
   worker:
     <<: *runtime
     command: ["--role", "worker", "--config", "/etc/role.json", "--state-dir", "/var/lib/super-agent"]

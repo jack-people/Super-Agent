@@ -56,7 +56,7 @@ class ServiceMonitor:
             return True  # Explicit refresh in a standalone diagnostic.
         if self.role != "worker":
             if not all(t and t.is_alive() for t in (self.app.inbox._thread, self.app.watchdog.thread,
-                                                   self.app.outbox.thread)):
+                                                   self.app.outbox.thread, self.app.jobs.thread)):
                 return False
         if self.role in ("all", "worker"):
             return any(t.is_alive() for t in self.app.workers.threads)
@@ -91,7 +91,7 @@ class ServiceMonitor:
             self.app.traffic.sample_deadline = self.updated + self.ttl
             # Lack of evidence after a failed sample is not a recovery.
             for source, names in (("budget", ("budget_unconfirmed",)),
-                                  ("queues", ("backlog", "heartbeat_late", "receipt_review")),
+                                  ("queues", ("backlog", "heartbeat_late", "receipt_review", "job_review", "job_expired")),
                                   ("journal", ("memory_review", "journal_incomplete", "journal_backlog"))):
                 if sample.get(source) is None:
                     for name in names:
@@ -168,6 +168,10 @@ class ServiceMonitor:
             issues["heartbeat_late"] = "warning"
         if queues.get("needs_review"):
             issues["receipt_review"] = "warning"
+        if queues.get("jobs_for_review"):
+            issues["job_review"] = "warning"
+        if queues.get("expired_jobs"):
+            issues["job_expired"] = "warning"
         journal = sample.get("journal")
         if sample.get("schema") and journal is None:
             issues["journal_unavailable"] = "warning"

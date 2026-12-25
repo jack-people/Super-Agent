@@ -260,6 +260,8 @@ class Store(StoreQueries):
             migrate_context_schema(db, "sqlite")
             from .inbox_store import migrate_inbox
             migrate_inbox(db)
+            from .job_leases import migrate as migrate_jobs
+            migrate_jobs(db, self.backend)
             self.db.execute("PRAGMA user_version=11")
 
     def _sync_fts_entry(self, db, entry_id: str, title: str, content: str, tags: str, status: str) -> None:

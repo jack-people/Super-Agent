@@ -1,6 +1,7 @@
 """Non-blocking background tool/job runner decoupled from the main conversation turn (Section 4.1)."""
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 import queue
@@ -15,13 +16,17 @@ from ..application.context_builder import redact_sensitive_text
 from ..application.event_bus import ThreadEventBus
 from ..domain.clock import now
 from ..domain.errors import UserError
+from ..infrastructure.job_leases import JobLeases, LostJobLease
+from ..roles import COORDINATION
 from .executors import ConfiguredProcessExecutor, _terminate_process_tree
+
+
+logger = logging.getLogger(__name__)
 
 
 class BackgroundJobManager:
     """Manage bounded async background jobs per Thread, streaming output and callbacks via ThreadEventBus."""
 
-    MAX_OUTPUT_LINES = 400
     MAX_OUTPUT_BYTES = 65_536
 
     def __init__(
@@ -31,6 +36,7 @@ class BackgroundJobManager:
         state_dir: Path,
         event_bus: ThreadEventBus,
         *,
+        inbox,
         max_jobs_per_thread: int = 4,
         max_total_jobs: int = 16,
     ):
@@ -40,35 +46,58 @@ class BackgroundJobManager:
         self.event_bus = event_bus
         self.max_jobs_per_thread = max_jobs_per_thread
         self.max_total_jobs = max_total_jobs
-        self._lock = threading.Lock()
-        self._closing = False
-        self._jobs: dict[str, dict[str, Any]] = {}
-        self._controls: dict[str, dict[str, Any]] = {}
+        self.inbox = inbox
+        self.leases = JobLeases(engine.store, config, event_bus)
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._controls = {}
+        self.thread = None
 
     def has_active_jobs(self) -> bool:
         with self._lock:
-            return any(job["status"] == "running" for job in self._jobs.values())
+            return bool(self._controls)
 
-    def _persist_job(self, job_snapshot: dict[str, Any]) -> None:
-        if hasattr(self.engine.store, "upsert_background_job"):
+    def start(self):
+        if self.config.runtime_role not in COORDINATION:
+            return
+        with self._lock:
+            if self.thread or self._stop.is_set():
+                return
+            self.thread = threading.Thread(target=self._recover_loop, name="sa-job-recovery", daemon=True)
+            self.thread.start()
+
+    def _recover_loop(self):
+        while not self._stop.is_set():
             try:
-                self.engine.store.upsert_background_job(job_snapshot)
-            except Exception:
-                pass
+                self.recover_interrupted()
+                for _ in range(8):
+                    if self._stop.is_set() or not self.leases.relay_one(self.inbox):
+                        break
+            except Exception as exc:
+                logger.warning("Background job recovery paused (%s)", type(exc).__name__)
+            self._stop.wait(min(2, self.config.job_lease_seconds / 3))
 
     def recover_interrupted(self) -> int:
-        if hasattr(self.engine.store, "interrupt_running_background_jobs"):
-            try:
-                return int(self.engine.store.interrupt_running_background_jobs())
-            except Exception:
-                return 0
-        return 0
-
-    def _snapshot(self, job: dict[str, Any]) -> dict[str, Any]:
-        copy = dict(job)
-        copy["output_lines"] = list(job["output_lines"])
-        copy["command"] = list(job["command"])
-        return copy
+        if self.config.runtime_role not in COORDINATION:
+            return 0
+        recovered = 0
+        for _ in range(self.max_total_jobs):
+            if self._stop.is_set():
+                break
+            claim = self.leases.claim_expired()
+            if not claim:
+                break
+            lease, job = claim
+            if (job["mode"] != "simulation" or job["command"] or not job["total_steps"]
+                    or not 0 <= job["completed_steps"] <= job["total_steps"] <= 20):
+                # A lost process handle cannot prove whether a command already had side effects.
+                self.leases.finish(lease, "needs_review", error="Execution outcome unknown after lease loss")
+            elif job["cancel_requested"]:
+                self.leases.finish(lease, "cancelled")
+            else:
+                self._launch(lease, job)
+            recovered += 1
+        return recovered
 
     def _allowed_roots(self, binding: dict[str, Any] | None = None) -> list[Path]:
         roots = [(self.state_dir / "workspaces").resolve()]
@@ -131,21 +160,18 @@ class BackgroundJobManager:
         """Read a task's trusted execution binding; never derive scope from a path."""
         if not task_id:
             return None
-        try:
-            with self.engine.store.tx(write=False) as db:
-                row = db.execute(
-                    "SELECT b.* FROM execution_bindings b WHERE b.task_id=?", (task_id,)
-                ).fetchone()
-                if row is None:
-                    return None
-                project = db.execute(
-                    "SELECT status FROM projects WHERE id=?", (row["project_id"],)
-                ).fetchone()
-                if project is None or project["status"] != "active":
-                    return None
-                return dict(row)
-        except Exception:
-            return None
+        with self.engine.store.tx(write=False) as db:
+            row = db.execute(
+                "SELECT b.* FROM execution_bindings b WHERE b.task_id=?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            project = db.execute(
+                "SELECT status FROM projects WHERE id=?", (row["project_id"],)
+            ).fetchone()
+            if project is None or project["status"] != "active":
+                raise UserError("Background job project is not active")
+            return dict(row)
 
     def _build_env(self) -> dict[str, str]:
         allow = set(ConfiguredProcessExecutor.DEFAULT_ENV_ALLOW)
@@ -175,7 +201,6 @@ class BackgroundJobManager:
 
         cmd_list: list[str] = []
         mode = "simulation"
-        executable = ""
         if command:
             if getattr(self.config, "executor_mode", "simulation") == "simulation":
                 raise UserError("process background jobs require a non-simulation executor_mode")
@@ -188,350 +213,194 @@ class BackgroundJobManager:
             exe = shutil.which(command[0]) or (command[0] if Path(command[0]).is_file() else None)
             if not exe:
                 raise UserError("job executable was not found")
-            executable = exe
             cmd_list = [exe, *command[1:]]
             mode = "process"
 
+        latest = tickets[-1] if tickets else {}
+        if task_id and tickets:
+            latest = next((ticket for ticket in tickets if ticket["id"] == task_id), None)
+            if latest is None:
+                raise UserError("Background job task does not belong to this Thread")
+        task_id = task_id or latest.get("id")
         binding = self._binding_for_task(task_id)
         work_dir = self._resolve_cwd(thread, cwd, binding)
         steps = 3 if simulated_steps is None else int(simulated_steps)
         if not 1 <= steps <= 20:
             raise UserError("simulated_steps must be between 1 and 20")
 
-        job_id = uuid.uuid4().hex
-        started_at = now()
-        job_label = label.strip() or (Path(cmd_list[0]).name if cmd_list else "background-check")
-        job_record: dict[str, Any] = {
-            "id": job_id,
-            "thread_id": thread_id,
-            "task_id": task_id or (tickets[-1]["id"] if tickets else None),
-            "project_id": (binding or {}).get("project_id") if binding else None,
-            "label": job_label,
-            "mode": mode,
-            "command": list(command) if command else [],
-            "cwd": str(work_dir),
-            "status": "running",
-            "started_at": started_at,
-            "finished_at": None,
-            "exit_code": None,
-            "output_lines": [],
-            "output_bytes": 0,
-            "error": None,
+        # The durable claim and event must commit before dispatching any command.
+        job = {
+            "id": uuid.uuid4().hex, "thread_id": thread_id, "task_id": task_id,
+            "project_id": (binding or {}).get("project_id"),
+            "label": label.strip() or (Path(cmd_list[0]).name if cmd_list else "background-check"),
+            "mode": mode, "command": list(command), "cwd": str(work_dir), "started_at": now(),
+            "total_steps": steps if not cmd_list else None,
+            "callback_actor": latest.get("actor") or self.config.allowed_actors[0],
+            "callback_thread": thread.get("external_key") or f"thread:{thread_id}",
+            "callback_state": "enabled" if notify_thread else "off",
         }
-        cancel_event = threading.Event()
-        control: dict[str, Any] = {"cancel_event": cancel_event, "process": None, "thread": None}
-
         with self._lock:
-            if self._closing:
+            if self._stop.is_set():
                 raise UserError("job manager is shutting down")
-            running = [j for j in self._jobs.values() if j["status"] == "running"]
-            if len(running) >= self.max_total_jobs:
-                raise UserError("too many active background jobs")
-            if sum(1 for j in running if j["thread_id"] == thread_id) >= self.max_jobs_per_thread:
-                raise UserError("too many active background jobs for this Thread")
-            self._jobs[job_id] = job_record
-            self._controls[job_id] = control
+            lease, snapshot = self.leases.create(job, self.max_total_jobs, self.max_jobs_per_thread)
+            self._launch(lease, snapshot, cmd_list, float(timeout))
+        return snapshot
 
-        self._persist_job(self._snapshot(job_record))
-        self.event_bus.publish(thread_id, "job.started", {
-            "job_id": job_id,
-            "label": job_label,
-            "mode": mode,
-            "status": "running",
-            "started_at": started_at,
-        })
-
-        thread_obj = threading.Thread(
-            target=self._run_job,
-            args=(job_id, thread, tickets, executable, cmd_list, work_dir, float(timeout), steps, bool(notify_thread)),
-            name=f"sa-job-{job_id[:8]}",
-            daemon=True,
-        )
-        control["thread"] = thread_obj
-        thread_obj.start()
-        return self._snapshot(job_record)
-
-    def _append_output(self, job_id: str, thread_id: str, line: str) -> None:
-        cleaned = redact_sensitive_text(line.rstrip("\r\n"), max_chars=500)
+    def _launch(self, lease, job, command=(), timeout=0):
         with self._lock:
-            job = self._jobs.get(job_id)
-            if not job:
+            if self._stop.is_set():
                 return
-            job["output_bytes"] += len(cleaned.encode("utf-8", errors="replace"))
-            if len(job["output_lines"]) < self.MAX_OUTPUT_LINES:
-                job["output_lines"].append(cleaned)
-            else:
-                job["output_lines"].pop(0)
-                job["output_lines"].append(cleaned)
-        self.event_bus.publish(thread_id, "job.output", {
-            "job_id": job_id,
-            "line": cleaned,
-        })
-
-    def _finish_job(
-        self,
-        job_id: str,
-        thread: dict[str, Any],
-        tickets: list[dict[str, Any]],
-        status: str,
-        *,
-        exit_code: int | None = None,
-        error: str | None = None,
-        notify_thread: bool = True,
-    ) -> None:
-        finished_at = now()
-        thread_id = thread["id"]
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if not job or job["status"] != "running":
-                return
-            if self._controls[job_id]["cancel_event"].is_set():
-                status, exit_code, error, notify_thread = "cancelled", None, None, False
-            job["status"] = status
-            job["finished_at"] = finished_at
-            job["exit_code"] = exit_code
-            job["error"] = error
-            tail_lines = list(job["output_lines"][-12:])
-            label = job["label"]
-            persisted = self._snapshot(job)
-
-        self._persist_job(persisted)
-        event_name = f"job.{status}" if status in ("completed", "failed", "cancelled", "timed_out") else "job.completed"
-        self.event_bus.publish(thread_id, event_name, {
-            "job_id": job_id,
-            "label": label,
-            "status": status,
-            "exit_code": exit_code,
-            "error": error,
-            "finished_at": finished_at,
-        })
-
-        if notify_thread and status in ("completed", "failed", "timed_out") and not self._closing:
-            repo = (tickets[-1].get("repository") if tickets else None) or self.config.repository
-            actor = (tickets[-1].get("actor") if tickets else None) or self.config.allowed_actors[0]
-            thread_key = thread.get("external_key") or f"thread:{thread_id}"
-            tail = "\n".join(tail_lines) if tail_lines else "(no output)"
-            summary_msg = (
-                f"Background job '{label}' ({job_id[:8]}) finished with status={status}"
-                + (f", exit_code={exit_code}" if exit_code is not None else "")
-                + (f", error={error}" if error else "")
-                + f".\nTail output:\n{tail}"
-            )
+            wake = threading.Event()
+            thread = threading.Thread(target=self._run_job, args=(lease, job, command, timeout, wake),
+                                      name="sa-job-" + lease.job_id[:8], daemon=True)
+            self._controls[lease] = (thread, wake)
             try:
-                self.engine.receive({
-                    "source": "manual",
-                    "external_id": f"job-done-{job_id}",
-                    "repository": repo,
-                    "actor": actor,
-                    "kind": "ci",
-                    "thread_key": thread_key,
-                    "text": summary_msg[:11500],
-                    "addressed": False,
-                })
-            except Exception:
-                pass
+                thread.start()
+            except BaseException:
+                self._controls.pop(lease, None)
+                raise
 
-    def _run_job(
-        self,
-        job_id: str,
-        thread: dict[str, Any],
-        tickets: list[dict[str, Any]],
-        executable: str,
-        cmd_list: list[str],
-        work_dir: Path,
-        timeout: float,
-        steps: int,
-        notify_thread: bool,
-    ) -> None:
-        thread_id = thread["id"]
-        control = self._controls[job_id]
-        cancel_event: threading.Event = control["cancel_event"]
+    def _run_job(self, lease, job, command, timeout, wake):
+        try:
+            if self.leases.heartbeat(lease):
+                result = ("cancelled",)
+            elif command:
+                result = self._process(lease, job["cwd"], command, timeout, wake)
+            else:
+                result = self._simulate(lease, job, wake)
+            if result is not None and self.leases.finish(lease, *result):
+                # The committed callback stays pending if this process dies here.
+                if not self.thread and self.config.runtime_role in COORDINATION:
+                    if self.leases.relay_one(self.inbox):
+                        with self._lock:
+                            if not self._stop.is_set():
+                                self.inbox.wake()
+        except LostJobLease:
+            pass
+        except Exception as exc:
+            # Never overwrite uncertain commits. The recovery loop checks the database again.
+            logger.warning("Background job stopped before confirmation (%s)", type(exc).__name__)
+        finally:
+            with self._lock:
+                self._controls.pop(lease, None)
 
-        if not cmd_list:
-            delay = min(0.5, float(getattr(self.config, "step_delay", 0.2)))
-            for idx in range(1, steps + 1):
-                if cancel_event.wait(delay):
-                    self._finish_job(job_id, thread, tickets, "cancelled", notify_thread=False)
-                    return
-                self._append_output(job_id, thread_id, f"[job step {idx}/{steps}] background check completed")
-            self._finish_job(job_id, thread, tickets, "completed", exit_code=0, notify_thread=notify_thread)
-            return
+    def _simulate(self, lease, job, wake):
+        delay = min(0.5, float(self.config.step_delay))
+        steps = job["total_steps"]
+        for idx in range(job["completed_steps"] + 1, steps + 1):
+            wake.wait(delay)
+            if self._stop.is_set():
+                return None
+            if self.leases.heartbeat(lease):
+                return ("cancelled",)
+            line = f"[job step {idx}/{steps}] background check completed"
+            if self.leases.output(lease, line, idx) is None:
+                return ("cancelled",)
+        return "completed", 0
 
-        popen_kwargs: dict[str, Any] = {}
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        else:
-            popen_kwargs["start_new_session"] = True
+    @staticmethod
+    def _stop_process(process, status, error=None):
+        _terminate_process_tree(process)
+        if process.poll() is None:
+            return "needs_review", None, "Process exit not confirmed"
+        return status, None, error
 
+    def _process(self, lease, cwd, command, timeout, wake):
+        kwargs = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                  if os.name == "nt" else {"start_new_session": True})
         started = time.monotonic()
-        line_q: queue.Queue[str | None] = queue.Queue()
-        process: subprocess.Popen | None = None
-        reader: threading.Thread | None = None
-
+        if self._stop.is_set():
+            return "interrupted", None, "Stopped before process launch"
         try:
             process = subprocess.Popen(
-                cmd_list,
-                cwd=str(work_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                shell=False,
-                env=self._build_env(),
-                bufsize=1,
-                **popen_kwargs,
-            )
-            with self._lock:
-                control["process"] = process
+                command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                shell=False, env=self._build_env(), bufsize=1, **kwargs)
+        except OSError as exc:
+            return "failed", None, type(exc).__name__
+        lines = queue.Queue(maxsize=128)
+        done = threading.Event()
 
-            # Cancellation can arrive before Popen finishes registering the
-            # process handle.  Handle that window explicitly instead of
-            # allowing the command to run until its first polling iteration.
-            if cancel_event.is_set():
-                _terminate_process_tree(process)
-                self._finish_job(job_id, thread, tickets, "cancelled", notify_thread=False)
-                return
-
-            def _read():
+        def put(item):
+            while not done.is_set():
                 try:
-                    assert process.stdout is not None
-                    for line in process.stdout:
-                        line_q.put(line)
-                except Exception:
+                    lines.put(item, timeout=0.1)
+                    return
+                except queue.Full:
                     pass
-                finally:
-                    line_q.put(None)
 
-            reader = threading.Thread(target=_read, name=f"sa-job-io-{job_id[:8]}", daemon=True)
+        def read():
+            try:
+                with process.stdout as stream:
+                    for line in iter(lambda: stream.readline(4096), ""):
+                        if done.is_set():
+                            break
+                        put(line)
+            finally:
+                put(None)
+
+        reader = threading.Thread(target=read, daemon=True, name="sa-job-io-" + lease.job_id[:8])
+        try:
             reader.start()
-
             eof = False
+            next_check = started
             while True:
-                if cancel_event.is_set():
-                    _terminate_process_tree(process)
-                    self._finish_job(job_id, thread, tickets, "cancelled", notify_thread=False)
-                    return
+                if self._stop.is_set():
+                    return self._stop_process(process, "interrupted", "Host shutdown")
+                if wake.is_set() or time.monotonic() >= next_check:
+                    wake.clear()
+                    if self.leases.heartbeat(lease):
+                        return self._stop_process(process, "cancelled")
+                    next_check = time.monotonic() + min(1, self.config.job_lease_seconds / 3)
                 if time.monotonic() - started > timeout:
-                    _terminate_process_tree(process)
-                    self._finish_job(job_id, thread, tickets, "timed_out", error=f"job timed out after {timeout}s", notify_thread=notify_thread)
-                    return
+                    return self._stop_process(process, "timed_out", f"job timed out after {timeout}s")
                 try:
-                    item = line_q.get(timeout=0.1)
+                    item = lines.get(timeout=0.1)
                     if item is None:
                         eof = True
                     else:
-                        self._append_output(job_id, thread_id, item)
-                        with self._lock:
-                            obytes = self._jobs[job_id]["output_bytes"]
-                        if obytes > self.MAX_OUTPUT_BYTES:
-                            _terminate_process_tree(process)
-                            self._finish_job(job_id, thread, tickets, "failed", error="job exceeded output limit", notify_thread=notify_thread)
-                            return
+                        line = redact_sensitive_text(item.rstrip("\r\n"), max_chars=500)
+                        size = self.leases.output(lease, line)
+                        if size is None:
+                            return self._stop_process(process, "cancelled")
+                        if size > self.MAX_OUTPUT_BYTES:
+                            return self._stop_process(process, "failed", "job exceeded output limit")
                 except queue.Empty:
                     pass
-
                 if eof and process.poll() is not None:
-                    break
-                if process.poll() is not None and line_q.empty() and eof:
-                    break
-
-            rc = process.returncode
-            final_status = "completed" if rc == 0 else "failed"
-            self._finish_job(
-                job_id,
-                thread,
-                tickets,
-                final_status,
-                exit_code=rc,
-                error=None if rc == 0 else f"exit code {rc}",
-                notify_thread=notify_thread,
-            )
-        except Exception as exc:
-            self._finish_job(
-                job_id,
-                thread,
-                tickets,
-                "failed",
-                error=f"{type(exc).__name__}: {exc}"[:500],
-                notify_thread=notify_thread,
-            )
+                    rc = process.returncode
+                    return ("completed", 0) if rc == 0 else ("failed", rc, f"exit code {rc}")
         finally:
-            if process is not None:
-                if process.poll() is None:
-                    _terminate_process_tree(process)
-                if reader is not None:
-                    reader.join(timeout=2.0)
-                try:
-                    if process.stdout:
-                        process.stdout.close()
-                except Exception:
-                    pass
-            with self._lock:
-                control["process"] = None
+            done.set()
+            if process.poll() is None:
+                _terminate_process_tree(process)
+            if reader.is_alive():
+                reader.join(timeout=1)
 
     def list_jobs(self, *, thread_id: str | None = None) -> list[dict[str, Any]]:
-        merged: dict[str, dict[str, Any]] = {}
-        if hasattr(self.engine.store, "list_background_jobs"):
-            try:
-                for row in self.engine.store.list_background_jobs(thread_id=thread_id, limit=100):
-                    merged[row["id"]] = row
-            except Exception:
-                pass
-        with self._lock:
-            for job in self._jobs.values():
-                if thread_id is None or job["thread_id"] == thread_id:
-                    merged[job["id"]] = self._snapshot(job)
-        items = list(merged.values())
-        items.sort(key=lambda j: j["started_at"], reverse=True)
-        return items
+        return self.engine.store.list_background_jobs(thread_id=thread_id, limit=100)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is not None:
-                return self._snapshot(job)
-        if hasattr(self.engine.store, "get_background_job"):
-            persisted = self.engine.store.get_background_job(job_id)
-            if persisted is not None:
-                return persisted
-        raise KeyError(job_id)
+        job = self.engine.store.get_background_job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        return job
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
+        job = self.leases.cancel(job_id)
         with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                raise KeyError(job_id)
-            if job["status"] != "running":
-                return self._snapshot(job)
-            control = self._controls[job_id]
-            control["cancel_event"].set()
-            # Return the requested terminal state immediately.  The worker
-            # remains responsible for process cleanup and durable persistence
-            # on its next polling boundary; doing either synchronously here can
-            # block the HTTP request on OS process-tree tools or a DB lock.
-            response = self._snapshot(job)
-            response["status"] = "cancelled"
-            response["finished_at"] = now()
-            response["exit_code"] = None
-            response["error"] = None
-            return response
+            for lease, (_, wake) in self._controls.items():
+                if lease.job_id == job_id:
+                    wake.set()
+        return job
 
     def close(self) -> None:
         with self._lock:
-            self._closing = True
+            self._stop.set()
             controls = list(self._controls.values())
-        for ctrl in controls:
-            ctrl["cancel_event"].set()
-            proc = ctrl.get("process")
-            if proc is not None and proc.poll() is None:
-                _terminate_process_tree(proc)
-        for ctrl in controls:
-            thread_obj = ctrl.get("thread")
-            if thread_obj is not None and thread_obj.is_alive():
-                # Process-tree termination on Windows can take several
-                # seconds when taskkill is waiting on a descendant.  Give the
-                # worker enough time to finish its finally block before the
-                # caller removes its temporary workspace.
-                thread_obj.join(timeout=8.0)
+        for _, wake in controls:
+            wake.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=3)
+        for thread, _ in controls:
+            thread.join(timeout=8)

@@ -185,7 +185,7 @@ class ComputeStateEnvSeparationTests(unittest.TestCase):
             finally:
                 app.close()
 
-    def test_background_jobs_persist_across_restart_and_recover_interrupted(self):
+    def test_background_jobs_persist_without_guessing_legacy_ownership(self):
         with TemporaryDirectory(prefix="sa-sep-jobs-") as tmp:
             state_dir = Path(tmp) / "state"
             app1 = Application(state_dir, Config(step_delay=0.05))
@@ -233,7 +233,9 @@ class ComputeStateEnvSeparationTests(unittest.TestCase):
                 restored_done = app2.jobs.get_job(job["id"])
                 self.assertEqual(restored_done["status"], "completed")
                 restored_crash = app2.jobs.get_job("orphaned-job-1")
-                self.assertEqual(restored_crash["status"], "interrupted")
+                self.assertEqual(restored_crash["status"], "running")
+                self.assertTrue(restored_crash["recovery_required"])
+                self.assertIsNone(restored_crash["owner_id"])
                 self.assertEqual(len(app2.jobs.list_jobs(thread_id=th_id)), 2)
             finally:
                 app2.close()

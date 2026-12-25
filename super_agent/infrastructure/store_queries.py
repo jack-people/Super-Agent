@@ -400,8 +400,8 @@ class StoreQueries:
         with self.tx() as db:
             updated = db.execute(
                 "UPDATE outbound_deliveries SET status='delivered', attempts=attempts+1, "
-                "delivered_at=?, last_error=NULL, next_retry_at=NULL WHERE id=? AND status='pending'",
-                (stamp, delivery_id),
+                "delivered_at=?, last_error=NULL, next_retry_at=NULL WHERE id=? AND status=?",
+                (stamp, delivery_id, "sending" if getattr(self, "coordinator", None) else "pending"),
             )
             if updated.rowcount:
                 journal.delivery(db, delivery_id, "confirmed")
@@ -414,7 +414,7 @@ class StoreQueries:
             ).fetchone()
             if not row:
                 raise KeyError(delivery_id)
-            if row["status"] != "pending":
+            if row["status"] != ("sending" if getattr(self, "coordinator", None) else "pending"):
                 return row["status"]
             attempts = int(row["attempts"] or 0) + 1
             max_attempts = int(row["max_attempts"] or 3)
@@ -832,9 +832,15 @@ class StoreQueries:
             tail = []
         d["command"] = cmd if isinstance(cmd, list) else []
         d["output_lines"] = tail if isinstance(tail, list) else []
+        d["cancel_requested"] = d.get("cancel_requested_ms") is not None
+        d["recovery_required"] = (d.get("status") == "needs_review" or d.get("callback_state") == "needs_review"
+                                  or (d.get("status") == "running" and not d.get("owner_id")))
+        d.pop("callback_actor", None)
+        d.pop("callback_thread", None)
         return d
 
     def upsert_background_job(self, job: dict) -> None:
+        """Compatibility import for legacy snapshots. Never change a leased or completed job."""
         stamp = now()
         cmd_json = json.dumps(list(job.get("command") or []), ensure_ascii=False)
         tail_json = json.dumps(list(job.get("output_lines") or [])[-100:], ensure_ascii=False)
@@ -844,10 +850,7 @@ class StoreQueries:
                 "id,thread_id,task_id,label,mode,command_json,cwd,status,started_at,finished_at,exit_code,"
                 "output_tail_json,output_bytes,error,updated_at"
                 ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "status=excluded.status, finished_at=excluded.finished_at, exit_code=excluded.exit_code, "
-                "output_tail_json=excluded.output_tail_json, output_bytes=excluded.output_bytes, "
-                "error=excluded.error, updated_at=excluded.updated_at",
+                "ON CONFLICT(id) DO NOTHING",
                 (
                     job["id"],
                     job["thread_id"],
@@ -886,30 +889,22 @@ class StoreQueries:
             row = db.execute("SELECT * FROM background_jobs WHERE id=?", (job_id,)).fetchone()
         return self._decode_job_row(row) if row else None
 
-    def interrupt_running_background_jobs(self) -> int:
-        stamp = now()
-        with self.tx() as db:
-            rows = db.execute("SELECT id FROM background_jobs WHERE status='running'").fetchall()
-            if rows:
-                db.execute(
-                    "UPDATE background_jobs SET status='interrupted', finished_at=?, "
-                    "error=COALESCE(error,'host restarted while job running'), updated_at=? WHERE status='running'",
-                    (stamp, stamp),
-                )
-            return len(rows)
-
     def append_realtime_event(self, thread_id: str, event_type: str, origin_id: str, payload: dict) -> int:
+        with self.tx() as db:
+            return self.write_realtime_event(db, thread_id, event_type, origin_id, payload)
+
+    @staticmethod
+    def write_realtime_event(db, thread_id, event_type, origin_id, payload):
         stamp = now()
         payload_json = json.dumps(payload if payload is not None else {}, ensure_ascii=False)
-        with self.tx() as db:
-            db.execute(
-                "INSERT INTO realtime_events(thread_id,event_type,origin_id,payload_json,created_at) VALUES(?,?,?,?,?)",
-                (thread_id, event_type, origin_id, payload_json, stamp),
-            )
-            seq = int(db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM realtime_events").fetchone()["s"])
-            if seq > 2000 and seq % 100 == 0:
-                db.execute("DELETE FROM realtime_events WHERE seq < ?", (seq - 2000,))
-            return seq
+        db.execute(
+            "INSERT INTO realtime_events(thread_id,event_type,origin_id,payload_json,created_at) VALUES(?,?,?,?,?)",
+            (thread_id, event_type, origin_id, payload_json, stamp),
+        )
+        seq = int(db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM realtime_events").fetchone()["s"])
+        if seq > 2000 and seq % 100 == 0:
+            db.execute("DELETE FROM realtime_events WHERE seq < ?", (seq - 2000,))
+        return seq
 
     def latest_realtime_event_seq(self) -> int:
         with self._read() as db:

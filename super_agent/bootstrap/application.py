@@ -162,7 +162,7 @@ class Application:
                 )
             self.engine = Engine(self.store, config, evaluator=resolved_evaluator, memory=self.memory, event_bus=self.event_bus)
             self.inbox = MessageInbox(self.engine)
-            self.jobs = BackgroundJobManager(self.engine, config, self.state_dir, self.event_bus)
+            self.jobs = BackgroundJobManager(self.engine, config, self.state_dir, self.event_bus, inbox=self.inbox)
             art_dir = (getattr(config, "artifact_store_dir", "") or "").strip()
             snapshot_dir = Path(art_dir).expanduser().resolve() if art_dir else (self.state_dir / "snapshots")
             self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir,
@@ -251,7 +251,8 @@ class Application:
                 return mode
             with self.store.tx(write=False) as db:
                 active_task = db.execute("SELECT 1 FROM tasks WHERE status IN ('queued','running','pausing','paused') LIMIT 1").fetchone()
-                active_job = db.execute("SELECT 1 FROM background_jobs WHERE status='running' LIMIT 1").fetchone()
+                active_job = db.execute(
+                    "SELECT 1 FROM background_jobs WHERE status IN ('running','needs_review') LIMIT 1").fetchone()
             if active_task or active_job or self.jobs.has_active_jobs():
                 raise UserError("请等待排队、运行中的任务和后台作业结束后再切换模式。")
             config = self._executor_configs[mode]
@@ -273,35 +274,46 @@ class Application:
             self.engine.config = config
             return mode
 
-    def start(self):
+    def start(self, *, standby_stop=None):
         if self._closed:
             raise UserError("Application has already stopped")
         if self._started:
             return
         self._started = True
         try:
-            self._start_services()
+            self._start_services(standby_stop)
         except BaseException:
             self.close()
             raise
 
-    def _start_services(self):
+    def _start_services(self, standby_stop):
         config = self.engine.config
         role = config.runtime_role
+        if standby_stop and (role != "coordinator" or self.store.backend != "postgresql"):
+            raise UserError("Standby requires a PostgreSQL coordinator")
         if role in COORDINATION:
             if self.store.backend == "postgresql":
-                from ..infrastructure.coordinator import Coordinator
-                self.store.coordinator = Coordinator(self._database_url, config)
+                from ..infrastructure.coordinator import Coordinator, CoordinatorBusy, occupied
+                from ..domain.errors import DatabaseUnavailable
+                while True:
+                    try:
+                        if not standby_stop or not occupied(self.store, config.repository):
+                            self.store.coordinator = Coordinator(self._database_url, config)
+                            break
+                    except (CoordinatorBusy, DatabaseUnavailable):
+                        if not standby_stop:
+                            raise
+                    if standby_stop():
+                        self.close()
+                        return
+                self.outbox.recover_inflight()
             else:
                 self._coordination_lock = StateLock(self.state_dir, "coordination.lock")
-            # PostgreSQL jobs lack an execution-owner proof. Do not interrupt
-            # every running job when starting another process or after a crash.
-            if self.store.backend == "sqlite" and role != "coordinator":
-                self.jobs.recover_interrupted()
             self.store.expire_stale_subscriptions()
             if role != "all":
                 self.event_bus.start_cross_process_sync()
             self.inbox.start()
+            self.jobs.start()
         if role in EXECUTION:
             self.workers.start()
         if role in COORDINATION:
@@ -333,6 +345,7 @@ class Application:
                 self.lock.close()
 
     def _stop_services(self):
+        self.jobs.close()
         self.inbox.close()
         if self.memory_scheduler is not None:
             self.memory_scheduler.shutdown(wait=True)
@@ -340,6 +353,5 @@ class Application:
         self.github_poller.close()
         self.watchdog.close()
         self.outbox.close()
-        self.jobs.close()
         self.event_bus.close()
         self.workers.close()

@@ -69,6 +69,16 @@ class ThreadEventBus:
                     pass
 
     def publish(self, thread_id: str, event_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        event = self.publish_local(thread_id, event_type, payload)
+        if not self.is_closed and self._store is not None and hasattr(self._store, "append_realtime_event"):
+            try:
+                self._store.append_realtime_event(thread_id, event_type, self.origin_id, event["payload"])
+            except Exception:
+                pass
+        return event
+
+    def publish_local(self, thread_id, event_type, payload):
+        """Deliver locally after a durable writer has committed its event."""
         clean_payload = payload if payload is not None else {}
         with self._lock:
             self._seq += 1
@@ -85,11 +95,6 @@ class ThreadEventBus:
             return event
 
         self._deliver_local(thread_id, event)
-        if self._store is not None and hasattr(self._store, "append_realtime_event"):
-            try:
-                self._store.append_realtime_event(thread_id, event_type, self.origin_id, clean_payload)
-            except Exception:
-                pass
         return event
 
     def start_cross_process_sync(self) -> None:

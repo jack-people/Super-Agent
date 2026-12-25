@@ -31,6 +31,7 @@ def main():
                         default=os.environ.get("SUPER_AGENT_WEB_BACKEND", "auto"),
                         help="use FastAPI when installed, or explicitly select the rollback listener")
     parser.add_argument("--role", choices=ROLES, default=None, help="override the configured service role")
+    parser.add_argument("--standby", action="store_true", help="wait for the current PostgreSQL coordinator to leave or expire")
     parser.add_argument("--initialize-db", action="store_true", help="prepare PostgreSQL and exit without services")
     parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
     parser.add_argument("--windows-startup-check", choices=("prepare", "recheck"), help=argparse.SUPPRESS)
@@ -53,6 +54,9 @@ def main():
         if not 0 <= args.port <= 65535:
             raise UserError("port must be between 0 and 65535")
         role = config.runtime_role
+        if args.standby and (role != "coordinator" or args.initialize_db or
+                             not (args.database_url or "").startswith(("postgresql://", "postgres://"))):
+            raise UserError("--standby requires --role coordinator and PostgreSQL")
         if args.initialize_db:
             if args.windows_startup_check or not (args.database_url or "").startswith(("postgresql://", "postgres://")):
                 raise UserError("--initialize-db requires PostgreSQL and runs separately from startup")
@@ -94,6 +98,8 @@ def main():
                 raise UserError("Windows launcher checks require Windows")
             from .infrastructure.windows_processes import startup_owners
             owners = startup_owners(args.state_dir, port if role == "api" else args.port, config)
+            if args.standby and owners["host"]:
+                raise UserError("Use a separate state directory for the standby. No process was stopped.")
             if (role in ("api", "coordinator") and args.database_url
                     and args.windows_startup_check == "prepare" and owners["host"]):
                 from .infrastructure.postgres_store import PostgresStore
@@ -136,7 +142,13 @@ def main():
             mode_label = "LOCAL PROCESS (UNSANDBOXED)"
 
         if role == "coordinator":
-            app.start()
+            if args.standby:
+                print("Waiting for PostgreSQL coordinator ownership", flush=True)
+                app.start(standby_stop=lambda: stopping.wait(1) or (stop_event and stop_event.is_set()))
+                if stopping.is_set() or (stop_event and stop_event.is_set()):
+                    return
+            else:
+                app.start()
             print(f"{product} | COORDINATOR | role=coordinator | Backend: {app.store.backend}", flush=True)
             while not stopping.wait(0.3) and not (stop_event and stop_event.is_set()):
                 app.check_running()

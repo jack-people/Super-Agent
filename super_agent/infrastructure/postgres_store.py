@@ -26,6 +26,8 @@ def check_schema(db):
                        "WHERE schemaname=current_schema() AND tablename=ANY(?)", (list(names),)).fetchone()
     if found["n"] != len(names):
         raise UserError("Missing PostgreSQL tables. Run --initialize-db before starting split services")
+    from .job_leases import COLUMNS
+    db.execute("SELECT " + ",".join(COLUMNS) + " FROM background_jobs LIMIT 0")
 
 
 class PostgresStore(StoreQueries):
@@ -181,6 +183,8 @@ class PostgresStore(StoreQueries):
             migrate_inbox(db)
             migrate_budget(db)
             db.execute(coordination_ddl)
+            from .job_leases import migrate as migrate_jobs
+            migrate_jobs(db, self.backend)
             for version in range(2, 14):
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(?,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING", (version,))

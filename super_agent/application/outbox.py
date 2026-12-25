@@ -75,6 +75,18 @@ class OutboxDispatcher:
                 max_attempts=self.max_attempts,
             )
 
+    def recover_inflight(self):
+        """Run after acquiring PostgreSQL ownership, before starting the sender."""
+        if not getattr(self.store, "coordinator", None):
+            return
+        with self.store.tx() as db:
+            stale = db.execute(
+                "UPDATE outbound_deliveries SET status='dead_letter', next_retry_at=NULL, "
+                "last_error='Delivery outcome unknown after coordinator loss. Verify before retry.' "
+                "WHERE status='sending' RETURNING id").fetchall()
+            for item in stale:
+                journal.delivery(db, item["id"], "unknown")
+
     def _pump_channel_deliveries(self) -> int:
         if not self.channels or not hasattr(self.store, "due_outbound_deliveries"):
             return 0
@@ -86,6 +98,15 @@ class OutboxDispatcher:
                 continue
             if hasattr(self.store, "tx"):
                 with self.store.tx() as db:
+                    # Commit the send intent through the coordinator fence. If the host
+                    # disappears after this point the next owner must not send it again.
+                    if getattr(self.store, "coordinator", None):
+                        claim = db.execute(
+                            "UPDATE outbound_deliveries SET status='sending' "
+                            "WHERE id=? AND attempts=? AND status='pending'",
+                            (item["id"], item["attempts"]))
+                        if not claim.rowcount:
+                            continue
                     journal.delivery(db, item["id"], "started")
             try:
                 receipt = adapter.deliver(item)

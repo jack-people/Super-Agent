@@ -198,6 +198,24 @@ class ServiceIntake:
             raise ReceiptUnavailable()
         return self._insert(db, event, None, None)
 
+    def insert_job_result(self, db, job):
+        """The caller locks the completed job and commits its receipt reference atomically."""
+        tail = "\n".join(json.loads(job["output_tail_json"])[-12:]) or "(no output)"
+        summary = (f"Background job '{job['label']}' ({job['id'][:8]}) finished with status={job['status']}, "
+                   f"exit_code={job['exit_code']}, error={job['error']}.\nTail output:\n{tail}")
+        event = validate_event({
+            "source": "manual", "external_id": "job-done-" + job["id"], "kind": "ci",
+            "repository": job["job_repository"], "actor": job["callback_actor"],
+            "thread_key": job["callback_thread"], "text": summary[:11500], "addressed": False,
+        })
+        self.store.lock_event_key(db, event["source"], event["external_id"])
+        event, thread_id = _resolve(db, self.config, event)
+        if (service_accounts.reserved(event) or thread_id != job["thread_id"]
+                or event.get("project_id") != job["project_id"] or _decided(db, event)
+                or receipts.by_key(db, event["source"], event["external_id"])):
+            raise ReceiptUnavailable()
+        return self._insert(db, event, thread_id, None)["receipt_id"]
+
 
 class MessageInbox(ServiceIntake):
     @property

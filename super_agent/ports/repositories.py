@@ -239,7 +239,7 @@ class Repository(Protocol):
     def get_background_job(self, job_id: str) -> dict[str, Any] | None:
         ...
 
-    def interrupt_running_background_jobs(self) -> int:
+    def write_realtime_event(self, db, thread_id: str, event_type: str, origin_id: str, payload: dict) -> int:
         ...
 
     def append_realtime_event(self, thread_id: str, event_type: str, origin_id: str, payload: dict[str, Any]) -> int:

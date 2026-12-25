@@ -9,6 +9,7 @@ param(
     [ValidateSet("all", "control-plane", "api", "coordinator", "worker")][string]$Role,
     [ValidateRange(0, 65535)][int]$ApiV1Port,
     [switch]$InitializeDb,
+    [switch]$Standby,
     [ValidateSet("auto", "fastapi", "legacy")][string]$WebBackend
 )
 $ErrorActionPreference = "Stop"
@@ -46,6 +47,7 @@ if ($Config) { $arguments += @('--config', $Config) }
 if ($Role) { $arguments += @('--role', $Role) }
 if ($PSBoundParameters.ContainsKey('ApiV1Port')) { $arguments += @('--api-v1-port', "$ApiV1Port") }
 if ($InitializeDb) { $arguments += '--initialize-db' }
+if ($Standby) { $arguments += '--standby' }
 $effectiveRole = $Role
 if (!$effectiveRole -and $dependencyConfig) {
     $effectiveRole = (Get-Content -LiteralPath $dependencyConfig -Raw | ConvertFrom-Json).runtime_role

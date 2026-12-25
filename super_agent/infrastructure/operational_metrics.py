@@ -51,7 +51,14 @@ def _budget(db, ledger, postgres, seen):
         return {"backend": "sqlite", "created": True, "pending": pending}
 
 
-def _queues(db, seconds):
+def _queues(db, seconds, backend):
+    from .job_leases import clock_sql
+    background = db.execute(
+        "SELECT count(CASE WHEN status='running' AND owner_id IS NOT NULL "
+        f"AND lease_until_ms<={clock_sql(backend)} THEN 1 END) AS expired, "
+        "count(CASE WHEN status='needs_review' OR callback_state='needs_review' OR "
+        "(status='running' AND owner_id IS NULL) THEN 1 END) AS review "
+        "FROM background_jobs WHERE status IN ('running','needs_review') OR callback_state='needs_review'").fetchone()
     messages = db.execute(
         "SELECT count(*) AS depth,min(created_at) AS oldest,"
         "count(CASE WHEN status='needs_review' THEN 1 END) AS review FROM message_inbox "
@@ -64,6 +71,7 @@ def _queues(db, seconds):
                       (stamp(-seconds),)).fetchone()
     outbox = db.execute("SELECT count(*) AS n FROM outbound_deliveries WHERE status='pending'").fetchone()
     return {"messages": messages["depth"], "needs_review": messages["review"],
+            "expired_jobs": background["expired"], "jobs_for_review": background["review"],
             "oldest_message_seconds": age(messages["oldest"]), "queued_tasks": jobs["n"],
             "oldest_task_seconds": age(jobs["oldest"]), "pending_deliveries": outbox["n"],
             "worker_heartbeats": workers["n"] - workers["stale"], "stale_workers": workers["stale"],
@@ -122,7 +130,7 @@ def collect(app, seen):
         result["schema"] = _schema(db, postgres)
         if not result["schema"]:
             return result
-        result["queues"] = _queues(db, app.engine.config.monitor_worker_stale_seconds)
+        result["queues"] = _queues(db, app.engine.config.monitor_worker_stale_seconds, store.backend)
         # Isolate optional diagnostics and ledger failures from the primary check.
         for name, read in (("budget", lambda: _budget(db, app.ledger, postgres, seen)),
                            ("journal", lambda: _journal(db))):

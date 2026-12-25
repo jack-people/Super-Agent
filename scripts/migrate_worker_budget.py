@@ -84,7 +84,7 @@ def idle(db):
     for table, states in (
         ("tasks", ["running", "queued", "pausing", "executing"]),
         ("assignments", ["running", "claimed", "assigned", "executing"]),
-        ("background_jobs", ["running", "pending", "starting"]),
+        ("background_jobs", ["running", "pending", "starting", "needs_review"]),
         ("message_inbox", ["queued", "processing"]),
         ("model_call_attempts", ["started"]),
     ):

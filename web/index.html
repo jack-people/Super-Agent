@@ -2946,7 +2946,9 @@ dialog[open]{display:flex;flex-direction:column}
       const jobDetails = node('dl', undefined, 'details');
       for (const job of state.liveJobs.slice(0, 4)) {
         const tail = Array.isArray(job.output_lines) && job.output_lines.length ? ' · ' + job.output_lines[job.output_lines.length - 1] : '';
-        jobDetails.append(node('dt', job.label || job.id), node('dd', text(job.status) + tail));
+        const jobState = job.recovery_required ? '待核查' :
+          job.cancel_requested && job.status === 'running' ? '已请求取消，等待确认' : text(job.status);
+        jobDetails.append(node('dt', job.label || job.id), node('dd', jobState + tail));
       }
       jobBlock.append(jobDetails);
       agentBubble.append(jobBlock);
@@ -3052,7 +3054,7 @@ dialog[open]{display:flex;flex-direction:column}
       } catch (_) {}
     });
 
-    for (const evType of ['thread.event', 'worker.progress', 'followup.injected', 'task.status', 'watchdog.action', 'job.started', 'job.output', 'job.completed', 'job.failed', 'job.cancelled', 'job.timed_out']) {
+    for (const evType of ['thread.event', 'worker.progress', 'followup.injected', 'task.status', 'watchdog.action', 'job.started', 'job.output', 'job.completed', 'job.failed', 'job.cancelled', 'job.timed_out', 'job.cancel_requested', 'job.recovered', 'job.needs_review', 'job.interrupted']) {
       es.addEventListener(evType, evt => {
         if (evType.startsWith('job.')) {
           try {
