@@ -13,6 +13,12 @@ from threading import Event, Lock, Thread, current_thread
 import time
 from typing import Any, Callable
 
+from ..domain.clock import now
+from .context.memory_trials import MemoryTrials, TRIAL_POLICY
+
+# Conservative UTF-8 estimate, reserving 2 KiB for the prompt and response.
+HISTORY_EVIDENCE_BYTES = 16 * 1024 - 2048
+
 
 class MemoryDecisionError(ValueError):
     pass
@@ -86,14 +92,16 @@ class MemoryExtractionWorker:
                  decide: Callable[[dict[str, Any]], Any], limit: int = 50,
                  lease_seconds: float = 60.0, dry_run: bool = False,
                  auto_publish: bool = True, publish_limit: int = 1,
-                 publish_scopes: tuple[str, ...] = ()):
+                 publish_scopes: tuple[str, ...] = (), policy_version: str = TRIAL_POLICY):
         self.memory = memory_service
         self.context_store = memory_service.context_store
         self.worker_id = str(worker_id)
         self.decide = decide
         self.limit = max(1, min(int(limit), 500))
         self.lease_seconds = max(1.0, float(lease_seconds))
-        self.dry_run = bool(dry_run)
+        self.dry_run = bool(dry_run or not auto_publish)
+        self.trials = (MemoryTrials(self.context_store, policy_version)
+                       if self.dry_run and self.context_store is not None else None)
         self.auto_publish = bool(auto_publish)
         self.publish_limit = max(1, int(publish_limit))
         self.publish_scopes = {str(scope) for scope in publish_scopes}
@@ -127,26 +135,68 @@ class MemoryExtractionWorker:
         return {**decision, "action": action, "source_event_seq": seq,
                 "title": title, "content": content, "evidence_refs": evidence}
 
+    @staticmethod
+    def _bound_history(packet):
+        # Only trials of old evidence may omit earlier entries to fit this budget.
+        # New events are claimed separately and the live queue remains intact.
+        events = packet["events"]
+        while events and len(json.dumps(events, ensure_ascii=False).encode()) > HISTORY_EVIDENCE_BYTES:
+            packet["skipped"].append({"seq": events.pop(0)["seq"], "reason": "history_budget"})
+
+    def _trial(self, task_id: str) -> dict[str, Any]:
+        trials = self.trials
+        rows = trials.claim(task_id, self.worker_id, limit=self.limit, lease_seconds=self.lease_seconds)
+        if not rows:
+            return {"ok": True, "task_id": task_id, "processed": 0, "dry_run": True,
+                    "events": [], "skipped": [], "decisions": []}
+        token = rows[0]["lease_token"]
+        details = {"first_seq": rows[0]["seq"], "count": len(rows)}
+        calling = False
+        decisions = []
+        try:
+            packet = self.memory.context_evidence(task_id, self.worker_id, rows)
+            if rows[0]["historical"]:
+                self._bound_history(packet)
+            details["skipped"] = packet["skipped"]
+            events = {e["seq"]: e for e in packet["events"]}
+            outcome = "filtered"
+            if events:
+                trials.start_call(task_id, token)
+                calling = True
+                raw = self._decisions(self.decide(packet))
+                decisions = [{**self._validate(d, events), "dry_run": True} for d in raw]
+                outcome = "candidate" if decisions else "no_candidate"
+                details["candidate_seqs"] = [d["source_event_seq"] for d in decisions]
+        except Exception as exc:
+            # A transport exception may mean the provider has already charged us.
+            retry = not calling or isinstance(exc, MemoryDecisionError)
+            trials.finish(task_id, token, "retry" if retry else "unknown", details)
+            raise
+        trials.finish(task_id, token, outcome, details)
+        return {**packet, "processed": 0, "dry_run": True, "decisions": decisions, "outcome": outcome}
+
     def process_task(self, task_id: str) -> dict[str, Any]:
+        if self.trials is not None:
+            return self._trial(task_id)
         packet = self.memory.prepare_context_batch(
             task_id=task_id, worker_id=self.worker_id,
-            limit=self.limit, lease_seconds=self.lease_seconds,
+            limit=self.limit, lease_seconds=self.lease_seconds, exclusive=True,
         )
         if not packet.get("ok"):
             return packet
         events = list(packet.get("events") or [])
-        if not events:
+        if not packet["last_seq"]:
             return {**packet, "processed": 0, "decisions": []}
         event_by_seq = {int(item["seq"]): item for item in events}
-        decisions = self._decisions(self.decide(packet))
+        decisions = self._decisions(self.decide(packet)) if events else []
         committed: list[dict[str, Any]] = []
         published = 0
         for raw in decisions:
             decision = self._validate(raw, event_by_seq)
-            allowed_to_publish = (not self.dry_run and self.auto_publish
+            allowed_to_publish = (self.auto_publish
                                   and (not self.publish_scopes or str(decision.get("scope") or "project") in self.publish_scopes)
                                   and published < self.publish_limit)
-            if self.dry_run or not allowed_to_publish:
+            if not allowed_to_publish:
                 committed.append({"dry_run": True, **decision})
                 continue
             if decision.get("scope") == "task":
@@ -171,11 +221,8 @@ class MemoryExtractionWorker:
                 source_event_seq=decision["source_event_seq"],
                 evidence_refs=decision["evidence_refs"], action=decision["action"],
             ))
-        last_seq = max(event_by_seq)
-        lease_token = str(events[0].get("lease_token") or "")
-        if self.dry_run:
-            return {**packet, "processed": 0, "dry_run": True, "decisions": committed,
-                    "last_seq": last_seq}
+        last_seq = packet["last_seq"]
+        lease_token = packet["lease_token"]
         if not self.context_store.complete_memory_events(task_id, self.worker_id, last_seq, lease_token):
             raise RuntimeError("memory event lease was lost before completion")
         return {**packet, "processed": len(events), "decisions": committed,
@@ -255,12 +302,16 @@ class MemoryBackgroundScheduler:
     def discover_task_ids(self) -> list[str]:
         if self.context_store is None:
             return []
+        if self.pool.worker.trials is not None:
+            return self.pool.worker.trials.discover(self.max_tasks_per_tick)
         with self.context_store.tx(write=False) as db:
             rows = db.execute(
-                "SELECT task_id, MIN(seq) AS first_seq FROM ctx_memory_events "
-                "WHERE status IN ('pending','processing') "
-                "GROUP BY task_id ORDER BY first_seq,task_id LIMIT ?",
-                (self.max_tasks_per_tick,),
+                "SELECT e.task_id, MIN(e.seq) AS first_seq FROM ctx_memory_events e "
+                "LEFT JOIN ctx_memory_progress p ON p.task_id=e.task_id "
+                "WHERE e.status IN ('pending','processing') AND e.seq>COALESCE(p.cursor,0) "
+                "AND COALESCE(p.lease_until,'')<=? "
+                "GROUP BY e.task_id ORDER BY first_seq,e.task_id LIMIT ?",
+                (now(), self.max_tasks_per_tick),
             ).fetchall()
         return [str(row[0] if not hasattr(row, 'keys') else row['task_id']) for row in rows]
 

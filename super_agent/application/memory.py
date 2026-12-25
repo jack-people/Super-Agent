@@ -240,7 +240,8 @@ class MemoryService:
         return result
 
     def prepare_context_batch(self, *, task_id: str, worker_id: str,
-                              limit: int = 50, lease_seconds: float = 60.0) -> dict[str, Any]:
+                              limit: int = 50, lease_seconds: float = 60.0,
+                              exclusive: bool = False) -> dict[str, Any]:
         """Build the bounded evidence packet for the E workflow.
 
         Program filtering controls authorization, lifecycle and payload size.
@@ -250,8 +251,12 @@ class MemoryService:
         if self.context_store is None:
             return {"ok": False, "error": "context store unavailable", "events": []}
         events = self.context_store.claim_memory_events(
-            task_id, worker_id, limit=limit, lease_seconds=lease_seconds,
+            task_id, worker_id, limit=limit, lease_seconds=lease_seconds, exclusive=exclusive,
         )
+        return self.context_evidence(task_id, worker_id, events)
+
+    def context_evidence(self, task_id: str, worker_id: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Filter an already claimed batch without changing either consumer's lease."""
         packet: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         for event in events:
@@ -278,6 +283,8 @@ class MemoryService:
             "ok": True,
             "task_id": task_id,
             "worker_id": worker_id,
+            "last_seq": events[-1]["seq"] if events else 0,
+            "lease_token": events[0]["lease_token"] if events else "",
             "events": packet,
             "skipped": skipped,
             "levels": ["L0", "L1", "L2"],

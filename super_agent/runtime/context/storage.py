@@ -16,6 +16,7 @@ import uuid
 from typing import Any, Iterator
 
 from ...domain.clock import now
+from .memory_trials import TRIAL_DDL, seed_trial_history
 from .models import (
     Checkpoint,
     Dependency,
@@ -26,7 +27,7 @@ from .models import (
     compact_json,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class SessionLogConflict(RuntimeError):
@@ -119,6 +120,7 @@ _DDL = (
     " status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,"
     " PRIMARY KEY(task_id,seq), UNIQUE(task_id,event_id))",
     "CREATE INDEX IF NOT EXISTS ctx_memory_events_pending ON ctx_memory_events(task_id,status,seq)",
+    *TRIAL_DDL,
     "CREATE TABLE IF NOT EXISTS ctx_candidates ("
     "candidate_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL,"
     " title TEXT NOT NULL, content TEXT NOT NULL, source_version TEXT NOT NULL DEFAULT '',"
@@ -137,6 +139,8 @@ def migrate_context_schema(db: Any, backend: str = "sqlite") -> int:
     for statement in _DDL:
         db.execute(statement)
     _ensure_columns(db, backend)
+    if not db.execute("SELECT 1 FROM ctx_schema_version WHERE version=5").fetchone():
+        seed_trial_history(db)
     db.execute(
         "INSERT INTO ctx_schema_version(version,applied_at) VALUES(?,?) "
         "ON CONFLICT(version) DO NOTHING",
@@ -856,12 +860,13 @@ class ContextStore:
             return seq
 
     def claim_memory_events(self, task_id: str, owner: str, *, limit: int = 50,
-                            lease_seconds: float = 60.0) -> list[dict[str, Any]]:
+                            lease_seconds: float = 60.0, exclusive: bool = False) -> list[dict[str, Any]]:
         import datetime as _dt
         until = (_dt.datetime.now(_dt.timezone.utc) +
                  _dt.timedelta(seconds=max(1.0, float(lease_seconds)))).isoformat()
         with self.tx() as db:
-            row = db.execute("SELECT * FROM ctx_memory_progress WHERE task_id=?", (task_id,)).fetchone()
+            lock = " FOR UPDATE" if self.backend in ("postgresql", "postgres") else ""
+            row = db.execute("SELECT * FROM ctx_memory_progress WHERE task_id=?" + lock, (task_id,)).fetchone()
             if row is None:
                 max_row = db.execute("SELECT COALESCE(MAX(seq),0)+1 AS next_seq FROM ctx_memory_events WHERE task_id=?",
                                      (task_id,)).fetchone()
@@ -870,36 +875,35 @@ class ContextStore:
                     "INSERT INTO ctx_memory_progress(task_id,cursor,next_seq,updated_at) VALUES(?,?,?,?)",
                     (task_id, 0, next_seq, now()),
                 )
-                cursor, lease_owner, lease_until, lease_token, lease_max_seq = 0, "", "", "", 0
+                cursor, lease_owner, lease_until = 0, "", ""
             else:
                 data = _row_dict(row)
                 cursor = int(data.get("cursor") or 0)
                 lease_owner = str(data.get("lease_owner") or "")
                 lease_until = str(data.get("lease_until") or "")
-                lease_token = str(data.get("lease_token") or "")
-                lease_max_seq = int(data.get("lease_max_seq") or 0)
-            if lease_owner and lease_owner != owner and lease_until > now():
+            if lease_owner and (exclusive or lease_owner != owner) and lease_until > now():
                 return []
             if lease_owner and lease_until <= now():
                 db.execute("UPDATE ctx_memory_events SET status='pending' WHERE task_id=? AND seq>? AND status='processing'",
                            (task_id, cursor))
-            lease_token = uuid.uuid4().hex
-            db.execute(
-                "UPDATE ctx_memory_progress SET lease_owner=?,lease_until=?,lease_token=?,lease_max_seq=0,updated_at=? WHERE task_id=?",
-                (owner, until, lease_token, now(), task_id),
-            )
             rows = db.execute(
                 "SELECT * FROM ctx_memory_events WHERE task_id=? AND seq>? "
                 "AND status IN ('pending','processing') ORDER BY seq LIMIT ?",
                 (task_id, cursor, max(1, min(int(limit), 500))),
             ).fetchall()
+            if not rows:
+                return []
+            lease_token = uuid.uuid4().hex
+            max_seq = int(_row_dict(rows[-1])["seq"])
+            db.execute(
+                "UPDATE ctx_memory_progress SET lease_owner=?,lease_until=?,lease_token=?,lease_max_seq=?,updated_at=? WHERE task_id=?",
+                (owner, until, lease_token, max_seq, now(), task_id),
+            )
             db.execute(
                 "UPDATE ctx_memory_events SET status='processing' WHERE task_id=? AND seq>? "
                 "AND status='pending' AND seq<=?",
-                (task_id, cursor, int(_row_dict(rows[-1]).get("seq") or cursor) if rows else cursor),
+                (task_id, cursor, max_seq),
             )
-            max_seq = int(_row_dict(rows[-1]).get("seq") or cursor) if rows else cursor
-            db.execute("UPDATE ctx_memory_progress SET lease_max_seq=? WHERE task_id=?", (max_seq, task_id))
             result = [_row_dict(item) for item in rows]
             for item in result:
                 item["lease_token"] = lease_token
@@ -907,8 +911,9 @@ class ContextStore:
 
     def complete_memory_events(self, task_id: str, owner: str, last_seq: int, lease_token: str = "") -> bool:
         with self.tx() as db:
+            lock = " FOR UPDATE" if self.backend in ("postgresql", "postgres") else ""
             row = db.execute(
-                "SELECT * FROM ctx_memory_progress WHERE task_id=? AND lease_owner=?",
+                "SELECT * FROM ctx_memory_progress WHERE task_id=? AND lease_owner=?" + lock,
                 (task_id, owner),
             ).fetchone()
             if row is None:
