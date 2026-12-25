@@ -26,7 +26,9 @@ except ImportError as exc:
     raise SystemExit("PostgreSQL migration requires psycopg 3 in this Python runtime") from exc
 
 TABLE_ORDER = (
+    "projects", "project_access",
     "events", "tasks", "logs", "threads", "tickets", "thread_events", "mandates",
+    "thread_bindings", "draft_index", "recovery_choices", "execution_bindings", "task_baseline_migrations",
     "assignments", "assignment_attempts", "subscriptions", "evaluations", "outbox",
     "outbound_deliveries", "artifacts", "rsi_metrics", "rsi_experiments", "memory_entries",
     "background_jobs", "realtime_events", "worker_nodes",
@@ -34,6 +36,7 @@ TABLE_ORDER = (
     "sidebar_deletions", "delivery_checks",
     "ctx_info", "ctx_candidates", "ctx_memory_events", "ctx_memory_progress",
     "ctx_memory_trial_progress", "ctx_memory_trial_results", *INTERACTION_TABLES,
+    "message_inbox",
 )
 SEQUENCE_TABLES = ("logs", "thread_events", "realtime_events")
 

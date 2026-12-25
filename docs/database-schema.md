@@ -1,11 +1,11 @@
-# 数据库 Schema 说明（V8）
+# 数据库 Schema 说明（V9）
 
 本文对应包版本 **0.7.0**。数据库 Schema 版本：
 
 | 存储 | 版本标记 | 当前值 |
 | --- | --- | --- |
-| SQLite | `PRAGMA user_version` | 8 |
-| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 8 |
+| SQLite | `PRAGMA user_version` | 9 |
+| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 9 |
 | 即时上下文与交互日志（SQLite/PostgreSQL 共用表） | `ctx_schema_version.version` | 6 |
 
 默认 SQLite 状态库为 `log/super-agent.sqlite`（WAL 模式）；飞书收件库 `log/feishu-inbox.sqlite` 与 Worker 共享预算账本 `log/worker-budget.sqlite` 为独立 SQLite 库。PostgreSQL 通过 `SUPER_AGENT_DATABASE_URL` 配置，业务数据使用主库，共享预算账本在跨节点模式下仍为共享目录中的 `worker-budget.sqlite`。
@@ -14,12 +14,13 @@
 
 - 启动时自动执行增量迁移，迁移前的旧库无需手工建表；V4 增加 `memory_entries`、FTS5 与滚动摘要，V5 增加 `background_jobs`、`realtime_events`、`threads.last_snapshot_id`，V6 增加 `worker_nodes` 与 `assignments.nudge_count`/`last_nudge_at`，V7 增加项目/工作项与 `ctx_*` 表，V8 增加 `tasks.current_assignment_id`、项目绑定字段与基线迁移表。
 - `migrate_context_schema(db, backend)` 依次登记上下文版本 5 和 6。首次升级到 6 会为原有记忆建立基线。升级前备份并停止旧写入进程，避免旧版本绕过来源校验。PostgreSQL 与 SQLite 共用表结构，使用 `?` 占位符由适配层转换。
+- V9 增加持久网页收件表。首次升级前停止新请求、排空旧进程的内存队列并备份主库。旧版未入库的请求无法从数据库恢复。旧 SQLite 进程不支持读取 V9，不要混用新旧写入进程。回退时保留新库并单独核对升级后的回执。
 - 旧即时上下文独立库 `jit-context.sqlite` 只做单向导入，不覆盖主库已有记录。
 - 迁移只新增表/列与索引，不删除历史列；业务代码对旧记录保持兼容（例如旧格式 `ctx_info.object_id` 仍可按原 ID 读取，新写入实例带任务/来源/版本作用域）。
 
 ## 2. 表分组
 
-启用 FTS5 的新建 SQLite 库实测共 71 张表（含内部影子表）。
+启用 FTS5 的新建 SQLite 库实测共 72 张表（含内部影子表）。
 
 ### 调度与交互（控制面）
 - `events`、`threads`、`thread_events`、`tickets`、`tasks`、`mandates`、`evaluations`、`assignments`、`assignment_attempts`、`subscriptions`、`outbox`、`outbound_deliveries`、`artifacts`、`logs`、`rsi_experiments`、`rsi_metrics`
@@ -28,6 +29,23 @@
 - 项目与工作项：`projects`、`project_access`、`work_items`、`work_tickets`、`work_aliases`、`work_focus`、`thread_bindings`、`execution_bindings`、`task_baseline_migrations`、`draft_index`、`sidebar_deletions`
 - 项目记忆：`memory_entries`（含 `project_id`）、`memory_entries_fts` 及 FTS5 影子表
 - 交付与验收：`delivery_checks`
+
+### 网页消息与回执
+
+`POST /api/events` 的手动消息共用 `message_inbox`。一次受理事务保存规范化请求、摘要、身份和范围、顺序号、回执 ID、`message.received` 及适用的来源版本。只保留事件校验白名单内的字段，不保存请求头。消息正文仍可能含有敏感信息，主库和备份应限制访问。当前不自动清除原文或释放幂等键。
+
+| 情况 | 返回值或处理方式 |
+| --- | --- |
+| 携带 `X-Super-Agent-Async: 1` | 提交成功后返回 202 和 `receipt_id`。此时任务可能尚未创建。 |
+| 同步请求 | 成功时保留原 200 响应。遇到在途请求时等待已有结果，默认最多等待 1 秒，超时返回 202 及原回执。 |
+| 相同 `source + external_id` | 相同规范化内容复用回执。可见范围内改动内容返回 409，访问其他主体或无权访问的项目返回 404。 |
+| 查询 | 使用 `GET /api/receipts/{receipt_id}` 或 `GET /api/receipts?source=manual&external_id=...`。多用户配置要求指定受信任的 `actor`，可附加 `project_id` 和 `thread_key`。已决策的旧事件在首次授权查询或重试时补建历史回执。 |
+
+话题 ID 与外部别名解析为同一排序键，同话题按序领取，无话题请求独立排序。数据库中的所有者、代次和租约决定提交权。路由决定、业务事件、任务及发件记录和完成回执在同一事务中提交。初始任务指令沿用网页消息的接收顺序，避免任务延后启动改变跨任务记忆顺序。
+
+`queued` 和 `processing` 对网页均显示为处理中。`completed` 表示路由已决定，任务执行状态需另查。明确失败为 `failed`。路由调用前失去租约可重新领取，已进入路由且结果不明时，先按业务事件核实。查不到决定则进入 `needs_review`，网页收到 `failed` 和 `needs_review=true`，该话题暂停自动处理。
+
+维护人员可按回执 ID 查询 `generation`、`actor` 和 `error_code`，对照服务商记录和业务事件核实。通过应用的 `inbox.resolve(receipt_id, actor=actor, generation=generation)` 关闭未完成请求。仅在确认可安全重试时传入 `retry=True`。复核操作记录在交互日志，旧代次不能再次提交。飞书收件和 GitHub 签名入口保持独立。
 
 ### 即时上下文（`ctx_*`，共 17 张表）
 - `ctx_schema_version`：迁移版本

@@ -15,6 +15,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .adapters.github import github_event
+from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
 from .core import Application, UserError
 
@@ -370,10 +371,15 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         self.send(401, {"error": "authentication required"})
                         return
                     query = parse_qs(urlsplit(self.path).query)
-                    # Stage E: scope a receipt lookup to the requesting context so
-                    # a receipt cannot be reused across projects/actors/threads.
+                    # The trusted dashboard can select configured actors only.
+                    # Never fall back to the default for an explicitly invalid actor.
+                    actors = query.get("actor", [])
+                    actor = self._scope_actor(query)
+                    if not actor or (actors and actors != [actor]):
+                        self.send(404, {"error": "receipt not found"})
+                        return
                     scope = {
-                        "actor": (query.get("actor") or [None])[0],
+                        "actor": actor,
                         "project_id": (query.get("project_id") or [None])[0],
                         "thread_key": (query.get("thread_key") or [None])[0],
                     }
@@ -580,7 +586,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                     if async_header in ("1", "true", "yes"):
                         self.send(202, app.inbox.submit(data))
                     else:
-                        self.send(200, app.engine.receive(data))
+                        self.send(*app.inbox.submit_sync(data))
                 elif path == "/api/feishu/events":
                     from .adapters.feishu import FEISHU_THREAD_RE
                     cfg = app.engine.config
@@ -771,6 +777,10 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                         self.send(404, {"error": "not found"})
                 else:
                     self.send(404, {"error": "not found"})
+            except ReceiptConflict as exc:
+                self.send(409, {"error": str(exc)})
+            except ReceiptUnavailable:
+                self.send(404, {"error": "receipt not found"})
             except UserError as exc:
                 self.send(400, {"error": str(exc)})
             except KeyError:

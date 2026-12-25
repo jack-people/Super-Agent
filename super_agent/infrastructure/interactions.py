@@ -86,23 +86,26 @@ def scope_id(repository, scope, subject, owner):
 
 
 def record(db, *, source, key, kind, scopes=(), repository=None, owner=None, project=None,
-           task=None, thread=None, occurred_at=None, epoch="live", trace_id=None, revision=1):
+           task=None, thread=None, occurred_at=None, epoch="live", trace_id=None, revision=1,
+           principal=None, receipt=None):
     """Return the original ID on replay, without ever minting a newer version."""
     identity = uuid.uuid4().hex
     stamp = now()
     inserted = db.execute(
         "INSERT INTO interaction_events(interaction_id,trace_id,kind,occurred_at,recorded_at,"
-        "source,source_key,source_revision,source_epoch,repository,owner_id,project_id,task_id,thread_id) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,source_key,source_revision) DO NOTHING",
+        "source,source_key,source_revision,source_epoch,repository,owner_id,project_id,task_id,thread_id,"
+        "principal_id,receipt_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(source,source_key,source_revision) DO NOTHING",
         (identity, trace_id or task or identity, kind, occurred_at or stamp, stamp, source, key,
-         revision, epoch, repository, owner, project, task, thread),
+         revision, epoch, repository, owner, project, task, thread, principal, receipt),
     ).rowcount
     if not inserted:
         old = db.execute(
             "SELECT * FROM interaction_events WHERE source=? AND source_key=? AND source_revision=?",
             (source, key, revision)).fetchone()
         if (old["kind"], old["repository"], old["owner_id"], old["project_id"], old["task_id"],
-                old["source_epoch"], old["thread_id"]) != (kind, repository, owner, project, task, epoch, thread):
+                old["source_epoch"], old["thread_id"], old["principal_id"], old["receipt_id"]) != (
+                kind, repository, owner, project, task, epoch, thread, principal, receipt):
             raise ValueError("interaction source reused with different identity")
         return old["interaction_id"]
     if epoch == "live":
@@ -125,18 +128,32 @@ def task_identity(db, task, *, standalone=False, lock=""):
     return dict(row) if row else {}
 
 
-def record_context(db, *, task, source, key, kind, created, standalone, historical=False):
+def record_context(db, *, task, source, key, kind, created, standalone, historical=False,
+                   initial_prompt=False):
     binding = task_identity(db, task, standalone=standalone)
     repo, owner, project = (binding.get(k) or None for k in ("repository", "actor", "project_id"))
     scopes = []
+    received = None
     if repo and owner:
         if source == "ctx_candidate":
             # Human-reviewed lessons are shared within the task's project.
             scopes.append(scope_id(repo, "project", project, None))
-        else:
+        elif initial_prompt and not historical:
+            # Admission precedes worker scheduling. Starting an old task late
+            # must never turn the original request into a newer preference.
+            received = db.execute(
+                "SELECT m.interaction_id FROM tasks t JOIN message_inbox m ON m.event_id=t.event_id "
+                "WHERE t.id=? AND m.task_id=t.id AND m.status='completed'", (task,)).fetchone()
+        if received:
+            scopes.append(scope_id(repo, "task", task, owner))
+        elif source != "ctx_candidate":
             scopes.extend(scope_id(repo, scope, subject, owner) for scope, subject in
                           (("resident", owner), ("preference", owner), ("task", task), ("project", project))
                           if subject)
-    return record(db, source=source, key=key, kind=kind, scopes=scopes, repository=repo,
-                  owner=owner, project=project, task=task, occurred_at=created,
-                  epoch="historical" if historical else "live")
+    identity = record(db, source=source, key=key, kind=kind, scopes=scopes, repository=repo,
+                      owner=owner, project=project, task=task, occurred_at=created,
+                      epoch="historical" if historical else "live")
+    if received:
+        db.execute("INSERT INTO event_relations(origin_id,target_id,relation) VALUES(?,?,'initial_prompt') "
+                   "ON CONFLICT DO NOTHING", (identity, received["interaction_id"]))
+    return identity

@@ -592,6 +592,8 @@ class ContextStore:
                 identity = interactions.record_context(
                     db, task=info.task_id, source="ctx_info", key=info.object_id, kind=info.info_type,
                     created=info.created_at, standalone=isinstance(self.store, _SQLiteBackend),
+                    initial_prompt=(info.info_type == "user_context" and info.source_step == "instruction"
+                                    and info.content_ref == "user_prompt"),
                     historical=historical)
                 db.execute(
                     "INSERT INTO interaction_contents(content_ref,version,interaction_id,digest,size_bytes,"

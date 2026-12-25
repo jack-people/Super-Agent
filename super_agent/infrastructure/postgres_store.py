@@ -174,9 +174,13 @@ class PostgresStore(StoreQueries):
                 self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(8, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
             # Just-in-time context tables are additive and idempotent on both backends.
             from ..runtime.context.storage import migrate_context_schema
+            from .inbox_store import migrate_inbox
 
             with self.tx() as db:
                 migrate_context_schema(db, "postgresql")
+                migrate_inbox(db)
+                db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
+                           "VALUES(9,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
             self._backfill_legacy_tasks()
 
     def _backfill_legacy_tasks(self, db=None):

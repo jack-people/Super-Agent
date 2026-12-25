@@ -54,13 +54,14 @@ class Engine:
         except Exception:
             return None
 
-    def receive(self, data):
+    def receive(self, data, *, intake=None):
         from .channel_scope import apply_channel_project
         # Stage E: attribute authorized channel events to their configured
         # project before routing. Unbound/legacy events are unchanged.
         data = apply_channel_project(self.config, data)
         with self.execution_operation():
-            return self.router.receive(data, on_admitted=lambda result: self._on_admitted(data, result))
+            return self.router.receive(data, intake=intake,
+                                       on_admitted=lambda result: self._on_admitted(data, result))
 
     def receipt(self, source: str, external_id: str, *, actor: str | None = None,
                 project_id: str | None = None):

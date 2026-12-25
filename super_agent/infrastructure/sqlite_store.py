@@ -25,7 +25,7 @@ class Store(StoreQueries):
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
+        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9):
             self.db.close()
             raise UserError("unsupported database schema version")
         self._has_fts5 = False
@@ -258,7 +258,9 @@ class Store(StoreQueries):
             from ..runtime.context.storage import migrate_context_schema
 
             migrate_context_schema(db, "sqlite")
-            self.db.execute("PRAGMA user_version=8")
+            from .inbox_store import migrate_inbox
+            migrate_inbox(db)
+            self.db.execute("PRAGMA user_version=9")
 
     def _sync_fts_entry(self, db, entry_id: str, title: str, content: str, tags: str, status: str) -> None:
         if not self._has_fts5:

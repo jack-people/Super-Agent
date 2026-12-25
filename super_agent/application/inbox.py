@@ -1,234 +1,352 @@
-"""Asynchronous intake for dashboard messages with immediate receipts.
-
-The dashboard must not keep a request (or the composer) blocked while routing
-calls a model or inspects a thread.  ``MessageInbox`` validates the event,
-persists nothing itself, returns an immediate receipt and processes accepted
-events in FIFO order on a single background worker so per-conversation
-ordering stays deterministic.
-"""
+"""Durable manual intake. The process-local event is only a wake-up hint."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
-import queue
+import logging
 import threading
-import uuid
+import time
 
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.events import validate_event
+from ..infrastructure import inbox_store as receipts
+from .channel_scope import apply_channel_project
+from .evaluation import FastPathEvaluator
+from .router import Router
+
+
+class ReceiptConflict(UserError):
+    pass
+
+
+class ReceiptUnavailable(UserError):
+    def __init__(self):
+        super().__init__("receipt not found")
+
+
+def _resolve(db, config, event):
+    """Check access before deduplication, including inherited project bindings."""
+    if event["source"] != "manual" or FastPathEvaluator().evaluate(event, config).decision == "rejected":
+        raise ReceiptUnavailable()
+    try:
+        event = dict(apply_channel_project(config, event))
+    except UserError:
+        raise ReceiptUnavailable() from None
+    key = event.get("thread_key")
+    thread = Router._find_thread(db, key)
+    if thread:
+        if not Router._thread_accessible(db, thread, event):
+            raise ReceiptUnavailable()
+        binding = db.execute("SELECT project_id FROM thread_bindings WHERE thread_id=?",
+                             (thread["id"],)).fetchone()
+        if binding and binding["project_id"]:
+            event["project_id"] = binding["project_id"]
+        event["thread_key"] = thread["external_key"] or "thread:" + thread["id"]
+    if Router._authorized_project(db, event) is False:
+        raise ReceiptUnavailable()
+    return event, thread["id"] if thread else None
+
+
+def _decided(db, event):
+    return db.execute("SELECT * FROM events WHERE source=? AND external_id=?",
+                      (event["source"], event["external_id"])).fetchone()
+
+
+def _check_match(row, event):
+    if (row["principal_id"], row["repository"], row["project_id"]) != (
+            event["actor"], event["repository"], event.get("project_id")):
+        raise ReceiptUnavailable()
+    if (row["normalization_version"] != receipts.NORMALIZATION_VERSION or
+            row["payload_digest"] != receipts.digest(receipts.encode(event))):
+        raise ReceiptConflict("external_id already exists with a different payload")
+
+
+def _public(row, *, duplicate=False):
+    out = {key: row[key] for key in ("receipt_id", "source", "external_id", "thread_key", "actor", "project_id")}
+    if row["status"] == "completed":
+        out.update(json.loads(row["result_json"]), status="completed")
+    elif row["status"] in ("failed", "needs_review"):
+        review = row["status"] == "needs_review"
+        out.update(decision="error", status="failed", error_code=row["error_code"], needs_review=review,
+                   error="处理结果待核实，请勿重复发送。" if review else "消息未完成处理，请检查请求和授权。")
+    else:
+        out.update(status="processing", decision="received", accepted=True)
+    out["duplicate"] = bool(duplicate or out.get("duplicate"))
+    return out
+
+
+@dataclass(frozen=True)
+class Delivery:
+    inbox: MessageInbox
+    claim: dict
+
+    def check(self, db, event):
+        row = self.inbox.repository.current(db, self.claim)
+        resolved, _ = _resolve(db, self.inbox.engine.config, event)
+        _check_match(row, resolved)
+        return row
+
+    def complete(self, db, event, event_id, result):
+        # Recheck after admission work as a long transaction may outlive a lease.
+        row = self.check(db, event)
+        receipts.transition(db, row, "completed", result=result, event_id=event_id)
+
+    def complete_duplicate(self, db, event, result):
+        self.complete(db, event, _decided(db, event)["id"], result)
 
 
 class MessageInbox:
-    def __init__(self, engine, *, max_records: int = 2000):
+    def __init__(self, engine, *, lease_seconds=60, sync_wait=1.0, max_records=None):
+        # The legacy max_records option no longer evicts durable idempotency keys.
         self.engine = engine
-        self._queue: "queue.Queue[tuple[str, dict] | None]" = queue.Queue()
+        self.store = engine.store
+        self.repository = receipts.InboxStore(self.store, max(1, lease_seconds))
+        self.sync_wait = sync_wait
         self._lock = threading.Lock()
-        self._records: dict[str, dict] = {}
-        self._by_event: dict[tuple[str, str], str] = {}
-        self._thread: threading.Thread | None = None
+        self._wake = threading.Event()
         self._stop = threading.Event()
-        self._max_records = max(1, int(max_records))
+        self._thread = None
 
-    # -- lifecycle ---------------------------------------------------------
-    def start(self) -> None:
+    def start(self):
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._thread and self._thread.is_alive():
                 return
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="sa-message-inbox", daemon=True)
             self._thread.start()
 
-    def close(self) -> None:
+    def close(self):
         self._stop.set()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
-        with self._lock:
-            stamp = now()
-            for record in self._records.values():
-                if record["status"] in ("queued", "running"):
-                    record["status"] = "failed"
-                    record["error"] = "服务已停止，消息未完成处理。"
-                    record["updated_at"] = stamp
-            self._thread = None
-        self._queue.put(None)
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        # Do not fail, trim or discard outstanding receipts during shutdown.
 
-    # -- public API --------------------------------------------------------
-    @staticmethod
-    def _in_scope(record: dict, *, actor=None, project_id=None, thread_key=None) -> bool:
-        """Stage E: a receipt must match every scope the caller supplied."""
-        if actor is not None and record.get("actor") not in (None, actor):
+    def _historical(self, db, existing):
+        event = validate_event(json.loads(existing["payload"]))
+        if existing["project_id"]:
+            event["project_id"] = existing["project_id"]
+        resolved, _ = _resolve(db, self.engine.config, event)
+        if resolved.get("project_id") != event.get("project_id"):
+            raise ReceiptUnavailable()
+        return resolved
+
+    def _insert(self, db, event, thread_id, existing):
+        key = event.get("thread_key")
+        topic = receipts.encode([event["repository"], "thread" if key else "message", key or event["external_id"]])
+        self.store.lock_thread_key(db, "inbox:" + topic)
+        if key:
+            # Cover the interval before Router creates the first thread binding.
+            prior = db.execute(
+                "SELECT actor,project_id FROM message_inbox WHERE ordering_key=? "
+                "AND status IN ('queued','processing','needs_review') ORDER BY sequence LIMIT 1",
+                (topic,)).fetchone()
+            if prior and (prior["actor"], prior["project_id"]) != (event["actor"], event.get("project_id")):
+                raise ReceiptUnavailable()
+        row = receipts.insert(db, event, topic, thread_id,
+                              historical_at=existing["created_at"] if existing else None)
+        if existing:
+            result = Router._duplicate(db, event, existing["payload"])
+            receipts.transition(db, row, "completed", result=result, event_id=existing["id"])
+            row = receipts.by_id(db, row["receipt_id"])
+        return row
+
+    def accept(self, data):
+        """Durable transaction boundary. A caller can lose the response and safely retry."""
+        event = validate_event(data)
+        if any(isinstance(v, str) and "\x00" in v for v in event.values()):
+            raise UserError("event contains an invalid character")
+        if "executor_provider" in event and self.engine.config.executor_mode != "direct_model":
+            raise UserError("当前执行模式不支持按任务选择模型。")
+        with self.store.tx() as db:
+            self.store.lock_event_key(db, event["source"], event["external_id"])
+            event, thread_id = _resolve(db, self.engine.config, event)
+            row = receipts.by_key(db, event["source"], event["external_id"])
+            if row:
+                self._authorize(db, row)
+                _check_match(row, event)
+                return _public(row, duplicate=True)
+            existing = _decided(db, event)
+            if existing:
+                original = self._historical(db, existing)
+                if (original["actor"], original.get("project_id")) != (event["actor"], event.get("project_id")):
+                    raise ReceiptUnavailable()
+                if original != event:
+                    raise ReceiptConflict("external_id already exists with a different payload")
+            row = self._insert(db, event, thread_id, existing)
+            return _public(row, duplicate=bool(existing))
+
+    def submit(self, data):
+        receipt = self.accept(data)
+        if receipt["status"] == "processing":
+            self.start()
+            self._wake.set()
+        return receipt
+
+    def submit_sync(self, data):
+        receipt = self.accept(data)
+        rid = receipt["receipt_id"]
+        duplicate = receipt["duplicate"]
+        if receipt["status"] == "processing":
+            # A fresh, unblocked sync request may execute inline. Retries only
+            # wait for the existing owner, never enter the evaluator twice.
+            claim = None if duplicate else self.repository.claim(rid)
+            if claim:
+                self._dispatch(claim)
+            else:
+                self.start()
+                self._wake.set()
+            end = time.monotonic() + self.sync_wait
+            while True:
+                receipt = self.get(rid, actor=data["actor"])
+                if not receipt:
+                    raise ReceiptUnavailable()
+                if receipt["status"] != "processing" or time.monotonic() >= end:
+                    break
+                time.sleep(0.03)
+        if receipt["status"] == "processing":
+            return 202, {**receipt, "duplicate": duplicate}
+        if receipt["status"] == "failed":
+            return (409 if receipt["needs_review"] else 400), receipt
+        # Keep the original Router response for existing synchronous clients.
+        with self.store.tx(write=False) as db:
+            row = receipts.by_id(db, rid)
+            self._authorize(db, row)
+            result = json.loads(row["result_json"])
+        return 200, {**result, "duplicate": duplicate or result.get("duplicate", False)}
+
+    def _authorize(self, db, row, *, actor=None, project_id=None, thread_key=None):
+        if (actor is not None and row["principal_id"] != actor
+                or project_id is not None and row["project_id"] != project_id):
+            raise ReceiptUnavailable()
+        event, _ = _resolve(db, self.engine.config, json.loads(row["payload"]))
+        if event.get("project_id") != row["project_id"]:
+            raise ReceiptUnavailable()
+        if thread_key is not None and thread_key != row["thread_key"]:
+            thread = Router._find_thread(db, thread_key, event=event)
+            if not thread or thread["id"] != row["thread_id"]:
+                raise ReceiptUnavailable()
+
+    def get(self, receipt_id, **scope):
+        with self.store.tx(write=False) as db:
+            row = receipts.by_id(db, receipt_id)
+            if row:
+                try:
+                    self._authorize(db, row, **scope)
+                except ReceiptUnavailable:
+                    return None
+                return _public(row)
+        return None
+
+    def find(self, source, external_id, **scope):
+        if source != "manual":
+            return None
+        try:
+            with self.store.tx(write=False) as db:
+                row = receipts.by_key(db, source, external_id)
+                if row:
+                    self._authorize(db, row, **scope)
+                    return _public(row)
+            # Pre-upgrade decisions had no receipt. Materialize a stable ID
+            # under the same lock as a simultaneous retry, without re-routing.
+            with self.store.tx() as db:
+                self.store.lock_event_key(db, source, external_id)
+                row = receipts.by_key(db, source, external_id)
+                if not row:
+                    existing = _decided(db, {"source": source, "external_id": external_id})
+                    if not existing:
+                        return None
+                    event = self._historical(db, existing)
+                    thread = Router._find_thread(db, event.get("thread_key"), event=event)
+                    row = self._insert(db, event, thread["id"] if thread else None, existing)
+                self._authorize(db, row, **scope)
+                return _public(row)
+        except ReceiptUnavailable:
+            return None
+
+    def _reconcile(self, db, row, event):
+        existing = _decided(db, event)
+        if not existing:
             return False
-        if project_id is not None and record.get("project_id") not in (None, project_id):
-            return False
-        if thread_key is not None and record.get("thread_key") not in (None, thread_key):
-            return False
+        if self._historical(db, existing) != event:
+            raise ReceiptConflict("conflicting business event")
+        result = Router._duplicate(db, event, existing["payload"])
+        receipts.transition(db, row, "completed", result=result, event_id=existing["id"])
         return True
 
-    def submit(self, data: dict) -> dict:
-        """Validate and enqueue a manual event, returning its immediate receipt."""
-        event = validate_event(data)
-        payload = json.dumps(event, ensure_ascii=False, sort_keys=True)
-        key = (event["source"], event["external_id"])
-        self.start()
-        with self._lock:
-            existing_id = self._by_event.get(key)
-            if existing_id is not None:
-                record = self._records.get(existing_id)
-                if record is not None:
-                    if record["payload"] != payload:
-                        raise UserError("external_id already exists with a different payload")
-                    return self._public(record, duplicate=True)
-            receipt_id = uuid.uuid4().hex
-            stamp = now()
-            record = {
-                "receipt_id": receipt_id,
-                "source": event["source"],
-                "external_id": event["external_id"],
-                "thread_key": event.get("thread_key"),
-                "actor": event.get("actor"),
-                "project_id": event.get("project_id"),
-                "payload": payload,
-                "status": "queued",
-                "result": None,
-                "error": None,
-                "created_at": stamp,
-                "updated_at": stamp,
-            }
-            self._records[receipt_id] = record
-            self._by_event[key] = receipt_id
-            self._trim_locked()
-            self._queue.put((receipt_id, event))
-            return self._public(record, duplicate=False)
-
-    def get(self, receipt_id: str, *, actor=None, project_id=None, thread_key=None) -> dict | None:
-        with self._lock:
-            record = self._records.get(receipt_id)
-            if record is None or not self._in_scope(
-                record, actor=actor, project_id=project_id, thread_key=thread_key
-            ):
-                return None
-            return self._public(record, duplicate=False)
-
-    def find(self, source: str, external_id: str, *, actor=None, project_id=None,
-             thread_key=None) -> dict | None:
-        key = (source, external_id)
-        with self._lock:
-            receipt_id = self._by_event.get(key)
-            record = self._records.get(receipt_id) if receipt_id else None
-            if record is not None:
-                if not self._in_scope(
-                    record, actor=actor, project_id=project_id, thread_key=thread_key
-                ):
-                    return None
-                return self._public(record, duplicate=False)
-        try:
-            persisted = self.engine.receipt(
-                source, external_id, actor=actor, project_id=project_id
-            )
-        except TypeError:
-            # Backward compatibility with custom engines implementing the
-            # original two-argument receipt(source, external_id) signature.
-            persisted = self.engine.receipt(source, external_id)
-        if persisted is None:
-            return None
-        return {
-            "receipt_id": None,
-            "source": source,
-            "external_id": external_id,
-            "status": "completed",
-            **persisted,
-        }
-
-    # -- worker ------------------------------------------------------------
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                item = self._queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if item is None:
-                continue
-            receipt_id, event = item
-            with self._lock:
-                record = self._records.get(receipt_id)
-                if record is None or record["status"] != "queued":
-                    continue
-                record["status"] = "running"
-                record["updated_at"] = now()
-            try:
-                result = self.engine.receive(event)
-            except UserError as exc:
-                self._complete(receipt_id, None, str(exc))
-            except Exception:
-                self._complete(receipt_id, None, "处理消息时发生内部错误，请稍后重试。")
-            else:
-                self._complete(receipt_id, result, None)
-
-    def _complete(self, receipt_id: str, result: dict | None, error: str | None) -> None:
-        with self._lock:
-            record = self._records.get(receipt_id)
-            if record is None:
+    def _heartbeat(self, claim, done):
+        while not done.wait(self.repository.lease_seconds / 3):
+            if self._stop.is_set():
                 return
-            stamp = now()
-            if error is None and result is not None:
-                record["status"] = "completed"
-                record["result"] = result
-                record["error"] = None
-            else:
-                record["status"] = "failed"
-                record["result"] = None
-                record["error"] = error or "处理消息失败，请稍后重试。"
-            record["updated_at"] = stamp
+            try:
+                self.repository.renew(claim)
+            except Exception:
+                return  # The commit guard remains authoritative.
 
-    # -- helpers -----------------------------------------------------------
-    def _public(self, record: dict, *, duplicate: bool) -> dict:
-        if record["status"] == "completed" and isinstance(record["result"], dict):
-            out = dict(record["result"])
-            out.update({
-                "status": "completed",
-                "receipt_id": record["receipt_id"],
-                "source": record["source"],
-                "external_id": record["external_id"],
-                "thread_key": record["thread_key"],
-                "actor": record.get("actor"),
-                "project_id": record.get("project_id"),
-                "duplicate": bool(out.get("duplicate") or duplicate),
-            })
-            return out
-        if record["status"] == "failed":
-            return {
-                "decision": "error",
-                "status": "failed",
-                "receipt_id": record["receipt_id"],
-                "source": record["source"],
-                "external_id": record["external_id"],
-                "thread_key": record["thread_key"],
-                "actor": record.get("actor"),
-                "project_id": record.get("project_id"),
-                "duplicate": duplicate,
-                "error": record["error"],
-            }
-        return {
-            "decision": "received",
-            "status": "processing",
-            "accepted": True,
-            "receipt_id": record["receipt_id"],
-            "source": record["source"],
-            "external_id": record["external_id"],
-            "thread_key": record["thread_key"],
-            "actor": record.get("actor"),
-            "project_id": record.get("project_id"),
-            "duplicate": duplicate,
-        }
-
-    def _trim_locked(self) -> None:
-        if len(self._records) <= self._max_records:
+    def _dispatch(self, claim):
+        delivery = Delivery(self, claim)
+        event = json.loads(claim["payload"])
+        done = threading.Event()
+        try:
+            with self.store.tx() as db:
+                row = delivery.check(db, event)
+                if self._reconcile(db, row, event):
+                    return
+                if row["routing_at"]:
+                    receipts.transition(db, row, "needs_review", error="outcome_unknown")
+                    return
+                db.execute("UPDATE message_inbox SET routing_at=? WHERE receipt_id=?", (now(), row["receipt_id"]))
+            heartbeat = threading.Thread(target=self._heartbeat, args=(claim, done), daemon=True)
+            heartbeat.start()
+            self.engine.receive(event, intake=delivery)
+        except receipts.LeaseLost:
             return
-        for receipt_id in list(self._records):
-            if len(self._records) <= self._max_records:
-                break
-            record = self._records[receipt_id]
-            if record["status"] in ("completed", "failed"):
-                self._records.pop(receipt_id, None)
-                self._by_event.pop((record["source"], record["external_id"]), None)
+        except Exception as exc:
+            # Never persist provider errors, headers or stack traces on a receipt.
+            with self.store.tx() as db:
+                row = receipts.by_id(db, claim["receipt_id"], self.repository.lock)
+                if not row or row["status"] != "processing":
+                    return  # Post-commit notification/summary failure.
+                try:
+                    self.repository.current(db, claim)
+                except receipts.LeaseLost:
+                    return
+                if isinstance(exc, UserError):
+                    receipts.transition(db, row, "failed", error="request_rejected")
+                else:
+                    receipts.transition(db, row, "needs_review", error="outcome_unknown")
+        finally:
+            done.set()
+
+    def resolve(self, receipt_id, *, actor, generation, retry=False):
+        """Operator reconciliation after checking the provider. No automatic replay."""
+        with self.store.tx() as db:
+            row = receipts.by_id(db, receipt_id, self.repository.lock)
+            if not row or not actor:
+                raise ReceiptUnavailable()
+            self._authorize(db, row, actor=actor)
+            if row["status"] != "needs_review" or row["generation"] != generation:
+                raise ReceiptConflict("receipt review is stale")
+            if not self._reconcile(db, row, json.loads(row["payload"])):
+                receipts.transition(db, row, "queued" if retry else "failed",
+                                    error=None if retry else "review_closed")
+        self._wake.set()
+
+    def run_once(self):
+        claim = self.repository.claim()
+        if not claim:
+            return False
+        self._dispatch(claim)
+        return True
+
+    def _run(self):
+        while not self._stop.is_set():
+            self._wake.clear()
+            try:
+                if self.run_once():
+                    continue
+            except Exception:
+                if not self._stop.is_set():
+                    logging.getLogger(__name__).warning("Inbox polling interrupted; retrying")
+            self._wake.wait(0.5)

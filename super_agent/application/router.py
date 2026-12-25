@@ -289,14 +289,14 @@ class Router:
                 return "已提交取消请求。排队任务会立即取消，执行中的任务会在停止后确认状态。"
         return "找不到唯一可取消的任务。请在原任务话题操作，或提供你发起的任务 ID。"
 
-    def receive(self, data, *, on_admitted=None):
+    def receive(self, data, *, on_admitted=None, intake=None):
         with models.model_session(getattr(self.store, "model_settings_dir", None), self.config) as session:
-            result = self._receive(data, on_admitted=on_admitted)
+            result = self._receive(data, on_admitted=on_admitted, intake=intake)
             if not result["duplicate"] and result.get("task_id"):
                 session.store(result["task_id"], session.entries)
             return result
 
-    def _receive(self, data, *, on_admitted=None):
+    def _receive(self, data, *, on_admitted=None, intake=None):
         started = perf_counter()
         model_calls = 0
         event = validate_event(data)
@@ -315,9 +315,13 @@ class Router:
             recovery_decision = None
             revise_previous = None
             revise_event = event
-            with self.store.tx(write=False) as db:
+            with self.store.tx(write=intake is not None) as db:
+                if intake:
+                    intake.check(db, event)
                 duplicate = self._duplicate(db, event, payload)
                 if duplicate is not None:
+                    if intake:
+                        intake.complete_duplicate(db, event, duplicate)
                     result = duplicate
                     break
                 # The deterministic gate precedes all private Thread reads.
@@ -451,7 +455,7 @@ class Router:
                 else:
                     evaluated = fast_decision
             result = self._admit(event, payload, event_id, evaluated, needs_context, revision,
-                                 target=target, intent=intent, recovery_decision=recovery_decision)
+                                 intake=intake, target=target, intent=intent, recovery_decision=recovery_decision)
             if result is not None:
                 break
 
@@ -481,12 +485,17 @@ class Router:
                 self._refresh_summary(result["thread_id"], event_id, allow_model=target is None and not gated)
         return result
 
-    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *, target=None, intent=None, recovery_decision=None):
+    def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *,
+               target=None, intent=None, recovery_decision=None, intake=None):
         thread_key = event.get("thread_key")
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
+            if intake:
+                intake.check(db, event)
             duplicate = self._duplicate(db, event, payload)
             if duplicate is not None:
+                if intake:
+                    intake.complete_duplicate(db, event, duplicate)
                 return duplicate
 
             if needs_context:
@@ -858,24 +867,26 @@ class Router:
                 (uuid.uuid4().hex, event_id, thread_id, decision, reason, eval_model, eval_conf, plan_json, stamp),
             )
 
-        out = {
-            "duplicate": False,
-            "decision": decision,
-            "reason": reason,
-            "task_id": task_id,
-            "thread_id": thread_id,
-        }
-        if work_id:
-            out["work_id"] = work_id
-        if effective_project_id:
-            out["project_id"] = effective_project_id
-        if recovery_payload is not None:
-            out["recovery"] = recovery_payload
-        if decision == "clarify":
-            out["clarification_prompt"] = clarification or question
-        if final_answer:
-            out["final_answer"] = final_answer
-        return out
+            out = {
+                "duplicate": False,
+                "decision": decision,
+                "reason": reason,
+                "task_id": task_id,
+                "thread_id": thread_id,
+            }
+            if work_id:
+                out["work_id"] = work_id
+            if effective_project_id:
+                out["project_id"] = effective_project_id
+            if recovery_payload is not None:
+                out["recovery"] = recovery_payload
+            if decision == "clarify":
+                out["clarification_prompt"] = clarification or question
+            if final_answer:
+                out["final_answer"] = final_answer
+            if intake:
+                intake.complete(db, event, event_id, out)
+            return out
 
     def _refresh_summary(self, thread_id, event_id, *, allow_model=True):
         threshold = int(getattr(self.config, "memory_thread_summary_threshold", 8))
