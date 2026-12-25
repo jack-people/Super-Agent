@@ -146,6 +146,12 @@ class Scope:
             db.execute("INSERT INTO event_relations(origin_id,target_id,relation,fragment) VALUES(?,?,?,?) "
                        "ON CONFLICT DO NOTHING", (identity, parent, relation, fragment))
         ref = _body(db, identity, body, self.store) if body is not None else None
+        if (kind in ("tool.succeeded", "execution.accepted")
+                or (kind == "router.input" and isinstance(body, dict)
+                    and body.get("kind") in ("issue", "comment") and body.get("actor")
+                    and body.get("source") and body.get("addressed") and isinstance(body.get("text"), str))):
+            from .memory_feed import index_source
+            index_source(db, identity)
         return identity, ref
 
 
@@ -179,6 +185,30 @@ def for_task(store, task, assignment=None, generation=None):
     with store.tx(write=False) as db:
         scope = task_scope(db, store, task, assignment, generation) if hasattr(store, "task") else None
     return bind(scope or Scope(store, task, "internal", task=task, assignment=assignment, generation=generation))
+
+
+def record_recall(store, packet, task=None, *, handoff=False):
+    """Trace the approved revision actually selected, without duplicating recalled text."""
+    memories = (packet or {}).get("memories", [])
+    scope = current()
+    if not memories or not hasattr(store, "tx") or not (scope or task or handoff):
+        return
+    with store.tx(write=bool(scope or task)) as db:
+        if not scope and task:
+            scope = task_scope(db, store, task)
+        kept = []
+        for item in memories:
+            row = db.execute(
+                "SELECT m.revision,h.interaction_id FROM memory_entries m "
+                "LEFT JOIN memory_heads h ON h.entry_id=m.id WHERE m.id=? AND m.status='approved'",
+                (item["id"],)).fetchone()
+            if not row:
+                continue
+            kept.append(item)
+            if scope and scope.store is store and row["interaction_id"]:
+                scope.event(db, "memory.recalled", uuid.uuid4().hex, parent=row["interaction_id"],
+                            relation="derived_from", fragment=f"{item['id']}:{row['revision']}")
+        packet["memories"] = kept
 
 
 def after(scope, write):

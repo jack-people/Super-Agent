@@ -231,9 +231,10 @@ def _origin(db, row, task, lock):
     event = origin["interaction_id"]
     if scope != "task" and info["info_type"] == "user_context":
         received = db.execute(
-            "SELECT m.interaction_id,m.actor,m.repository,m.project_id FROM event_relations r "
-            "JOIN message_inbox m ON m.interaction_id=r.target_id "
-            "WHERE r.origin_id=? AND r.relation IN ('initial_prompt','followup') AND m.task_id=?",
+            "SELECT j.interaction_id,j.owner_id AS actor,j.repository,j.project_id FROM event_relations r "
+            "JOIN interaction_events j ON j.interaction_id=r.target_id "
+            "LEFT JOIN message_inbox m ON m.interaction_id=j.interaction_id "
+            "WHERE r.origin_id=? AND r.relation IN ('initial_prompt','followup') AND COALESCE(m.task_id,j.task_id)=?",
             (event, task)).fetchone()
         if received:
             if (received["actor"], received["repository"], received["project_id"]) != (owner, repo, project):

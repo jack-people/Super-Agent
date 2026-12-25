@@ -94,7 +94,13 @@ def _journal(db):
         "SELECT count(CASE WHEN state='needs_review' THEN 1 END) AS review, "
         "count(CASE WHEN state='retry_wait' THEN 1 END) AS retry "
         "FROM ctx_memory_trial_progress").fetchone()
+    log = db.execute(
+        "SELECT count(CASE WHEN state='review' THEN 1 END) AS review, "
+        "count(CASE WHEN state='retry' THEN 1 END) AS retry, "
+        "count(CASE WHEN state='calling' THEN 1 END) AS running FROM memory_log_batches "
+        "WHERE state IN ('review','retry','calling')").fetchone()
     return {"window_rows": len(rows), "record_delay_ms": percentiles(delays),
+            "memory_log_review": log["review"], "memory_log_retry": log["retry"], "memory_log_running": log["running"],
             "memory_trials_for_review": trials["review"], "memory_trials_waiting_retry": trials["retry"],
             "missing_attempts": sum(r["missing"] for r in rows), "unknown_attempts": uncertain["n"],
             "missing_bodies": sum(bool(r["redaction_state"] and not r["stored"]

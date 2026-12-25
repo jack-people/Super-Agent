@@ -138,6 +138,9 @@ def _send(call, result, client, payload, budget, request_bytes):
     if pooled and request_bytes is None:
         request_bytes = len(json.dumps(payload, default=str).encode())
     with (scope.store.independent_tx() if pooled else scope.store.tx()) as db:
+        if scope.channel == "memory":
+            from .memory_feed import check_send
+            check_send(db, scope)
         event, ref = scope.event(db, "attempt.started", key, payload, parent=call.event, relation="attempt")
         db.execute(
             "INSERT INTO model_call_attempts(attempt_id,call_id,attempt_no,provider,model_version,status,"

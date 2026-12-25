@@ -168,7 +168,7 @@ class ServiceMonitor:
         if sample.get("schema") and journal is None:
             issues["journal_unavailable"] = "warning"
         if journal:
-            if journal["memory_trials_for_review"]:
+            if journal["memory_trials_for_review"] or journal["memory_log_review"]:
                 issues["memory_review"] = "warning"
             if journal["missing_bodies"] or journal["missing_attempts"] or journal["unknown_attempts"]:
                 issues["journal_incomplete"] = "warning"

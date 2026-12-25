@@ -684,13 +684,21 @@ class StoreQueries:
         self, *, repository, kind, title, content, tags="", project_id=None,
         owner_id=None, scope="project", subject_id=None, memory_key="",
         source_event_seq=0, evidence_refs=None, action="upsert",
-        source_task_id=None, expected_interaction_id=None,
+        source_task_id=None, expected_interaction_id=None, publisher_generation=None,
     ):
         row = memory_versions.make_entry(
             repository=repository, kind=kind, title=title, content=content, tags=tags,
             project_id=project_id, owner_id=owner_id, scope=scope, subject_id=subject_id,
             memory_key=memory_key, source_event_seq=source_event_seq, evidence_refs=evidence_refs)
         with self.tx() as db:
+            if source_task_id:
+                lock = " FOR UPDATE" if self.backend == "postgresql" else ""
+                authority = db.execute("SELECT * FROM memory_publishers WHERE repository=(SELECT repository "
+                                       "FROM tasks WHERE id=?)" + lock, (source_task_id,)).fetchone()
+                if ((authority and authority["publisher"] != "context") or
+                        (publisher_generation is not None and
+                         (not authority or authority["generation"] != publisher_generation))):
+                    raise UserError("context memory publisher generation changed")
             return memory_versions.decide(
                 db, row, action=action, source_task_id=source_task_id,
                 expected_interaction_id=expected_interaction_id,
@@ -732,6 +740,10 @@ class StoreQueries:
 
     def update_memory_status(self, entry_id, status):
         with self.tx() as db:
+            if status == "approved":
+                from .memory_feed import check_approval
+                check_approval(db, entry_id, getattr(self, "memory_config", None),
+                               " FOR UPDATE" if self.backend == "postgresql" else "")
             return memory_versions.change_status(
                 db, entry_id, status, lock=" FOR UPDATE" if self.backend == "postgresql" else "")
 

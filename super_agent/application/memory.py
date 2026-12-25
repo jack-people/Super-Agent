@@ -17,6 +17,7 @@ import re
 from typing import Any
 
 from ..domain.errors import UserError
+from ..infrastructure import journal
 from ..ports.repositories import Repository
 from .context_builder import redact_sensitive_text
 
@@ -94,11 +95,14 @@ class MemoryService:
         combined = "\n\n---\n\n".join(chunks)
         return redact_sensitive_text(combined, max_chars=max_chars)
 
-    def sync_markdown_file(self, project_id: str | None = None, owner_id: str | None = None,
-                           repository: str | None = None) -> Path:
+    def invalidate_recall(self):
         with self._handoff_lock:
             self._generation += 1
             self._handoffs.clear()
+
+    def sync_markdown_file(self, project_id: str | None = None, owner_id: str | None = None,
+                           repository: str | None = None) -> Path:
+        self.invalidate_recall()
         content = self._render_project_memory(project_id, owner_id, repository)
         target = self._project_memory_file(project_id, owner_id) if project_id else self.state_memory_file
         if target is None:
@@ -213,6 +217,7 @@ class MemoryService:
         action: str = "upsert",
         source_task_id: str | None = None,
         expected_interaction_id: str | None = None,
+        publisher_generation: int | None = None,
     ) -> dict[str, Any]:
         """Commit a validated E/D decision with source-order protection."""
         if kind not in KNOWN_MEMORY_KINDS:
@@ -241,6 +246,7 @@ class MemoryService:
             source_event_seq=source_event_seq,
             evidence_refs=evidence_refs or [], action=action,
             source_task_id=source_task_id, expected_interaction_id=expected_interaction_id,
+            publisher_generation=publisher_generation,
         )
         if result.get("applied") and scope in ("project", "resident"):
             self.sync_markdown_file(result.get("project_id"), owner_id=result.get("owner_id"),
@@ -417,6 +423,9 @@ class MemoryService:
                     (thread == exclude_thread_id or (thread is None and new_thread))):
                 value = self._with_task(value, repository, actor, project_id, task_id or subject_id, max_items,
                                         memory_scopes, since_updated_at, exclude_memory_ids)
+                if value and value.get("markdown_excerpt"):
+                    value["markdown_excerpt"] = self.read_markdown_memory(project_id, owner_id=actor)
+                journal.record_recall(self.store, value, task_id, handoff=True)
                 self._record_recall(started, value, handoff=True)
                 return value
         result = self._lookup(repository, query_text, exclude_thread_id, max_items, actor, project_id,
@@ -437,6 +446,7 @@ class MemoryService:
                     self._handoffs[route_event_id] = (now + 30, scope, exclude_thread_id, snapshot)
         result = self._with_task(result, repository, actor, project_id, task_id or subject_id, max_items,
                                  memory_scopes, since_updated_at, exclude_memory_ids)
+        journal.record_recall(self.store, result, task_id)
         self._record_recall(started, result)
         return result
 

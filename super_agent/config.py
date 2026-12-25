@@ -148,6 +148,8 @@ class Config:
     # publishes model decisions to the durable memory table.
     memory_background_enabled: bool = False
     memory_background_mode: str = "shadow"
+    memory_background_source: str = "journal"
+    memory_background_project_id: str = ""
     memory_background_interval_seconds: float = 5.0
     memory_background_max_workers: int = 1
     memory_background_max_tasks_per_tick: int = 4
@@ -591,6 +593,14 @@ class Config:
             raise UserError("memory_background_enabled must be boolean")
         if self.memory_background_mode not in ("shadow", "active"):
             raise UserError("memory_background_mode must be shadow or active")
+        if self.memory_background_source not in ("journal", "context"):
+            raise UserError("memory_background_source must be journal or context")
+        if (not isinstance(self.memory_background_project_id, str)
+                or self.memory_background_project_id.strip() != self.memory_background_project_id
+                or len(self.memory_background_project_id) > 128 or "\x00" in self.memory_background_project_id):
+            raise UserError("invalid memory_background_project_id")
+        if self.memory_background_project_id and self.memory_background_source != "journal":
+            raise UserError("a project-limited memory worker requires the journal source")
         if isinstance(self.memory_background_interval_seconds, bool) or not isinstance(self.memory_background_interval_seconds, (int, float)) or not math.isfinite(self.memory_background_interval_seconds) or not 0.5 <= self.memory_background_interval_seconds <= 3600:
             raise UserError("memory_background_interval_seconds must be between 0.5 and 3600")
         if type(self.memory_background_max_workers) is not int or not 1 <= self.memory_background_max_workers <= 2:

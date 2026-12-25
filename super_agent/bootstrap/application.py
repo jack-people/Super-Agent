@@ -21,6 +21,7 @@ from ..infrastructure.process_lock import StateLock
 from ..infrastructure.store_factory import create_store
 from ..rsi.engine import RSIEngine
 from ..runtime.context.storage import ContextStore
+from ..runtime.journal_memory import JournalMemoryWorker
 from ..runtime.memory_worker import (
     MemoryBackgroundScheduler,
     MemoryDecisionAgent,
@@ -99,17 +100,19 @@ class Application:
             )
             self.memory = MemoryService(self.store, config, self.state_dir,
                                         context_store=self.context_store)
+            self.store.memory_config = config
             self.memory_scheduler = None
             background_gateway = model_gateway
-            if background_gateway is None and getattr(config, "memory_background_enabled", False):
+            if background_gateway is None and config.memory_enabled and config.memory_background_enabled:
                 # Keep the scheduler independent from the request evaluator,
                 # but reuse the configured provider when one is available.
                 from ..adapters.models import HttpJsonModelGateway
                 if (getattr(config, "evaluator_mode", "rules") == "model_gateway"
                         and getattr(config, "evaluator_endpoint", "")):
                     background_gateway = HttpJsonModelGateway(config)
-            if (getattr(config, "memory_background_enabled", False)
-                    and self.context_store is not None
+            use_log = config.memory_background_source == "journal"
+            if (config.memory_enabled and config.memory_background_enabled
+                    and (use_log or self.context_store is not None)
                     and background_gateway is not None
                     and callable(getattr(background_gateway, "complete_text", None))):
                 owner_id = (getattr(config, "memory_background_owner_id", "") or "memory-background").strip()
@@ -121,18 +124,21 @@ class Application:
                     scope="resident",
                     max_tokens=min(700, max(128, int(getattr(config, "evaluator_max_tokens", 700)))),
                 )
-                extraction_worker = MemoryExtractionWorker(
-                    self.memory,
-                    worker_id=f"memory-background-{os.getpid()}",
+                options = dict(
                     decide=decision_agent,
                     limit=max(1, int(getattr(config, "memory_max_items", 3)) * 4),
                     lease_seconds=max(30.0, float(getattr(config, "context_lease_seconds", 7200.0))),
                     dry_run=(getattr(config, "memory_background_mode", "shadow") == "shadow"
                              or not getattr(config, "memory_auto_publish_enabled", False)),
-                    auto_publish=getattr(config, "memory_auto_publish_enabled", False),
                     publish_limit=getattr(config, "memory_auto_publish_max_items", 1),
                     publish_scopes=getattr(config, "memory_auto_publish_scopes", ("resident",)),
                 )
+                if use_log:
+                    extraction_worker = JournalMemoryWorker(self.memory, **options)
+                else:
+                    extraction_worker = MemoryExtractionWorker(
+                        self.memory, worker_id=f"memory-background-{os.getpid()}",
+                        auto_publish=config.memory_auto_publish_enabled, managed=True, **options)
                 pool = MemoryWorkerPool(
                     extraction_worker,
                     max_workers=getattr(config, "memory_background_max_workers", 1),

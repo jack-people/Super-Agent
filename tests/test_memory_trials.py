@@ -272,6 +272,7 @@ class MemoryTrialTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 cfg = Config(repository="demo/test", context_management_enabled=True,
                              memory_background_enabled=True, memory_background_owner_id="alice",
+                             memory_background_source="context",
                              memory_background_mode=mode, memory_auto_publish_enabled=auto)
                 gateway = Mock()
                 gateway.complete_text.return_value = '{"decisions":[]}'

@@ -11,10 +11,16 @@ INTERACTION_TABLES = (
     "model_calls", "model_call_attempts", "tool_calls", "consumer_offsets",
     "consumer_results", "interaction_counters", "interaction_versions",
     "memory_heads", "memory_evidence", "memory_reviews", "interaction_bodies", "model_usage",
-    "interaction_access_audit",
+    "interaction_access_audit", "memory_log_sources", "memory_publishers", "memory_transfers",
+    "memory_log_batches", "memory_log_items",
 )
 
 DDL = (
+    """CREATE TABLE IF NOT EXISTS memory_publishers (
+        repository TEXT PRIMARY KEY, publisher TEXT NOT NULL, generation BIGINT NOT NULL, updated_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS memory_transfers (
+        repository TEXT NOT NULL, generation BIGINT NOT NULL, publisher TEXT NOT NULL, created_at TEXT NOT NULL,
+        inventory_json TEXT NOT NULL, PRIMARY KEY(repository,generation))""",
     """CREATE TABLE IF NOT EXISTS interaction_access_audit (
         id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, actor TEXT NOT NULL, channel TEXT NOT NULL,
         operation TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_digest TEXT NOT NULL,
@@ -99,6 +105,26 @@ DDL = (
         scope_id TEXT NOT NULL, memory_key TEXT NOT NULL, source_key TEXT NOT NULL, reason TEXT NOT NULL,
         created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending_review',
         PRIMARY KEY(scope_id,memory_key,source_key,reason))""",
+    """CREATE TABLE IF NOT EXISTS memory_log_sources (
+        root_id TEXT PRIMARY KEY REFERENCES interaction_events(interaction_id),
+        interaction_id TEXT NOT NULL UNIQUE REFERENCES interaction_events(interaction_id),
+        partition_key TEXT NOT NULL, binding_version BIGINT, grant_version BIGINT,
+        thread_revision BIGINT, source_digest TEXT NOT NULL, recorded_at TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS memory_log_partition ON memory_log_sources(partition_key,recorded_at)",
+    """CREATE TABLE IF NOT EXISTS memory_log_batches (
+        batch_id TEXT PRIMARY KEY, repository TEXT NOT NULL, generation BIGINT NOT NULL,
+        mode TEXT NOT NULL, policy TEXT NOT NULL, partition_key TEXT NOT NULL, roots_json TEXT NOT NULL,
+        state TEXT NOT NULL, lease_until TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        elapsed_ms BIGINT, reserved_tokens BIGINT NOT NULL, reason TEXT, resolution TEXT)""",
+    "CREATE INDEX IF NOT EXISTS memory_log_expiry ON memory_log_batches(repository,state,lease_until)",
+    """CREATE TABLE IF NOT EXISTS memory_log_items (
+        root_id TEXT NOT NULL REFERENCES memory_log_sources(root_id), mode TEXT NOT NULL, policy TEXT NOT NULL,
+        batch_id TEXT NOT NULL REFERENCES memory_log_batches(batch_id), attempts INTEGER NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT, candidate_digest TEXT, key_digest TEXT, entry_id TEXT,
+        markdown_pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(root_id,mode,policy))""",
+    "CREATE INDEX IF NOT EXISTS memory_log_batch ON memory_log_items(batch_id)",
+    "CREATE INDEX IF NOT EXISTS memory_log_entry ON memory_log_items(entry_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS memory_log_once ON memory_log_items(root_id) WHERE mode='publish'",
 )
 
 
@@ -131,6 +157,12 @@ def record(db, *, source, key, kind, scopes=(), repository=None, owner=None, pro
             raise ValueError("interaction source reused with different identity")
         return old["interaction_id"]
     if epoch == "live":
+        allocate_versions(db, identity, scopes)
+    return identity
+
+
+def allocate_versions(db, identity, scopes):
+    if scopes:
         # PostgreSQL holds each counter lock to commit. Consistent ordering avoids
         # deadlocks between overlapping sets of scopes. SQLite uses BEGIN IMMEDIATE.
         for scope in sorted(set(scopes)):
@@ -140,7 +172,6 @@ def record(db, *, source, key, kind, scopes=(), repository=None, owner=None, pro
                 "RETURNING last_version", (scope,)).fetchone()["last_version"]
             db.execute("INSERT INTO interaction_versions(interaction_id,scope_id,source_version) VALUES(?,?,?)",
                        (identity, scope, version))
-    return identity
 
 
 def task_identity(db, task, *, standalone=False, lock=""):
@@ -171,6 +202,12 @@ def record_context(db, *, task, source, key, kind, created, standalone, historic
             received = db.execute(
                 "SELECT m.interaction_id FROM tasks t JOIN message_inbox m ON m.event_id=t.event_id "
                 "WHERE t.id=? AND m.task_id=t.id AND m.status='completed'", (task,)).fetchone()
+        if not received and initial_prompt and not historical and not standalone:
+            received = db.execute(
+                "SELECT s.root_id AS interaction_id FROM memory_log_sources s "
+                "JOIN interaction_events j ON j.interaction_id=s.interaction_id JOIN tasks t ON t.id=j.task_id "
+                "WHERE j.task_id=? AND j.kind='router.input' AND j.source_key='router.input:' || t.event_id "
+                "AND j.owner_id=t.actor AND j.repository=t.repository", (task,)).fetchone()
         if received:
             scopes.append(scope_id(repo, "task", task, owner))
         elif source != "ctx_candidate":
