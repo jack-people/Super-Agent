@@ -21,7 +21,7 @@ class Viewer:
     @classmethod
     def from_config(cls, config):
         # A dashboard session is shared. Never treat a query parameter as an identity.
-        actors = config.allowed_actors
+        actors = [a for a in config.allowed_actors if not a.startswith("v1:")]
         actor = config.dashboard_actor or (actors[0] if len(actors) == 1 else "")
         return cls(actor if actor in actors else "", config.dashboard_source, config.repository)
 

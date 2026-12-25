@@ -199,6 +199,11 @@ class Workers:
                 pass
 
         row = _task_row()
+        service_task = (row.get("actor") or "").startswith("v1:")
+
+        def revoked():
+            return service_task and execution_state(self.engine, task["id"], assignment_id) is None
+
         if row["cancel_requested"]:
             # Cancellation is already durable; settle the assignment without
             # entering the executor so no side effect can start after it.
@@ -326,6 +331,7 @@ class Workers:
                 lease_lost.is_set()
                 or row["cancel_requested"]
                 or not _owns_task()
+                or revoked()
             )
 
         def pausing():
@@ -437,6 +443,9 @@ class Workers:
                 return
             if wave == 0 and pausing():
                 result = {"status": "queued", "result": task.get("result"), "workspace": task.get("workspace")}
+                break
+            if revoked():
+                result = {"status": "failed", "error": "client_access_revoked"}
                 break
             try:
                 result = _invoke_executor(task)

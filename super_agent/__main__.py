@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=Path("log"))
     parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1", help="listen address; use 0.0.0.0 inside a container")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--api-v1-port", type=int, help="enable the isolated loopback v1 API (0 selects a free port)")
     parser.add_argument("--web-backend", choices=("auto", "fastapi", "legacy"),
                         default=os.environ.get("SUPER_AGENT_WEB_BACKEND", "auto"),
                         help="use FastAPI when installed, or explicitly select the rollback listener")
@@ -30,7 +31,7 @@ def main():
     parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
     parser.add_argument("--windows-startup-check", choices=("prepare", "recheck"), help=argparse.SUPPRESS)
     args = parser.parse_args()
-    app = server = feishu_process = stop_event = None
+    app = server = external = feishu_process = stop_event = None
     stopping = threading.Event()
     try:
         config_path = args.config
@@ -42,15 +43,23 @@ def main():
             raise UserError("config must be a JSON object")
         if args.role:
             values["runtime_role"] = args.role
+        if args.api_v1_port is not None:
+            values["api_v1_port"] = args.api_v1_port
         config = Config(**values)
         if not 0 <= args.port <= 65535:
             raise UserError("port must be between 0 and 65535")
         if config.runtime_role != "worker":
             backend = web_backend(args.web_backend)
-            if backend == "fastapi" and args.windows_startup_check != "recheck":
+            if config.api_v1_port and config.api_v1_port == args.port:
+                raise UserError("The internal and external ports must differ")
+            if (backend == "fastapi" or config.api_v1_port is not None) and args.windows_startup_check != "recheck":
                 try:
                     from .web_api.host import WebServer  # Validate before replacing a live host.
+                    if config.api_v1_port is not None:
+                        from .web_api.v1 import make_v1_server
                 except ImportError:
+                    if config.api_v1_port is not None:
+                        raise UserError("Install the Web dependencies to enable API v1") from None
                     raise UserError("Install the Web dependencies or select --web-backend legacy") from None
             token = os.environ.get("SUPER_AGENT_TOKEN") or secrets.token_urlsafe(32)
             if len(token) < 16 or len(token) > 256 or not token.isascii() or not all(c.isalnum() or c in "-_" for c in token):
@@ -100,9 +109,14 @@ def main():
         else:
             server = make_server(app, args.port, token, os.environ.get("SUPER_AGENT_WEBHOOK_SECRET", ""),
                                  host=args.host, backend=backend)
+            if config.api_v1_port is not None:
+                external = make_v1_server(app, config.api_v1_port)
             app.start()
             if backend == "fastapi":
                 server.start()
+            if external:
+                external.start()
+                print(f"API v1: http://127.0.0.1:{external.server_port}/api/v1", flush=True)
             if config.feishu_enabled:
                 environment = dict(os.environ)
                 environment.update({
@@ -131,6 +145,8 @@ def main():
             while not stopping.is_set() and not (stop_event and stop_event.is_set()):
                 if feishu_process is not None and feishu_process.poll() is not None:
                     raise UserError("Feishu receiver exited; check application credentials and event permissions")
+                if external:
+                    external.check_running()
                 server.handle_request()
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(1, f"Startup error: {exc}\n")
@@ -142,6 +158,8 @@ def main():
             except subprocess.TimeoutExpired:
                 feishu_process.kill()
                 feishu_process.wait()
+        if external:
+            external.server_close()
         if server:
             server.server_close()
         if app:

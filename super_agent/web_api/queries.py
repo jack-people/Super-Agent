@@ -7,7 +7,9 @@ def scope_actor(app, query: dict) -> str | None:
     """Stage E: an actor string alone never proves identity. Only accept
     a query actor that belongs to the configured trusted actor set."""
     actor = (query.get("actor") or [""])[0].strip()
-    allowed = list(getattr(app.engine.config, "allowed_actors", ()))
+    allowed = [a for a in getattr(app.engine.config, "allowed_actors", ()) if not a.startswith("v1:")]
+    if actor.startswith("v1:"):
+        return None
     if actor and actor in allowed:
         return actor
     if len(allowed) == 1:
@@ -108,7 +110,7 @@ def status(app, authenticated, webhook_enabled):
         "executor_modes": list(app.executor_modes),
         "executor_task_tokens": app.get_task_token_limit(),
         "model_management": True,
-        "allowed_actors": list(config.allowed_actors), "workers": config.workers,
+        "allowed_actors": [a for a in config.allowed_actors if not a.startswith("v1:")], "workers": config.workers,
         "auto_accept": config.auto_accept, "max_attempts": config.max_attempts,
         "evaluator_mode": config.evaluator_mode, "evaluator_provider": config.evaluator_provider,
         "evaluator_model": config.evaluator_model, "outbound_channels": list(config.outbound_channels),

@@ -178,6 +178,8 @@ class PostgresStore(StoreQueries):
 
             with self.tx() as db:
                 migrate_context_schema(db, "postgresql")
+                # Creates projects before v1 request mappings reference them on a fresh database.
+                self._backfill_legacy_tasks(db)
                 migrate_inbox(db)
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(9,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
@@ -185,7 +187,6 @@ class PostgresStore(StoreQueries):
                            "VALUES(10,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(11,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            self._backfill_legacy_tasks()
 
     def _backfill_legacy_tasks(self, db=None):
         """Create Thread/Ticket records for legacy tasks.

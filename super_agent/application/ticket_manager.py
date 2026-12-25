@@ -121,6 +121,8 @@ class TicketManager:
                 raise UserError("maximum attempts reached")
             if row["repository"] != self.config.repository or row["actor"] not in self.config.allowed_actors:
                 raise UserError("task authorization no longer holds")
+            if row["actor"].startswith("v1:") and not verify_project_binding(db, dict(row))[0]:
+                raise UserError("service authorization no longer holds")
             db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task_id,))
             db.execute("UPDATE tasks SET status='queued',cancel_requested=0,result=NULL,error=NULL,workspace=NULL,"
                        "current_assignment_id=NULL,updated_at=? WHERE id=?", (now(), task_id))
@@ -282,6 +284,9 @@ class TicketManager:
                     return
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
+            elif row["actor"].startswith("v1:") and (
+                    row["actor"] not in self.config.allowed_actors or not verify_project_binding(db, dict(row))[0]):
+                status, result, error = "failed", None, "client_access_revoked"
             elif row["status"] == "pausing":
                 # A pending amendment needs a continuation wave from the saved
                 # worktree. This branch must precede the final review checks:

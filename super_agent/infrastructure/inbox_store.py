@@ -6,6 +6,7 @@ import uuid
 
 from ..domain.clock import now
 from .interactions import record, scope_id
+from . import service_accounts
 
 
 NORMALIZATION_VERSION = 1
@@ -38,7 +39,7 @@ DDL = (
 
 
 def migrate_inbox(db):
-    for statement in DDL:
+    for statement in (*DDL, *service_accounts.DDL):
         db.execute(statement)
 
 

@@ -209,6 +209,7 @@ class Config:
     dashboard_source: str = "manual"
     timeline_body_access: bool = False
     timeline_export_access: bool = False
+    api_v1_port: int | None = None
 
     def __post_init__(self):
         if type(self.local_dashboard_access) is not bool:
@@ -244,6 +245,13 @@ class Config:
         if not isinstance(self.allowed_actors, (list, tuple)) or not self.allowed_actors or any(not isinstance(a, str) or not a.strip() or len(a) > 200 for a in self.allowed_actors):
             raise UserError("allowed_actors must be a list of non-empty names (at most 200 characters)")
         object.__setattr__(self, "allowed_actors", tuple(self.allowed_actors))
+        if self.api_v1_port is not None and (
+                type(self.api_v1_port) is not int or not 0 <= self.api_v1_port <= 65535
+                or self.workspace_mode != "isolated"):
+            raise UserError("api_v1_port requires an isolated workspace and a port from 0 to 65535")
+        if self.allowed_actors[0].strip().startswith("v1:") or (
+                isinstance(self.dashboard_actor, str) and self.dashboard_actor.strip().startswith("v1:")):
+            raise UserError("The default and dashboard actors must not be service clients")
         if (not isinstance(self.dashboard_actor, str)
                 or (self.dashboard_actor and self.dashboard_actor not in self.allowed_actors)
                 or self.dashboard_source not in ("manual", "github", "feishu")):

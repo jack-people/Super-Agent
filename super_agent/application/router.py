@@ -1,5 +1,5 @@
 """Router: deterministic event admission, Slow Path orchestration, and Thread continuity."""
-from ..infrastructure import journal
+from ..infrastructure import journal, service_accounts
 import json
 import re
 import uuid
@@ -264,7 +264,7 @@ class Router:
         # unbound manual *requirements* path (`requirements.route`). Informational
         # manual messages still use the repository/actor-scoped chain recall here.
         project_memory = None
-        if self.memory is not None:
+        if self.memory is not None and not service_accounts.reserved(event):
             try:
                 project_memory = self.memory.recall(
                     event["repository"], event["text"], exclude_thread_id=thread["id"] if thread else None,
@@ -311,6 +311,9 @@ class Router:
         started = perf_counter()
         model_calls = 0
         event = validate_event(data)
+        service = service_accounts.reserved(event)
+        if service and (not intake or not event["actor"].startswith(service_accounts.PREFIX)):
+            raise UserError("reserved service identity or identifier")
         if "executor_provider" in event and self.config.executor_mode != "direct_model":
             raise UserError("当前执行模式不支持按任务选择模型。")
         if "executor_provider" in event:
@@ -325,6 +328,8 @@ class Router:
             scope.generation = intake.claim.get("generation")
         thread_key = event.get("thread_key")
         intent, argument = local_intent(event)
+        if service and intent not in (None, "work", "fresh", "question", "inspect"):
+            raise UserError("only new requests are allowed")
         extra_text = extract_resume_extra(event["text"], argument) if intent == "resume" and argument else ""
         session = None
         gated = requirements.enabled(self.config)
@@ -369,7 +374,7 @@ class Router:
                              and (intent == "update" or directives.is_preference(event)))
                 if controls:
                     intent = "update" if amendment else "control"
-                elif event["source"] == "manual" and intent is None and directives.is_preference(event):
+                elif not service and event["source"] == "manual" and intent is None and directives.is_preference(event):
                     intent = "update" if self._subscription_target(db, thread, event) else None
                 direct = intent in ("progress", "cancel", "pause", "release", "mixed", "resume", "restart", "manage") and needs_context
                 subscription_intent = (intent == "update"
@@ -480,7 +485,7 @@ class Router:
                     evaluated = EventDecision(decision, "explicit interaction intent", model="interaction-fast-path",
                                               subject=argument or "")
                 elif needs_context:
-                    if (isinstance(self.evaluator, EvaluationPipeline) and event["addressed"]
+                    if (not service and isinstance(self.evaluator, EvaluationPipeline) and event["addressed"]
                             and self.config.evaluator_mode == "model_gateway"):
                         if session is None:
                             session = ToolSession(self.store, self.config, event, thread, self.artifacts)
@@ -526,7 +531,8 @@ class Router:
             on_admitted(result)
         if result.get("thread_id") and not result["duplicate"]:
             if intent not in ("progress", "cancel", "pause", "release", "mixed", "manage", "control") and evaluated.decision != "progress":
-                self._refresh_summary(result["thread_id"], event_id, allow_model=target is None and not gated)
+                self._refresh_summary(result["thread_id"], event_id,
+                                      allow_model=not service and target is None and not gated)
         return result
 
     def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *,
@@ -578,6 +584,12 @@ class Router:
             action = decide(dict(event, read_only=False) if intake and target and intake.controls(db)
                             else event, intent, evaluated)
             decision, reason = action.decision, evaluated.reason
+            # A model proposal can never grant a service account a control or continuation.
+            if service_accounts.reserved(event) and (
+                    thread is not None or target is not None or recovery_decision is not None
+                    or decision not in ("accepted", "inspect", "clarify", "answered", "ignored", "rejected")
+                    or (getattr(evaluated, "requirements", None) or {}).get("status") == "approved"):
+                decision, reason = "rejected", "service action outside scope"
             action_text = action.text
             stamp = now()
             final_answer = ""

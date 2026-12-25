@@ -113,6 +113,15 @@
 - `log/feishu-inbox.sqlite`：飞书收件箱与去重记录（2 张表）
 - `log/worker-budget.sqlite` 保存预留、实际消耗与辅助模型活动。跨节点模式要求共享目录中的账本已初始化。主库和账本分别提交，按 `attempt_id` 核对。主库 `model_usage.reconciliation` 记录匹配、单侧缺失、账本单侧结算、不一致或待核查。无任务调用可保持 `unassigned`。定期核对只读预算账本，不补扣、不放款。
 
+### 对外 API v1
+
+| 表 | 作用 |
+| --- | --- |
+| `api_v1_clients` | 稳定客户端 ID、随机令牌摘要、权限、有效期、撤销时间与授权版本。项目范围由 `project_access` 中来源 manual、角色 api_v1 的独立主体记录限定。 |
+| `api_v1_requests` | 以客户端 ID、项目 ID 和幂等键摘要为联合主键，唯一关联原始回执，记录受理时的项目绑定版本与授权版本。 |
+
+两张表在启动时幂等创建，并随 SQLite 到 PostgreSQL 的离线迁移复制。恢复旧备份可能恢复当时的授权和令牌摘要。重新开放入口或启动消费前应核对授权、重放撤销并按需轮换凭据。详见[服务账号操作说明](api-v1.md)。
+
 ## 3. 备份、恢复与回滚
 
 - 在线备份使用 SQLite Online Backup API（`scripts/backup/backup_sqlite.py`），不要仅复制活跃 `.sqlite` 文件。2026-12-22 演练对主库、飞书收件库、预算库分别备份、校验 SHA-256 manifest 并恢复到副本库比对表数/行数/`user_version`/`quick_check`，全部通过（主库 53 表 348 行、飞书库 2 表 21 行、预算库 1 表 16 行）。

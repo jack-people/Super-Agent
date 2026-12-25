@@ -36,7 +36,8 @@ TABLE_ORDER = (
     "sidebar_deletions", "delivery_checks",
     "ctx_info", "ctx_candidates", "ctx_memory_events", "ctx_memory_progress",
     "ctx_memory_trial_progress", "ctx_memory_trial_results", *INTERACTION_TABLES,
-    "message_inbox", "task_directives", "ctx_task_states", "ctx_instructions", "ctx_events", "ctx_intents",
+    "message_inbox", "task_directives", "api_v1_clients", "api_v1_requests",
+    "ctx_task_states", "ctx_instructions", "ctx_events", "ctx_intents",
     "ctx_dependencies", "ctx_workset", "ctx_pins", "ctx_checkpoints", "ctx_artifacts", "ctx_session_entries",
 )
 SEQUENCE_TABLES = ("logs", "thread_events", "realtime_events")

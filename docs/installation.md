@@ -60,6 +60,8 @@ Git 克隆运行 install.sh 时也会自动启用推送前密钥检查钩子。Z
 
 默认在 `127.0.0.1:8765` 启动。安装后的 `auto` 优先运行 FastAPI，直接从缺少 Web 依赖的源码环境启动时沿用旧入口。启动信息中的 `Web` 显示实际选择。独立 Worker 不启动 HTTP 服务。
 
+[对外 API v1](api-v1.md) 默认关闭。配置 `api_v1_port` 或使用 `python -m super_agent --api-v1-port 8766` 开启独立的本机端口。使用专门的服务账号与项目授权。控制台令牌不能访问 v1。
+
 | 入口 | Windows | Python |
 | --- | --- | --- |
 | 强制 FastAPI，缺依赖即报错 | `./run.ps1 -WebBackend fastapi` | `python -m super_agent --web-backend fastapi` |

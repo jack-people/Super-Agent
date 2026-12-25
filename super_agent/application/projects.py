@@ -527,6 +527,10 @@ def bind_thread(db, thread_id: str, project_id: str | None, owner: str, source: 
 def verify_project_binding(db, task: dict) -> tuple[bool, str]:
     """Verify that task's project binding, version, and principal access are still valid."""
     pid = task.get("project_id")
+    if (task.get("actor") or "").startswith("v1:"):
+        from ..infrastructure.service_accounts import can_execute
+        if not can_execute(db, task["actor"], pid, task["repository"], task_id=task["id"]):
+            return False, "client_access_revoked"
     if not pid:
         return True, ""
     proj = db.execute("SELECT id, status, binding_version FROM projects WHERE id=?", (pid,)).fetchone()

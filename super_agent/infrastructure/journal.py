@@ -38,8 +38,8 @@ def stamp(seconds):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="milliseconds")
 
 
-def label(value):
-    return _SECRET.sub("[redacted]", str(value or ""))[:128].replace("\x00", "")
+def label(value, *, limit=128):
+    return _SECRET.sub("[redacted]", str(value or ""))[:limit].replace("\x00", "")
 
 
 def _encode(value):

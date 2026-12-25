@@ -39,6 +39,11 @@ FEATURES = (
     ("web/* tests/test_dashboard.cjs super_agent/server.py super_agent/web_api/*",
      "launch sidebar_api delivery direct_answers fastapi"),
     ("super_agent/web_api/*", "async_intake channel_scope full_duplex feishu github_and_notifications"),
+    ("super_agent/web_api/* super_agent/application/service_api.py super_agent/infrastructure/service_accounts.py "
+     "super_agent/v1_admin.py super_agent/application/inbox.py super_agent/application/router.py "
+     "super_agent/application/projects.py super_agent/infrastructure/inbox_store.py super_agent/runtime/workers.py "
+     "super_agent/application/ticket_manager.py super_agent/application/dispatcher.py "
+     "super_agent/config.py super_agent/__main__.py", "api_v1"),
     ("super_agent/web_api/* super_agent/application/timeline.py super_agent/infrastructure/interactions.py",
      "web_compatibility interaction_capture memory_sources model_library"),
     ("config/* super_agent/config.py super_agent/core.py super_agent/bootstrap/* super_agent/__*.py",

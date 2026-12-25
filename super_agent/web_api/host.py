@@ -21,7 +21,7 @@ class _Listener(uvicorn.Server):
 
 
 class WebServer:
-    def __init__(self, runtime, host, port, token, webhook_secret):
+    def __init__(self, runtime, host, port, token, webhook_secret, *, factory=create_app):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -31,7 +31,7 @@ class WebServer:
             self.socket.bind((host, port))
             self.server_address = self.socket.getsockname()
             self.server_port = self.server_address[1]
-            self.api = create_app(runtime, host, self.server_port, token, webhook_secret)
+            self.api = factory(runtime, host, self.server_port, token, webhook_secret)
             self._server = _Listener(uvicorn.Config(
                 self.api, host=host, port=self.server_port, workers=1, lifespan="on",
                 proxy_headers=False, access_log=False, server_header=False, log_config=None,
@@ -66,6 +66,10 @@ class WebServer:
         # Uvicorn serves concurrently. Keep signal and child supervision in the main thread.
         if self._done.wait(0.2):
             raise UserError("FastAPI listener stopped unexpectedly")
+
+    def check_running(self):
+        if self._done.is_set():
+            raise UserError("API listener stopped unexpectedly")
 
     def shutdown(self):
         self.api.state.closing.set()

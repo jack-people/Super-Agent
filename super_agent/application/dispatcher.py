@@ -327,7 +327,8 @@ class Dispatcher:
                 return None
 
         # Chain recall opens its own read transactions on the store connection.
-        if self.memory is not None:
+        # v1 callers have no grant to recall other conversations or their derived memory.
+        if self.memory is not None and not task["actor"].startswith("v1:"):
             try:
                 task["project_memory"] = self.memory.recall(
                     task["repository"], task["text"], exclude_thread_id=task["thread_id"],

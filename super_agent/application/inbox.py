@@ -11,6 +11,7 @@ from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.events import validate_event
 from ..infrastructure import inbox_store as receipts
+from ..infrastructure import service_accounts
 from . import directives
 from .channel_scope import apply_channel_project
 from .evaluation import FastPathEvaluator
@@ -112,6 +113,9 @@ class Delivery:
         row = self.inbox.repository.current(db, self.claim)
         resolved, _ = _resolve(db, self.inbox.engine.config, event)
         _check_match(row, resolved)
+        if service_accounts.reserved(resolved) and not service_accounts.can_execute(
+                db, row["actor"], row["project_id"], row["repository"], receipt_id=row["receipt_id"]):
+            raise ReceiptUnavailable()
         return row
 
     def complete(self, db, event, event_id, result):
@@ -179,9 +183,21 @@ class MessageInbox:
             row = receipts.by_id(db, row["receipt_id"])
         return row
 
+    def insert_service_request(self, db, event):
+        """Caller owns the event lock and commits the service mapping in this transaction."""
+        event, thread = _resolve(db, self.engine.config, event)
+        if (thread or not event["actor"].startswith(service_accounts.PREFIX)
+                or not event["external_id"].startswith(service_accounts.PREFIX)
+                or not event["thread_key"].startswith(service_accounts.PREFIX)
+                or receipts.by_key(db, event["source"], event["external_id"]) or _decided(db, event)):
+            raise ReceiptUnavailable()
+        return self._insert(db, event, None, None)
+
     def accept(self, data):
         """Durable transaction boundary. A caller can lose the response and safely retry."""
         event = validate_event(data)
+        if service_accounts.reserved(event):
+            raise UserError("reserved service identity or identifier")
         if any(isinstance(v, str) and "\x00" in v for v in event.values()):
             raise UserError("event contains an invalid character")
         if "executor_provider" in event and self.engine.config.executor_mode != "direct_model":
@@ -206,11 +222,14 @@ class MessageInbox:
                 directives.restrict(db, self.engine, row, event)
             return _public(db, row, duplicate=bool(existing))
 
+    def wake(self):
+        self.start()
+        self._wake.set()
+
     def submit(self, data):
         receipt = self.accept(data)
         if receipt["status"] == "processing":
-            self.start()
-            self._wake.set()
+            self.wake()
         return receipt
 
     def submit_sync(self, data):
@@ -329,7 +348,7 @@ class MessageInbox:
                     return
                 # A topic or its first ticket may have appeared while this
                 # receipt was waiting, including during a V9 upgrade.
-                if directives.restriction(event)[0] and not delivery.controls(db):
+                if not service_accounts.reserved(event) and directives.restriction(event)[0] and not delivery.controls(db):
                     _, tid = _resolve(db, self.engine.config, event)
                     directives.restrict(db, self.engine, dict(row, thread_id=tid), event)
                 db.execute("UPDATE message_inbox SET routing_at=? WHERE receipt_id=?", (now(), row["receipt_id"]))
