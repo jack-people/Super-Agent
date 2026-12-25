@@ -351,6 +351,9 @@ class JITContextManager:
         state = self.store.get_state(self.task_id)
         if state is None:
             raise KeyError(f"no context state for task {self.task_id}")
+        verified = getattr(self, "verified_budget_refs", None)
+        if verified and state.budget_ref in verified[0]:
+            state.budget_ref = verified[1]
         return state
 
     @property
@@ -1853,6 +1856,9 @@ class JITContextManager:
                                 pending: list[dict[str, Any]] | None,
                                 evidence: list[dict[str, Any]] | None,
                                 budget_ref: str, fresh_boundary: bool) -> dict[str, Any]:
+        verified = getattr(self, "verified_budget_refs", None)
+        if verified and budget_ref in verified[0]:
+            budget_ref = verified[1]
         try:
             checkpoint = self.checkpoints.save(
                 self.state, cursor=self._cursor() if cursor is None else cursor,

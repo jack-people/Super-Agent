@@ -89,7 +89,7 @@ class PostgresLedger:
             db.execute("UPDATE budget_ledgers SET policy=? WHERE ledger_id=?", (policy(self.config, value), self.id))
         return value
 
-    def verify(self, reference):
+    def verify(self, reference, *, task=None):
         class RollbackProbe(Exception):
             pass
 
@@ -102,6 +102,15 @@ class PostgresLedger:
                             "SELECT 1 FROM budget_reference_map WHERE ledger_id=? AND reference_digest=?",
                             (self.id, digest)).fetchone():
                         raise UserError("Unverified budget checkpoint reference")
+                    if task is not None and not db.execute(
+                            "SELECT 1 FROM budget_imports WHERE ledger_id=? AND reference_digest=? "
+                            "AND activated_at IS NOT NULL AND retired_at IS NULL", (self.id, digest)).fetchone():
+                        raise UserError("Unverified budget source")
+                if task is not None and (reference != self.reference or db.execute(
+                        "SELECT 1 FROM budget_import_rows WHERE ledger_id=? AND task_id=? LIMIT 1",
+                        (self.id, task)).fetchone()):
+                    from .budget_import import check_task
+                    check_task(db, self.id, task)
                 key = uuid.uuid4().hex
                 _lock(db, self.id, "probe", key)
                 db.execute("INSERT INTO budget_entries(ledger_id,attempt_id,call_id,kind,task_id,billing_day,"
@@ -159,10 +168,10 @@ class PostgresLedger:
                    "AND kind='charge' AND status='pending'", (self.id, key))
         self._compare(db, key)
 
-    def _audit(self, db, key, action, operator, evidence, inputs=None, outputs=None):
-        db.execute("INSERT INTO budget_audit(ledger_id,attempt_id,action,operator_id,evidence_ref,inputs,outputs) "
-                   "VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-                   (self.id, key, action, operator, evidence, inputs, outputs))
+    def _audit(self, db, key, action, operator, evidence, inputs=None, outputs=None, amount=None):
+        db.execute("INSERT INTO budget_audit(ledger_id,attempt_id,action,operator_id,evidence_ref,inputs,outputs,"
+                   "confirmed_nano_usd) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                   (self.id, key, action, operator, evidence, inputs, outputs, amount))
 
     def _compare(self, db, key):
         row = db.execute("""
@@ -239,7 +248,7 @@ class PostgresLedger:
         return db.execute("SELECT * FROM budget_entries WHERE ledger_id=? AND attempt_id=?",
                           (self.id, key)).fetchone()
 
-    def resolve(self, key, *, operator, evidence, usage=None, not_sent=False):
+    def resolve(self, key, *, operator, evidence, usage=None, not_sent=False, confirmed_nano_usd=None):
         """Internal operator action. Evidence and actor are identifiers, never free-form text."""
         if (not all(isinstance(x, str) and re.fullmatch(r"[\w.-]{1,96}", x) for x in (operator, evidence))
                 or type(not_sent) is not bool or not_sent == (usage is not None)):
@@ -247,9 +256,14 @@ class PostgresLedger:
         inputs, outputs = split_usage(usage)
         if not not_sent and inputs is None:
             raise UserError("Require confirmed token counts")
-        return self._settle(key, inputs, outputs, operator=operator, evidence=evidence, release=not_sent)
+        if confirmed_nano_usd is not None and (not_sent or type(confirmed_nano_usd) is not int
+                                               or not 0 <= confirmed_nano_usd < 2**63):
+            raise UserError("Invalid historical amount")
+        return self._settle(key, inputs, outputs, operator=operator, evidence=evidence, release=not_sent,
+                            confirmed_nano_usd=confirmed_nano_usd)
 
-    def _settle(self, key, inputs, outputs, *, task=None, operator=None, evidence=None, release=False):
+    def _settle(self, key, inputs, outputs, *, task=None, operator=None, evidence=None, release=False,
+                confirmed_nano_usd=None):
         conflict = False
         with self.store.independent_tx() as db:
             self._identity(db, write=True)
@@ -263,11 +277,18 @@ class PostgresLedger:
             row = db.execute("SELECT * FROM budget_entries WHERE ledger_id=? AND attempt_id=? FOR UPDATE",
                              (self.id, key)).fetchone()
             state = "released" if release else "settled"
+            historical = row["kind"] == "charge" and row["started_at"] is None
+            if confirmed_nano_usd is not None and not historical:
+                raise UserError("Only imported charges accept historical amounts")
+            if historical and not release and confirmed_nano_usd is None:
+                raise UserError("Require documented historical cost in nano-USD")
             if row["status"] in ("settled", "released"):
                 conflict = (row["status"], row["inputs"], row["outputs"]) != (state, inputs, outputs)
+                if historical and not release:
+                    conflict |= row["nano_usd"] != confirmed_nano_usd
                 if conflict:
                     self._audit(db, key, "conflict", operator or "system",
-                                evidence or f"{inputs}.{outputs}", inputs, outputs)
+                               evidence or f"{inputs}.{outputs}", inputs, outputs, confirmed_nano_usd)
                     db.execute("UPDATE budget_entries SET disputed=TRUE WHERE ledger_id=? AND attempt_id=?",
                                (self.id, key))
                     self._compare(db, key)
@@ -275,9 +296,10 @@ class PostgresLedger:
                     return row
             if not conflict:
                 if operator:
-                    self._audit(db, key, "release" if release else "confirm", operator, evidence, inputs, outputs)
-                amount = None
-                if not release and row["kind"] == "charge":
+                    self._audit(db, key, "release" if release else "confirm", operator, evidence, inputs, outputs,
+                                confirmed_nano_usd)
+                amount = confirmed_nano_usd
+                if not release and row["kind"] == "charge" and not historical:
                     amount = nano_price(row["input_price"], row["output_price"], inputs, outputs)
                 if row["status"] in ("pending", "unknown"):
                     db.execute("UPDATE budget_entries SET status=?,inputs=?,outputs=?,tokens=?,nano_usd=?,"

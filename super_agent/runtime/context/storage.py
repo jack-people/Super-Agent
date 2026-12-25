@@ -162,7 +162,7 @@ def _ensure_columns(db: Any, backend: str) -> None:
         if backend in ("postgresql", "postgres"):
             rows = db.execute(
                 "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema='public' AND table_name='ctx_instructions'"
+                "WHERE table_schema=current_schema() AND table_name='ctx_instructions'"
             ).fetchall()
             existing = {_row_dict(row).get("column_name") for row in rows}
         else:
@@ -182,7 +182,7 @@ def _ensure_columns(db: Any, backend: str) -> None:
     try:
         table = "ctx_memory_progress"
         if backend in ("postgresql", "postgres"):
-            rows = db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='ctx_memory_progress'").fetchall()
+            rows = db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ctx_memory_progress'").fetchall()
             progress_existing = {_row_dict(row).get("column_name") for row in rows}
         else:
             rows = db.execute("PRAGMA table_info(ctx_memory_progress)").fetchall()
@@ -198,7 +198,7 @@ def _ensure_columns(db: Any, backend: str) -> None:
         if backend in ("postgresql", "postgres"):
             rows = db.execute(
                 "SELECT data_type FROM information_schema.columns "
-                "WHERE table_schema='public' AND table_name='ctx_workset' AND column_name='expires_step'"
+                "WHERE table_schema=current_schema() AND table_name='ctx_workset' AND column_name='expires_step'"
             ).fetchall()
             if rows and str(_row_dict(rows[0]).get("data_type") or "").lower() not in ("text", "character varying"):
                 db.execute("ALTER TABLE ctx_workset ALTER COLUMN expires_step TYPE TEXT USING expires_step::text")
@@ -229,7 +229,7 @@ def _ensure_columns(db: Any, backend: str) -> None:
         if backend in ("postgresql", "postgres"):
             rows = db.execute(
                 "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema='public' AND table_name='ctx_checkpoints'"
+                "WHERE table_schema=current_schema() AND table_name='ctx_checkpoints'"
             ).fetchall()
             existing = {_row_dict(row).get("column_name") for row in rows}
         else:

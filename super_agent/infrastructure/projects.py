@@ -12,7 +12,7 @@ _SHA_RE = re.compile(r"[0-9a-f]{40,64}")
 def _existing_columns(db, table: str, backend: str) -> set[str]:
     if backend == "postgres":
         rows = db.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name=?",
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?",
             (table,),
         ).fetchall()
         return {row["column_name"] for row in rows}

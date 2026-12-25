@@ -301,6 +301,7 @@ def budget_ledger(store, config, directory) -> BudgetLedger:
         return ledger
     if store.backend == "postgresql":
         with store.tx(write=False) as db:
-            if db.execute("SELECT 1 FROM budget_ledgers WHERE state IN ('active','frozen')").fetchone():
+            if db.execute("SELECT 1 FROM budget_ledgers WHERE state IN ('active','frozen') "
+                          "UNION ALL SELECT 1 FROM budget_imports WHERE retired_at IS NULL").fetchone():
                 raise UserError("Explicit PostgreSQL budget ledger identity required")
     return SQLiteLedger(Path(directory) / "worker-budget.sqlite", store)

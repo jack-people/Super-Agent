@@ -154,7 +154,7 @@ class PostgresStore(StoreQueries):
             self._backfill_legacy_tasks(db)
             migrate_inbox(db)
             migrate_budget(db)
-            for version in range(2, 13):
+            for version in range(2, 14):
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(?,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING", (version,))
 

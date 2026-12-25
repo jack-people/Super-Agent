@@ -54,6 +54,8 @@ FEATURES = (
     ("*/adapters/models.py */adapters/codex_cli.py */model_management.py */model_library.py */runtime/model_worker.py",
      "model_management model_library model_gateways direct_model_executor worker_controls context_window"),
     ("*/runtime/worker_budget.py", "worker_controls model_management sidebar_api"),
+    ("*/infrastructure/*budget* scripts/migrate_worker_budget.py",
+     "budget_migration postgres_budget worker_controls p3_cross_node"),
     ("*/application/*batch* */application/evaluation.py", "batching batching_wiring model_gateways"),
     ("*/application/*recall* */application/context_builder.py", "chain_recall chain_recall_wiring"),
     ("*/application/router.py */application/intent.py */application/decision.py */application/engine.py",

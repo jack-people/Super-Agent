@@ -299,7 +299,15 @@ class DirectModelExecutor(OpenSandboxExecutor):
             checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
         budget_ref = str((checkpoint.budget_ref if checkpoint is not None else "")
                          or getattr(state, "budget_ref", "") or "")
-        if budget_ref or getattr(getattr(self, "ledger", None), "postgres", False):
+        ledger = getattr(self, "ledger", None)
+        if getattr(ledger, "postgres", False):
+            # Verify both independently. Upgrade only future writes, never the signed session log.
+            refs = {budget_ref, str(getattr(state, "budget_ref", "") or "")} - {""}
+            for reference in refs or {""}:
+                self._verify_budget_ledger(reference, task=jit_manager.task_id)
+            budget_ref = ledger.reference
+            jit_manager.verified_budget_refs = (refs, budget_ref)
+        elif budget_ref:
             self._verify_budget_ledger(budget_ref)
         latest = (state.completed_steps or [{}])[-1] if state.completed_steps else {}
         latest_snapshot = str(latest.get("snapshot_sha256") or "")
@@ -382,10 +390,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
         except Exception:
             return {}
 
-    def _verify_budget_ledger(self, budget_ref: str) -> None:
+    def _verify_budget_ledger(self, budget_ref: str, *, task=None) -> None:
         try:
             ledger = getattr(self, "ledger", None) or SQLiteLedger(budget_ref)
-            ledger.verify(budget_ref)
+            if ledger.postgres:
+                ledger.verify(budget_ref, task=task)
+            else:
+                ledger.verify(budget_ref)
         except Exception as exc:
             raise RuntimeError("context_resume_blocked[budget_unavailable]") from exc
 

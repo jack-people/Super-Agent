@@ -1,14 +1,14 @@
-# 数据库 Schema 说明（V11）
+# 数据库 Schema 说明（SQLite V11，PostgreSQL V13）
 
 本文对应包版本 **0.7.0**。数据库 Schema 版本：
 
 | 存储 | 版本标记 | 当前值 |
 | --- | --- | --- |
 | SQLite | `PRAGMA user_version` | 11 |
-| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 11 |
+| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 13 |
 | 即时上下文与交互日志（SQLite/PostgreSQL 共用表） | `ctx_schema_version.version` | 6 |
 
-默认 SQLite 状态库为 `log/super-agent.sqlite`（WAL 模式）；飞书收件库 `log/feishu-inbox.sqlite` 与 Worker 共享预算账本 `log/worker-budget.sqlite` 为独立 SQLite 库。PostgreSQL 通过 `SUPER_AGENT_DATABASE_URL` 配置，业务数据使用主库，共享预算账本在跨节点模式下仍为共享目录中的 `worker-budget.sqlite`。
+SQLite 状态库默认为 `log/super-agent.sqlite`（WAL 模式）。飞书收件库 `log/feishu-inbox.sqlite` 独立保存。通过 `SUPER_AGENT_DATABASE_URL` 配置 PostgreSQL 业务主库。预算账本在正式迁移前继续使用本机或共享目录的 `worker-budget.sqlite`，切换后使用同一 PostgreSQL 主库。
 
 ## 1. 迁移与兼容
 
@@ -17,6 +17,7 @@
 - V9 增加持久网页收件表。首次升级前停止新请求、排空旧进程的内存队列并备份主库。旧版未入库的请求无法从数据库恢复。旧 SQLite 进程不支持读取 V9，不要混用新旧写入进程。回退时保留新库并单独核对升级后的回执。
 - V10 新增 `task_directives`。升级前备份主库并停止所有旧写入进程和 Worker，避免旧进程忽略新限制。旧回执继续可查。旧订阅沿用原游标，不推断历史指令已经应用。离线迁移包含指令、工作集、检查点、工具意图及会话记录，已有外部快照仍需单独迁移和核对。
 - V11 复用交互日志结构，增加交互正文、按尝试计量和查询索引。停写后同时备份主库与 Worker 预算库，升级所有写入端。预算表在首次写入时增加可空的尝试 ID。旧行保留空值，无法仅凭时间、模型和用量推断关联。离线迁移脚本按外键顺序复制日志与正文。
+- PostgreSQL V12 增加 `budget_ledgers`、`budget_entries`、`budget_audit`、`budget_quota_locks` 和 `budget_reference_map`。V13 增加 `budget_imports`、`budget_import_rows` 和 `budget_import_tasks`，允许历史辅助流水缺少日期、历史流水缺少开始时间。旧账本须另行执行[迁移与切换](budget-migration.md)。
 - 旧即时上下文独立库 `jit-context.sqlite` 只做单向导入，不覆盖主库已有记录。
 - 迁移只新增表/列与索引，不删除历史列；业务代码对旧记录保持兼容（例如旧格式 `ctx_info.object_id` 仍可按原 ID 读取，新写入实例带任务/来源/版本作用域）。
 
@@ -111,7 +112,7 @@
 
 ### 独立 SQLite 库
 - `log/feishu-inbox.sqlite`：飞书收件箱与去重记录（2 张表）
-- `log/worker-budget.sqlite` 保存预留、实际消耗与辅助模型活动。跨节点模式要求共享目录中的账本已初始化。主库和账本分别提交，按 `attempt_id` 核对。主库 `model_usage.reconciliation` 记录匹配、单侧缺失、账本单侧结算、不一致或待核查。无任务调用可保持 `unassigned`。定期核对只读预算账本，不补扣、不放款。
+- 迁移前 `worker-budget.sqlite` 保存预留、实际消耗与辅助活动，跨节点使用已初始化的共享文件。业务主库与旧文件分别提交，按 `attempt_id` 比对。启用 [PostgreSQL 预算](postgresql-budget.md)后，预留和调用尝试使用同一事务。`model_usage.reconciliation` 保存比对状态。保留已核验来源和待核实金额，禁止自动补扣或释放。
 
 ### 对外 API v1
 
