@@ -15,6 +15,7 @@ from threading import Thread
 import os
 from ..domain.errors import UserError
 from .startup_timing import mark_timing, tool_kind
+from .context.storage import InstructionLeaseLost
 import time
 import urllib.error
 import urllib.parse
@@ -385,6 +386,8 @@ def run_tool_loop(
                 context_manager.sync_instructions()
             if live_state:
                 cancelled.request_state = authority
+        except InstructionLeaseLost:
+            raise
         except Exception as exc:
             status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
             break
@@ -557,12 +560,16 @@ def run_tool_loop(
                     for item in poll_inbox() or []:
                         if context_manager is not None:
                             context_manager.ingest_event(item, source="inbox")
+                except InstructionLeaseLost:
+                    raise
                 except Exception as exc:
                     status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
                     break
             if context_manager is not None:
                 try:
                     context_manager.sync_instructions()
+                except InstructionLeaseLost:
+                    raise
                 except Exception as exc:
                     status, error = "blocked", f"inbox: {type(exc).__name__}"
                     break

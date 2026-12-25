@@ -9,6 +9,7 @@ from ..application.projects import verify_project_binding
 from ..domain.mandates import verify_mandate
 from ..domain.errors import UserError
 from .cross_node import cross_node_shared_checks
+from .context.storage import InstructionLeaseLost
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
 
@@ -437,6 +438,12 @@ class Workers:
                 break
             try:
                 result = _invoke_executor(task)
+            except InstructionLeaseLost:
+                # A reply may arrive before the next heartbeat detects takeover.
+                # Executor cleanup has run. Only the new owner may settle the task.
+                lease_lost.set()
+                _audit_stale("context_lease_lost")
+                return
             except Exception:
                 if lease_lost.is_set():
                     return

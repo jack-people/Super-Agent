@@ -604,7 +604,7 @@ class JITContextManager:
         lease = self.store.lease_state(self.task_id)
         if self.epoch and (state.epoch != self.epoch or lease["lease_owner"] != self._effective_owner
                            or lease["lease_until"] <= now()):
-            raise RuntimeError("context execution lease lost")
+            raise InstructionLeaseLost("context execution lease lost")
         return state.epoch, state.instruction_version, state.revision, self._workset_ref(state)
 
     def _apply_pending(self) -> list[dict[str, Any]]:
