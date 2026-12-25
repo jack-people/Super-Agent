@@ -1,0 +1,297 @@
+"""HTTP contracts for journal isolation, integration boundaries and stream authorization."""
+from dataclasses import replace
+import hashlib
+import hmac
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import secrets
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import uuid
+
+from super_agent.core import Application, Config
+from super_agent.infrastructure import capture, journal
+from super_agent.runtime.context.config import ContextSettings
+from super_agent.runtime.context.memory import ContextMemory
+from super_agent.server import make_server
+
+
+class ServerCase:
+    dsn = None
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tag = uuid.uuid4().hex
+        self.actor = "alice"
+        self.config = Config(repository="demo/" + self.tag, allowed_actors=(self.actor, "bob"),
+                             dashboard_actor=self.actor, timeline_body_access=True,
+                             timeline_export_access=True, context_management_enabled=True)
+        self.app = Application(Path(temp.name), self.config, database_url=self.dsn)
+        self.addCleanup(self.app.close)
+        self.token = secrets.token_hex(20)
+        self.secret = secrets.token_hex(18)
+        self.server = make_server(self.app, 0, self.token, self.secret, backend="fastapi")
+        self.addCleanup(self.server.server_close)
+        self.server.start()
+
+    def request(self, path, body=None, *, auth=True, headers=None, code=200):
+        fields = {"X-Super-Agent-Token": self.token} if auth else {}
+        if body is not None:
+            fields["Content-Type"] = "application/json"
+            if not isinstance(body, bytes):
+                body = json.dumps(body).encode()
+        conn = HTTPConnection(*self.server.server_address, timeout=8)
+        try:
+            conn.request("GET" if body is None else "POST", path, body, {**fields, **(headers or {})})
+            response = conn.getresponse()
+            raw = response.read()
+            self.assertEqual(response.status, code, path)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertNotIn(self.secret.encode(), raw)
+            self.assertNotIn(self.token.encode(), raw)
+            self.headers = response.headers
+            return json.loads(raw)
+        finally:
+            conn.close()
+
+    def submit(self, actor="alice", **kwargs):
+        key = uuid.uuid4().hex
+        event = dict(source="manual", external_id=key, actor=actor, repository=self.config.repository,
+                     kind="issue", text="Add protocol tests", addressed=True, thread_key="web:" + key)
+        result = self.request("/api/events", {**event, **kwargs})
+        receipt = self.app.inbox.find("manual", key, actor=actor)
+        return receipt["receipt_id"], result["thread_id"], result["task_id"]
+
+    def project(self):
+        self.tag = self.request("/api/projects?actor=alice", {
+            "repository": self.config.repository, "display_name": "Test", "request_id": self.tag,
+        }, code=201)["id"]
+
+    def revoke(self):
+        with self.app.store.tx() as db:
+            db.execute("DELETE FROM project_access WHERE project_id=?", (self.tag,))
+
+
+class JournalContract(ServerCase):
+    def test_direct_answer_can_be_traced_without_a_task(self):
+        rid, thread, task = self.submit(text="当前进度")
+        self.assertIsNone(task)
+        receipt = self.request("/api/timeline?receipt_id=" + rid)
+        self.assertEqual(receipt["decision"], "answered")
+        page = self.request("/api/timeline?thread_id=" + thread)
+        self.assertEqual(page["status"], "answered")
+        self.assertIn("router.answer", [entry["kind"] for entry in page["items"]])
+        self.assertNotIn("当前进度", json.dumps(page, ensure_ascii=False))
+
+    def test_page_scope_body_export_audit_and_costs(self):
+        rid, thread, task = self.submit()
+        other, foreign_thread, foreign_task = self.submit("bob")
+        with journal.for_task(self.app.store, task):
+            def synthetic():
+                return {"content": "result", "reasoning_content": self.secret,
+                        "usage": {"prompt_tokens": 7, "completion_tokens": 2}}
+            capture.invoke("executor", synthetic)
+            capture.invoke("executor", lambda: {})
+            journal.note("verification.steps", {"test": "proof", "authorization": self.secret})
+        scope = "?receipt_id=" + rid
+        url = "/api/timeline" + scope
+        self.request(url, auth=False, code=401)
+        first = self.request(url + "&limit=2")
+        self.assertEqual(len(first["items"]), 2)
+        self.assertEqual(sum(x["tokens"] for x in first["usage"] if x["role"] == "executor"), 9)
+        self.assertEqual(sum(x["unknown"] for x in first["usage"] if x["role"] == "executor"), 1)
+        self.assertEqual(sum(x["attempts"] for x in first["usage"] if x["role"] == "executor"), 2)
+        items = first["items"][:]
+        cursor = first["next_cursor"]
+        while cursor:
+            page = self.request(url + "&limit=2&cursor=" + cursor)
+            self.assertEqual(page["usage"], first["usage"])
+            items.extend(page["items"])
+            cursor = page["next_cursor"]
+            self.assertLess(len(items), 50)
+        all_ids = [row["interaction_id"] for row in items]
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+        for field, target in (("receipt_id", rid), ("task_id", task), ("thread_id", thread)):
+            data = self.request("/api/timeline?" + field + "=" + target)
+            self.assertEqual([x["interaction_id"] for x in data["items"]], all_ids)
+        for field, target in (("receipt_id", other), ("task_id", foreign_task), ("thread_id", foreign_thread)):
+            self.request("/api/timeline?" + field + "=" + target, code=404)
+            self.request("/api/timeline/export?" + field + "=" + target, code=404)
+        for suffix in ("&actor=bob", "&receipt_id=" + other, "&thread_id=" + thread,
+                       "&limit=0", "&limit=51", "&limit=2&limit=3", "&limit=bad"):
+            self.request(url + suffix, code=400)
+        self.request(url + "&cursor=" + first["next_cursor"] + "x", code=404)
+        self.request("/api/timeline?task_id=" + task + "&cursor=" + first["next_cursor"], code=404)
+        entry = next(i for i in items if i["kind"] == "verification.steps")
+        body_url = "/api/timeline/" + entry["interaction_id"] + "/body"
+        self.assertEqual(self.request(body_url + scope)["body"], {"test": "proof"})
+        self.request(body_url + "?receipt_id=" + other, code=404)
+        export = self.request("/api/timeline/export" + scope)
+        self.assertEqual(self.headers["Content-Disposition"], "attachment; filename=timeline.json")
+        for prohibited in ("proof", "content_ref", "source_key", "Add protocol tests", '"body"'):
+            self.assertNotIn(prohibited, json.dumps(export))
+        with self.app.store.tx() as db:
+            db.execute("UPDATE interaction_contents SET expires_at='2000-01-01' WHERE interaction_id=?",
+                       (entry["interaction_id"],))
+            audits = [dict(r) for r in db.execute("SELECT * FROM interaction_access_audit WHERE actor='alice'")]
+        self.assertTrue({"list", "export", "body"} <= {a["operation"] for a in audits})
+        self.assertIn("denied", {a["outcome"] for a in audits})
+        self.assertNotIn(rid, str(audits))
+        expired = self.request(body_url + scope)
+        self.assertIsNone(expired["body"])
+        self.assertEqual(expired["content_state"], "expired")
+
+    def test_project_access_rechecked_on_every_page_and_stream_frame(self):
+        self.project()
+        rid, thread, task = self.submit(project_id=self.tag)
+        page = self.request("/api/timeline?task_id=" + task + "&limit=1")
+        conn = HTTPConnection(*self.server.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        path = "/api/threads/" + thread + "/stream"
+        conn.request("GET", path, headers={"X-Super-Agent-Token": self.token})
+        stream = conn.getresponse()
+        self.addCleanup(stream.close)
+        self.assertEqual(stream.readline(), b"event: snapshot\n")
+        first = stream.readline()
+        self.assertNotIn(b"Add protocol tests", first)
+        self.assertNotIn(b"payload", first)
+        self.revoke()
+        self.app.event_bus.publish(thread, "job.output", {"line": self.secret})
+        self.assertEqual(stream.read().strip(), b"")
+        self.assertNotIn(thread, self.app.event_bus._subscribers)
+        self.request(path + "?once=true", code=404)
+        self.request("/api/timeline?task_id=" + task + "&cursor=" + page["next_cursor"], code=404)
+        self.request("/api/timeline/export?thread_id=" + thread, code=404)
+        identity = page["items"][0]["interaction_id"]
+        self.request("/api/timeline/" + identity + "/body?receipt_id=" + rid, code=404)
+
+    def test_memory_provenance_and_forgetting(self):
+        _, _, task = self.submit()
+        ctx = self.app.context_store
+        def publish(text):
+            info = ContextMemory(ctx, ContextSettings(enabled=True)).save(
+                task, info_type="user_context", content=text)["id"]
+            seq = ctx.append_memory_event(task, text, info_id=info, kind="user_context")
+            memory = self.app.memory.commit_decision(
+                source_task_id=task, source_event_seq=seq, scope="resident", title="Style",
+                content=text, memory_key="style")
+            return memory["id"]
+
+        with patch.object(self.app.memory, "sync_markdown_file"):
+            old = "?memory_id=" + publish("Use comments")
+            original = self.request("/api/timeline" + old)["items"][0]
+            scope = "?memory_id=" + publish("Use annotations")
+            previous = self.request("/api/timeline" + old)["items"][0]
+            self.assertEqual(previous["memories"][0]["current_status"], "superseded")
+            self.assertIsNone(self.request("/api/timeline/" + original["interaction_id"] + "/body" + old)["body"])
+            item = self.request("/api/timeline" + scope)["items"][0]
+            self.assertEqual("?memory_id=" + item["memories"][0]["entry_id"], scope)
+            body = "/api/timeline/" + item["interaction_id"] + "/body" + scope
+            self.assertEqual(self.request(body)["body"], "Use annotations")
+            self.app.memory.forget(item["memories"][0]["entry_id"])
+            self.assertIsNone(self.request(body)["body"])
+            self.assertEqual(self.request("/api/timeline" + scope)["items"][0]["memories"][0]["current_status"],
+                             "forgotten")
+
+
+class SQLiteTimeline(JournalContract, unittest.TestCase):
+    def test_local_metadata_only_and_missing_identity(self):
+        rid, thread, task = self.submit()
+        scope = "?receipt_id=" + rid
+        self.app.engine.config = replace(self.config, local_dashboard_access=True, timeline_export_access=False)
+        data = self.request("/api/timeline" + scope, auth=False)
+        self.assertFalse(data["can_read_body"])
+        body = "/api/timeline/" + data["items"][0]["interaction_id"] + "/body" + scope
+        self.request(body, auth=False, code=403)
+        self.request("/api/timeline/export" + scope, code=403)
+        self.app.engine.config = replace(self.config, dashboard_actor="")
+        self.request("/api/timeline" + scope, code=404)
+        self.request("/api/tasks/" + task + "/stream?once=1", code=404)
+        self.app.engine.config = replace(self.config, dashboard_source="github")
+        self.request("/api/timeline" + scope, code=404)
+
+    def test_settings_models_and_channel_validation_do_not_echo(self):
+        settings = self.request("/api/settings/models")
+        self.assertEqual(self.request("/api/settings/models", {"roles": settings["roles"]}), settings)
+        self.request("/api/settings/tokens", {"executor_task_tokens": True}, code=400)
+        self.request("/api/settings/tokens", {"executor_task_tokens": "77"}, code=400)
+        self.assertEqual(self.request("/api/settings/tokens", {"executor_task_tokens": 77})["executor_task_tokens"], 77)
+        path = "/api/settings/model-library"
+        profile = {"model": "sample", "kind": "api", "base_url": "https://example.invalid/v1",
+                   "name": "demo", "enabled": True, "key": self.secret}
+        self.request(path, {"action": "save", "profile": dict(profile, enabled=1)}, code=400)
+        result = self.request(path, {"action": "save", "profile": profile})
+        public = result["profiles"][0]
+        self.assertTrue(public["has_key"])
+        self.assertNotIn("slot", public)
+        self.assertNotIn("key", public)
+        with patch("super_agent.model_library.open_request", side_effect=OSError(self.secret)):
+            self.request(path, {"action": "verify", "profile": profile}, code=400)
+        self.request(path, {"action": "remove", "profile": {"id": public["id"]}})
+        with patch.object(self.app.github_poller, "_fetch_endpoint", side_effect=RuntimeError(self.secret)):
+            self.assertTrue(self.request("/api/github/poll", {})["errors"])
+            self.request("/api/status")
+        webhook = "/api/github/webhook"
+        for raw, code in ((b'{ "action": "closed" }\n', 200), (b'{"repository":1}', 400),
+                          (b'{"issue":{"title":[]}}', 400), (b'{"comment":{"body":1}}', 400)):
+            headers = {"X-GitHub-Delivery": self.tag, "X-GitHub-Event": "ping",
+                       "X-Hub-Signature-256": "sha256=" + hmac.new(self.secret.encode(), raw, hashlib.sha256).hexdigest()}
+            self.request(webhook, raw, headers=headers, auth=False, code=code)
+            self.request(webhook, raw.rstrip() + b" ", headers=headers, auth=False, code=401)
+            self.request(webhook, raw, headers={**headers, "X-GitHub-Event": ""}, auth=False, code=400)
+        self.request(webhook, b"x"*65537, auth=False, code=400)
+
+    def test_stream_heartbeat_and_bounded_job_output(self):
+        _, thread, task = self.submit()
+        conn = HTTPConnection(*self.server.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        with patch("super_agent.web_api.live.HEARTBEAT_SECONDS", 0.05):
+            conn.request("GET", "/api/tasks/" + task + "/stream?max_events=1",
+                         headers={"X-Super-Agent-Token": self.token})
+            stream = conn.getresponse()
+            self.addCleanup(stream.close)
+            self.assertEqual(stream.readline(), b"event: snapshot\n")
+            self.assertTrue(stream.readline().startswith(b"data: "))
+            self.assertEqual(stream.readline(), b"\n")
+            self.assertEqual(stream.readline(), b": keepalive\n")
+            self.app.event_bus.publish(thread, "job.output", {
+                "line": "progress token=" + self.secret, "private": self.secret})
+            frames = stream.read()
+            self.assertIn(b"event: job.output", frames)
+            self.assertIn(b"progress [redacted]", frames)
+            self.assertNotIn(self.secret.encode(), frames)
+            self.assertNotIn(thread, self.app.event_bus._subscribers)
+
+    def test_stream_boundaries_and_foreign_delivery(self):
+        _, thread, task = self.submit()
+        _, other, foreign = self.submit("bob")
+        for params in ("max_events=-1", "once=1&once=no", "once=maybe", "max_events=huge",
+                       "max_events=", "once=&once=true"):
+            self.request("/api/threads/" + thread + "/stream?" + params, code=400)
+        self.request("/api/tasks/" + foreign + "/stream?once=1", code=404)
+        self.request("/api/threads/" + other + "/stream?max_events=0", code=404)
+        with self.app.store.tx() as db:
+            db.execute("INSERT INTO thread_events(thread_id,event_id,kind,received_at) "
+                       "SELECT ?,event_id,kind,received_at FROM thread_events WHERE thread_id=?", (thread, other))
+        self.request("/api/tasks/" + task + "/stream?once=1", code=404)
+        with patch.object(self.app.delivery, "handle") as execute:
+            self.request("/api/tasks/" + foreign + "/delivery", {"action": "zip", "digest": "0"*64}, code=404)
+            for invalid in ({"action": "file", "path": "../other"}, {"action": "file", "path": []},
+                            {"action": "request", "session": True}, {"action": "zip", "digest": "bad"},
+                            {"action": "accept", "unexpected": self.token}):
+                self.request("/api/tasks/" + task + "/delivery", {"digest": "0"*64, **invalid}, code=400)
+            execute.assert_not_called()
+
+
+@unittest.skipUnless(os.environ.get("SUPER_AGENT_TEST_POSTGRES_DSN"), "dedicated PostgreSQL test instance required")
+class PostgresTimeline(JournalContract, unittest.TestCase):
+    def setUp(self):
+        from psycopg.conninfo import conninfo_to_dict
+        self.dsn = os.environ["SUPER_AGENT_TEST_POSTGRES_DSN"]
+        if not conninfo_to_dict(self.dsn).get("dbname", "").endswith("_test"):
+            self.fail("a dedicated *_test database is required")
+        super().setUp()

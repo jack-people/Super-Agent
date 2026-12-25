@@ -6,8 +6,10 @@ import time
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
-from .schema import query
+from ..application.timeline import check_stream, check_task
+from . import live
 
 router = APIRouter(prefix="/api", tags=["streams"])
 STREAM = {200: {"content": {"text/event-stream": {}}}}
@@ -20,13 +22,8 @@ def frame(name, data):
 def subscribe(request, thread_id):
     state = request.app.state
     app = state.runtime
-    snapshot = app.thread_manager.get(thread_id)
-    snapshot["jobs"] = app.jobs.list_jobs(thread_id=thread_id)
-    first = frame("snapshot", snapshot)
-    params = query(request)
-    once = params.get("once", ["0"])[0] in ("1", "true", "yes")
-    raw = params.get("max_events", [""])[0]
-    maximum = int(raw) if raw.isdecimal() else None
+    once, maximum = live.options({key: request.query_params.getlist(key) for key in request.query_params})
+    first = frame("snapshot", live.snapshot(app, thread_id))
 
     async def events():
         bus = app.event_bus
@@ -41,16 +38,22 @@ def subscribe(request, thread_id):
                 try:
                     item = sub.get_nowait()
                 except queue.Empty:
-                    if time.monotonic() - last_ping >= 10:
+                    if time.monotonic() - last_ping >= live.HEARTBEAT_SECONDS:
+                        await run_in_threadpool(check_stream, app, thread_id)
                         yield ": keepalive\n\n"
                         last_ping = time.monotonic()
                     await asyncio.sleep(0.1)
                     continue
                 if item is None:
                     break
-                yield frame(item.get("type", "message"), item)
+                item = await run_in_threadpool(live.event, app, thread_id, item)
+                if not item:
+                    continue
+                yield frame(item["type"], item)
                 last_ping = time.monotonic()
                 delivered += 1
+        except KeyError:
+            return  # Access revoked or scope changed while subscribed.
         finally:
             bus.unsubscribe(thread_id, sub)
 
@@ -65,7 +68,4 @@ def thread_stream(request: Request, thread_id: str):
 
 @router.get("/tasks/{task_id}/stream", response_class=StreamingResponse, responses=STREAM)
 def task_stream(request: Request, task_id: str):
-    thread = request.app.state.runtime.store.task(task_id).get("thread")
-    if not thread:
-        raise KeyError(task_id)
-    return subscribe(request, thread["id"])
+    return subscribe(request, check_task(request.app.state.runtime, task_id))

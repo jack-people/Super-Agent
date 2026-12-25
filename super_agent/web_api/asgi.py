@@ -15,7 +15,7 @@ from starlette.responses import JSONResponse
 from ..application.inbox import ReceiptConflict, ReceiptUnavailable
 from ..domain.errors import UserError
 from ..domain.events import validate_event
-from . import compat, dashboard, work, stream
+from . import compat, dashboard, work, stream, timeline
 from .access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
 from .schema import Error
 
@@ -48,13 +48,14 @@ class Boundary:
             return error(403, refusal)
         if any(len(headers.getlist(key)) > 1 for key in (
                 "host", "origin", "sec-fetch-site", "content-length", "content-type",
-                "x-super-agent-token", "cookie", "x-hub-signature-256")):
+                "x-super-agent-token", "cookie", "x-hub-signature-256", "x-github-delivery", "x-github-event")):
             return error(400, "ambiguous request headers")
         if b"%2f" in request.scope.get("raw_path", b"").lower():
             return error(404, "not found")
         peer = direct_peer(headers, request.client.host if request.client else "")
         request.state.loopback = self.access.loopback(peer)
         credentials = self.access.authenticated(headers)
+        request.state.credentials = credentials
         request.state.authorized = credentials or self.access.local_dashboard(path, peer)
         if path == "/openapi.json" and not (request.state.loopback and credentials):
             return error(401, "authentication required")
@@ -65,7 +66,8 @@ class Boundary:
             elif path != "/api/auth/session" and not request.state.authorized:
                 return error(401, "valid session or X-Super-Agent-Token required")
         elif (path in ("/api/settings/models", "/api/fs/dirs", "/api/route-traces", "/api/receipts")
-              or path.startswith("/api/receipts/")) and not request.state.authorized:
+              or path.startswith(("/api/receipts/", "/api/timeline/")) or path == "/api/timeline"
+              or path.endswith("/stream")) and not request.state.authorized:
             return error(401, "authentication required")
         return None
 
@@ -122,11 +124,11 @@ class Boundary:
         except asyncio.TimeoutError:
             response = error(400, "incomplete request body")
         except ReceiptConflict as exc:
-            response = error(409, str(exc))
+            response = error(409, self.access.error_message(exc))
         except ReceiptUnavailable:
             response = error(404, "receipt not found")
         except UserError as exc:
-            response = error(400, str(exc))
+            response = error(400, self.access.error_message(exc))
         except KeyError:
             response = error(404, "task not found")
         except (TypeError, AttributeError):
@@ -139,10 +141,18 @@ class Boundary:
 
 
 async def validation_error(request, exc):
+    if request.method != "POST":
+        return error(400, "invalid query parameters")
     if any(item["type"] == "json_invalid" for item in exc.errors()) or body_length(request.headers) == 0:
         return error(400, "invalid JSON body")
     if not isinstance(exc.body, dict):
         return error(400, "JSON body must be an object")
+    if request.scope["path"] == "/api/feishu/events" and not request.app.state.runtime.engine.config.feishu_enabled:
+        return error(404, "Feishu input disabled")
+    if request.scope["path"].startswith("/api/settings/"):
+        return error(400, "设置字段、类型或取值范围无效。")
+    if request.scope["path"].endswith("/delivery"):
+        return error(400, "交付操作、快照标识或参数类型无效。")
     if request.scope["path"] == "/api/auth/session":
         return error(401, "invalid token")
     if request.scope["path"] == "/api/events":
@@ -169,7 +179,7 @@ def create_app(runtime, host, port, token, webhook_secret=""):
     api.add_middleware(Boundary, port=port, access=access)
     api.add_exception_handler(RequestValidationError, validation_error)
     api.add_exception_handler(HTTPException, http_error)
-    for router in (dashboard.router, work.router, compat.router, stream.router):
+    for router in (dashboard.router, work.router, compat.router, stream.router, timeline.router):
         api.include_router(router)
 
     @api.get("/openapi.json", include_in_schema=False)

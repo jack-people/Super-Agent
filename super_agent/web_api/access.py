@@ -1,9 +1,11 @@
 """Shared trust boundary for both internal listeners. Never use proxy-derived peers."""
 import hashlib
 import hmac
+import json
 from http.cookies import CookieError, SimpleCookie
 
 from ..domain.errors import UserError
+from ..infrastructure.journal import label
 
 MAX_BODY = 65536
 SECURITY_HEADERS = {
@@ -61,6 +63,16 @@ class Access:
     def valid_token(self, value):
         return isinstance(value, str) and bool(value) and hmac.compare_digest(value.encode(), self._token.encode())
 
+    def cursor_tag(self, scope):
+        data = json.dumps(scope, separators=(",", ":")).encode()
+        return hmac.new(self._token.encode(), b"timeline:v1:" + data, hashlib.sha256).hexdigest()
+
+    def error_message(self, exc):
+        message = str(exc)
+        if any(value and value in message for value in (self._token, self._session, self.webhook_secret)):
+            return "invalid request"
+        return label(message)
+
     def authenticated(self, headers):
         if self.valid_token(headers.get("X-Super-Agent-Token")):
             return True
@@ -82,6 +94,8 @@ class Access:
                     "/api/settings/tokens", "/api/settings/models", "/api/settings/model-library"):
             return True
         if path == "/api/receipts" or path.startswith("/api/receipts/"):
+            return True
+        if path == "/api/timeline" or path.startswith("/api/timeline/") or path.endswith("/stream"):
             return True
         if path in ("/api/projects", "/api/projects/register", "/api/fs/dirs", "/api/fs/pick") or path.startswith("/api/recovery/"):
             return True

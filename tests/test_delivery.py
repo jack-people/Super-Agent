@@ -1,5 +1,6 @@
 """Dashboard delivery endpoints with real SQLite, immutable snapshots and a fake offline client."""
 import base64
+from contextlib import closing
 import io
 import json
 from http.client import HTTPConnection
@@ -93,12 +94,31 @@ class DeliveryTests(unittest.TestCase):
                          json.dumps({"action": "zip", "digest": self.first[1]}), headers)
             response = conn.getresponse()
             self.assertEqual(response.status, 200 if auth else 401)
+            if auth:
+                self.assertEqual(response.getheader("Content-Type"), "application/zip")
+                self.assertEqual(response.getheader("Content-Disposition"), "attachment; filename=delivery.zip")
+                self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
             raw = response.read()
             conn.close()
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             names = ["app/index.html", "app/other.py", "app/tests/test_ui.py", "app/web.py"]
             self.assertEqual(archive.namelist(), names)
             self.assertEqual(archive.read("app/web.py").decode(), self.files["app/web.py"])
+        for data, status in (({"action": "list"}, 200), ({"action": "file", "path": "app/web.py"}, 200),
+                             ({"action": "zip", "digest": "0" * 64}, 400),
+                             ({"action": "file", "path": "../outside"}, 400)):
+            with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+                conn.request("POST", "/api/tasks/" + self.first[0] + "/delivery",
+                             json.dumps({"digest": self.first[1], **data}), headers)
+                response = conn.getresponse()
+                self.assertEqual(response.status, status)
+                value = json.loads(response.read())
+                if status == 400:
+                    self.assertEqual(set(value), {"error"})
+                elif data["action"] == "list":
+                    self.assertEqual([f["name"] for f in value["files"]], names)
+                else:
+                    self.assertEqual(value["text"], self.files["app/web.py"])
         listing = self.call("list")
         self.assertEqual(listing["excluded"], 4)
         self.assertEqual([f["name"] for f in listing["files"]], names)

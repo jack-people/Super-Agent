@@ -73,7 +73,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 60)
+        self.assertEqual(len(expected), 63)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:
@@ -134,7 +134,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual((code, result["decision"]), (200, "accepted"))
             task = "/api/tasks/" + result["task_id"]
             self.assertEqual(self.request(server, task)[0], 200)
-            self.assertEqual(self.request(server, task + "/stream?once=yes")[1].count(b"event: snapshot"), 1)
+            self.assertEqual(self.request(server, task + "/stream?once=yes", headers=self.auth)[1].count(b"event: snapshot"), 1)
             self.assertEqual(self.request(server, task + "/cancel", {}, self.auth)[0], 200)
             async_headers = {**self.auth, "X-Super-Agent-Async": "true"}
             event = dict(EVENT, external_id="check-2", thread_key="web:check-2")
@@ -165,11 +165,12 @@ class WebTests(unittest.TestCase):
         result = app.engine.receive(EVENT)
         tid = result["thread_id"]
         path = f"/api/threads/{tid}/stream"
-        self.assertTrue(self.request(server, path + "?max_events=0")[1].startswith(b"event: snapshot"))
+        self.assertEqual(self.request(server, path)[0], 401)
+        self.assertTrue(self.request(server, path + "?max_events=0", headers=self.auth)[1].startswith(b"event: snapshot"))
         for shutdown in (False, True):
             conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
             self.addCleanup(conn.close)
-            conn.request("GET", path)
+            conn.request("GET", path, headers=self.auth)
             response = conn.getresponse()
             self.addCleanup(response.close)
             self.assertEqual(response.readline(), b"event: snapshot\n")

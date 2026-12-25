@@ -296,6 +296,17 @@ function mountDashboard(initialAuthed, options = {}) {
       recorded_at: new Date().toISOString(), event_key: 'abcdef123456', intent: 'progress', decision: 'answered',
       candidates: ['gate', 'interaction'], proposed: 'progress', decision_ms: 3
     }] });
+    if (url.startsWith('/api/timeline/row-1/body?')) return result({ content_state:'available', body:'<synthetic example>' });
+    if (url.startsWith('/api/timeline?')) {
+      const earlier = url.includes('cursor=');
+      return result({
+        status:'running', decision:null, directive_applied:true, can_read_body:true, can_export:false,
+        usage:[{role:'executor', operation:'complete', requests:1, attempts:2, tokens:9, unknown:1}],
+        checks:[{checked_at:'2026-01-01', exit_code:0}], next_cursor:earlier ? null : 'older',
+        items:[{interaction_id:'row-1', at:'2026-01-01', kind:earlier ? 'message.received' : 'model.started',
+          content_state:earlier ? 'expired' : 'available', memories:[]}]
+      });
+    }
     if (url === '/api/status') return result(status);
     if (url === '/api/settings/models') return result(models);
     if (url.startsWith('/api/fs/dirs')) {
@@ -457,6 +468,30 @@ async function scenario(test, run) {
     assert.equal(page.elements.get('chat-title').textContent, '默认任务');
     assert.equal(page.elements.get('chat-status').textContent, '排队中');
     assert.match(page.elements.get('submit-feedback').textContent, /已发送：/);
+  });
+
+  await scenario('timeline', async () => {
+    const page = mountDashboard(true);
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await send(page, '检查时间线');
+    await complete(page, 2500);
+    assert.equal(get('open-timeline').hidden, false);
+    await get('open-timeline').click();
+    assert.equal(get('timeline-panel').open, true);
+    assert.ok(contains(get('timeline-summary'), '执行中 · 指令已应用'));
+    assert.ok(contains(get('timeline-summary'), 'executor / complete · 1 次请求 · 2 次尝试 · 已确认 9 Token · 1 次用量未知'));
+    assert.equal(get('timeline-export').hidden, true);
+    assert.ok(contains(get('timeline-list'), '模型请求'));
+    await get('timeline-list').querySelector('.timeline-body').click();
+    assert.ok(contains(get('timeline-list'), '"<synthetic example>"'));
+    await get('timeline-next').onclick();
+    assert.ok(contains(get('timeline-list'), '正文已过期'));
+    assert.equal(get('timeline-list').querySelector('.timeline-body'), null);
+    await get('timeline-back').click();
+    assert.ok(contains(get('timeline-list'), '模型请求'));
+    await get('timeline-close').click();
+    assert.equal(get('timeline-list').children.length, 0);
   });
 
   // 3. Follow-up in an active conversation uses the same thread and shows answers.

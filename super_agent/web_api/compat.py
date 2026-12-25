@@ -1,26 +1,26 @@
 """Adapters preserving the channel, settings and maintenance protocols."""
 from fastapi import APIRouter, Request, Response
 
-from . import operations
+from . import operations, schema
 from .schema import query
 
 router = APIRouter(prefix="/api", tags=["integrations"])
 
 
-@router.post("/feishu/events")
-def feishu(request: Request, response: Response, data: dict) -> dict:
-    response.status_code, result = operations.feishu(request.app.state.runtime, data)
+@router.post("/feishu/events", response_model=schema.ChannelResult | schema.Error)
+def feishu(request: Request, response: Response, data: schema.FeishuEvent):
+    response.status_code, result = operations.feishu(request.app.state.runtime, data.model_dump(exclude_unset=True))
     return result
 
 
-@router.post("/github/webhook")
-def webhook(request: Request, data: dict) -> dict:
-    return operations.github(request.app.state.runtime, data, request.headers)
+@router.post("/github/webhook", response_model=schema.ChannelResult)
+def webhook(request: Request, data: schema.GitHubEvent):
+    return operations.github(request.app.state.runtime, data.model_dump(exclude_unset=True), request.headers)
 
 
-@router.post("/github/poll")
+@router.post("/github/poll", response_model=schema.PollResult)
 def poll(request: Request, data: dict) -> dict:
-    return request.app.state.runtime.github_poller.poll_once()
+    return operations.poll(request.app.state.runtime)
 
 
 @router.post("/evaluator/test")
@@ -28,21 +28,32 @@ def evaluate(request: Request, data: dict) -> dict:
     return operations.evaluate(request.app.state.runtime, data)
 
 
-@router.get("/settings/models")
+@router.get("/settings/models", response_model=schema.ModelSettings)
 def models(request: Request) -> dict:
     from ..model_management import settings
     app = request.app.state.runtime
     return settings(app.budget_dir, app.engine.config)
 
 
-def register_setting(name):
-    @router.post(f"/settings/{name}", name=f"configure_{name}")
-    def configure(request: Request, data: dict) -> dict:
-        return operations.settings(request.app.state.runtime, name, data)
+@router.post("/settings/models", response_model=schema.ModelSettings)
+def set_roles(request: Request, data: schema.RoleSettings):
+    return operations.settings(request.app.state.runtime, "models", data.model_dump())
 
 
-for setting in ("model-library", "models", "tokens", "executor-mode"):
-    register_setting(setting)
+@router.post("/settings/model-library",
+             response_model=schema.ModelSettings | schema.FoundModels | schema.Confirmation)
+def library(request: Request, data: schema.LibraryRequest):
+    return operations.settings(request.app.state.runtime, "model-library", data.model_dump(exclude_unset=True))
+
+
+@router.post("/settings/tokens", response_model=schema.TokenLimit)
+def tokens(request: Request, data: schema.TokenLimit):
+    return operations.settings(request.app.state.runtime, "tokens", data.model_dump())
+
+
+@router.post("/settings/executor-mode", response_model=schema.ExecutorMode)
+def mode(request: Request, data: schema.ExecutorMode):
+    return operations.settings(request.app.state.runtime, "executor-mode", data.model_dump())
 
 
 @router.get("/memory")

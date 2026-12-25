@@ -180,7 +180,8 @@ class FullDuplexTests(unittest.TestCase):
                 thread_id = res["thread_id"]
 
                 conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
-                conn.request("GET", f"/api/threads/{thread_id}/stream?max_events=2")
+                conn.request("GET", f"/api/threads/{thread_id}/stream?max_events=2",
+                             headers={"X-Super-Agent-Token": token})
                 resp = conn.getresponse()
                 self.assertEqual(resp.status, 200)
                 self.assertIn("text/event-stream", resp.getheader("Content-Type"))

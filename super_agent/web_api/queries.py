@@ -99,6 +99,9 @@ def lookup_choice(app, choice_id: str, query: dict) -> dict | None:
 
 def status(app, authenticated, webhook_enabled):
     config = app.engine.config
+    poller = app.github_poller.status()
+    if poller.get("last_error"):
+        poller = {**poller, "last_error": "GitHub poll failed"}
     memory_scheduler = getattr(app, "memory_scheduler", None)
     return {
         "mode": config.executor_mode, "runtime_role": getattr(config, "runtime_role", "all"), "database_backend": app.store.backend, "repository": config.repository,
@@ -113,7 +116,7 @@ def status(app, authenticated, webhook_enabled):
         "github_webhook_enabled": webhook_enabled,
         "github_polling_enabled": bool(config.github_polling_enabled),
         "feishu_enabled": config.feishu_enabled,
-        "github_poller": app.github_poller.status(),
+        "github_poller": poller,
         "worker_nodes": app.store.list_worker_nodes(),
         "workspace_mode": getattr(config, "workspace_mode", "isolated"),
         "project_selection_enabled": getattr(config, "workspace_mode", "isolated") == "isolated",

@@ -205,6 +205,10 @@ class Config:
     managed_workspace_root: str = ""
     registered_projects: tuple[dict, ...] = ()
     channel_project_mappings: dict[str, str] = field(default_factory=dict)
+    dashboard_actor: str = ""
+    dashboard_source: str = "manual"
+    timeline_body_access: bool = False
+    timeline_export_access: bool = False
 
     def __post_init__(self):
         if type(self.local_dashboard_access) is not bool:
@@ -240,6 +244,12 @@ class Config:
         if not isinstance(self.allowed_actors, (list, tuple)) or not self.allowed_actors or any(not isinstance(a, str) or not a.strip() or len(a) > 200 for a in self.allowed_actors):
             raise UserError("allowed_actors must be a list of non-empty names (at most 200 characters)")
         object.__setattr__(self, "allowed_actors", tuple(self.allowed_actors))
+        if (not isinstance(self.dashboard_actor, str)
+                or (self.dashboard_actor and self.dashboard_actor not in self.allowed_actors)
+                or self.dashboard_source not in ("manual", "github", "feishu")):
+            raise UserError("dashboard_actor and dashboard_source must identify a trusted principal")
+        if type(self.timeline_body_access) is not bool or type(self.timeline_export_access) is not bool:
+            raise UserError("timeline access flags must be boolean")
         if self.github_identities is not None:
             if not isinstance(self.github_identities, dict) or any(
                 not isinstance(user, str) or not isinstance(login, str)

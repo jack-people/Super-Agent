@@ -1,6 +1,6 @@
 # 内部 Web 接口兼容清单
 
-下表依据迁移前的 [HTTP 处理器](../super_agent/server.py) 整理。每行对应一个方法和路径。FastAPI 保留原有字段、状态码和权限约定。读操作也可能改变状态，不对生产请求做双写或影子回放。
+下表依据 [HTTP 处理器](../super_agent/server.py) 与 FastAPI 的内部路由整理。每行对应一个方法和路径。2B 收紧了事件流与交付的访问范围，新增三条内部查询路径。读操作也可能改变状态，不对生产请求做双写或影子回放。
 
 ## 请求边界
 
@@ -21,6 +21,23 @@
 | 访问记录 | 可通过 Python 日志 `super_agent.web_api.asgi` 的 INFO 级别查看请求 ID、访问类别、路由模板、状态码和响应开始耗时 | 关闭请求日志 |
 
 两种入口共享认证、收件、回执查询和任务存储。带 Forwarded 或 X-Forwarded-* 的请求都不能使用免登录本机权限。SSE 统一补齐安全响应头。网页地址、端口及调用方式见[安装和回退说明](installation.md)。
+
+## 渠道、设置与交付兼容性
+
+- GitHub 先验证原始请求字节，再解析 JSON。签名不能代替投递编号和事件类型。保留不认识的扩展字段，校验实际消费的文本和对象类型。飞书只接收启用后、来自授权群组的规范事件，用户权限继续由 Router 检查。
+- FastAPI 严格校验模型配置和 Token 上限。保存模型时密钥只写，响应只返回是否已配置。旧版 11 个角色的配置仍可往返保存。
+- 两个入口的 SSE 都要求凭据或显式本机授权。可选参数 `once` 支持 1、true、yes、0、false、no，`max_events` 为 1 至 9 位非负整数。每个参数最多出现一次。先发快照，计数只包含之后的事件。空闲时每 10 秒发送心跳。流不再携带会话全文，作业快照仅保留最近 12 行脱敏输出。话题包含其他主体、授权失效或客户端断开时结束订阅。
+- 交付请求须带操作和当前快照的 64 位小写十六进制摘要。按操作限定文件路径、预览会话和输入。下载成功仍返回 `application/zip`，文件名为 `delivery.zip`。旧快照和非法路径返回 400。
+
+## 交互时间线
+
+仅在内部 FastAPI 入口增设三个 GET 接口。旧入口保留原有业务功能。通过控制台的“交互记录”查看当前任务、整个话题或消息回执。口令、会话、签名、提示正文和工具参数不进入列表或导出。关闭窗口会清除页面内的时间线详情。
+
+- 共享控制台使用部署者指定的 `dashboard_actor` 与 `dashboard_source`（默认 manual，也可填 github 或 feishu）。单一授权用户可省略 actor。多用户必须指定允许名单中的一位，否则拒绝时间线、SSE 和交付访问。不能通过 URL 选择其他用户。共享令牌代表同一个操作身份，不能作为多用户登录系统使用。
+- 元数据查询支持本机授权。正文须有有效令牌或会话并在配置中显式开启 `timeline_body_access`。导出独立使用 `timeline_export_access`，也要求有效凭据。两个开关默认均为 false。导出只下载当前页元数据。查询、正文及导出在服务端留下审计记录。
+- 请求必须携带 `receipt_id`、`thread_id`、`task_id`、`memory_id` 之一。按登记时间倒序排列，默认 25 条，最多 50 条。用上一页的 `next_cursor` 继续。游标不能跨范围复用。请求正文时同样指定原范围，禁止直接按内容引用读取。范围不匹配或失去项目权限返回 404。正文缺失、过期、超限或只有引用时返回原因。
+- 用量按整个查询范围的角色和操作汇总，重复翻页不累加。未知用量单列。批处理的共享请求不会向单个用户暴露其他成员的交互。已记录的时间线与任务状态独立于会话恢复日志。
+- 没有任务编号的直接答复可以按回执或话题查看。来源记录会显示关联记忆及其当前状态。对仍有效的个人记忆，可在正文权限下读取摘要校验一致的用户上下文片段，最多 128 字符。遗忘后停止提供该引用片段，原交互日志仍遵循自己的保留策略。
 
 ## 逐路由对照
 
@@ -58,8 +75,11 @@
 | GET | `/api/threads/{thread_id}/jobs` | 读 | 路径 thread_id | 200 jobs，404 未找到 | 网页 |
 | POST | `/api/threads/{thread_id}/jobs` | 凭据 | command、label、cwd、timeout、simulated_steps、notify_thread、task_id | 202 作业，400 参数错误 | 本机客户端 |
 | POST | `/api/jobs/{job_id}/cancel` | 凭据 | 空对象 | 200 取消结果，404 未找到 | 本机客户端 |
-| GET | `/api/threads/{thread_id}/stream` | 读 | once、max_events | 200 SSE，404 未找到 | 网页 |
-| GET | `/api/tasks/{task_id}/stream` | 读 | once、max_events | 200 SSE，404 未找到话题 | 网页 |
+| GET | `/api/timeline` | 本机 | 单个范围、limit、cursor | 200 分页元数据、用量和验证状态 | 网页 |
+| GET | `/api/timeline/{interaction_id}/body` | 凭据与正文权限 | 单个范围 | 200 已脱敏正文或缺失原因，403 未开放 | 网页 |
+| GET | `/api/timeline/export` | 凭据与导出权限 | 单个范围、limit、cursor | 200 timeline.json 元数据，403 未开放 | 网页 |
+| GET | `/api/threads/{thread_id}/stream` | 本机 | once、max_events | 200 SSE，401 未登录，404 未找到或无权 | 网页 |
+| GET | `/api/tasks/{task_id}/stream` | 本机 | once、max_events | 200 SSE，401 未登录，404 未找到或无权 | 网页 |
 | POST | `/api/tasks/{task_id}/delivery` | 本机 | action 及交付参数 | 200 JSON 或 delivery.zip，400、404 | 网页 |
 | POST | `/api/feishu/events` | 凭据 | 飞书事件、thread_key | 200 路由结果，400 范围错误，404 禁用 | 飞书接收器 |
 | POST | `/api/github/webhook` | 签名 | GitHub 原始事件及签名头 | 200 路由结果或 ignored，401 验签失败，404 禁用 | GitHub |

@@ -39,6 +39,8 @@ FEATURES = (
     ("web/* tests/test_dashboard.cjs super_agent/server.py super_agent/web_api/*",
      "launch sidebar_api delivery direct_answers fastapi"),
     ("super_agent/web_api/*", "async_intake channel_scope full_duplex feishu github_and_notifications"),
+    ("super_agent/web_api/* super_agent/application/timeline.py super_agent/infrastructure/interactions.py",
+     "web_compatibility interaction_capture memory_sources model_library"),
     ("config/* super_agent/config.py super_agent/core.py super_agent/bootstrap/* super_agent/__*.py",
      "launch storage_layout model_gateways worker_controls repository_contract"),
     ("super_agent/domain/* super_agent/ports/*", "authorization_chain channel_scope repository_contract"),

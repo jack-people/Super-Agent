@@ -11,9 +11,15 @@ INTERACTION_TABLES = (
     "model_calls", "model_call_attempts", "tool_calls", "consumer_offsets",
     "consumer_results", "interaction_counters", "interaction_versions",
     "memory_heads", "memory_evidence", "memory_reviews", "interaction_bodies", "model_usage",
+    "interaction_access_audit",
 )
 
 DDL = (
+    """CREATE TABLE IF NOT EXISTS interaction_access_audit (
+        id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, actor TEXT NOT NULL, channel TEXT NOT NULL,
+        operation TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_digest TEXT NOT NULL,
+        outcome TEXT NOT NULL, item_count INTEGER NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS access_by_time ON interaction_access_audit(recorded_at)",
     """CREATE TABLE IF NOT EXISTS interaction_events (
         interaction_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, kind TEXT NOT NULL,
         schema_version INTEGER NOT NULL DEFAULT 1, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL,
@@ -62,6 +68,8 @@ DDL = (
         result_ref TEXT, snapshot_ref TEXT, artifact_ref TEXT)""",
     "CREATE INDEX IF NOT EXISTS tool_recovery ON tool_calls(status,interaction_id)",
     "CREATE INDEX IF NOT EXISTS model_recovery ON model_calls(status,interaction_id)",
+    "CREATE INDEX IF NOT EXISTS model_by_interaction ON model_calls(interaction_id)",
+    "CREATE INDEX IF NOT EXISTS tools_by_interaction ON tool_calls(interaction_id)",
     """CREATE TABLE IF NOT EXISTS consumer_offsets (
         consumer TEXT NOT NULL, mode TEXT NOT NULL, policy_version TEXT NOT NULL, partition_key TEXT NOT NULL,
         cursor BIGINT NOT NULL DEFAULT 0, lease_owner TEXT, lease_generation BIGINT NOT NULL DEFAULT 0,

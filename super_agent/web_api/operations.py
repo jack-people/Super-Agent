@@ -1,4 +1,8 @@
 """HTTP operations shared by FastAPI and the rollback adapter."""
+import re
+
+from ..application.timeline import check_task
+from ..runtime.workspace_snapshot import safe_relative_posix_path
 from ..domain.errors import UserError
 from ..adapters.github import github_event
 from .queries import scope_actor
@@ -41,11 +45,32 @@ def submit(app, data, headers):
 
 def github(app, data, headers):
     delivery = headers.get("X-GitHub-Delivery", "")
-    if not delivery or len(delivery) > 200:
+    if not re.fullmatch(r"[!-~]{1,200}", delivery):
         raise UserError("valid X-GitHub-Delivery required")
-    normalized = github_event(data, delivery, headers.get("X-GitHub-Event", ""))
+    kind = headers.get("X-GitHub-Event", "")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,100}", kind):
+        raise UserError("valid X-GitHub-Event required")
+    # Validate only fields consumed by the normalizer. GitHub adds unrelated keys freely.
+    for key, names in (
+        ("repository", ("full_name",)), ("sender", ("login", "type")),
+        ("issue", ("title", "body")), ("pull_request", ("title", "body")),
+        ("comment", ("body",)), ("review", ("state", "body")),
+        ("check_run", ("name", "conclusion", "head_sha")),
+        ("workflow_run", ("name", "conclusion", "head_sha", "head_branch", "html_url")),
+    ):
+        obj = data.get(key)
+        if obj is not None and (not isinstance(obj, dict)
+                                or any(obj.get(k) is not None and not isinstance(obj[k], str) for k in names)):
+            raise UserError("invalid GitHub event fields")
+    normalized = github_event(data, delivery, kind)
     return (app.engine.receive(normalized) if normalized else
             {"decision": "ignored", "reason": "unsupported action, event or bot sender"})
+
+
+def poll(app):
+    result = app.github_poller.poll_once()
+    # Remote exception strings may include addresses, credentials or payloads.
+    return {**result, "errors": ["GitHub poll failed" for _ in result["errors"]]}
 
 
 def feishu(app, data):
@@ -152,5 +177,32 @@ def settings(app, name, data):
             raise UserError("请仅提供单任务 Token 上限。")
         return {"executor_task_tokens": app.set_task_token_limit(data["executor_task_tokens"])}
     if name == "executor-mode":
+        if set(data) != {"mode"}:
+            raise UserError("请仅提供执行模式。")
         return {"mode": app.set_executor_mode(data.get("mode"))}
     raise KeyError(name)
+
+
+def delivery(app, task_id, data):
+    action = data.get("action")
+    fields = {
+        "file": {"path"}, "diff": {"path"}, "run": {"path"}, "console": {"path", "stdin"},
+        "request": {"session", "method", "path", "body"}, "stop": {"session"},
+        "list": set(), "accept": set(), "tests": set(), "zip": set(), "export": set(), "folder": set(),
+    }
+    digest = data.get("digest")
+    if (not isinstance(action, str) or action not in fields or set(data) - fields[action] - {"action", "digest"}
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+        raise UserError("交付操作或快照标识无效。")
+    if action in ("file", "diff", "run", "console"):
+        path = data.get("path")
+        if (not safe_relative_posix_path(path) or len(path) > 4096 or ":" in path or "\\" in path
+                or any(not part or part.startswith(".") for part in path.split("/"))):
+            raise UserError("请选择交付清单中的文件。")
+    if action in ("request", "stop"):
+        session = data.get("session")
+        if not isinstance(session, str) or not re.fullmatch("[0-9a-f]{48}", session):
+            raise UserError("预览会话标识无效。")
+    check_task(app, task_id)
+    with app.engine.execution_operation():
+        return app.delivery.handle(task_id, data)

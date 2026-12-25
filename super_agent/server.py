@@ -12,7 +12,8 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from .web_api import operations, queries
+from .web_api import live, operations, queries
+from .application.timeline import check_stream, check_task
 from .web_api.access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
 from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
@@ -111,11 +112,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
             return error is None
 
         def serve_sse(self, thread_id: str, query: dict):
-            snapshot = app.thread_manager.get(thread_id)
-            snapshot["jobs"] = app.jobs.list_jobs(thread_id=thread_id)
-            once = query.get("once", ["0"])[0] in ("1", "true", "yes")
-            max_events_raw = query.get("max_events", [None])[0]
-            max_events = int(max_events_raw) if (max_events_raw and max_events_raw.isdigit()) else None
+            once, max_events = live.options(query)
+            snapshot = live.snapshot(app, thread_id)
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -141,19 +139,23 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     try:
                         ev = sub_q.get(timeout=0.5)
                     except queue.Empty:
-                        if time.monotonic() - last_ping >= 10.0:
+                        if time.monotonic() - last_ping >= live.HEARTBEAT_SECONDS:
+                            check_stream(app, thread_id)
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             last_ping = time.monotonic()
                         continue
                     if ev is None:
                         break
-                    _emit(ev.get("type", "message"), ev)
+                    ev = live.event(app, thread_id, ev)
+                    if not ev:
+                        continue
+                    _emit(ev["type"], ev)
                     last_ping = time.monotonic()
                     delivered += 1
                     if max_events is not None and delivered >= max_events:
                         break
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            except (KeyError, OSError):
                 pass
             finally:
                 app.event_bus.unsubscribe(thread_id, sub_q)
@@ -162,6 +164,9 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
             if not self.boundary():
                 return
             path = urlsplit(self.path).path
+            if path.endswith("/stream") and not self.local_dashboard(path) and not self.is_authenticated():
+                self.send(401, {"error": "authentication required"})
+                return
             try:
                 if path == "/":
                     query = parse_qs(urlsplit(self.path).query)
@@ -246,7 +251,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     if len(parts) != 4:
                         self.send(404, {"error": "not found"})
                         return
-                    self.serve_sse(parts[2], parse_qs(urlsplit(self.path).query))
+                    self.serve_sse(parts[2], parse_qs(urlsplit(self.path).query, keep_blank_values=True))
                 elif path.startswith("/api/threads/") and len(path.split("/")) == 4:
                     self.send(200, app.thread_manager.get(path.split("/")[3]))
                 elif path.startswith("/api/tasks/") and path.endswith("/stream"):
@@ -254,11 +259,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     if len(parts) != 4:
                         self.send(404, {"error": "not found"})
                         return
-                    task_bundle = app.store.task(parts[2])
-                    th = task_bundle.get("thread")
-                    if not th:
-                        raise KeyError(parts[2])
-                    self.serve_sse(th["id"], parse_qs(urlsplit(self.path).query))
+                    self.serve_sse(check_task(app, parts[2]), parse_qs(urlsplit(self.path).query, keep_blank_values=True))
                 elif path == "/api/assignments":
                     self.send(200, {"assignments": app.store.assignments()})
                 elif path.startswith("/api/assignments/") and path.endswith("/events"):
@@ -283,7 +284,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 else:
                     self.send(404, {"error": "not found"})
             except UserError as exc:
-                self.send(400, {"error": str(exc)})
+                self.send(400, {"error": access.error_message(exc)})
             except KeyError:
                 self.send(404, {"error": "task not found"})
             except Exception:
@@ -353,7 +354,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 elif path == "/api/feishu/events":
                     self.send(*operations.feishu(app, data))
                 elif path == "/api/github/poll":
-                    self.send(200, app.github_poller.poll_once())
+                    self.send(200, operations.poll(app))
                 elif path == "/api/evaluator/test":
                     self.send(200, operations.evaluate(app, data))
                 elif path == "/api/notifications/dispatch":
@@ -426,8 +427,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 elif path.startswith("/api/tasks/") and len(path.split("/")) == 5:
                     _, _, _, task_id, action = path.split("/")
                     if action == "delivery":
-                        with app.engine.execution_operation():
-                            value = app.delivery.handle(task_id, data)
+                        value = operations.delivery(app, task_id, data)
                         if isinstance(value, bytes):
                             self.send(200, value, "application/zip",
                                       extra_headers=[("Content-Disposition", "attachment; filename=delivery.zip")])
@@ -444,11 +444,11 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 else:
                     self.send(404, {"error": "not found"})
             except ReceiptConflict as exc:
-                self.send(409, {"error": str(exc)})
+                self.send(409, {"error": access.error_message(exc)})
             except ReceiptUnavailable:
                 self.send(404, {"error": "receipt not found"})
             except UserError as exc:
-                self.send(400, {"error": str(exc)})
+                self.send(400, {"error": access.error_message(exc)})
             except KeyError:
                 self.send(404, {"error": "task not found"})
             except (TypeError, AttributeError):

@@ -3,7 +3,7 @@ from fastapi import APIRouter, Request, Response
 
 from ..application.inbox import ReceiptUnavailable
 from . import operations, queries
-from .schema import Decision, ManualEvent, Receipt, query
+from .schema import Decision, DeliveryRequest, DeliveryResult, ManualEvent, Receipt, query
 
 router = APIRouter(prefix="/api", tags=["work"])
 
@@ -68,12 +68,10 @@ def retry(request: Request, task_id: str, data: dict) -> dict:
     return request.app.state.runtime.engine.retry(task_id)
 
 
-@router.post("/tasks/{task_id}/delivery", response_model=dict,
+@router.post("/tasks/{task_id}/delivery", response_model=DeliveryResult, response_model_exclude_unset=True,
              responses={200: {"content": {"application/zip": {}}}})
-def delivery(request: Request, task_id: str, data: dict):
-    app = request.app.state.runtime
-    with app.engine.execution_operation():
-        value = app.delivery.handle(task_id, data)
+def delivery(request: Request, task_id: str, data: DeliveryRequest):
+    value = operations.delivery(request.app.state.runtime, task_id, data.model_dump(exclude_unset=True))
     if isinstance(value, bytes):
         return Response(value, media_type="application/zip",
                         headers={"Content-Disposition": "attachment; filename=delivery.zip"})

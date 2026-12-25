@@ -33,7 +33,7 @@ class Status(Session):
     database_backend: str
     repository: str
     executor_modes: list[str]
-    executor_task_tokens: int
+    executor_task_tokens: int | None
     model_management: bool
     allowed_actors: list[str]
     workers: int
@@ -90,3 +90,161 @@ class Receipt(Decision):
     source: str
     actor: str
     status: Literal["processing", "completed", "failed"]
+
+
+class FeishuEvent(ManualEvent):
+    source: Literal["feishu"]
+    thread_key: str = Field(min_length=1, max_length=300)
+
+
+class GitHubEvent(StrictModel):
+    # Webhooks evolve independently. Keep additional fields for the shared normalizer.
+    model_config = ConfigDict(extra="allow")
+    repository: dict = Field(default_factory=dict)
+    sender: dict = Field(default_factory=dict)
+    action: str | None = None
+
+
+class ChannelResult(StrictModel):
+    model_config = ConfigDict(extra="allow")
+    decision: str
+
+
+class PollResult(StrictModel):
+    polled: int
+    accepted: int
+    continued: int
+    reopened: int
+    clarify: int
+    ignored: int
+    rejected: int
+    duplicates: int
+    errors: list[str]
+
+
+class Setting(StrictModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Choice(Setting):
+    provider: ShortText
+    deepseek: str
+    codex: str
+
+
+class RoleSettings(Setting):
+    roles: dict[str, Choice]
+
+
+class ProfileInput(Setting):
+    id: str = ""
+    name: str = Field(default="", max_length=60)
+    kind: Literal["api", "codex"] = "api"
+    model: str = ""
+    base_url: str = Field(default="", max_length=500)
+    enabled: bool = True
+    window: int = Field(default=0, ge=0, le=2**31-1)
+    key: str = Field(default="", repr=False, max_length=4096, json_schema_extra={"writeOnly": True})
+    clear_key: bool = False
+
+
+class LibraryRequest(Setting):
+    action: Literal["save", "remove", "discover", "verify"]
+    profile: ProfileInput
+
+
+class PublicProfile(StrictModel):
+    id: str
+    name: str
+    kind: Literal["api", "codex"]
+    model: str
+    base_url: str
+    enabled: bool
+    window: int
+    has_key: bool
+
+
+class ModelSettings(StrictModel):
+    roles: dict[str, Choice]
+    labels: dict[str, str]
+    defaults: dict[str, str]
+    codex_available: bool
+    codex_models: list[str]
+    profiles: list[PublicProfile]
+    per_task: bool
+
+
+class FoundModels(StrictModel):
+    models: list[str]
+
+
+class Confirmation(StrictModel):
+    ok: bool
+
+
+class TokenLimit(Setting):
+    executor_task_tokens: int = Field(ge=0, le=2**53-1)
+
+
+class ExecutorMode(Setting):
+    mode: ShortText
+
+
+class DeliveryRequest(Setting):
+    action: Literal["list", "file", "diff", "accept", "zip", "export", "folder", "run",
+                    "request", "console", "tests", "stop"]
+    digest: str = Field(pattern="^[0-9a-f]{64}$")
+    path: str = Field(default="", max_length=4096)
+    session: str = ""
+    method: Literal["GET", "POST"] = "GET"
+    body: str = Field(default="", max_length=24576)
+    stdin: str = Field(default="", max_length=512)
+
+
+class FileInfo(StrictModel):
+    name: str
+    kind: str
+    size: int | None
+
+
+class TestResult(StrictModel):
+    exit_code: int
+    output: str
+    checked_at: str | None = None
+
+
+class Manifest(StrictModel):
+    files: list[FileInfo]
+    excluded: int
+    baseline: str
+    entries: list[str]
+    test_dirs: list[str]
+    runnable: bool
+    check: TestResult | None
+
+
+class Preview(StrictModel):
+    html: str
+    session: str
+
+
+class PreviewReply(StrictModel):
+    status: int
+    body: str
+
+
+class FileText(StrictModel):
+    text: str
+
+
+class Published(StrictModel):
+    path: str
+    opened: bool
+    files: int
+
+
+class Accepted(StrictModel):
+    status: Literal["accepted"]
+
+
+DeliveryResult = Manifest | FileText | Preview | PreviewReply | Published | TestResult | Accepted | Confirmation
