@@ -7,7 +7,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Literal
+from typing import Literal, get_args
 
 from fastapi import Depends, FastAPI, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -26,6 +26,7 @@ from ..infrastructure import service_accounts as accounts
 from .access import MAX_BODY, SECURITY_HEADERS, boundary_error, direct_peer
 from .asgi import read_body
 from .host import WebServer
+from . import live, stream
 
 logger = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False, scheme_name="ServiceToken")
@@ -88,13 +89,44 @@ class Summary(Contract):
     simulation: bool
 
 
+TaskStatus = Literal["queued", "running", "pausing", "paused", "ready_for_review", "accepted",
+                     "blocked", "failed", "cancelled", "inspection_completed"]
+
+
 class Task(Contract):
     task_id: str
-    status: Literal["queued", "running", "pausing", "paused", "ready_for_review", "accepted",
-                    "blocked", "failed", "cancelled", "inspection_completed"]
+    status: TaskStatus
     created_at: str
     updated_at: str
     summary: Summary | None = None
+
+
+class TaskProgress:
+    """No dashboard fields, job output, assignment or thread IDs on the service listener."""
+
+    page_size = 16
+
+    def __init__(self, runtime, digest, task_id):
+        self.runtime, self.digest, self.task_id = runtime, digest, task_id
+
+    def authorize(self, db):
+        thread, row = service.authorized_task(self.runtime, db, self.digest, self.task_id)
+        self.current = Task(task_id=self.task_id, status=row["status"],
+                            created_at=row["created_at"], updated_at=row["updated_at"])
+        return thread
+
+    def snapshot(self):
+        return self.current.model_dump(exclude_none=True)
+
+    def project(self, db, item):
+        data = item["payload"]
+        if data.get("task_id") != self.task_id:
+            return None
+        if item["type"] == "task.status" and data.get("status") in get_args(TaskStatus):
+            return {"task_id": self.task_id, "status": data["status"]}
+        if item["type"] == "worker.progress":
+            return {"task_id": self.task_id}
+        return None
 
 
 def error(request, status, retry_after=1):
@@ -135,6 +167,8 @@ class Boundary:
         self.app, self.runtime, self.port = app, runtime, port
         self.slots = asyncio.Semaphore(LIMIT)
         self.read_slots = asyncio.Semaphore(LIMIT)
+        self.stream_slots = asyncio.Semaphore(runtime.config.http_max_streams if hasattr(runtime, "config")
+                                              else runtime.engine.config.http_max_streams)
         self.probe_slot = asyncio.Semaphore(1)
 
     async def __call__(self, scope, receive, send):
@@ -195,6 +229,8 @@ class Boundary:
                         "content-length", "content-type", "idempotency-key", "host"))):
                 raise service.Failure(422)
             slots = self.slots if request.method == "POST" else self.read_slots
+            if capacity.operation == "sse":
+                slots = self.stream_slots
             if slots.locked():
                 self.runtime.traffic.count("concurrency_rejections")
                 raise service.Failure(429)
@@ -279,6 +315,17 @@ def create_v1_app(runtime, host, port, _token="", _secret=""):
         if not re.fullmatch("[a-f0-9]{32}", task_id):
             raise service.Failure(404)
         return service.task(runtime, request.state.digest, task_id)
+
+    @api.get("/api/v1/tasks/{task_id}/stream", response_class=stream.StreamingResponse, responses=stream.STREAM)
+    def task_stream(request: Request, task_id: str):
+        if not re.fullmatch("[a-f0-9]{32}", task_id):
+            raise service.Failure(404)
+        try:
+            position = live.cursor(request.headers.getlist("last-event-id"))
+        except UserError:
+            raise service.Failure(422) from None
+        scope = TaskProgress(runtime, request.state.digest, task_id)
+        return stream.response(request, live.Stream(runtime, scope, position))
 
     return api
 

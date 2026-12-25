@@ -75,8 +75,8 @@ class JobLeases:
         with self.store.tx() as db:
             def emit(row, name, **fields):
                 payload = dict(job_id=row["id"], generation=row["generation"], **fields)
-                self.store.write_realtime_event(db, row["thread_id"], name, self.bus.origin_id, payload)
-                events.append((row["thread_id"], name, payload))
+                seq = self.store.write_realtime_event(db, row["thread_id"], name, self.bus.origin_id, payload)
+                events.append((row["thread_id"], name, payload, seq))
                 if name != "job.cancel_requested":
                     deadlines.append(row["lease_until_ms"])
             yield db, emit

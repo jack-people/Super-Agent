@@ -865,23 +865,49 @@ class StoreQueries:
         with self.tx() as db:
             return self.write_realtime_event(db, thread_id, event_type, origin_id, payload)
 
-    @staticmethod
-    def write_realtime_event(db, thread_id, event_type, origin_id, payload):
+    def write_realtime_event(self, db, thread_id, event_type, origin_id, payload):
         stamp = now()
         payload_json = json.dumps(payload if payload is not None else {}, ensure_ascii=False)
-        db.execute(
-            "INSERT INTO realtime_events(thread_id,event_type,origin_id,payload_json,created_at) VALUES(?,?,?,?,?)",
+        # A BIGSERIAL allocation alone does not order commits. Hold the same
+        # transaction lock through commit on every writer, including job changes.
+        self.lock_event_key(db, "realtime_events", "append")
+        row = db.execute(
+            "INSERT INTO realtime_events(thread_id,event_type,origin_id,payload_json,created_at) "
+            "VALUES(?,?,?,?,?) RETURNING seq",
             (thread_id, event_type, origin_id, payload_json, stamp),
-        )
-        seq = int(db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM realtime_events").fetchone()["s"])
+        ).fetchone()
+        seq = int(row["seq"])
         if seq > 2000 and seq % 100 == 0:
             db.execute("DELETE FROM realtime_events WHERE seq < ?", (seq - 2000,))
         return seq
 
-    def latest_realtime_event_seq(self) -> int:
+    def latest_realtime_event_seq(self, *, thread_id=None) -> int:
         with self._read() as db:
-            row = db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM realtime_events").fetchone()
-            return int(row["s"]) if row else 0
+            query = "SELECT COALESCE(MAX(seq),0) AS s FROM realtime_events"
+            if thread_id is not None:
+                return int(db.execute(query + " WHERE thread_id=?", (thread_id,)).fetchone()["s"])
+            return int(db.execute(query).fetchone()["s"])
+
+    def realtime_window(self, db, thread_id, cursor, *, through=None, limit=64):
+        """Read inside the caller's authorization snapshot. None means rebase."""
+        head = self.latest_realtime_event_seq(thread_id=thread_id)
+        if cursor is None or cursor > head:
+            return head, None
+        if cursor == head:
+            return head, []
+        # Prefix retention, unrelated threads and rolled-back IDs all produce
+        # gaps. Check the exact anchor, never infer loss from nonconsecutive IDs.
+        if cursor:
+            if not db.execute("SELECT 1 FROM realtime_events WHERE thread_id=? AND seq=?",
+                              (thread_id, cursor)).fetchone():
+                return head, None
+        elif db.execute("SELECT MIN(seq) AS s FROM realtime_events").fetchone()["s"] > 1:
+            return head, None
+        rows = db.execute(
+            "SELECT seq,thread_id,event_type,origin_id,payload_json,created_at FROM realtime_events "
+            "WHERE thread_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?",
+            (thread_id, cursor, head if through is None else through, limit)).fetchall()
+        return head, self._realtime_rows(rows)
 
     def fetch_realtime_events_after(self, last_seq: int, *, exclude_origin=None, limit=100) -> list[dict]:
         with self._read() as db:
@@ -897,6 +923,10 @@ class StoreQueries:
                     "WHERE seq > ? ORDER BY seq LIMIT ?",
                     (int(last_seq), limit),
                 ).fetchall()
+        return self._realtime_rows(rows)
+
+    @staticmethod
+    def _realtime_rows(rows):
         out = []
         for r in rows:
             try:

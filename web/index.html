@@ -3034,49 +3034,75 @@ dialog[open]{display:flex;flex-direction:column}
   }
 
   function connectStream(threadId) {
-    if (!threadId || !isAuthed() || typeof EventSource !== 'function') return;
+    if (!threadId || !isAuthed() || typeof EventSource !== 'function') { closeStream(); return; }
     if (state.streamThreadId === threadId && state.eventSource) return;
     closeStream();
     state.streamThreadId = threadId;
+    // Native reconnect sends Last-Event-ID. A fresh page has no matching job state
+    // and must start from a new snapshot, never from a cursor saved on its own.
+    let last = null;
     const es = new EventSource('/api/threads/' + encodeURIComponent(threadId) + '/stream');
     state.eventSource = es;
-    $('stream-badge').textContent = '实时流';
-    $('stream-badge').className = 'badge connected';
+    $('stream-badge').textContent = '实时流连接中';
+    $('stream-badge').className = 'badge neutral';
     $('stream-badge').hidden = false;
+    es.onopen = () => {
+      if (state.eventSource !== es) return;
+      $('stream-badge').textContent = '实时流';
+      $('stream-badge').className = 'badge connected';
+      scheduleStreamRefresh();
+    };
 
     es.addEventListener('snapshot', evt => {
+      if (state.eventSource !== es) return;
       try {
         const snap = JSON.parse(evt.data || '{}');
+        if (snap.thread?.id !== threadId) return;
+        // A rebase may legitimately move backwards after history is removed.
+        last = evt.lastEventId ? BigInt(evt.lastEventId) : null;
         if (Array.isArray(snap.jobs)) { state.liveJobs = snap.jobs; if (state.detail) renderDetail(state.detail, (state.detailBundle && state.detailBundle.logs) || [], state.detailBundle); }
-        $('stream-badge').textContent = '实时流';
-        $('stream-badge').className = 'badge connected';
-        $('stream-badge').hidden = false;
+        scheduleStreamRefresh();
       } catch (_) {}
     });
 
     for (const evType of ['thread.event', 'worker.progress', 'followup.injected', 'task.status', 'watchdog.action', 'job.started', 'job.output', 'job.completed', 'job.failed', 'job.cancelled', 'job.timed_out', 'job.cancel_requested', 'job.recovered', 'job.needs_review', 'job.interrupted']) {
       es.addEventListener(evType, evt => {
-        if (evType.startsWith('job.')) {
-          try {
-            const parsed = JSON.parse(evt.data || '{}');
+        if (state.eventSource !== es) return;
+        try {
+          const parsed = JSON.parse(evt.data || '{}');
+          if (parsed.thread_id !== threadId) return;
+          if (evt.lastEventId) {
+            const id = BigInt(evt.lastEventId);
+            if (last !== null && id <= last) return;
+            last = id;
+          }
+          if (evType.startsWith('job.')) {
             const p = parsed.payload || {};
             if (p.job_id) {
               const existing = state.liveJobs.find(j => j.id === p.job_id);
               if (existing) {
                 if (p.status) existing.status = p.status;
+                if (p.cancel_requested) existing.cancel_requested = true;
+                if (p.status) existing.recovery_required = p.status === 'needs_review';
                 if (p.line) existing.output_lines = (existing.output_lines || []).concat(p.line).slice(-12);
               } else {
                 state.liveJobs.unshift({ id: p.job_id, label: p.label || p.job_id, status: p.status || 'running', output_lines: p.line ? [p.line] : [] });
               }
             }
-          } catch (_) {}
-        }
+          }
+        } catch (_) { return; }
         scheduleStreamRefresh();
       });
     }
 
     es.onerror = () => {
       if (state.eventSource === es) {
+        if (es.readyState === EventSource.CLOSED) {
+          closeStream();
+          state.liveJobs = [];
+          if (state.detail) renderDetail(state.detail, state.detailBundle?.logs || [], state.detailBundle);
+          return;
+        }
         $('stream-badge').textContent = '流重连中';
         $('stream-badge').className = 'badge neutral';
       }
@@ -3177,6 +3203,7 @@ dialog[open]{display:flex;flex-direction:column}
         (status.executor_task_tokens === undefined) !== (state.status.executor_task_tokens === undefined);
       const refreshModels = settingsReady || !modelSettings || status.mode !== state.status?.mode;
       state.status = status;
+      if (!isAuthed()) { closeStream(); state.liveJobs = []; }
       if (refreshModels && status.model_management && isAuthed()) await loadModels();
       if (settingsReady && $('settings').open) loadTokenSettings();
       if (status.project_selection_enabled) await loadProjects();

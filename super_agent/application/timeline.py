@@ -68,14 +68,22 @@ def check_stream(app, thread_id, *, db=None):
     viewer = Viewer.from_config(app.engine.config)
     with (app.store.tx(write=False) if db is None else nullcontext(db)) as db:
         row = viewer.thread(db, thread_id)
+        actor = ("CAST(v.payload AS json)->>'actor'" if app.store.backend == "postgresql"
+                 else "json_extract(v.payload,'$.actor')")
         foreign = db.execute(
             "SELECT 1 FROM tickets k JOIN tasks t ON t.id=k.id JOIN events v ON v.id=t.event_id "
             "WHERE k.thread_id=? AND (t.actor<>? OR v.source<>? OR t.repository<>? "
             "OR COALESCE(t.project_id,'')<>?) "
             "UNION ALL SELECT 1 FROM thread_events te JOIN events v ON v.id=te.event_id "
-            "WHERE te.thread_id=? AND (v.source<>? OR v.repository<>? OR COALESCE(v.project_id,'')<>?) LIMIT 1",
+            "WHERE te.thread_id=? AND (v.source<>? OR v.repository<>? OR COALESCE(v.project_id,'')<>? "
+            f"OR COALESCE({actor},'')<>?) "
+            "UNION ALL SELECT 1 FROM background_jobs j WHERE j.thread_id=? AND "
+            "((j.job_repository IS NOT NULL AND j.job_repository<>?) OR COALESCE(j.project_id,'')<>? "
+            "OR (j.task_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tickets k "
+            "WHERE k.id=j.task_id AND k.thread_id=j.thread_id))) LIMIT 1",
             (thread_id, viewer.actor, viewer.channel, viewer.repository, row["project_id"] or "",
-             thread_id, viewer.channel, viewer.repository, row["project_id"] or "")).fetchone()
+             thread_id, viewer.channel, viewer.repository, row["project_id"] or "", viewer.actor,
+             thread_id, viewer.repository, row["project_id"] or "")).fetchone()
         if foreign:
             raise KeyError
         return viewer

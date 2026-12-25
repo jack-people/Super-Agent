@@ -26,8 +26,16 @@
 
 - GitHub 先验证原始请求字节，再解析 JSON。签名不能代替投递编号和事件类型。保留不认识的扩展字段，校验实际消费的文本和对象类型。飞书只接收启用后、来自授权群组的规范事件，用户权限继续由 Router 检查。
 - FastAPI 严格校验模型配置和 Token 上限。保存模型时密钥只写，响应只返回是否已配置。旧版 11 个角色的配置仍可往返保存。
-- 两个入口的 SSE 都要求凭据或显式本机授权。可选参数 `once` 支持 1、true、yes、0、false、no，`max_events` 为 1 至 9 位非负整数。每个参数最多出现一次。先发快照，计数只包含之后的事件。空闲时每 10 秒发送心跳。流不再携带会话全文，作业快照仅保留最近 12 行脱敏输出。话题包含其他主体、授权失效或客户端断开时结束订阅。
+- 两个入口的 SSE 都要求凭据或显式本机授权。任务接口指向该任务所在的整个话题。每帧复查当前身份、来源、仓库、项目与话题归属。遇到混合主体或权限失效时拒绝或结束流。作业快照仅保留最近 12 行脱敏输出。
 - 交付请求须带操作和当前快照的 64 位小写十六进制摘要。按操作限定文件路径、预览会话和输入。下载成功仍返回 `application/zip`，文件名为 `delivery.zip`。旧快照和非法路径返回 400。
+
+## 实时流恢复
+
+1. 初次订阅先发 `snapshot`。快照与游标在同一个只读事务中取得。每个数据帧的 `id` 与 JSON 字段 `cursor` 相同，均为十进制字符串。心跳每 10 秒空闲时间发一次，无 ID。
+2. 浏览器原生 EventSource 自动携带 `Last-Event-ID`。手动续读也可以使用 `?cursor=123`。两者并存时优先使用请求头。每个字段最多一次，值为 0 至 9223372036854775807 的 ASCII 十进制数。无效值返回 400。
+3. 续读只返回该话题中游标之后的授权事件。全局序号可跳号。按话题保存已处理位置，忽略重复或更小的增量 ID。收到快照时无条件替换当前状态和游标，包括清理历史后游标变小的情况。新页面没有配套状态，应重新获取快照。
+4. 找不到游标、游标来自其他话题或超过当前进度时发送 `reason=cursor_unavailable` 的快照。初始快照为 `reason=initial`。快照后继续增量读取。保留窗口见[数据库结构](database-schema.md)。
+5. `once` 支持 1、true、yes、0、false、no。启用时初次仅取快照，续读仅补到开始时的位置，没有新帧时直接结束。`max_events` 为 1 至 9 位非负整数，仅统计增量帧，0 表示不取增量。每项最多一次。两种模式均不改变消息、作业或任务的执行状态。
 
 ## 交互时间线
 
@@ -78,8 +86,8 @@
 | GET | `/api/timeline` | 本机 | 单个范围、limit、cursor | 200 分页元数据、用量和验证状态 | 网页 |
 | GET | `/api/timeline/{interaction_id}/body` | 凭据与正文权限 | 单个范围 | 200 已脱敏正文或缺失原因，403 未开放 | 网页 |
 | GET | `/api/timeline/export` | 凭据与导出权限 | 单个范围、limit、cursor | 200 timeline.json 元数据，403 未开放 | 网页 |
-| GET | `/api/threads/{thread_id}/stream` | 本机 | once、max_events | 200 SSE，401 未登录，404 未找到或无权 | 网页 |
-| GET | `/api/tasks/{task_id}/stream` | 本机 | once、max_events | 200 SSE，401 未登录，404 未找到或无权 | 网页 |
+| GET | `/api/threads/{thread_id}/stream` | 本机 | once、max_events、cursor、Last-Event-ID | 200 SSE，400 参数错误，401 未登录，404 未找到或无权 | 网页 |
+| GET | `/api/tasks/{task_id}/stream` | 本机 | once、max_events、cursor、Last-Event-ID | 200 SSE，400 参数错误，401 未登录，404 未找到或无权 | 网页 |
 | POST | `/api/tasks/{task_id}/delivery` | 本机 | action 及交付参数 | 200 JSON 或 delivery.zip，400、404 | 网页 |
 | POST | `/api/feishu/events` | 凭据 | 飞书事件、thread_key | 200 路由结果，400 范围错误，404 禁用 | 飞书接收器 |
 | POST | `/api/github/webhook` | 签名 | GitHub 原始事件及签名头 | 200 路由结果或 ignored，401 验签失败，404 禁用 | GitHub |

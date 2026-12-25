@@ -245,7 +245,11 @@ class Repository(Protocol):
     def append_realtime_event(self, thread_id: str, event_type: str, origin_id: str, payload: dict[str, Any]) -> int:
         ...
 
-    def latest_realtime_event_seq(self) -> int:
+    def latest_realtime_event_seq(self, *, thread_id: str | None = None) -> int:
+        ...
+
+    def realtime_window(self, db, thread_id: str, cursor: int | None, *, through: int | None = None,
+                        limit: int = 64) -> tuple[int, list[dict] | None]:
         ...
 
     def fetch_realtime_events_after(

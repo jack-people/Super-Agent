@@ -161,6 +161,8 @@ class JournalContract(ServerCase):
         first = stream.readline()
         self.assertNotIn(b"Add protocol tests", first)
         self.assertNotIn(b"payload", first)
+        self.assertEqual(stream.readline(), b"id: " + json.loads(first[6:])["cursor"].encode() + b"\n")
+        self.assertEqual(stream.readline(), b"\n")
         self.revoke()
         self.app.event_bus.publish(thread, "job.output", {"line": self.secret})
         self.assertEqual(stream.read().strip(), b"")
@@ -285,6 +287,7 @@ class SQLiteTimeline(JournalContract, unittest.TestCase):
             self.addCleanup(stream.close)
             self.assertEqual(stream.readline(), b"event: snapshot\n")
             self.assertTrue(stream.readline().startswith(b"data: "))
+            self.assertRegex(stream.readline(), rb"^id: [0-9]+\n$")
             self.assertEqual(stream.readline(), b"\n")
             self.assertEqual(stream.readline(), b": keepalive\n")
             self.app.event_bus.publish(thread, "job.output", {

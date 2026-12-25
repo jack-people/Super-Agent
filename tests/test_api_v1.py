@@ -146,6 +146,44 @@ class Contract:
         self.request(loc, expect=404)
         self.request(task, expect=404)
 
+    def test_progress_is_scoped_redacted_and_rechecks_revocation(self):
+        _, receipt = self.complete()
+        task = receipt["task_id"]
+        path = POST + "/" + task + "/stream"
+        accounts.configure(self.store, self.b, self.second, [self.project], accounts.SCOPES, self.expires)
+        self.request(path, token=self.second, expect=404)
+        self.request(path, token="", expect=401)
+        self.request(path, headers={"Last-Event-ID": "-1"}, expect=422)
+        self.request(path + "?cursor=0", expect=422)
+        self.grant(scopes=["receipts:read"])
+        self.request(path, expect=403)
+        self.grant(scopes=["tasks:read"])
+        with self.store.tx(write=False) as db:
+            thread = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task,)).fetchone()["thread_id"]
+        start = self.store.append_realtime_event(thread, "thread.event", "first", {})
+        for name, fields in [("job.output", {"task_id": task, "line": self.marker}),
+                             ("task.status", {"task_id": uuid.uuid4().hex, "status": "failed"}),
+                             ("task.status", {"task_id": task, "status": self.marker})]:
+            self.store.append_realtime_event(thread, name, "other", fields)
+        seq = self.store.append_realtime_event(thread, "task.status", "other", {
+            "task_id": task, "status": "running", "error": self.marker})
+        conn = HTTPConnection(*self.server.server_address, timeout=6)
+        self.addCleanup(conn.close)
+        conn.request("GET", path, headers={"Authorization": "Bearer " + self.token, "Last-Event-ID": str(start)})
+        response = conn.getresponse()
+        self.addCleanup(response.close)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.readline(), b"event: task.status\n")
+        self.assertEqual(json.loads(response.readline()[6:]),
+                         {"task_id": task, "cursor": str(seq), "status": "running"})
+        self.assertEqual(response.readline(), f"id: {seq}\n".encode())
+        self.assertEqual(response.readline(), b"\n")
+        self.assertEqual(self.request(POST + "/" + task)["status"], "queued")
+        accounts.change_token(self.store, self.a, secrets.token_urlsafe(32))
+        self.app.event_bus.publish(thread, "worker.progress", {"task_id": task})
+        self.assertEqual(response.read(), b"")
+        self.request(path, expect=401, headers={"Last-Event-ID": str(seq)})
+
     def test_different_projects_and_stale_binding(self):
         other = self.create_project()
         self.request(POST, dict(self.body, project_id=other), expect=404)
@@ -203,7 +241,9 @@ class SQLiteAPI(Contract, unittest.TestCase):
         self.request(POST + "?token=invalid", self.body, expect=422)
         self.request(ROOT + "/openapi.json", token="", expect=401)
         spec = self.request(ROOT + "/openapi.json")
-        self.assertEqual(set(spec["paths"]), {POST, POST + "/{task_id}", ROOT + "/receipts/{receipt_id}"})
+        stream = POST + "/{task_id}/stream"
+        self.assertEqual(set(spec["paths"]), {POST, POST + "/{task_id}", ROOT + "/receipts/{receipt_id}", stream})
+        self.assertIn("text/event-stream", spec["paths"][stream]["get"]["responses"]["200"]["content"])
         self.assertEqual(spec["paths"][POST]["post"]["security"], [{"ServiceToken": []}])
         for path in ("/", "/docs", "/openapi.json", "/api/status", "/api/settings/models", "/api/timeline",
                      "/api/threads", POST + "/unknown/stream", POST + "/unknown/delivery"):

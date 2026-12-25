@@ -6,7 +6,6 @@ from importlib.util import find_spec
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-import queue
 import subprocess
 import sys
 import threading
@@ -14,7 +13,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .web_api import live, operations, queries
-from .application.timeline import check_stream, check_task
+from .application.timeline import check_task
 from .web_api.access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
 from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
@@ -113,9 +112,9 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 self.send(403, {"error": error})
             return error is None
 
-        def serve_sse(self, thread_id: str, query: dict):
-            once, max_events = live.options(query)
-            snapshot = live.snapshot(app, thread_id)
+        def serve_sse(self, thread_id: str, query: dict, task_id=None):
+            stream = live.dashboard_stream(app, thread_id, query, self.headers.get_all("Last-Event-ID", []), task_id)
+            first = stream.read()
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -125,42 +124,23 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
             self.send_header("Connection", "close")
             self.end_headers()
 
-            def _emit(event_name: str, data_obj: dict) -> None:
-                payload = f"event: {event_name}\ndata: {json.dumps(data_obj, ensure_ascii=False)}\n\n"
-                self.wfile.write(payload.encode("utf-8"))
-                self.wfile.flush()
-
-            sub_q = app.event_bus.subscribe(thread_id)
+            stream.subscribe()
             try:
-                _emit("snapshot", snapshot)
-                if once or (max_events is not None and max_events == 0):
-                    return
-                delivered = 0
-                last_ping = time.monotonic()
-                while not app.event_bus.is_closed:
-                    try:
-                        ev = sub_q.get(timeout=0.5)
-                    except queue.Empty:
-                        if time.monotonic() - last_ping >= live.HEARTBEAT_SECONDS:
-                            check_stream(app, thread_id)
-                            self.wfile.write(b": keepalive\n\n")
+                if first:
+                    self.wfile.write(first.encode("utf-8"))
+                    self.wfile.flush()
+                while not stream.done:
+                    if stream.due():
+                        chunk = stream.read()
+                        if chunk:
+                            self.wfile.write(chunk.encode("utf-8"))
                             self.wfile.flush()
-                            last_ping = time.monotonic()
-                        continue
-                    if ev is None:
-                        break
-                    ev = live.event(app, thread_id, ev)
-                    if not ev:
-                        continue
-                    _emit(ev["type"], ev)
-                    last_ping = time.monotonic()
-                    delivered += 1
-                    if max_events is not None and delivered >= max_events:
-                        break
+                    elif not stream.done:
+                        time.sleep(0.05)
             except (KeyError, OSError, DatabaseUnavailable):
                 pass
             finally:
-                app.event_bus.unsubscribe(thread_id, sub_q)
+                stream.close()
 
         def send_response(self, code, message=None):
             if hasattr(self, "capacity"):
@@ -294,7 +274,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     if len(parts) != 4:
                         self.send(404, {"error": "not found"})
                         return
-                    self.serve_sse(check_task(app, parts[2]), parse_qs(urlsplit(self.path).query, keep_blank_values=True))
+                    self.serve_sse(check_task(app, parts[2]), parse_qs(urlsplit(self.path).query, keep_blank_values=True), parts[2])
                 elif path == "/api/assignments":
                     self.send(200, {"assignments": app.store.assignments()})
                 elif path.startswith("/api/assignments/") and path.endswith("/events"):

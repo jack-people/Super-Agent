@@ -69,31 +69,29 @@ class ThreadEventBus:
                     pass
 
     def publish(self, thread_id: str, event_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        event = self.publish_local(thread_id, event_type, payload)
-        if not self.is_closed and self._store is not None and hasattr(self._store, "append_realtime_event"):
+        if self.is_closed:
+            return {}
+        if self._store is None:
+            with self._lock:
+                self._seq += 1
+                seq = self._seq
+        else:
             try:
-                self._store.append_realtime_event(thread_id, event_type, self.origin_id, event["payload"])
+                seq = self._store.append_realtime_event(thread_id, event_type, self.origin_id, payload or {})
             except Exception:
-                pass
-        return event
+                # A progress notification must never retry an already committed task.
+                # Wake local readers for a snapshot without inventing a resumable ID.
+                traffic = getattr(self._store, "traffic", None)
+                if traffic:
+                    traffic.count("realtime_write_failures")
+                self._deliver_local(thread_id, {"thread_id": thread_id, "type": "snapshot.required"})
+                return {}
+        return self.publish_local(thread_id, event_type, payload, seq)
 
-    def publish_local(self, thread_id, event_type, payload):
-        """Deliver locally after a durable writer has committed its event."""
-        clean_payload = payload if payload is not None else {}
-        with self._lock:
-            self._seq += 1
-            event = {
-                "seq": self._seq,
-                "type": event_type,
-                "thread_id": thread_id,
-                "at": now(),
-                "payload": clean_payload,
-            }
-            closed = self._closed
-
-        if closed:
-            return event
-
+    def publish_local(self, thread_id, event_type, payload, seq):
+        """Deliver the committed row's actual ID, including for a job transaction."""
+        event = {"seq": seq, "type": event_type, "thread_id": thread_id,
+                 "at": now(), "payload": payload or {}}
         self._deliver_local(thread_id, event)
         return event
 

@@ -396,6 +396,7 @@ function mountDashboard(initialAuthed, options = {}) {
   }
   const sandbox = { document, window, matchMedia, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval: () => 0, console };
   if (options.history) sandbox.history = options.history;
+  if (options.EventSource) sandbox.EventSource = options.EventSource;
   vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
   return {
     elements, posts, settle, advance,
@@ -429,6 +430,47 @@ async function scenario(test, run) {
 }
 
 (async () => {
+  await scenario('stream_recovery', async () => {
+    const sources = [];
+    class Feed extends Element {
+      static CLOSED = 2;
+      readyState = 0;
+      constructor(url) { super(); this.url = url; sources.push(this); }
+      close() { this.closed = true; }
+      emit(name, id, data) {
+        this.events[name]({lastEventId:id, data:JSON.stringify({thread_id:'th-1', ...data})});
+      }
+    }
+    const history = { state:{conversation:'task-1'}, replaceState(state) { this.state = state; } };
+    const page = mountDashboard(true, { EventSource:Feed, history,
+      initialTasks:[{id:'task-1', thread_id:'th-1', title:'Test', status:'running'}],
+      initialThreads:[{id:'th-1', external_key:'web:x', title:'Test', status:'active', has_tasks:true}] });
+    await page.settle();
+    const feed = sources[0], body = page.elements.get('detail-body');
+    assert.equal(feed.url, '/api/threads/th-1/stream');
+    feed.onopen();
+    const snap = label => ({thread:{id:'th-1'}, jobs:[{id:'job', label, status:'running'}]});
+    feed.emit('snapshot', '9007199254740992', snap('initial'));
+    feed.onerror();
+    assert.equal(page.elements.get('stream-badge').textContent, '流重连中');
+    feed.onopen();
+    assert.equal(page.elements.get('stream-badge').textContent, '实时流');
+    const output = line => ({payload:{job_id:'job', line}});
+    feed.emit('job.output', '9007199254740993', output('current'));
+    feed.emit('job.output', '9007199254740993', output('duplicate'));
+    feed.emit('job.output', '9007199254740992', output('older'));
+    await page.advance(100);
+    assert.equal(sources.length, 1);
+    assert.ok(body.querySelectorAll('.details').some(list => list.children.some(c => c.textContent.endsWith(' · current'))));
+    feed.emit('snapshot', '1', snap('reset'));
+    assert.ok(contains(body, 'reset') && !contains(body, 'initial'));
+    await page.elements.get('new-chat-btn').click();
+    assert.ok(feed.closed);
+    feed.emit('snapshot', '2', snap('stale'));
+    assert.ok(!contains(body, 'stale'));
+    assert.ok(page.elements.get('stream-badge').hidden);
+  });
+
   // 1. Immediate acknowledgement, non-blocking composer, ordered follow-up while processing.
   await scenario('async_intake', async () => {
     const page = mountDashboard(true, { holdReceipts: true });

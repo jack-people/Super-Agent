@@ -281,6 +281,23 @@ class PostgresRoles(unittest.TestCase):
         wait_for(lambda: self.request(second, loc).get("task_id"))
         task = post + "/" + self.request(second, loc)["task_id"]
         self.assertEqual(self.request(second, task)["status"], "queued")
+
+        def first_frame(port, cursor=None):
+            with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+                headers = {"Authorization": "Bearer " + self.credential}
+                if cursor is not None:
+                    headers["Last-Event-ID"] = cursor
+                conn.request("GET", task + "/stream", headers=headers)
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    name = response.readline().decode().strip()
+                    data = json.loads(response.readline()[6:])
+                    self.assertEqual(response.readline(), f"id: {data['cursor']}\n".encode())
+                    return name, data
+
+        name, snapshot = first_frame(second)
+        self.assertEqual((name, snapshot["status"]), ("event: snapshot", "queued"))
+        self.assertEqual(set(snapshot), {"task_id", "status", "created_at", "updated_at", "cursor", "reason"})
         wait_for(lambda: health(second, None)["coordinator"])
         stop(coordinator)
         # The server may process the disconnected socket after process.wait().
@@ -304,6 +321,10 @@ class PostgresRoles(unittest.TestCase):
         wait_for(lambda: health(other, None)["coordinator"])
         self.spawn("worker", "execution")
         wait_for(lambda: self.request(other, task)["status"] == "ready_for_review", 30)
+        name, resumed = first_frame(other, snapshot["cursor"])
+        self.assertEqual((name, resumed["task_id"], resumed["status"]),
+                         ("event: task.status", snapshot["task_id"], "running"))
+        self.assertGreater(int(resumed["cursor"]), int(snapshot["cursor"]))
         self.assertEqual(self.request(other, post, key="once")["location"], loc)
         with closing(PostgresStore(self.dsn, config=self.config, migrate=False)) as store:
             self.assertEqual(store.get_background_job(job)["status"], "running")

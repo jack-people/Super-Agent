@@ -102,8 +102,9 @@ def submit(runtime, digest, key, project_id, instruction):
 def _request(db, config, digest, identity, *, task=False):
     actor, account = authorize(db, config, digest, "tasks:read" if task else "receipts:read")
     column = "m.task_id" if task else "m.receipt_id"
+    result_field = "" if task else ",m.result_json"
     row = db.execute(
-        "SELECT m.receipt_id,m.project_id,m.status,m.result_json,m.event_id,m.task_id,m.thread_id,r.binding_version "
+        f"SELECT m.receipt_id,m.project_id,m.status,m.event_id,m.task_id,m.thread_id,r.binding_version{result_field} "
         "FROM api_v1_requests r JOIN message_inbox m ON m.receipt_id=r.receipt_id AND m.project_id=r.project_id "
         "WHERE r.client_id=? AND m.actor=? AND m.principal_id=m.actor AND m.repository=? AND m.source='manual' "
         f"AND {column}=?", (account["client_id"], actor, config.repository, identity)).fetchone()
@@ -116,9 +117,10 @@ def _request(db, config, digest, identity, *, task=False):
     return row, actor
 
 
-def _task(db, row, actor, repository):
+def _task(db, row, actor, repository, *, include_result=False):
+    result_field = ",t.result" if include_result else ""
     task = db.execute(
-        "SELECT t.id,t.status,t.created_at,t.updated_at,t.result FROM tasks t JOIN tickets k ON k.id=t.id "
+        f"SELECT t.id,t.status,t.created_at,t.updated_at{result_field} FROM tasks t JOIN tickets k ON k.id=t.id "
         "JOIN thread_bindings b ON b.thread_id=k.thread_id JOIN events e ON e.id=t.event_id "
         "WHERE t.id=? AND t.event_id=? AND t.project_id=? AND t.binding_version=? AND t.actor=? "
         "AND t.repository=? AND k.thread_id=? AND b.owner=t.actor AND b.project_id=t.project_id "
@@ -170,11 +172,16 @@ def receipt(runtime, digest, identity):
         return {**result, "decision": "rejected"}
 
 
-def task(runtime, digest, identity):
+def authorized_task(runtime, db, digest, identity, *, include_result=False):
+    """Use the caller's same read snapshot for access, association and state."""
     config = _config(runtime)
+    row, actor = _request(db, config, digest, identity, task=True)
+    return row["thread_id"], _task(db, row, actor, config.repository, include_result=include_result)
+
+
+def task(runtime, digest, identity):
     with runtime.store.tx(write=False) as db:
-        row, actor = _request(db, config, digest, identity, task=True)
-        current = _task(db, row, actor, config.repository)
+        _, current = authorized_task(runtime, db, digest, identity, include_result=True)
         result = {"task_id": identity, "status": current["status"],
                   "created_at": current["created_at"], "updated_at": current["updated_at"]}
         if current["status"] in ("ready_for_review", "accepted", "inspection_completed"):

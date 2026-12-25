@@ -33,6 +33,9 @@ QUICK = ("test_ci_changes", "test_project_layout", "test_limits", "test_super_ag
 # Indirect dependencies and integration tests which exercise a feature through the application.
 # Patterns are project-relative. Values are test module names without the test_ prefix.
 FEATURES = (
+    ("*/web_api/* */application/event_bus.py */infrastructure/store_queries.py */application/timeline.py "
+     "*/application/service_api.py */infrastructure/job_leases.py */server.py web/index.html",
+     "realtime_recovery web_compatibility service_roles"),
     ("*/runtime/jobs.py */job_admin.py */infrastructure/job_leases.py */infrastructure/coordinator.py "
      "*/bootstrap/application.py */application/outbox.py */application/event_bus.py",
      "job_leases service_roles compute_state_env_separation full_duplex github_and_notifications"),

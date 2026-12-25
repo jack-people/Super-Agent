@@ -36,6 +36,15 @@ python -m super_agent.v1_admin revoke reporter
 | POST `/api/v1/tasks` | tasks:submit | 受理后返回 202、Location 和回执位置。相同请求已终结时返回 200。 |
 | GET `/api/v1/receipts/{receipt_id}` | receipts:read | 受理状态、业务决定和对应的公开结果。 |
 | GET `/api/v1/tasks/{task_id}` | tasks:read | 任务状态、时间、可用时的变更文件数量和模拟标记。 |
+| GET `/api/v1/tasks/{task_id}/stream` | tasks:read | SSE 任务快照、状态变化和执行进度提示。 |
+
+### 任务进度与换实例续读
+
+使用支持响应流和 Bearer 请求头的 HTTP 客户端。同一客户端在不同实例上必须有相同的项目和任务访问权。首次订阅返回 `snapshot`，仅含任务 ID、状态、创建和更新时间、快照原因与游标。`task.status` 携带任务 ID、公开状态和游标，`worker.progress` 只携带任务 ID 和游标。流不包含作业输出、提示词、内部派发或其他任务的数据。期间每 10 秒空闲时间发送一次注释心跳。
+
+处理完整帧后记下该任务最后的 SSE `id`，与 JSON 的 `cursor` 字符串相同。断线后可从另一实例向同一路径发起 GET，带上同一身份的凭据和 `Last-Event-ID`。保留窗口内只补发游标之后的授权事件。允许跳号，丢弃已处理的增量。游标不可用时收到 `reason=cursor_unavailable` 的新快照，用它替换状态和游标。没有本地状态时直接请求初始快照。无效游标返回 422，不支持 URL 查询参数。
+
+每次发送前重新核对凭据、读取权限、项目授权、绑定版本和任务关联。授权失效或主库不可用时流会结束，重新请求后按 HTTP 状态处理。连接使用独立的 SSE 限额。进度仅供展示，完成状态与交付摘要以任务查询为准。
 
 POST 仅接受 application/json、有效 Content-Length，最多 65,536 字节。正文只包含 project_id 和非空 instruction，指令最长 12,000 字符。必须提供 Idempotency-Key，长度 1 到 128，可用字母、数字、点、下划线、冒号和连字符。同一客户端在同一项目使用同一键时必须保持指令完全一致。超时或暂时故障应保留原键和原指令重试。不同项目和客户端可以分别复用相同键。使用新键会产生新话题。
 
