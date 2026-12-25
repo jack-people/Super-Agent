@@ -9,6 +9,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 import uuid
+from tests.memory_support import bind_task
 
 from super_agent.application.memory import MemoryService
 from super_agent.bootstrap.application import Application
@@ -92,6 +93,7 @@ class MemoryTrialTests(unittest.TestCase):
         self.assertEqual(scheduler.discover_task_ids(), [])
 
     def test_candidate_is_not_published_or_copied_to_result_and_live_can_publish(self):
+        bind_task(self.service.store, self.task, repo="demo/test")
         self.append("one")
         decide = Mock(return_value=[{"source_event_seq": 1, "title": "sample", "content": "trial body",
                                      "scope": "resident", "owner_id": "alice", "subject_id": "alice"}])

@@ -199,26 +199,15 @@ class MemoryExtractionWorker:
             if not allowed_to_publish:
                 committed.append({"dry_run": True, **decision})
                 continue
-            if decision.get("scope") == "task":
-                # A model cannot choose a different task, owner or project for this batch.
-                decision["subject_id"] = task_id
-                with self.memory.store.tx(write=False) as db:
-                    source = db.execute("SELECT actor,project_id,repository FROM tasks WHERE id=?",
-                                        (task_id,)).fetchone()
-                if source is not None:
-                    decision.update(owner_id=source["actor"], project_id=source["project_id"],
-                                    repository=source["repository"])
+            # The repository resolves identity and source order from the claimed
+            # task and original evidence. Never accept model-supplied ownership.
             published += 1
             committed.append(self.memory.commit_decision(
-                repository=str(decision.get("repository") or self.memory.config.repository),
                 kind=str(decision.get("kind") or "lesson"),
                 title=decision["title"], content=decision["content"],
-                tags=str(decision.get("tags") or ""),
-                project_id=decision.get("project_id"), owner_id=decision.get("owner_id"),
-                scope=str(decision.get("scope") or "project"),
-                subject_id=decision.get("subject_id") or decision.get("project_id"),
+                tags=str(decision.get("tags") or ""), scope=str(decision.get("scope") or "project"),
                 memory_key=str(decision.get("memory_key") or decision["title"]),
-                source_event_seq=decision["source_event_seq"],
+                source_task_id=task_id, source_event_seq=decision["source_event_seq"],
                 evidence_refs=decision["evidence_refs"], action=decision["action"],
             ))
         last_seq = packet["last_seq"]

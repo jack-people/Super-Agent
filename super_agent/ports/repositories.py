@@ -156,6 +156,14 @@ class Repository(Protocol):
     ) -> str:
         ...
 
+    def propose_ticket_memory(self, db, *, task_id, thread_id, repository, project_id, title, content) -> None:
+        ...
+
+    def review_memory_candidate(
+        self, candidate: dict[str, Any], *, status: str, title: str = "", content: str = "", snapshot: str = "",
+    ) -> dict[str, Any]:
+        ...
+
     def scoped_memory_entries(
         self, repository: str, owner: str, scope: str, subject: str,
         project: str | None, limit: int,

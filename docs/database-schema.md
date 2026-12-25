@@ -6,20 +6,20 @@
 | --- | --- | --- |
 | SQLite | `PRAGMA user_version` | 8 |
 | PostgreSQL | `super_agent_schema_migrations` 最大版本 | 8 |
-| 即时上下文（SQLite/PostgreSQL 共用表） | `ctx_schema_version.version` | 5 |
+| 即时上下文与交互日志（SQLite/PostgreSQL 共用表） | `ctx_schema_version.version` | 6 |
 
 默认 SQLite 状态库为 `log/super-agent.sqlite`（WAL 模式）；飞书收件库 `log/feishu-inbox.sqlite` 与 Worker 共享预算账本 `log/worker-budget.sqlite` 为独立 SQLite 库。PostgreSQL 通过 `SUPER_AGENT_DATABASE_URL` 配置，业务数据使用主库，共享预算账本在跨节点模式下仍为共享目录中的 `worker-budget.sqlite`。
 
 ## 1. 迁移与兼容
 
 - 启动时自动执行增量迁移，迁移前的旧库无需手工建表；V4 增加 `memory_entries`、FTS5 与滚动摘要，V5 增加 `background_jobs`、`realtime_events`、`threads.last_snapshot_id`，V6 增加 `worker_nodes` 与 `assignments.nudge_count`/`last_nudge_at`，V7 增加项目/工作项与 `ctx_*` 表，V8 增加 `tasks.current_assignment_id`、项目绑定字段与基线迁移表。
-- `migrate_context_schema(db, backend)` 幂等建表并写入上下文版本 5。PostgreSQL 与 SQLite 共用同一组 `ctx_*` 表结构，使用 `?` 占位符由适配层转换。
+- `migrate_context_schema(db, backend)` 依次登记上下文版本 5 和 6。首次升级到 6 会为原有记忆建立基线。升级前备份并停止旧写入进程，避免旧版本绕过来源校验。PostgreSQL 与 SQLite 共用表结构，使用 `?` 占位符由适配层转换。
 - 旧即时上下文独立库 `jit-context.sqlite` 只做单向导入，不覆盖主库已有记录。
 - 迁移只新增表/列与索引，不删除历史列；业务代码对旧记录保持兼容（例如旧格式 `ctx_info.object_id` 仍可按原 ID 读取，新写入实例带任务/来源/版本作用域）。
 
 ## 2. 表分组
 
-启用 FTS5 的新建 SQLite 库实测共 58 张表（含内部影子表）。
+启用 FTS5 的新建 SQLite 库实测共 71 张表（含内部影子表）。
 
 ### 调度与交互（控制面）
 - `events`、`threads`、`thread_events`、`tickets`、`tasks`、`mandates`、`evaluations`、`assignments`、`assignment_attempts`、`subscriptions`、`outbox`、`outbound_deliveries`、`artifacts`、`logs`、`rsi_experiments`、`rsi_metrics`
@@ -53,6 +53,23 @@
 升级前的试运行进度未知。首次升级及策略换版时，每个任务最多回看最近 12 个历史序号，单批历史证据的 JSON 按 UTF-8 限 14 KiB，超出时从最早的证据开始排除，并记录 `history_budget`。历史与新事件分批，正式队列不受此上限影响。升级时应先停旧调度器，避免新旧进程同时调用模型。
 
 明确的处理失败按 30、60 秒退避，共尝试至多 3 次。调用超时、发起调用后租约过期或重试耗尽时，该任务的试运行暂停在 `needs_review`。排查时按任务和策略读取进度表，以 `lease_token` 对应结果表的 `attempt_id`。确认供应商的执行与计量状态后，可由维护人员通过 `MemoryTrials(context_store, policy).resolve(task_id, token, retry=False)` 关闭该范围。仅在确认允许再次调用后使用 `retry=True`。旧令牌不能修改新的处理范围。
+
+### 交互日志和记忆来源（13 张表）
+
+| 表 | 用途 |
+| --- | --- |
+| `interaction_events` | 以来源、稳定键和来源修订去重。独立于路由使用的 `events`。保留发生时间、登记时间、归属和关联标识。 |
+| `interaction_contents`、`event_relations` | 保存带版本、可见性和保留策略的内容引用，以及更正、撤销、归档和遗忘关系。 |
+| `interaction_counters`、`interaction_versions` | 在原始事实保存事务中按固定次序锁定范围，分配版本并记录映射。 |
+| `memory_heads`、`memory_evidence`、`memory_reviews` | 串行化同一记忆键的首次写入与修订，记录证据、失效边界和需复核的冲突。 |
+| `model_calls`、`model_call_attempts`、`tool_calls` | 为逻辑调用、实际尝试和工具执行预留关联及计量字段。 |
+| `consumer_offsets`、`consumer_results` | 为不同消费者、模式、策略版本和分区预留进度、租约代次和幂等结果。 |
+
+当前接入点包括符合条件的 `ctx_info` 首次写入、上下文候选和记忆操作。日志仅引用原内容并记录校验值，内容可用性仍受原表保留策略限制。私有推理、系统提示类通知和注入的记忆不参与自动学习。模型、工具和渠道的全量采集尚未启用，正式与试运行消费者仍使用原有进度表。
+
+任务内 `seq` 仅用于领取与恢复。范围键由仓库、作用域、主体和规范化的所有者组成，常驻偏好以用户为主体，项目和任务分别使用项目 ID 和任务 ID。后台处理以任务绑定为准，再次核对证据状态和原始归属。旧版本无法覆盖新值。同版本同内容可重试，冲突、缺失归属和无法确定单一来源的情况记录在 `memory_reviews`，供人工复核。人工更正可携带 `expected_interaction_id` 指定被更正版本，若当前版本已变化则拒绝写入。
+
+人工审批沿用提案时的来源版本。记忆条目 `revision` 仅记录发布历史。归档、撤销和遗忘保留版本边界，后续新事实可再次发布。切换前的记忆使用版本 0，历史证据没有可比较版本时不自动发布，旧待审记录需核实后重新提案。离线迁移工具会复制记忆事件、进度、引用及交互日志表，不会给历史证据补发新版本。
 
 ### 独立 SQLite 库
 - `log/feishu-inbox.sqlite`：飞书收件箱与去重记录（2 张表）

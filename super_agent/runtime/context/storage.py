@@ -16,6 +16,8 @@ import uuid
 from typing import Any, Iterator
 
 from ...domain.clock import now
+from ...infrastructure import interactions
+from ...infrastructure.memory_versions import seed_baseline
 from .memory_trials import TRIAL_DDL, seed_trial_history
 from .models import (
     Checkpoint,
@@ -27,7 +29,7 @@ from .models import (
     compact_json,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class SessionLogConflict(RuntimeError):
@@ -136,16 +138,17 @@ _DDL = (
 
 def migrate_context_schema(db: Any, backend: str = "sqlite") -> int:
     """Idempotent incremental migration; safe to call on every startup."""
-    for statement in _DDL:
+    for statement in (*_DDL, *interactions.DDL):
         db.execute(statement)
     _ensure_columns(db, backend)
-    if not db.execute("SELECT 1 FROM ctx_schema_version WHERE version=5").fetchone():
-        seed_trial_history(db)
-    db.execute(
-        "INSERT INTO ctx_schema_version(version,applied_at) VALUES(?,?) "
-        "ON CONFLICT(version) DO NOTHING",
-        (SCHEMA_VERSION, now()),
-    )
+    for version in (5, SCHEMA_VERSION):
+        inserted = db.execute(
+            "INSERT INTO ctx_schema_version(version,applied_at) VALUES(?,?) "
+            "ON CONFLICT(version) DO NOTHING", (version, now())).rowcount
+        if inserted and version == 5:
+            seed_trial_history(db)
+        if inserted and version == 6:
+            seed_baseline(db, backend)
     return SCHEMA_VERSION
 
 
@@ -334,7 +337,7 @@ class ContextStore:
                 if row["applied"]:
                     self.mark_instruction(row["task_id"], int(row["seq"]))
             for row in legacy.execute("SELECT * FROM ctx_info"):
-                self.upsert_info(InfoObject.from_row(_row_dict(row)))
+                self.upsert_info(InfoObject.from_row(_row_dict(row)), historical=True)
                 imported["info"] += 1
             for row in legacy.execute("SELECT * FROM ctx_dependencies"):
                 self.upsert_dependency(Dependency(**_row_dict(row)))
@@ -362,7 +365,7 @@ class ContextStore:
                 candidate = MemoryCandidate(**{**raw, "evidence_refs": json.loads(row["evidence_json"])})
                 if not any(item["candidate_id"] == candidate.candidate_id for item in
                            self.candidates(project=candidate.project)):
-                    self.save_candidate(candidate)
+                    self.save_candidate(candidate, historical=True)
                     imported["candidates"] += 1
             for row in legacy.execute("SELECT * FROM ctx_intents"):
                 if self.record_intent(row["task_id"], row["intent_key"], json.loads(row["payload_json"])):
@@ -567,19 +570,34 @@ class ContextStore:
                 "lease_until": str(data.get("lease_until") or "")}
 
     # -- information objects ---------------------------------------------
-    def upsert_info(self, info: InfoObject) -> None:
+    def upsert_info(self, info: InfoObject, *, historical: bool = False) -> None:
         with self.tx() as db:
-            db.execute(
+            inserted = db.execute(
                 "INSERT INTO ctx_info(object_id,task_id,source_step,info_type,content_ref,source_version,"
                 "content_sha256,summary,recoverable,est_tokens,last_access,retention,status,content,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(object_id) DO UPDATE SET "
-                "summary=excluded.summary,status=excluded.status,last_access=excluded.last_access,"
-                "retention=excluded.retention,est_tokens=excluded.est_tokens,content=excluded.content",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(object_id) DO NOTHING",
                 (info.object_id, info.task_id, info.source_step, info.info_type, info.content_ref,
                  info.source_version, info.content_sha256, info.summary, int(info.recoverable),
                  info.est_tokens, info.last_access, info.retention, info.status, info.content,
                  info.created_at or now()),
-            )
+            ).rowcount
+            if not inserted:
+                # Compaction, touch and replay must never refresh an old fact.
+                db.execute(
+                    "UPDATE ctx_info SET summary=?,status=?,last_access=?,retention=?,est_tokens=?,content=? "
+                    "WHERE object_id=? AND task_id=?",
+                    (info.summary, info.status, info.last_access, info.retention, info.est_tokens,
+                     info.content, info.object_id, info.task_id))
+            elif info.info_type not in {"private_reasoning", "system_notice", "memory_injected"}:
+                identity = interactions.record_context(
+                    db, task=info.task_id, source="ctx_info", key=info.object_id, kind=info.info_type,
+                    created=info.created_at, standalone=isinstance(self.store, _SQLiteBackend),
+                    historical=historical)
+                db.execute(
+                    "INSERT INTO interaction_contents(content_ref,version,interaction_id,digest,size_bytes,"
+                    "visibility,retention_class,redaction_state) VALUES(?,1,?,?,?,'task',?,'reference_only')",
+                    ("info:" + info.object_id, identity, info.content_sha256,
+                     len(info.content.encode("utf-8")), info.retention))
 
     def get_info(self, object_id: str) -> InfoObject | None:
         with self.tx(write=False) as db:
@@ -823,35 +841,24 @@ class ContextStore:
     def append_memory_event(self, task_id: str, event_id: str, *, info_id: str = "",
                             kind: str = "information") -> int:
         with self.tx() as db:
+            lock = " FOR UPDATE" if self.backend in ("postgres", "postgresql") else ""
+            db.execute(
+                "INSERT INTO ctx_memory_progress(task_id,cursor,next_seq,updated_at) VALUES(?,0,1,?) "
+                "ON CONFLICT(task_id) DO NOTHING", (task_id, now()))
+            progress = db.execute("SELECT next_seq FROM ctx_memory_progress WHERE task_id=?" + lock,
+                                  (task_id,)).fetchone()
             existing = db.execute(
-                "SELECT seq FROM ctx_memory_events WHERE task_id=? AND event_id=?",
-                (task_id, event_id),
-            ).fetchone()
+                "SELECT seq,info_id,kind FROM ctx_memory_events WHERE task_id=? AND event_id=?",
+                (task_id, event_id)).fetchone()
             if existing is not None:
-                return int(_row_dict(existing).get("seq") or 0)
-            progress = db.execute("SELECT next_seq FROM ctx_memory_progress WHERE task_id=?", (task_id,)).fetchone()
-            if progress is None:
-                row = db.execute(
-                    "SELECT COALESCE(MAX(seq),0)+1 AS next_seq FROM ctx_memory_events WHERE task_id=?",
-                    (task_id,),
-                ).fetchone()
-                seq = int(_row_dict(row).get("next_seq") or 1)
-                db.execute(
-                    "INSERT INTO ctx_memory_progress(task_id,cursor,next_seq,updated_at) VALUES(?,?,?,?)",
-                    (task_id, 0, seq + 1, now()),
-                )
-            else:
-                current_next = int(_row_dict(progress).get("next_seq") or 0)
-                row = db.execute(
-                    "SELECT COALESCE(MAX(seq),0)+1 AS next_seq FROM ctx_memory_events WHERE task_id=?",
-                    (task_id,),
-                ).fetchone()
-                max_next = int(_row_dict(row).get("next_seq") or 1)
-                if current_next <= 0 or current_next < max_next:
-                    current_next = max_next
-                seq = current_next
-                db.execute("UPDATE ctx_memory_progress SET next_seq=?,updated_at=? WHERE task_id=?",
-                           (seq + 1, now(), task_id))
+                if (existing["info_id"], existing["kind"]) != (info_id, kind):
+                    raise ValueError("memory event reused with different evidence")
+                return int(existing["seq"])
+            row = db.execute("SELECT COALESCE(MAX(seq),0)+1 AS n FROM ctx_memory_events WHERE task_id=?",
+                             (task_id,)).fetchone()
+            seq = max(int(progress["next_seq"] or 0), int(row["n"]))
+            db.execute("UPDATE ctx_memory_progress SET next_seq=?,updated_at=? WHERE task_id=?",
+                       (seq + 1, now(), task_id))
             db.execute(
                 "INSERT INTO ctx_memory_events(task_id,seq,event_id,info_id,kind,status,created_at)"
                 " VALUES(?,?,?,?,?,'pending',?)",
@@ -977,16 +984,21 @@ class ContextStore:
             for row in rows
         ]
 
-    def save_candidate(self, candidate: MemoryCandidate) -> None:
+    def save_candidate(self, candidate: MemoryCandidate, *, historical: bool = False) -> None:
         with self.tx() as db:
-            db.execute(
+            inserted = db.execute(
                 "INSERT INTO ctx_candidates(candidate_id,task_id,project,title,content,source_version,"
                 "evidence_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(candidate_id) DO UPDATE SET status=excluded.status",
+                "ON CONFLICT(candidate_id) DO NOTHING",
                 (candidate.candidate_id, candidate.task_id, candidate.project, candidate.title,
                  candidate.content, candidate.source_version, compact_json(candidate.evidence_refs),
                  candidate.status, candidate.created_at),
-            )
+            ).rowcount
+            if inserted:
+                interactions.record_context(
+                    db, task=candidate.task_id, source="ctx_candidate", key=candidate.candidate_id,
+                    kind="proposal", created=candidate.created_at, historical=historical,
+                    standalone=isinstance(self.store, _SQLiteBackend))
 
     def candidates(self, *, status: str = "", project: str = "") -> list[dict[str, Any]]:
         import json

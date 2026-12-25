@@ -15,6 +15,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from super_agent.infrastructure.postgres_store import PostgresStore
+from super_agent.infrastructure.interactions import INTERACTION_TABLES
+from super_agent.infrastructure.memory_versions import seed_baseline
+from super_agent.runtime.context.memory_trials import seed_trial_history
 
 try:
     import psycopg
@@ -29,6 +32,8 @@ TABLE_ORDER = (
     "background_jobs", "realtime_events", "worker_nodes",
     "task_pauses", "work_items", "work_tickets", "work_aliases", "work_focus",
     "sidebar_deletions", "delivery_checks",
+    "ctx_info", "ctx_candidates", "ctx_memory_events", "ctx_memory_progress",
+    "ctx_memory_trial_progress", "ctx_memory_trial_results", *INTERACTION_TABLES,
 )
 SEQUENCE_TABLES = ("logs", "thread_events", "realtime_events")
 
@@ -130,6 +135,10 @@ def migrate(sqlite_path: Path, dsn: str, apply: bool = False):
             # Convert legacy Tasks that predate the Thread/Ticket model in the
             # same transaction as the copy, so a failure cannot leave a partial migration.
             target._backfill_legacy_tasks(db)
+            if "memory_evidence" not in existing_tables:
+                seed_baseline(db, "postgresql")
+            if "ctx_memory_trial_progress" not in existing_tables:
+                seed_trial_history(db)
 
             for table in SEQUENCE_TABLES:
                 if table in existing_tables:

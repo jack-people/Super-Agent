@@ -1,0 +1,142 @@
+"""Portable interaction metadata. All writes join the caller's transaction."""
+import json
+import uuid
+
+from ..domain.clock import now
+
+
+# Dependency order also used by the offline SQLite -> PostgreSQL copier.
+INTERACTION_TABLES = (
+    "interaction_events", "interaction_contents", "event_relations",
+    "model_calls", "model_call_attempts", "tool_calls", "consumer_offsets",
+    "consumer_results", "interaction_counters", "interaction_versions",
+    "memory_heads", "memory_evidence", "memory_reviews",
+)
+
+DDL = (
+    """CREATE TABLE IF NOT EXISTS interaction_events (
+        interaction_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, kind TEXT NOT NULL,
+        schema_version INTEGER NOT NULL DEFAULT 1, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL,
+        source TEXT NOT NULL, source_key TEXT NOT NULL, source_revision BIGINT NOT NULL DEFAULT 1,
+        source_epoch TEXT NOT NULL DEFAULT 'live', principal_id TEXT, owner_id TEXT, repository TEXT,
+        project_id TEXT, thread_id TEXT, receipt_id TEXT, task_id TEXT, assignment_id TEXT, generation BIGINT,
+        UNIQUE(source,source_key,source_revision))""",
+    *(f"CREATE INDEX IF NOT EXISTS interaction_by_{field} ON interaction_events({field},recorded_at)"
+      for field in ("trace_id", "receipt_id", "thread_id", "task_id", "principal_id", "owner_id")),
+    """CREATE TABLE IF NOT EXISTS interaction_contents (
+        content_ref TEXT NOT NULL, version BIGINT NOT NULL, interaction_id TEXT NOT NULL
+        REFERENCES interaction_events(interaction_id), digest TEXT NOT NULL, size_bytes BIGINT NOT NULL,
+        visibility TEXT NOT NULL, retention_class TEXT NOT NULL, expires_at TEXT, redaction_state TEXT NOT NULL,
+        PRIMARY KEY(content_ref,version), CHECK(size_bytes>=0))""",
+    """CREATE TABLE IF NOT EXISTS event_relations (
+        origin_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
+        target_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
+        relation TEXT NOT NULL, fragment TEXT NOT NULL DEFAULT '', version BIGINT NOT NULL DEFAULT 1,
+        PRIMARY KEY(origin_id,target_id,relation,fragment,version), CHECK(origin_id<>target_id))""",
+    "CREATE INDEX IF NOT EXISTS relations_target ON event_relations(target_id,relation)",
+    """CREATE TABLE IF NOT EXISTS model_calls (
+        call_id TEXT PRIMARY KEY, interaction_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
+        model_role TEXT NOT NULL, operation TEXT NOT NULL, legacy_role TEXT, template_version TEXT,
+        input_manifest_ref TEXT, output_ref TEXT, status TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS model_call_attempts (
+        attempt_id TEXT PRIMARY KEY, call_id TEXT NOT NULL REFERENCES model_calls(call_id),
+        attempt_no INTEGER NOT NULL, provider TEXT NOT NULL, model_version TEXT,
+        status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, elapsed_ms BIGINT,
+        input_manifest_ref TEXT, output_ref TEXT, usage_ref TEXT, UNIQUE(call_id,attempt_no))""",
+    """CREATE TABLE IF NOT EXISTS tool_calls (
+        tool_call_id TEXT PRIMARY KEY, interaction_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
+        call_id TEXT REFERENCES model_calls(call_id), tool_name TEXT NOT NULL, args_ref TEXT,
+        intent_ref TEXT, permission_version TEXT, step_id TEXT, status TEXT NOT NULL,
+        result_ref TEXT, snapshot_ref TEXT, artifact_ref TEXT)""",
+    """CREATE TABLE IF NOT EXISTS consumer_offsets (
+        consumer TEXT NOT NULL, mode TEXT NOT NULL, policy_version TEXT NOT NULL, partition_key TEXT NOT NULL,
+        cursor BIGINT NOT NULL DEFAULT 0, lease_owner TEXT, lease_generation BIGINT NOT NULL DEFAULT 0,
+        lease_until TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(consumer,mode,policy_version,partition_key))""",
+    """CREATE TABLE IF NOT EXISTS consumer_results (
+        consumer TEXT NOT NULL, mode TEXT NOT NULL, policy_version TEXT NOT NULL, partition_key TEXT NOT NULL,
+        object_key TEXT NOT NULL, lease_generation BIGINT NOT NULL, outcome TEXT NOT NULL,
+        result_ref TEXT, next_attempt_at TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY(consumer,mode,policy_version,partition_key,object_key))""",
+    """CREATE TABLE IF NOT EXISTS interaction_counters (
+        scope_id TEXT PRIMARY KEY, last_version BIGINT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS interaction_versions (
+        interaction_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
+        scope_id TEXT NOT NULL, source_version BIGINT NOT NULL CHECK(source_version>0),
+        PRIMARY KEY(interaction_id,scope_id), UNIQUE(scope_id,source_version))""",
+    """CREATE TABLE IF NOT EXISTS memory_heads (
+        scope_id TEXT NOT NULL, memory_key TEXT NOT NULL, entry_id TEXT, interaction_id TEXT,
+        source_version BIGINT NOT NULL DEFAULT 0, direct_seq BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY(scope_id,memory_key))""",
+    """CREATE TABLE IF NOT EXISTS memory_evidence (
+        entry_id TEXT NOT NULL, revision BIGINT NOT NULL, scope_id TEXT NOT NULL, memory_key TEXT NOT NULL,
+        interaction_id TEXT NOT NULL REFERENCES interaction_events(interaction_id),
+        source_version BIGINT NOT NULL, fragment TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+        PRIMARY KEY(entry_id,interaction_id))""",
+    "CREATE INDEX IF NOT EXISTS evidence_origin ON memory_evidence(interaction_id)",
+    """CREATE TABLE IF NOT EXISTS memory_reviews (
+        scope_id TEXT NOT NULL, memory_key TEXT NOT NULL, source_key TEXT NOT NULL, reason TEXT NOT NULL,
+        created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending_review',
+        PRIMARY KEY(scope_id,memory_key,source_key,reason))""",
+)
+
+
+def scope_id(repository, scope, subject, owner):
+    # An encoded tuple avoids delimiters, SQL NULL equality and cross-repository collisions.
+    return json.dumps([repository, scope, subject or "", owner or ""], separators=(",", ":"))
+
+
+def record(db, *, source, key, kind, scopes=(), repository=None, owner=None, project=None,
+           task=None, thread=None, occurred_at=None, epoch="live", trace_id=None, revision=1):
+    """Return the original ID on replay, without ever minting a newer version."""
+    identity = uuid.uuid4().hex
+    stamp = now()
+    inserted = db.execute(
+        "INSERT INTO interaction_events(interaction_id,trace_id,kind,occurred_at,recorded_at,"
+        "source,source_key,source_revision,source_epoch,repository,owner_id,project_id,task_id,thread_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,source_key,source_revision) DO NOTHING",
+        (identity, trace_id or task or identity, kind, occurred_at or stamp, stamp, source, key,
+         revision, epoch, repository, owner, project, task, thread),
+    ).rowcount
+    if not inserted:
+        old = db.execute(
+            "SELECT * FROM interaction_events WHERE source=? AND source_key=? AND source_revision=?",
+            (source, key, revision)).fetchone()
+        if (old["kind"], old["repository"], old["owner_id"], old["project_id"], old["task_id"],
+                old["source_epoch"], old["thread_id"]) != (kind, repository, owner, project, task, epoch, thread):
+            raise ValueError("interaction source reused with different identity")
+        return old["interaction_id"]
+    if epoch == "live":
+        # PostgreSQL holds each counter lock to commit. Consistent ordering avoids
+        # deadlocks between overlapping sets of scopes. SQLite uses BEGIN IMMEDIATE.
+        for scope in sorted(set(scopes)):
+            version = db.execute(
+                "INSERT INTO interaction_counters(scope_id,last_version) VALUES(?,1) "
+                "ON CONFLICT(scope_id) DO UPDATE SET last_version=interaction_counters.last_version+1 "
+                "RETURNING last_version", (scope,)).fetchone()["last_version"]
+            db.execute("INSERT INTO interaction_versions(interaction_id,scope_id,source_version) VALUES(?,?,?)",
+                       (identity, scope, version))
+    return identity
+
+
+def task_identity(db, task, *, standalone=False, lock=""):
+    if standalone:
+        return {}
+    row = db.execute("SELECT repository,actor,project_id FROM tasks WHERE id=?" + lock, (task,)).fetchone()
+    return dict(row) if row else {}
+
+
+def record_context(db, *, task, source, key, kind, created, standalone, historical=False):
+    binding = task_identity(db, task, standalone=standalone)
+    repo, owner, project = (binding.get(k) or None for k in ("repository", "actor", "project_id"))
+    scopes = []
+    if repo and owner:
+        if source == "ctx_candidate":
+            # Human-reviewed lessons are shared within the task's project.
+            scopes.append(scope_id(repo, "project", project, None))
+        else:
+            scopes.extend(scope_id(repo, scope, subject, owner) for scope, subject in
+                          (("resident", owner), ("preference", owner), ("task", task), ("project", project))
+                          if subject)
+    return record(db, source=source, key=key, kind=kind, scopes=scopes, repository=repo,
+                  owner=owner, project=project, task=task, occurred_at=created,
+                  epoch="historical" if historical else "live")

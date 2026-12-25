@@ -405,34 +405,18 @@ class TicketManager:
                     changed = result_obj.get("changed_files") or []
                     changed_note = f" Changed files: {', '.join(str(c) for c in changed[:10])}." if changed else ""
                     mem_content = f"Ticket {task_id}: {summary_text}{changed_note}".strip()[:4000]
+                    db.execute("SAVEPOINT ticket_memory")
                     try:
-                        existing_mem = db.execute(
-                            "SELECT id FROM memory_entries WHERE source_ticket_id=? LIMIT 1",
-                            (task_id,),
-                        ).fetchone()
-                        if not existing_mem:
-                            project_id = str(row["project_id"] or "") if "project_id" in row.keys() else ""
-                            db.execute(
-                                "INSERT INTO memory_entries("
-                                "id,repository,kind,title,content,tags,source_ticket_id,source_thread_id,status,created_at,updated_at,project_id"
-                                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (
-                                    uuid.uuid4().hex,
-                                    row["repository"],
-                                    "ticket_summary",
-                                    str(row["title"] or "Task summary")[:200],
-                                    mem_content,
-                                    "auto-candidate",
-                                    task_id,
-                                    thread_id,
-                                    "pending_review",
-                                    stamp,
-                                    stamp,
-                                    project_id or None,
-                                ),
-                            )
+                        self.store.propose_ticket_memory(
+                            db, task_id=task_id, thread_id=thread_id, repository=row["repository"],
+                            project_id=row["project_id"] or None, title=str(row["title"] or "Task summary"),
+                            content=mem_content)
                     except Exception:
-                        pass
+                        # A failed optional proposal must not leave partial provenance
+                        # or abort the enclosing ticket transaction on PostgreSQL.
+                        db.execute("ROLLBACK TO SAVEPOINT ticket_memory")
+                    finally:
+                        db.execute("RELEASE SAVEPOINT ticket_memory")
 
             self.store.log(db, task_id, f"Attempt ended: {status}" + (f"; {error}" if error else ""), "error" if status == "failed" else "info")
             outbox_payload = {

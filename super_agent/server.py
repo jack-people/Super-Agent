@@ -654,6 +654,7 @@ def make_server(app: Application, port: int, token: str, webhook_secret: str = "
                             source_event_seq=data.get("source_event_seq", 0),
                             evidence_refs=data.get("evidence_refs") or [],
                             action=data.get("decision"),
+                            expected_interaction_id=data.get("expected_interaction_id"),
                         )
                         self.send(200, res)
                         return

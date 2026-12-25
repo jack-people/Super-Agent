@@ -2,6 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from tests.memory_support import bind_task
 
 from super_agent.application.memory import MemoryService
 from super_agent.config import Config
@@ -180,6 +181,7 @@ class MemoryS1S7Tests(unittest.TestCase):
         self.assertEqual(second.metrics["cache_prefix_hits"], 1)
 
     def test_m3_worker_commits_one_batch_off_main_path(self):
+        bind_task(self.store, "worker-task")
         manager = JITContextManager(self.context, ContextSettings(enabled=True), task_id="worker-task", owner="owner")
         manager.start_task(task_id="worker-task", goal="inspect", constraints=[], acceptance=[], user_prompt="inspect",
                            instruction_event_id="worker-instruction", first_step={"id": "S1"})
@@ -332,6 +334,7 @@ class MemoryS1S7Tests(unittest.TestCase):
         self.assertTrue(excluded["incremental"])
 
     def test_stage4_auto_publish_is_scope_and_count_limited(self):
+        bind_task(self.store, "publish-task")
         for index in (1, 2):
             info = self.context_store_info("publish-task", f"candidate {index}")
             self.context.append_memory_event("publish-task", f"publish-event-{index}", info_id=info["id"])
