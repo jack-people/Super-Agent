@@ -167,6 +167,9 @@ class TakeoverTests(unittest.TestCase):
         second = SimpleNamespace(renew_lease=lambda **kwargs: {"ok": False})
         executor = DirectModelExecutor.__new__(DirectModelExecutor)
         executor._jit_managers = {("T-S5", "A1"): first, ("T-OTHER", "B1"): second}
+        # A manager lookup alone must not authorize a dispatch it has not claimed.
+        self.assertFalse(executor.renew_context_lease("T-S5", "A1"))
+        self.assertTrue(first.claim_execution(assignment="A1")["ok"])
         self.assertTrue(executor.renew_context_lease("T-S5", "A1"))
         self.assertFalse(executor.renew_context_lease("T-OTHER", "B1"))
         self.assertTrue(executor.renew_context_lease("T-UNKNOWN", "C1"))

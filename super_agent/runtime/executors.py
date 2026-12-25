@@ -260,7 +260,9 @@ class SimulatedExecutor:
         target = workspace / "report.json"
         temporary = workspace / "report.json.tmp"
         temporary.write_bytes(encoded.encode("utf-8"))
-        temporary.replace(target)
+        from ..infrastructure.execution_lease import publication
+        with publication():
+            temporary.replace(target)
         digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
         meta = {"summary": summary, "artifact": str(target), "sha256": digest, "mode": report["mode"]}
         if extra_meta:
@@ -782,6 +784,15 @@ class ConfiguredProcessExecutor:
             pass
 
     def _prepare_worktree(self, task, workspace: Path) -> tuple[Path, str]:
+        from ..infrastructure.execution_lease import current, require
+        session = current()
+        if session:
+            with session.store.tx() as db:
+                require(db)
+                row = db.execute("SELECT workspace FROM tasks WHERE id=?", (session.task,)).fetchone()
+                if (task["id"] != session.task or task.get("assignment_id") != session.assignment
+                        or row["workspace"] != str(workspace)):
+                    raise WorkspaceBindingError("execution workspace does not belong to this assignment")
         reuse_existing = bool(task.get("reuse_existing_workspace"))
         repo_worktree = workspace / "repo"
         binding = self._binding(task)
@@ -922,6 +933,8 @@ class ConfiguredProcessExecutor:
              stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_file:
             if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
                 return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
+            if cancelled() or stopping.is_set():
+                return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             process = subprocess.Popen(argv, cwd=str(repo_worktree), stdin=subprocess.PIPE,
                                        stdout=stdout_file, stderr=stderr_file, text=True,
                                        encoding="utf-8", errors="replace", shell=False, env=env,
@@ -1211,6 +1224,8 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
              stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_file:
             if not task.get("continuation_wave") and getattr(cancelled, "pausing", lambda: False)():
                 return {"status": "queued", "result": task.get("result"), "workspace": str(workspace)}
+            if cancelled() or stopping.is_set():
+                return {"status": "cancelled" if cancelled() else "queued", "workspace": str(workspace)}
             process = subprocess.Popen(
                 argv,
                 cwd=str(repo_worktree),

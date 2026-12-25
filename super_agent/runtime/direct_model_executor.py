@@ -594,7 +594,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 project=task.get("repository") or self.config.repository,
                 lease_seconds=float(getattr(settings, "lease_seconds", 7200.0)),
             )
-            self._jit_managers[(str(task['id']), str(task.get('assignment_id') or ''))] = jit_manager
             resumed = jit_manager.resume()
             resume_status = str(resumed.get("status") or "")
             if resume_status == "no_checkpoint":
@@ -646,6 +645,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             else:
                 raise RuntimeError(
                     f"context_resume_blocked[{resume_status}]: {resumed.get('reason') or resume_status}")
+            # The independent pulse must never renew an unclaimed epoch during restore.
+            self._jit_managers[(str(task['id']), str(task.get('assignment_id') or ''))] = jit_manager
         managed = jit_manager is not None and self.config.executor_review_enabled
         tracked = managed and bool(task.get("requirements"))
         if tracked:

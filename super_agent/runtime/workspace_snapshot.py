@@ -268,7 +268,12 @@ class WorkspaceSnapshotStore:
         target = self.root_dir / f"{snapshot_id}.json"
         tmp = self.root_dir / f".{snapshot_id}.json.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(target)
+        from ..infrastructure.execution_lease import publication
+        try:
+            with publication():
+                tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
         return {
             "snapshot_id": snapshot_id,
             "uri": str(target),

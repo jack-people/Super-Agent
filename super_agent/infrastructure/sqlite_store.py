@@ -220,6 +220,7 @@ class Store(StoreQueries):
         self._ensure_column("assignments", "nudge_count", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("assignments", "last_nudge_at", "TEXT")
         self._ensure_column("assignments", "nudge_log_cursor", "TEXT")
+        self._ensure_column("assignments", "lease_until_ms", "INTEGER")
         # Phase 4: verifiable progress — keep liveness/output/effective progress distinct.
         self._ensure_column("assignments", "effective_progress_at", "TEXT")
         self._ensure_column("assignments", "progress_evidence", "TEXT")

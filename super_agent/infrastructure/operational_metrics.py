@@ -67,7 +67,8 @@ def _queues(db, seconds, backend):
     workers = db.execute(
         "SELECT count(*) AS n, count(CASE WHEN last_seen_at<? THEN 1 END) AS stale, "
         "max(last_seen_at) AS latest FROM worker_nodes WHERE status='alive'", (stamp(-seconds),)).fetchone()
-    late = db.execute("SELECT count(*) AS n FROM assignments WHERE status='running' AND heartbeat_at<?",
+    late = db.execute("SELECT count(*) AS n FROM assignments WHERE status='running' AND "
+                      f"(lease_until_ms<={clock_sql(backend)} OR (lease_until_ms IS NULL AND heartbeat_at<?))",
                       (stamp(-seconds),)).fetchone()
     outbox = db.execute("SELECT count(*) AS n FROM outbound_deliveries WHERE status='pending'").fetchone()
     return {"messages": messages["depth"], "needs_review": messages["review"],

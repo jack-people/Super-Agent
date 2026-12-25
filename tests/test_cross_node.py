@@ -175,7 +175,7 @@ class CrossNodeTests(unittest.TestCase):
             }}
             engine.store.tx = MagicMock()
             engine.store.tx.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = {
-                "status": "running",
+                "status": "running", "lease_until_ms": None, "worker_id": "direct", "cancel_requested": 0,
             }
             executor = Mock()
             workers = Workers(engine, root / "node" / "workspaces", executor=executor)

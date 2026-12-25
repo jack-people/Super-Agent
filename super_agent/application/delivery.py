@@ -1,5 +1,6 @@
 """Authenticated dashboard review of immutable, ticket-scoped deliverables."""
 import base64
+from contextlib import contextmanager
 import difflib
 import logging
 import os
@@ -29,8 +30,18 @@ class DeliveryReview:
         """Publish after commit. A local export error must not retry a completed coding task."""
         try:
             with self.store.tx(write=False) as db:
-                row = db.execute("SELECT result FROM tasks WHERE id=?", (ticket,)).fetchone()
+                row = db.execute("SELECT result FROM tasks WHERE id=? AND status='ready_for_review' "
+                                 "AND current_assignment_id IS NULL", (ticket,)).fetchone()
                 result = json.loads(row["result"] or "{}") if row else {}
+                from ..infrastructure.execution_lease import current
+                session = current()
+                if session and result and not db.execute(
+                        "SELECT 1 FROM artifacts r JOIN assignments a ON a.id=r.assignment_id "
+                        "WHERE r.ticket_id=? AND a.ticket_id=r.ticket_id AND a.id=? AND a.worker_id=? "
+                        "AND a.status='succeeded' AND r.kind='workspace-snapshot' AND r.uri=? AND r.sha256=?",
+                        (ticket, session.assignment, session.worker, result.get("snapshot_uri"),
+                         result.get("snapshot_sha256"))).fetchone():
+                    return
             if isinstance(result, dict) and result.get("snapshot_id"):
                 self.handle(ticket, {"action": "export", "digest": result.get("snapshot_sha256")})
         except Exception:
@@ -50,7 +61,17 @@ class DeliveryReview:
                 "WHERE l.work_id=? AND (t.created_at<? OR (t.created_at=? AND t.id<=?))",
                 (work["id"], task["created_at"], task["created_at"], task["id"]),
             ).fetchone()["n"]
-        return self.outputs.publish(work["goal"], work["id"], number, task["id"], digest, files)
+        @contextmanager
+        def commit_export():
+            with self.store.tx() as db:
+                self.store.lock_task(db, task["id"])
+                current, _, _ = self._ticket(db, task["id"], digest)
+                if (current["result"] != task["result"] or current["attempt"] != task["attempt"]
+                        or current["current_assignment_id"]):
+                    raise UserError("交付归属已变化，请刷新后重试。")
+                yield
+
+        return self.outputs.publish(work["goal"], work["id"], number, task["id"], digest, files, guard=commit_export)
 
     def _ticket(self, db, ticket, digest):
         row = db.execute(

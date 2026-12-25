@@ -28,6 +28,8 @@ def check_schema(db):
         raise UserError("Missing PostgreSQL tables. Run --initialize-db before starting split services")
     from .job_leases import COLUMNS
     db.execute("SELECT " + ",".join(COLUMNS) + " FROM background_jobs LIMIT 0")
+    db.execute("SELECT lease_until_ms FROM assignments LIMIT 0")
+    db.execute("SELECT assignment_id FROM budget_entries LIMIT 0")
 
 
 class PostgresStore(StoreQueries):
@@ -81,7 +83,7 @@ class PostgresStore(StoreQueries):
         lock_key = int.from_bytes(hashlib.sha256(key_material).digest()[:8], "big", signed=True)
         db.execute("SELECT pg_advisory_xact_lock(?)", (lock_key,))
 
-    def next_queued_task(self, db):
+    def next_queued_task(self, db, *, repository=None):
         """Claim candidates with a PostgreSQL row lock.
 
         SKIP LOCKED lets concurrent workers/processes move on rather than wait
@@ -89,10 +91,10 @@ class PostgresStore(StoreQueries):
         Dispatcher.claim commits its task + Assignment + Subscription writes.
         """
         return db.execute(
-            "SELECT * FROM tasks WHERE status='queued' "
+            "SELECT * FROM tasks WHERE status='queued' " + ("AND repository=? " if repository else "") +
             "AND (next_retry_at IS NULL OR next_retry_at <= %s) "
             "ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED",
-            (now(),),
+            (repository, now()) if repository else (now(),),
         ).fetchone()
 
     def _migrate(self):
@@ -151,6 +153,7 @@ class PostgresStore(StoreQueries):
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS nudge_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS last_nudge_at TEXT",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS nudge_log_cursor TEXT",
+            "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS lease_until_ms BIGINT",
             # Phase 4: verifiable progress — liveness/output/effective progress are distinct.
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS effective_progress_at TEXT",
             "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS progress_evidence TEXT",

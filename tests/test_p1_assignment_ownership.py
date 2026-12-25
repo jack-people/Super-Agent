@@ -186,7 +186,13 @@ class AssignmentOwnershipTests(unittest.TestCase):
         first_assignment = self._task(task_id)["current_assignment_id"]
         self.assertTrue(first_assignment)
 
+        # Startup recovery cannot steal a live managed dispatch. Expire it
+        # through the same locked recovery path used after a lost heartbeat.
         self.engine.recover()
+        self.assertEqual(self._task(task_id)["current_assignment_id"], first_assignment)
+        with self.store.tx() as db:
+            db.execute("UPDATE assignments SET lease_until_ms=0 WHERE id=?", (first_assignment,))
+        self.app.watchdog.inspect_once()
         second = self.engine.claim("worker-b")
         self.assertIsNotNone(second)
         outbox_before = len(self._status_changed(task_id))

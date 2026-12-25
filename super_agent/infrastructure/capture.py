@@ -138,6 +138,8 @@ def _send(call, result, client, payload, budget, request_bytes):
     if pooled and request_bytes is None:
         request_bytes = len(json.dumps(payload, default=str).encode())
     with (scope.store.independent_tx() if pooled else scope.store.tx()) as db:
+        from .execution_lease import require
+        require(db)
         if scope.channel == "memory":
             from .memory_feed import check_send
             check_send(db, scope)
@@ -315,6 +317,8 @@ class Tool:
     def start(self, intent=None):
         if self.scope:
             with self.scope.store.tx() as db:
+                from .execution_lease import require
+                require(db)
                 self.scope.event(db, "tool.started", self.key, parent=self.event, relation="execution")
                 db.execute("UPDATE tool_calls SET status='started',intent_ref=? WHERE tool_call_id=?",
                            (intent, self.key))
@@ -369,6 +373,8 @@ def authorized(name, arguments, permissions):
     if not tool or not tool.scope:
         return None
     with tool.scope.store.tx() as db:
+        from .execution_lease import require
+        require(db)
         event, _ = tool.scope.event(db, "tool.authorized", uuid.uuid4().hex, {
             "tool": name, "arguments": arguments, "permissions": sorted(permissions or ()),
         }, parent=tool.event, relation="dispatch")

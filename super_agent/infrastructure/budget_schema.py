@@ -41,6 +41,7 @@ _SCHEMA = (
               WHEN status='released' THEN TRUE ELSE reserved_tokens IS NOT NULL AND reserved_nano_usd IS NOT NULL END))""",
     # Historical auxiliary rows have no billing date. No legacy row has a start time.
     "ALTER TABLE budget_entries ALTER COLUMN billing_day DROP NOT NULL, ALTER COLUMN started_at DROP NOT NULL",
+    "ALTER TABLE budget_entries ADD COLUMN IF NOT EXISTS assignment_id TEXT",
     """DO $$ BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='budget_entries'::regclass
                        AND conname='budget_charge_day') THEN

@@ -1,3 +1,8 @@
+from contextlib import nullcontext
+import hashlib
+import socket
+import uuid
+from ..infrastructure import execution_lease
 from ..infrastructure.traffic import count_event
 from ..infrastructure import journal
 import json
@@ -19,6 +24,8 @@ from .startup_timing import measure_worker, mark_timing
 def execution_state(engine, task_id, assignment_id):
     """Read authority again at model and tool boundaries, including after sandbox waits."""
     with engine.store.tx(write=False) as db:
+        if not execution_lease.owns(db, engine.store, task_id, assignment_id):
+            return None
         task = db.execute(
             "SELECT t.* FROM tasks t JOIN assignments a ON a.id=t.current_assignment_id "
             "WHERE t.id=? AND a.id=? AND a.status='running' AND t.status='running' AND t.cancel_requested=0",
@@ -45,6 +52,8 @@ class Workers:
         self.directory = directory
         self.stop = threading.Event()
         self.threads = []
+        self.node = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
+        self.instance = uuid.uuid4().hex
         self.snapshot_dir = snapshot_dir
         self.context_store = context_store
         self.executor = executor or self.build_executor(engine.config)
@@ -86,10 +95,15 @@ class Workers:
 
     def start(self):
         # A detached worker cannot infer that other workers stopped when it restarted.
+        cfg = self.engine.config
+        if (cfg.runtime_role == "worker" and self.engine.store.backend == "postgresql"
+                and cfg.executor_mode == "direct_model"
+                and not getattr(getattr(self.engine.store, "budget_ledger", None), "postgres", False)):
+            raise UserError("独立 PostgreSQL 模型 Worker 需要已启用的共享 PostgreSQL 预算账本")
         if getattr(self.engine.config, "runtime_role", "all") == "all":
             self.engine.recover()
         for i in range(self.engine.config.workers):
-            thread = threading.Thread(target=self.loop, name=f"agent-worker-{i + 1}", daemon=False)
+            thread = threading.Thread(target=self.loop, args=(i + 1,), name=self.identity(i + 1), daemon=False)
             thread.start()
             self.threads.append(thread)
 
@@ -112,19 +126,41 @@ class Workers:
             except Exception:
                 count_event(self.engine.store, "heartbeat_failures")
 
-    def loop(self):
-        worker_id = threading.current_thread().name
+    def identity(self, slot):
+        return f"worker:{self.node}:{os.getpid()}:{self.instance}:{slot}"
+
+    def _pulse(self, session):
+        """Quiet waits keep the lease, never claim progress or consume instructions."""
+        try:
+            if not self.engine.heartbeat(session.task, session.assignment):
+                return False
+            renew = getattr(self.executor, "renew_context_lease", None)
+            if callable(renew) and not renew(session.task, session.assignment):
+                count_event(self.engine.store, "worker_lease_failures")
+                return False
+            self._touch_worker_node(session.worker)
+        except Exception:
+            # A transient outage is retryable only until the database deadline.
+            count_event(self.engine.store, "worker_lease_failures")
+        return True
+
+    def loop(self, slot=None):
+        worker_id = self.identity(slot or threading.get_ident())
         self._touch_worker_node(worker_id, status="alive")
         idle_ticks = 0
         retry_delay = 1
         try:
             while not self.stop.is_set():
                 traffic = getattr(self.engine.store, "traffic", None)
-                if traffic and (not traffic.executor_available or not traffic.model_allowed("executor")):
+                if traffic and (not traffic.can_write() or not traffic.executor_available
+                                or not traffic.model_allowed("executor")):
                     self.stop.wait(1)
                     self._touch_worker_node(worker_id)
                     continue
-                with self.engine.execution_operation():
+                timeout = self.engine.config.heartbeat_timeout
+                session = execution_lease.Execution(self.engine.store, worker_id,
+                                                     timeout if isinstance(timeout, (int, float)) else 20, self._pulse)
+                with self.engine.execution_operation(), session.lifetime():
                     try:
                         task = self.engine.claim(worker_id=worker_id)
                         if task and os.getenv("SA_TIMING_DIR") and self.engine.config.executor_mode == "direct_model":
@@ -141,8 +177,14 @@ class Workers:
                         try:
                             self.execute(task)
                         except Exception as exc:
-                            self.engine.finish(task["id"], "failed", error=f"{type(exc).__name__}: {exc}"[:1000],
-                                               assignment_id=task.get("assignment_id"))
+                            try:
+                                self.engine.finish(task["id"], "failed", error=f"{type(exc).__name__}: {exc}"[:1000],
+                                                   assignment_id=task.get("assignment_id"))
+                            except Exception as failure:
+                                # A lost commit acknowledgement must not kill the consumer or replay effects.
+                                logging.getLogger(__name__).warning("%s finish unavailable (%s)", worker_id,
+                                                                   type(failure).__name__)
+                                failed = True
                 if failed:
                     self.stop.wait(retry_delay)
                     retry_delay = min(5, retry_delay * 2)
@@ -181,22 +223,18 @@ class Workers:
         if not assignment_id:
             return
 
+        session = execution_lease.current()
+        if session:
+            # Keep the full dispatch UUID without stacking two UUIDs on Windows.
+            directory = self.directory / assignment_id[:2] / assignment_id
+
         def _task_row():
             return self.engine.store.task(task["id"])["task"]
 
         def _owns_task() -> bool:
-            """Re-check that this assignment still owns the task before any work."""
-            row = _task_row()
-            if row["status"] not in ("running", "pausing"):
-                return False
-            if str(row["current_assignment_id"] or "") != str(assignment_id):
-                return False
             with self.engine.store.tx(write=False) as db:
-                owned = db.execute(
-                    "SELECT status FROM assignments WHERE id=? AND ticket_id=?",
-                    (assignment_id, task["id"]),
-                ).fetchone()
-            return bool(owned and owned["status"] == "running")
+                return execution_lease.owns(db, self.engine.store, task["id"], assignment_id,
+                                            worker=task.get("worker_id"))
 
         def _audit_stale(reason: str) -> None:
             short = str(assignment_id or "unknown")[:12]
@@ -234,9 +272,15 @@ class Workers:
                                    assignment_id=assignment_id)
                 return
 
-        if "checkpoint_stage" in task:
-            directory = directory.with_name("r-" + assignment_id[:8])
+        if session or "checkpoint_stage" in task:
+            if not session:
+                directory = directory.with_name("r-" + assignment_id[:8])
+            if directory.resolve() != self.directory.resolve() / directory.relative_to(self.directory) or directory.exists():
+                raise RuntimeError("invalid or reused assignment workspace")
             with self.engine.store.tx() as db:
+                if not execution_lease.owns(db, self.engine.store, task["id"], assignment_id,
+                                            worker=task.get("worker_id"), lock=True):
+                    return
                 cursor = db.execute(
                     "UPDATE tasks SET workspace=? WHERE id=? AND status IN ('running','pausing') "
                     "AND current_assignment_id=?",
@@ -285,7 +329,7 @@ class Workers:
                         ack_event(ev)
             return pulled
 
-        lease_lost = threading.Event()
+        lease_lost = session.lost if session else threading.Event()
         hb_ticks = 0
 
         def _stop_if_not_owner() -> bool:
@@ -307,6 +351,11 @@ class Workers:
             return ok
 
         def heartbeat(output_bytes: int = 0, force_progress: bool = False):
+            # Sandbox helpers may call from a thread without the caller's ContextVars.
+            with session.bind() if session else nullcontext():
+                return report_progress(output_bytes, force_progress)
+
+        def report_progress(output_bytes, force_progress):
             nonlocal hb_ticks
             if assignment_id:
                 hb_ticks += 1
@@ -327,7 +376,7 @@ class Workers:
                 # together. A lost lease / drifted epoch stops new work; the
                 # executor's guarded write paths re-check the live lease as well.
                 renew = getattr(self.executor, "renew_context_lease", None)
-                if callable(renew) and not renew_lease(renew, str(task["id"]), str(assignment_id)):
+                if alive is not False and callable(renew) and not renew_lease(renew, str(task["id"]), str(assignment_id)):
                     lease_lost.set()
                     try:
                         with self.engine.store.tx() as db:
@@ -436,6 +485,9 @@ class Workers:
             # Completion trust comes from the assignment id verified in the
             # transaction, never from the thread that happens to call finish().
             with journal.for_task(self.engine.store, current_task["id"], assignment_id, current_task["attempt"]):
+                if session:
+                    with self.engine.store.tx() as db:
+                        execution_lease.require(db)
                 return self.executor.execute(current_task, directory, **executor_kwargs)
 
         # Drain any follow-up events that arrived between claim() and execute()
@@ -526,6 +578,8 @@ class Workers:
 
         if _stop_if_not_owner():
             return
+        if session:
+            self._verify_workspace(task, directory, result)
         mark_timing('finish_start')
         self.engine.finish(
             task["id"], result.get("status", "failed"),
@@ -536,3 +590,26 @@ class Workers:
             assignment_id=assignment_id,
         )
         mark_timing("finish_done", status=result.get("status"))
+
+    def _verify_workspace(self, task, directory, result):
+        if result.get("workspace") and result["workspace"] != str(directory):
+            raise RuntimeError("workspace owner mismatch")
+        if result.get("status") not in ("ready_for_review", "accepted") or not result.get("result"):
+            return
+        meta = json.loads(result["result"])
+        if not isinstance(meta, dict):
+            raise RuntimeError("invalid result")
+        for key, expected in (("artifact", "report.json"), ("worktree", "repo")):
+            if meta.get(key):
+                path = directory / expected
+                if Path(meta[key]).resolve() != path.absolute() or not path.exists():
+                    raise RuntimeError("artifact owner mismatch")
+        if meta.get("artifact") and meta.get("sha256") != hashlib.sha256((directory / "report.json").read_bytes()).hexdigest():
+            raise RuntimeError("report digest mismatch")
+        if any(meta.get(k) for k in ("snapshot_id", "snapshot_sha256", "snapshot_uri")):
+            artifacts = self.engine.router.artifacts
+            manifest = artifacts.manifest(task["id"], meta["snapshot_id"], meta["snapshot_sha256"])
+            expected = artifacts.snapshots.root_dir / (meta["snapshot_id"] + ".json")
+            if (manifest.get("request_id") != f"{task['id']}:{task['assignment_id']}"
+                    or Path(meta["snapshot_uri"]).resolve() != expected.resolve()):
+                raise RuntimeError("snapshot owner mismatch")

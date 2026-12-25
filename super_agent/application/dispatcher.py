@@ -1,4 +1,5 @@
 """Dispatcher: atomically creates an Assignment for a queued Ticket after Mandate verification."""
+from ..infrastructure import execution_lease
 import json
 import uuid
 from ..config import Config
@@ -87,10 +88,17 @@ class Dispatcher:
         self.memory = memory
 
     def claim(self, worker_id=None):
+        session = execution_lease.current()
+        if session and (session.worker != worker_id or session.store is not self.store or session.task):
+            raise execution_lease.ExecutionLost("invalid worker claim")
         with self.store.tx() as db:
-            row = self.store.next_queued_task(db)
+            row = (self.store.next_queued_task(db, repository=self.config.repository)
+                   if session else self.store.next_queued_task(db))
             if row is None:
                 return None
+            ledger = getattr(self.store, "budget_ledger", None)
+            if session and getattr(ledger, "postgres", False):
+                ledger.check_policy(db)
             task = dict(row)
             stamp = now()
             checkpoint = db.execute(
@@ -150,7 +158,7 @@ class Dispatcher:
             if checkpoint:
                 db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task["id"],))
             assignment_id = uuid.uuid4().hex
-            db.execute("UPDATE tasks SET status='running',attempt=?,current_assignment_id=?,updated_at=? WHERE id=?",
+            db.execute("UPDATE tasks SET status='running',workspace=NULL,next_retry_at=NULL,attempt=?,current_assignment_id=?,updated_at=? WHERE id=?",
                        (task["attempt"], assignment_id, stamp, task["id"]))
             db.execute("UPDATE tickets SET status='in_progress',updated_at=? WHERE id=?", (stamp, task["id"]))
             ticket = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task["id"],)).fetchone()
@@ -161,13 +169,18 @@ class Dispatcher:
             prev_snapshot_id = thread_row["last_snapshot_id"] if thread_row and "last_snapshot_id" in thread_row.keys() else None
 
             worker_id = worker_id or "worker-default"
+            deadline = None
+            if session:
+                ms = execution_lease.database_ms(db, self.store.backend)
+                stamp = execution_lease.timestamp(ms)
+                deadline = ms + session.duration
             db.execute(
                 "INSERT INTO assignments("
                 "id,ticket_id,executor_type,worker_id,status,attempt_no,started_at,heartbeat_at,progress_at,"
-                "last_output_bytes,parent_conversation_id,created_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,0,?,?)",
+                "last_output_bytes,parent_conversation_id,created_at,lease_until_ms"
+                ") VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?)",
                 (assignment_id, task["id"], self.config.executor_mode, worker_id, "running",
-                 task["attempt"], stamp, stamp, stamp, parent_conv_id, stamp),
+                 task["attempt"], stamp, stamp, stamp, parent_conv_id, stamp, deadline),
             )
             db.execute("INSERT INTO assignment_attempts(id,assignment_id,attempt_no,started_at,status) VALUES(?,?,?,?,?)",
                        (uuid.uuid4().hex, assignment_id, task["attempt"], stamp, "running"))
@@ -308,6 +321,8 @@ class Dispatcher:
             db.execute("INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                        (uuid.uuid4().hex, "assignment.started", assignment_id, json.dumps({"ticket_id": task["id"], "assignment_id": assignment_id}), "pending", stamp))
 
+        if session:
+            session.start(task["id"], assignment_id)
         # Resolve the immutable workspace binding OUTSIDE the claim transaction: Git
         # reads (baseline verification) must never run while the store lock is held.
         if task.get("resume_error"):
@@ -355,16 +370,23 @@ class Dispatcher:
         ticket_id = task["id"]
         error_text = f"{prefix}: {reason}"
         with self.store.tx() as db:
-            db.execute(
-                "UPDATE tasks SET status='blocked',error=?,current_assignment_id=NULL,updated_at=? WHERE id=? AND status='running'",
-                (error_text, stamp, ticket_id),
+            if not execution_lease.owns(db, self.store, ticket_id, task["assignment_id"],
+                                        worker=task["worker_id"], lock=True):
+                return
+            changed = db.execute(
+                "UPDATE tasks SET status='blocked',error=?,current_assignment_id=NULL,updated_at=? WHERE id=? AND status='running' AND current_assignment_id=?",
+                (error_text, stamp, ticket_id, task["assignment_id"]),
             )
+            if not changed.rowcount:
+                return
             db.execute("UPDATE tickets SET status='blocked',updated_at=? WHERE id=?", (stamp, ticket_id))
             db.execute(
                 "UPDATE assignments SET status='failed',ended_at=?,error=? "
-                "WHERE ticket_id=? AND status='running'",
-                (stamp, error_text, ticket_id),
+                "WHERE id=? AND ticket_id=? AND status='running'",
+                (stamp, error_text, task["assignment_id"], ticket_id),
             )
+            db.execute("UPDATE assignment_attempts SET status='failed',ended_at=?,error=? "
+                       "WHERE assignment_id=? AND status='running'", (stamp, error_text, task["assignment_id"]))
             db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (task.get("assignment_id"),))
             self.store.log(db, ticket_id, f"Claim blocked: {error_text}.", "error")
             db.execute(

@@ -33,6 +33,8 @@ Windows 可以用 `./run.ps1 -Database postgres -Config runtime.json -Initialize
 
 ## 探测与故障处理
 
+多进程扩容、账本要求、失联判定与回退步骤见 [Worker 扩容与接管](worker-scaling.md)。
+
 独立 API 的两个探针允许回环直连的无参数 GET，不返回任务详情、认证信息或数据库地址。内部主机继续使用原运维接口。
 
 | 探测或场景 | 行为 |

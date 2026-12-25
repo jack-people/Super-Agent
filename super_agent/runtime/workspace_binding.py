@@ -192,6 +192,15 @@ def resolve_task_binding(
     )
     if persist:
         with store.tx() as db:
+            from ..infrastructure.execution_lease import owns
+            store.lock_task(db, task["id"])
+            current = db.execute("SELECT status FROM tasks WHERE id=?", (task["id"],)).fetchone()
+            if (not current or (current["status"] != "claimed"
+                    and not owns(db, store, task["id"], assignment_id, worker=task.get("worker_id")))):
+                raise WorkspaceBindingError("assignment no longer owns this workspace")
+            if not db.execute("SELECT 1 FROM projects WHERE id=? AND status='active' AND binding_version=?",
+                              (project_id, project_version)).fetchone():
+                raise WorkspaceBindingError("project binding changed during resolution")
             db.execute(
                 "UPDATE tasks SET base_commit=? WHERE id=? AND (base_commit IS NULL OR base_commit='')",
                 (base_commit, task["id"]),

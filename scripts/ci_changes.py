@@ -73,6 +73,10 @@ FEATURES = (
     ("*/application/router.py */application/intent.py */application/decision.py */application/engine.py",
      "direct_answers route_trace_integration recovery_routing tool_planning authorization_chain"),
     ("*/application/dispatcher.py */runtime/workers.py", "worker_claim_retry p1_assignment_ownership p1_concurrency"),
+    ("*/infrastructure/execution_lease.py */runtime/workers.py */application/dispatcher.py "
+     "*/application/ticket_manager.py */infrastructure/store_queries.py */watchdog/service.py "
+     "*/runtime/context/storage.py */infrastructure/postgres_budget.py */runtime/output_store.py",
+     "worker_scaling worker_claim_retry p1_assignment_ownership recovery_policy service_roles delivery"),
     ("*/application/*recovery* */application/inbox.py", "recovery_policy recovery_routing resume_safety"),
     ("*/application/*manager.py */application/*subscription* */application/event_bus.py",
      "subscription_policy subscription_wiring full_duplex"),

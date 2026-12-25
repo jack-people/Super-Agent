@@ -137,7 +137,15 @@ class TicketManager:
 
     def recover(self):
         with self.store.tx() as db:
-            for row in db.execute("SELECT * FROM tasks WHERE status IN ('running','queued','pausing')").fetchall():
+            lock = " FOR UPDATE SKIP LOCKED" if self.store.backend == "postgresql" else ""
+            for row in db.execute("SELECT * FROM tasks WHERE status IN ('running','queued','pausing')" + lock).fetchall():
+                # Only the watchdog may expire independently running workers on startup.
+                if row["repository"] != self.config.repository:
+                    continue
+                if row["current_assignment_id"] and db.execute(
+                        "SELECT 1 FROM assignments WHERE id=? AND lease_until_ms IS NOT NULL",
+                        (row["current_assignment_id"],)).fetchone():
+                    continue
                 if row["cancel_requested"]:
                     state, error = "cancelled", None
                 elif row["status"] == "pausing":
@@ -285,6 +293,15 @@ class TicketManager:
                 if owned["status"] != "running":
                     self._audit_rejected_finish(db, task_id, assignment_id, "assignment_not_running", row["status"])
                     return
+                from ..infrastructure import execution_lease
+                if not execution_lease.owns(db, self.store, task_id, assignment_id):
+                    self._audit_rejected_finish(db, task_id, assignment_id, "execution_lease_lost", row["status"])
+                    return
+                if execution_lease.current() and workspace and workspace != row["workspace"]:
+                    self._audit_rejected_finish(db, task_id, assignment_id, "workspace_mismatch", row["status"])
+                    return
+                if execution_lease.current():
+                    execution_lease.release_context(db, task_id, assignment_id)
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
             elif row["actor"].startswith("v1:") and (

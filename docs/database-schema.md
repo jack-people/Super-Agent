@@ -23,6 +23,8 @@ SQLite 状态库默认为 `log/super-agent.sqlite`（WAL 模式）。飞书收�
 
 ## 2. 表分组
 
+Worker 扩容通过增量迁移增加 `assignments.lease_until_ms`，用数据库时钟的毫秒时间戳记录每次派发的截止时间。历史派发为 NULL。PostgreSQL 的 `budget_entries.assignment_id` 标识申请额度的原派发，旧账、导入项和非执行调用可为空。分离部署先执行 `--initialize-db`，再启动同版服务。详见[执行权与账本](worker-scaling.md)。
+
 启用 FTS5 的新建 SQLite 库共 83 张表（含内部影子表）。
 
 ### 调度与交互（控制面）

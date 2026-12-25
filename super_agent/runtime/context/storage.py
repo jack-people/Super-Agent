@@ -388,6 +388,9 @@ class ContextStore:
             yield active
             return
         with self.store.tx(write=write) as db:
+            if write:
+                from ...infrastructure import execution_lease
+                execution_lease.require(db, allow_cancel=True)
             yield db
 
     @contextmanager
@@ -496,13 +499,13 @@ class ContextStore:
                 return {"ok": False, "reason": "no_state"}
             state = TaskState.from_dict(json.loads(row["state_json"]))
             epoch = int(getattr(state, "epoch", 0) or 0)
-            if epoch != int(expected_epoch):
+            if epoch != int(expected_epoch) or (assignment and state.assignment != assignment):
                 return {"ok": False, "reason": "epoch_mismatch", "epoch": epoch}
             revision = int(row["revision"])
             result = db.execute(
                 "UPDATE ctx_task_states SET lease_until=?,updated_at=? "
-                "WHERE task_id=? AND revision=? AND lease_owner=? AND NOT (lease_until>? AND lease_until<=?)",
-                (until, now(), task_id, revision, owner, now(), now()),
+                "WHERE task_id=? AND revision=? AND lease_owner=? AND lease_until>?",
+                (until, now(), task_id, revision, owner, now()),
             )
             if not getattr(result, "rowcount", 0):
                 return {"ok": False, "reason": "lease_lost"}

@@ -55,7 +55,7 @@ class Repository(Protocol):
         """Order admission and summary writes against changes to an existing Thread."""
         ...
 
-    def next_queued_task(self, db: Any) -> Any:
+    def next_queued_task(self, db: Any, *, repository: str | None = None) -> Any:
         """Select and lock the next queued task within the caller transaction."""
         ...
 
@@ -91,7 +91,7 @@ class Repository(Protocol):
     def assignments(self, ticket_id: str | None = None) -> list[dict[str, Any]]:
         ...
 
-    def heartbeat(self, assignment_id: str) -> None:
+    def heartbeat(self, assignment_id: str) -> bool:
         ...
 
     def record_progress(self, assignment_id: str, output_bytes: int = 0, force_progress: bool = False,

@@ -25,7 +25,7 @@ class OutputStore:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def publish(self, goal, work_id, number, ticket, digest, files):
+    def publish(self, goal, work_id, number, ticket, digest, files, *, guard=None):
         if (not all(re.fullmatch("[a-f0-9]{32}", value) for value in (work_id, ticket))
                 or not re.fullmatch("[a-f0-9]{64}", digest) or type(number) is not int or number < 1):
             raise UserError("交付版本信息无效。")
@@ -53,5 +53,11 @@ class OutputStore:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as handle:
                     handle.write(content)
-            stage.rename(version)
+            from contextlib import nullcontext
+            with guard() if guard else nullcontext():
+                if version.exists():
+                    if not (version / "project").is_dir() or not (version / "delivery.zip").is_file():
+                        raise UserError("交付目录已存在且内容不完整，未覆盖。")
+                    return version
+                stage.rename(version)
         return version

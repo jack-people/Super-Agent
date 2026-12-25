@@ -7,6 +7,7 @@ import re
 import uuid
 
 from .budget_schema import VERSION
+from . import execution_lease
 from .capture import attempt_id as current_attempt
 from ..domain.clock import now
 from ..domain.errors import UserError
@@ -76,6 +77,9 @@ class PostgresLedger:
         if limit is not None and row["policy"] != policy(self.config, limit):
             raise UserError("PostgreSQL budget policy mismatch")
         return row["day"]
+
+    def check_policy(self, db):
+        self._identity(db, write=True, limit=self.limit())
 
     def limit(self):
         return task_token_limit(self.directory, self.config.executor_task_tokens)
@@ -149,8 +153,10 @@ class PostgresLedger:
                     or used["tokens"] + estimate > cfg.memory_shadow_daily_tokens):
                 raise BudgetExceeded("memory_shadow_limit")
         db.execute("INSERT INTO budget_entries(ledger_id,attempt_id,call_id,kind,task_id,trace_id,provider,"
-                   "role,billing_day,status,reserved_tokens,shadow) VALUES(?,?,?,'activity',?,?,?,?,?,'pending',?,?)",
-                   (self.id, key, call, scope.task, scope.trace, provider, role, day, estimate, shadow))
+                   "role,billing_day,status,reserved_tokens,shadow,assignment_id) "
+                   "VALUES(?,?,?,'activity',?,?,?,?,?,'pending',?,?,?)",
+                   (self.id, key, call, scope.task, scope.trace, provider, role, day, estimate, shadow,
+                    getattr(scope, "assignment", None)))
 
     def finish_attempt(self, db, key, inputs, outputs, reported_total=None):
         # Written with the journal result. If result logging fails, the pending
@@ -262,13 +268,14 @@ class PostgresLedger:
         return self._settle(key, inputs, outputs, operator=operator, evidence=evidence, release=not_sent,
                             confirmed_nano_usd=confirmed_nano_usd)
 
-    def _settle(self, key, inputs, outputs, *, task=None, operator=None, evidence=None, release=False,
+    def _settle(self, key, inputs, outputs, *, task=None, assignment=None, operator=None, evidence=None, release=False,
                 confirmed_nano_usd=None):
         conflict = False
         with self.store.independent_tx() as db:
             self._identity(db, write=True)
             old = self.lookup(key, db=db)
-            if not old or (task is not None and (old["task_id"] != task or old["kind"] != "charge")):
+            if not old or (task is not None and (old["task_id"] != task or old["kind"] != "charge"
+                                                or old["assignment_id"] != assignment)):
                 raise BudgetExceeded("reservation_mismatch")
             if old["kind"] == "charge":
                 _quota(db, self.id, old["billing_day"], old["task_id"])
@@ -394,6 +401,8 @@ class PostgresBudget(WorkerBudget):
             raise BudgetExceeded("missing_task")
         self.ledger = ledger
         self.task_id = task
+        self.execution = execution_lease.current()
+        self.assignment = self.execution.assignment if self.execution else None
         self.config = config
         self.provider = provider
         self.role = role
@@ -412,6 +421,7 @@ class PostgresBudget(WorkerBudget):
             validate_estimate(request_bytes, max_output)
             row = self.ledger.lookup(current_attempt())
             if (not row or row["task_id"] != self.task_id or row["kind"] != "charge"
+                    or row["assignment_id"] != self.assignment
                     or row["status"] != "pending" or row["provider"] != self.provider or row["role"] != self.role
                     or row["reserved_output"] < max_output
                     or row["reserved_tokens"] - row["reserved_output"] < request_bytes + self.INPUT_MARGIN):
@@ -424,16 +434,27 @@ class PostgresBudget(WorkerBudget):
     def reserve_in(self, db, request_bytes, max_output, key, call, trace=None):
         validate_estimate(request_bytes, max_output)
         ledger = self.ledger
+        if self.execution is not execution_lease.current():
+            raise BudgetExceeded("execution_owner_mismatch")
+        if self.execution:
+            if self.execution.task != self.task_id or self.execution.store is not ledger.store:
+                raise BudgetExceeded("execution_owner_mismatch")
+            execution_lease.require(db)
+        elif db.execute("SELECT 1 FROM assignments WHERE ticket_id=? AND lease_until_ms IS NOT NULL LIMIT 1",
+                        (self.task_id,)).fetchone():
+            raise BudgetExceeded("missing_execution_owner")
         if policy(self.config, self.config.executor_task_tokens) != policy(ledger.config, ledger.limit()):
             raise BudgetExceeded("budget_policy_mismatch")
         day = ledger._identity(db, write=True, limit=self.config.executor_task_tokens)
         _quota(db, ledger.id, day, self.task_id)
+        # Waiting for a shared day quota can outlast this worker's lease.
+        execution_lease.require(db)
         required = request_bytes + self.INPUT_MARGIN + max_output
         previous = ledger.lookup(key, db=db)
         if previous:
-            if (previous["kind"], previous["task_id"], previous["call_id"], previous["provider"], previous["role"],
+            if (previous["kind"], previous["task_id"], previous["assignment_id"], previous["call_id"], previous["provider"], previous["role"],
                     previous["reserved_tokens"], previous["reserved_output"]) != (
-                    "charge", self.task_id, call, self.provider, self.role, required, max_output):
+                    "charge", self.task_id, self.assignment, call, self.provider, self.role, required, max_output):
                 raise BudgetExceeded("attempt_conflict")
             return key  # Database replay only. Transport always creates a new key.
         if db.execute("SELECT 1 FROM budget_entries WHERE ledger_id=? AND call_id=? "
@@ -447,11 +468,11 @@ class PostgresBudget(WorkerBudget):
         unpriced = self.provider == "codex" or (self.provider or "").startswith("custom-")
         db.execute("""
             INSERT INTO budget_entries(ledger_id,attempt_id,call_id,kind,task_id,trace_id,provider,role,billing_day,
-                status,reserved_tokens,reserved_output,reserved_nano_usd,input_price,output_price)
-            VALUES(?,?,?,'charge',?,?,?,?,?,'pending',?,?,?,?,?)""",
+                status,reserved_tokens,reserved_output,reserved_nano_usd,input_price,output_price,assignment_id)
+            VALUES(?,?,?,'charge',?,?,?,?,?,'pending',?,?,?,?,?,?)""",
             (ledger.id, key, call, self.task_id, trace, self.provider, self.role, day, required, max_output, charge,
              0 if unpriced else Decimal(str(self.config.executor_input_usd_per_million)),
-             0 if unpriced else Decimal(str(self.config.executor_output_usd_per_million))))
+             0 if unpriced else Decimal(str(self.config.executor_output_usd_per_million)), self.assignment))
         return key
 
     def settle(self, reservation, usage):
@@ -462,7 +483,8 @@ class PostgresBudget(WorkerBudget):
             with self.ledger.store.independent_tx() as db:
                 self.ledger._identity(db, write=True)
                 db.execute("UPDATE budget_entries SET status='unknown' WHERE ledger_id=? AND task_id=? "
-                           "AND attempt_id=? AND kind='charge' AND status='pending'",
-                           (self.ledger.id, self.task_id, reservation))
+                           "AND attempt_id=? AND kind='charge' AND status='pending' "
+                           "AND assignment_id IS NOT DISTINCT FROM ?",
+                           (self.ledger.id, self.task_id, reservation, self.assignment))
             return None
-        return self.ledger._settle(reservation, inputs, outputs, task=self.task_id)
+        return self.ledger._settle(reservation, inputs, outputs, task=self.task_id, assignment=self.assignment)

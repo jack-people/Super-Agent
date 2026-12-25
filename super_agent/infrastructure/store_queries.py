@@ -6,7 +6,7 @@ import uuid
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.events import clarification_from_plan
-from . import journal, memory_versions
+from . import execution_lease, journal, memory_versions
 
 
 class StoreQueries:
@@ -30,16 +30,16 @@ class StoreQueries:
     def lock_task(self, db, task_id):
         """SQLite write transactions already serialize task changes."""
 
-    def next_queued_task(self, db):
+    def next_queued_task(self, db, *, repository=None):
         """Select the next queued task inside the caller's transaction.
 
         SQLite serializes writers with BEGIN IMMEDIATE. PostgreSQL overrides this
         with row-level locking so independent processes cannot claim the same task.
         """
         return db.execute(
-            "SELECT * FROM tasks WHERE status='queued' "
+            "SELECT * FROM tasks WHERE status='queued' " + ("AND repository=? " if repository else "") +
             "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at,id LIMIT 1",
-            (now(),),
+            (repository, now()) if repository else (now(),),
         ).fetchone()
 
     def log(self, db, task_id, message, level="info"):
@@ -209,77 +209,43 @@ class StoreQueries:
                 rows = db.execute("SELECT * FROM assignments ORDER BY created_at DESC LIMIT 200")
             return [dict(r) for r in rows]
 
-    _CURRENT_OWNER_GUARD = (
-        "EXISTS (SELECT 1 FROM tasks t WHERE t.id=assignments.ticket_id "
-        "AND t.status IN ('running','pausing') "
-        "AND t.current_assignment_id=assignments.id)"
-    )
-
-    @classmethod
-    def _owner_guard(cls, task_id=None):
-        guard = cls._CURRENT_OWNER_GUARD
-        params = []
-        if task_id is not None:
-            guard += " AND assignments.ticket_id=?"
-            params.append(task_id)
-        return guard, params
+    def _owns_subscription(self, db, assignment_id):
+        row = db.execute("SELECT ticket_id FROM assignments WHERE id=?", (assignment_id,)).fetchone()
+        return bool(row and execution_lease.owns(db, self, row["ticket_id"], assignment_id, lock=True))
 
     def heartbeat(self, assignment_id):
-        """Refresh liveness only for the assignment that currently owns its task.
-
-        A late heartbeat from a superseded assignment matches no row and returns
-        False so the worker stops instead of refreshing stale liveness.
-        """
-        guard, extra = self._owner_guard()
-        with self.tx() as db:
-            stamp = now()
-            cursor = db.execute(
-                "UPDATE assignments SET heartbeat_at=CASE WHEN heartbeat_at>? THEN heartbeat_at ELSE ? END "
-                "WHERE id=? AND status='running' AND " + guard,
-                (stamp, stamp, assignment_id, *extra),
-            )
-            return bool(cursor.rowcount and cursor.rowcount > 0)
+        return self.record_progress(assignment_id)
 
     def record_progress(self, assignment_id, output_bytes=0, force_progress=False, task_id=None):
-        guard, extra = self._owner_guard(task_id)
+        """Renew only the current unexpired dispatch, serialized with watchdog and finish."""
         with self.tx() as db:
-            row = db.execute(
-                "SELECT last_output_bytes, progress_at, heartbeat_at FROM assignments WHERE id=? AND status='running' AND "
-                + guard + self._for_update,
-                (assignment_id, *extra),
-            ).fetchone()
-            if not row:
+            if task_id is None:
+                link = db.execute("SELECT ticket_id FROM assignments WHERE id=?", (assignment_id,)).fetchone()
+                if not link:
+                    return False
+                task_id = link["ticket_id"]
+            if not execution_lease.owns(db, self, task_id, assignment_id, lock=True):
                 return False
-            # A waiter may have started before the current owner advanced the row.
-            stamp = max(now(), row["heartbeat_at"])
-            prev_bytes = int(row["last_output_bytes"] or 0)
-            new_bytes = max(prev_bytes, int(output_bytes or 0))
-            changed = False
-            if force_progress or new_bytes > prev_bytes or not row["progress_at"]:
-                # progress_at tracks *output* progress and remains backward compatible.
-                if force_progress:
-                    # Only an acknowledged progress point (command boundary, injected
-                    # follow-up, simulation step) advances *effective* progress. Plain
-                    # byte growth from a repeated log line must not.
-                    cursor = db.execute(
-                        "UPDATE assignments SET heartbeat_at=?, progress_at=?, last_output_bytes=?, "
-                        "effective_progress_at=COALESCE(?,effective_progress_at) WHERE id=? AND status='running' AND "
-                        + guard,
-                        (stamp, stamp, new_bytes, stamp, assignment_id, *extra),
-                    )
-                else:
-                    cursor = db.execute(
-                        "UPDATE assignments SET heartbeat_at=?, progress_at=?, last_output_bytes=? WHERE id=? AND status='running' AND "
-                        + guard,
-                        (stamp, stamp, new_bytes, assignment_id, *extra),
-                    )
-            else:
-                cursor = db.execute(
-                    "UPDATE assignments SET heartbeat_at=? WHERE id=? AND status='running' AND " + guard,
-                    (stamp, assignment_id, *extra),
-                )
-            changed = bool(cursor.rowcount and cursor.rowcount > 0)
-            return changed
+            row = db.execute(
+                "SELECT last_output_bytes,heartbeat_at,lease_until_ms FROM assignments WHERE id=?" + self._for_update,
+                (assignment_id,)).fetchone()
+            ms = execution_lease.database_ms(db, self.backend)
+            deadline = row["lease_until_ms"]
+            if deadline is not None:
+                if ms >= deadline:
+                    return False
+                deadline = ms + execution_lease.current().duration
+            stamp = max(execution_lease.timestamp(ms), row["heartbeat_at"])
+            previous = int(row["last_output_bytes"] or 0)
+            size = max(previous, int(output_bytes or 0))
+            # Byte growth shows output, only explicit evidence advances effective progress.
+            changed = db.execute(
+                "UPDATE assignments SET heartbeat_at=?,lease_until_ms=?,last_output_bytes=?,"
+                "progress_at=COALESCE(?,progress_at,?),effective_progress_at=COALESCE(?,effective_progress_at) "
+                "WHERE id=? AND status='running' AND ticket_id=?",
+                (stamp, deadline, size, stamp if force_progress or size > previous else None, stamp,
+                 stamp if force_progress else None, assignment_id, task_id))
+            return changed.rowcount == 1
 
     def stale_assignments(self, cutoff):
         with self._read() as db:
@@ -290,11 +256,13 @@ class StoreQueries:
             )]
 
     def running_assignments(self):
+        from .job_leases import clock_sql
         with self._read() as db:
             return [dict(r) for r in db.execute(
-                "SELECT a.*,t.status AS ticket_execution_status,t.cancel_requested,t.attempt,t.id AS task_id,t.workspace "
+                f"SELECT a.*,{clock_sql(self.backend)} AS db_ms,t.status AS ticket_execution_status,"
+                "t.cancel_requested,t.attempt,t.id AS task_id,t.workspace "
                 "FROM assignments a JOIN tasks t ON t.id=a.ticket_id "
-                "WHERE a.status='running' ORDER BY a.started_at"
+                "WHERE a.status='running' AND t.current_assignment_id=a.id ORDER BY a.started_at"
             )]
 
     def recent_failed_attempts(self, ticket_id, limit=5):
@@ -475,6 +443,8 @@ class StoreQueries:
         Worker's inbox.
         """
         with self.tx(write=acknowledge) as db:
+            if acknowledge and not self._owns_subscription(db, assignment_id):
+                return []
             lock = " FOR UPDATE OF s" if acknowledge and self.backend == "postgresql" else ""
             subs = db.execute(
                 "SELECT s.*,a.ticket_id FROM subscriptions s JOIN assignments a ON a.id=s.assignment_id "
@@ -504,6 +474,8 @@ class StoreQueries:
     def ack_assignment_events(self, assignment_id, thread_id, seq, *, applied=False) -> bool:
         """Advance one subscription cursor after its events were durably ingested."""
         with self.tx() as db:
+            if not self._owns_subscription(db, assignment_id):
+                return False
             if applied:
                 db.execute(
                     "UPDATE task_directives SET applied_at=?,assignment_id=? WHERE applied_at IS NULL "
@@ -942,8 +914,8 @@ class StoreQueries:
         return out
 
     def upsert_worker_node(self, worker_id: str, *, role: str = "worker", pid: int | None = None, status: str = "alive") -> None:
-        stamp = now()
         with self.tx() as db:
+            stamp = execution_lease.timestamp(execution_lease.database_ms(db, self.backend))
             db.execute(
                 "INSERT INTO worker_nodes(worker_id,role,pid,status,last_seen_at,updated_at) VALUES(?,?,?,?,?,?) "
                 "ON CONFLICT(worker_id) DO UPDATE SET "

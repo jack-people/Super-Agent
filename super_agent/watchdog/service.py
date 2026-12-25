@@ -406,7 +406,9 @@ class Watchdog:
 
         actions = []
         for assignment in candidates:
-            is_hb_stale = assignment["heartbeat_at"] < heartbeat_cutoff
+            managed = assignment.get("lease_until_ms") is not None
+            is_hb_stale = (assignment["lease_until_ms"] <= assignment["db_ms"] if managed
+                           else assignment["heartbeat_at"] < heartbeat_cutoff)
             # Phase 4: prefer effective progress. A heartbeat or a repeated log
             # line advances progress_at/heartbeat_at but is not real progress.
             prog_ts = (
@@ -448,7 +450,8 @@ class Watchdog:
             if not has_anomaly:
                 continue
 
-            worker_alive = self._is_worker_alive(assignment["worker_id"], heartbeat_cutoff)
+            # A node pulse or live local thread cannot extend a dispatch.
+            worker_alive = not is_hb_stale if managed else self._is_worker_alive(assignment["worker_id"], heartbeat_cutoff)
             # Include output produced while the semantic gateway was thinking.
             # Keep all filesystem reads outside the database transaction.
             if live_logs and llm_diag:
@@ -466,7 +469,20 @@ class Watchdog:
                     (assignment["id"],),
                 ).fetchone()
                 task = db.execute("SELECT * FROM tasks WHERE id=?", (assignment["ticket_id"],)).fetchone()
-                if not current or not task or task["status"] != "running":
+                if (not current or not task or task["current_assignment_id"] != assignment["id"]
+                        or (managed and task["repository"] != self.config.repository)
+                        or task["status"] not in ("running", "pausing")
+                        or (task["status"] == "pausing" and not is_hb_stale)):
+                    continue
+                if is_hb_stale:
+                    if managed:
+                        from ..infrastructure.execution_lease import database_ms
+                        if current["lease_until_ms"] > database_ms(db, self.store.backend):
+                            continue
+                    elif current["heartbeat_at"] >= heartbeat_cutoff:
+                        continue
+                elif (current["effective_progress_at"] != assignment.get("effective_progress_at")
+                      or current["progress_at"] != assignment.get("progress_at")):
                     continue
 
                 stamp = now()
@@ -533,6 +549,11 @@ class Watchdog:
                         assignment_status = "cancelled"
                         assignment_err = "watchdog: cancelled task finalized"
                         task_err = None
+                    elif task["status"] == "pausing":
+                        action, task_status, assignment_status = "ESCALATE", "paused", "interrupted"
+                        task_err = assignment_err = "watchdog: execution lost while pausing"
+                        db.execute("INSERT INTO task_pauses(ticket_id,outcome,cursor_seq) VALUES(?,?,?) "
+                                   "ON CONFLICT DO NOTHING", (task["id"], "failed", 0))
                     elif loop_diag or soft_loop_diag:
                         action = "ESCALATE_LOOP"
                         task_status = "blocked"
@@ -551,6 +572,14 @@ class Watchdog:
                         assignment_status = "stalled"
                         assignment_err = "watchdog: execution progress stalled beyond progress_timeout"
                         task_err = assignment_err
+                    elif (managed and is_hb_stale and task["workspace"]
+                          and (current["executor_type"] in ("local_process", "agy_cli", "opensandbox")
+                               or (current["executor_type"] == "direct_model"
+                                   and not self.config.context_takeover_enabled))):
+                        # A process or remote command may still be running. Only
+                        # verified context takeover can reconcile its effects.
+                        action, task_status, assignment_status = "ESCALATE", "blocked", "interrupted"
+                        task_err = assignment_err = "watchdog: unverified execution requires human review"
                     elif worker_alive:
                         # Never start a second Worker while the stale process may still be executing.
                         action = "ESCALATE"
@@ -612,13 +641,26 @@ class Watchdog:
                         (assignment_status, stamp, assignment_err, assignment["id"]),
                     )
                     db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (assignment["id"],))
+                    if task_status == "queued":
+                        db.execute(
+                            "INSERT INTO task_pauses(ticket_id,outcome,cursor_seq,stage) "
+                            "SELECT ?,'recovery',COALESCE(MAX(last_event_seq),0),0 FROM subscriptions "
+                            "WHERE assignment_id=? AND thread_id=? ON CONFLICT DO NOTHING",
+                            (task["id"], assignment["id"], thread_id))
+                    if managed:
+                        from ..infrastructure.execution_lease import release_context
+                        release_context(db, task["id"], assignment["id"])
+                        if is_hb_stale:
+                            db.execute("UPDATE worker_nodes SET status='lost',updated_at=? "
+                                       "WHERE worker_id=? AND status='alive'", (stamp, assignment["worker_id"]))
                     # Phase 4: record failure category and the next eligible time.
                     # Only a backoff recovery defers execution; everything else clears it.
                     next_retry_at = None
                     if action == "RECOVER_BACKOFF" and retry_after_seconds > 0:
                         next_retry_at = (now_dt + timedelta(seconds=retry_after_seconds)).isoformat(timespec="milliseconds")
                     db.execute(
-                        "UPDATE tasks SET status=?,error=?,updated_at=?,next_retry_at=?,failure_category=? WHERE id=?",
+                        "UPDATE tasks SET status=?,error=?,updated_at=?,next_retry_at=?,failure_category=?,"
+                        "current_assignment_id=NULL WHERE id=?",
                         (task_status, task_err, stamp, next_retry_at, failure_category, task["id"]),
                     )
                     db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (task_status, stamp, task["id"]))
