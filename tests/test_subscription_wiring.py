@@ -216,6 +216,27 @@ class RouterSingleTargetTests(unittest.TestCase):
         # Only the mapped CI event reached the Worker, exactly once.
         self.assertEqual([ev["id"] for ev in self.store.poll_assignment_events(aid)], [self._event_id(self.seq - 1, "github")])
 
+    def test_mapped_ci_reaches_each_eligible_recipient_independently(self):
+        first = self.send("开发棋盘", "a")
+        self.send("开发象棋", "b")
+        assignments = [self.engine.claim(worker_id=w) for w in ("a", "b")]
+        with self.store.tx() as db:
+            for task in assignments:
+                db.execute("UPDATE tickets SET thread_id=? WHERE id=?", (first["thread_id"], task["id"]))
+                db.execute("UPDATE subscriptions SET thread_id=? WHERE assignment_id=?",
+                           (first["thread_id"], task["assignment_id"]))
+        self.send("checks failed", "a", source="github", actor="alice", kind="ci")
+        source = self._event_id(self.seq, "github")
+        for task in assignments:
+            aid = task["assignment_id"]
+            item, = self.store.poll_assignment_events(aid, acknowledge=False)
+            self.assertEqual(item["id"], source)
+            self.store.ack_assignment_events(aid, item["thread_id"], item["seq"], applied=True)
+            with self.store.tx(write=False) as db:
+                rows = db.execute("SELECT * FROM task_directives WHERE source_id=? AND applied_at IS NOT NULL",
+                                  (source,)).fetchall()
+            self.assertEqual(len(rows), assignments.index(task) + 1)
+
     def test_route_reports_candidate_count(self):
         self.send("开发象棋", "a")
         self.engine.claim(worker_id="w1")

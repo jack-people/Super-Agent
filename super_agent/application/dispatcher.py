@@ -178,12 +178,19 @@ class Dispatcher:
                        (uuid.uuid4().hex, ticket["thread_id"], assignment_id, "*", "active", latest_event, stamp))
 
             task["start_seq"] = latest_event
-            if checkpoint:
-                task["follow_up_events"] = [dict(r) for r in db.execute(
-                    "SELECT te.seq,te.kind,te.received_at,e.id,e.payload FROM thread_events te "
-                    "JOIN events e ON e.id=te.event_id WHERE e.task_id=? AND e.decision='continued' "
-                    "AND te.seq>? ORDER BY te.seq", (task["id"], checkpoint["cursor_seq"]),
-                )]
+            # A new subscription starts at the current thread tail. Recover
+            # unfinished deliveries independently of the previous cursor.
+            followups = db.execute(
+                "SELECT te.thread_id,te.seq,te.kind,te.received_at,e.id,e.payload,d.kind AS directive_kind,"
+                "d.revision FROM thread_events te JOIN events e ON e.id=te.event_id "
+                "LEFT JOIN task_directives d ON d.source_id=e.id AND d.task_id=? "
+                "WHERE te.thread_id=? AND e.decision='continued' AND "
+                "((d.task_id IS NOT NULL AND d.applied_at IS NULL) OR "
+                "(e.task_id=? AND te.seq>?)) ORDER BY te.seq",
+                (task["id"], ticket["thread_id"], task["id"],
+                 checkpoint["cursor_seq"] if checkpoint else latest_event)).fetchall()
+            if followups or checkpoint:
+                task["follow_up_events"] = [dict(r) for r in followups]
 
             # Collect thread history events for multi-turn continuity
             history_rows = db.execute(

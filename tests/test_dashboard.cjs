@@ -87,8 +87,8 @@ function mountDashboard(initialAuthed, options = {}) {
   let threads = (options.initialThreads || []).map(t => ({ ...t }));
   const posts = [];
   const processed = [];
-  const receipts = new Map();
-  const receiptsByExternal = new Map();
+  const receipts = options.receipts || new Map();
+  const receiptsByExternal = new Map([...receipts.values()].map(r => [r.payload.external_id, r]));
   let receiptSeq = 0;
   let holdReceipts = Boolean(options.holdReceipts);
   let randomId = 0;
@@ -221,6 +221,7 @@ function mountDashboard(initialAuthed, options = {}) {
   }
 
   async function fetch(url, fetchOptions = {}) {
+    if (options.requests) options.requests.push(url);
     if (fetchOptions.method === 'POST') {
       const payload = JSON.parse(fetchOptions.body);
       if (!status.authenticated) return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
@@ -321,6 +322,7 @@ function mountDashboard(initialAuthed, options = {}) {
         receipt = receipts.get(decodeURIComponent(base.split('/').pop())) || null;
       }
       if (!receipt) return result({ error: 'receipt not found' }, 404);
+      if (options.review) return result({...receiptView(receipt), status:'failed', needs_review:true});
       const scopeView = receipt.completed ? completeReceipt(receipt) : receiptView(receipt);
       const wantedProject = params.get('project_id');
       if (wantedProject && (scopeView.project_id || '') !== wantedProject) return result({ error: 'receipt not found' }, 404);
@@ -504,6 +506,52 @@ async function scenario(test, run) {
     assert.equal(page.elements.get('submit-error').hidden, true);
     assert.equal(page.elements.get('chat-status').textContent, '排队中');
     assert.equal(page.elements.get('chat-title').textContent, '网络中断测试');
+  });
+
+  await scenario('pending_reload', async () => {
+    const history = {state:null, replaceState(state) { this.state = state; }};
+    const receipts = new Map();
+    const first = mountDashboard(true, {history, receipts, holdReceipts:true});
+    await first.settle();
+    await send(first, 'private synthetic input');
+    const saved = JSON.stringify(history.state);
+    assert.doesNotMatch(saved, /private synthetic input|payload|token|text/);
+    assert.equal(history.state.receipts[0].receipt, 'receipt-1');
+    for (const id of ['receipt-1', 'missing', '']) {
+      receipts.get('receipt-1').completed = false; // rebuild the mock server's task list for each mount
+      history.state = JSON.parse(saved);
+      history.state.receipts[0].receipt = id;
+      const requests = [];
+      const restored = mountDashboard(true, {history, receipts, requests});
+      await restored.settle();
+      await restored.advance(1000);
+      const reads = requests.filter(u => u.startsWith('/api/receipts'));
+      assert.ok(reads.length);
+      assert.equal(reads.length, id === 'missing' ? 2 : 1);
+      assert.match(reads[0], id ? /receipts\// : /external_id=manual-/);
+      assert.ok(reads.every(u => u.includes('actor=local-user') && u.includes('thread_key=web')));
+      assert.ok(!requests.includes('/api/events'));
+      assert.equal(restored.posts.length, 0);
+      assert.equal(history.state.receipts, undefined);
+      assert.equal(restored.elements.get('chat-title').textContent, 'private synthetic input');
+    }
+    for (const authed of [false, true]) {
+      history.state = JSON.parse(saved);
+      const requests = [];
+      const other = mountDashboard(authed, {history, receipts, requests, actors:['another']});
+      await other.settle();
+      await other.advance(1000);
+      assert.ok(!requests.some(u => u.startsWith('/api/receipts')));
+      assert.equal(history.state.receipts, undefined);
+    }
+    history.state = JSON.parse(saved);
+    const check = mountDashboard(true, {history, receipts, review:true});
+    await check.settle();
+    await check.advance(20000);
+    assert.equal(check.posts.length, 0);
+    assert.equal(history.state.receipts.length, 1);
+    assert.match(check.elements.get('submit-feedback').textContent, /待核实/);
+    assert.equal(check.elements.get('task-text').value, '');
   });
 
   // 6. Rejected message shows the error and restores the composer text.

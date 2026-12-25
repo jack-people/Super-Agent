@@ -5,10 +5,33 @@ import threading
 import time
 from pathlib import Path
 from ..application.engine import Engine
+from ..application.projects import verify_project_binding
+from ..domain.mandates import verify_mandate
 from ..domain.errors import UserError
 from .cross_node import cross_node_shared_checks
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
+
+
+def execution_state(engine, task_id, assignment_id):
+    """Read authority again at model and tool boundaries, including after sandbox waits."""
+    with engine.store.tx(write=False) as db:
+        task = db.execute(
+            "SELECT t.* FROM tasks t JOIN assignments a ON a.id=t.current_assignment_id "
+            "WHERE t.id=? AND a.id=? AND a.status='running' AND t.status='running' AND t.cancel_requested=0",
+            (task_id, assignment_id)).fetchone()
+        if not task or task["actor"] not in engine.config.allowed_actors or not verify_project_binding(db, dict(task))[0]:
+            return None
+        row = db.execute("SELECT * FROM mandates WHERE ticket_id=? ORDER BY created_at DESC LIMIT 1",
+                         (task_id,)).fetchone()
+        check = verify_mandate(dict(row) if row else None, repository=engine.config.repository,
+                               executor_mode=engine.config.executor_mode)
+        if not check.valid:
+            return None
+        version = db.execute(
+            "SELECT COALESCE(MAX(version),0) AS n,MAX(CASE WHEN kind='readonly' THEN version ELSE 0 END) AS ro "
+            "FROM task_directives WHERE task_id=?", (task_id,)).fetchone()
+        return version["n"], frozenset(check.permissions), version["ro"] or 0
 
 
 class Workers:
@@ -208,12 +231,13 @@ class Workers:
         def event_key(ev: dict) -> tuple:
             return (str(ev.get("thread_id") or ""), int(ev.get("seq") or 0))
 
-        def ack_event(ev: dict) -> None:
+        def ack_event(ev: dict, *, applied=False) -> None:
             if not assignment_id or not hasattr(self.engine.store, "ack_assignment_events"):
                 return
             try:
                 self.engine.store.ack_assignment_events(
                     assignment_id, ev.get("thread_id") or "", ev.get("seq") or 0,
+                    **({"applied": True} if applied else {}),
                 )
             except Exception:
                 pass
@@ -315,6 +339,7 @@ class Workers:
             )
 
         cancelled.pausing = pausing
+        cancelled.execution_state = lambda: execution_state(self.engine, task["id"], assignment_id)
 
         def poll_inbox() -> list[dict]:
             drain_subscription()
@@ -343,7 +368,7 @@ class Workers:
         def ack_inbox(events: list[dict]) -> None:
             for ev in events or []:
                 if isinstance(ev, dict):
-                    ack_event(ev)
+                    ack_event(ev, applied=True)
 
         callbacks = {
             "heartbeat": heartbeat,

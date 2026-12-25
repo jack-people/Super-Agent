@@ -959,20 +959,21 @@ dialog[open]{display:flex;flex-direction:column}
       const userRow = node('div', undefined, 'msg-row user');
       const userMeta = node('div', undefined, 'msg-meta');
       userMeta.append(node('span', item.actor || fallbackActor || 'user'), node('span', date(item.createdAt)));
-      userRow.append(userMeta, node('div', item.text, 'msg-bubble'));
+      userRow.append(userMeta, node('div', item.restored ? '正在核对此前发送的消息…' : item.text, 'msg-bubble'));
       container.append(userRow);
       const replyRow = node('div', undefined, 'msg-row assistant');
       const replyMeta = node('div', undefined, 'msg-meta');
       const failed = item.status === 'failed';
       replyMeta.append(node('span', 'Super-Agent'), node('span', failed ? '处理失败' : '已收到', 'badge ' + (failed ? 'failed' : 'running')));
-      replyRow.append(replyMeta, node('div', failed ? (item.error || '处理失败，请稍后重试。') : '已收到，正在处理…', 'msg-bubble'));
+      replyRow.append(replyMeta, node('div', failed ? (item.error || '处理失败，请稍后重试。') : item.notice || '已收到，正在处理…', 'msg-bubble'));
       container.append(replyRow);
     }
   }
   function updatePendingFeedback() {
     const items = state.selectedId ? pendingForThread(state.detailBundle?.thread) : draftPending();
     const active = items.filter(item => item.status === 'sending' || item.status === 'processing');
-    if (active.length === 1) $('submit-feedback').textContent = '已收到，正在处理…';
+    if (active.some(item => item.notice)) $('submit-feedback').textContent = active.find(item => item.notice).notice;
+    else if (active.length === 1) $('submit-feedback').textContent = '已收到，正在处理…';
     else if (active.length > 1) $('submit-feedback').textContent = '已收到 ' + active.length + ' 条消息，正在处理…';
   }
   function renderPendingView() {
@@ -1014,13 +1015,14 @@ dialog[open]{display:flex;flex-direction:column}
     const index = state.pending.indexOf(item);
     if (index < 0) return;
     state.pending.splice(index, 1);
+    savePending();
     const decision = data && data.decision;
     const currentThread = state.detailBundle?.thread || null;
     // Stage E: a receipt for a different project must never update the current
     // conversation, even if the thread_key happens to match.
     const projectMatches = state.projectId === item.projectId &&
       ((data?.project_id || '') === item.projectId || (data?.status === 'failed' && !data.project_id));
-    const sameConversation = projectMatches && (
+    const sameConversation = projectMatches && item.actor === currentActor() && (
       item.contextKey === currentContextKey()
       || Boolean(currentThread && item.threadKey === threadKeyOf(currentThread))
     );
@@ -1030,7 +1032,8 @@ dialog[open]{display:flex;flex-direction:column}
       return;
     }
     if (['accepted', 'reopened', 'continued', 'inspect'].includes(decision) && data.task_id) {
-      $('submit-feedback').textContent = decision === 'continued' ? '已记录补充要求，执行器将在可接收时读取。'
+      $('submit-feedback').textContent = decision === 'continued' ? (data.directives?.every(d => d.applied_at)
+        ? '执行器已应用补充要求。' : '已记录补充要求，执行器将在可接收时读取。')
         : decision === 'reopened' ? '已触发新一轮迭代：' + text(data.task_id)
         : (data.duplicate ? '已关联任务：' : '已发送：') + text(data.task_id);
       if (state.selectedId === data.task_id) await loadDetail(data.task_id, state.sequence);
@@ -1056,49 +1059,95 @@ dialog[open]{display:flex;flex-direction:column}
     updatePendingFeedback();
     controls();
   }
-  async function lookupReceipt(item) {
-    let scope = '';
-    const actor = item.payload.actor || currentActor();
-    if (actor) scope += '&actor=' + encodeURIComponent(actor);
-    if (item.projectId) scope += '&project_id=' + encodeURIComponent(item.projectId);
-    if (item.threadKey) scope += '&thread_key=' + encodeURIComponent(item.threadKey);
-    const path = item.receiptId
-      ? '/api/receipts/' + encodeURIComponent(item.receiptId) + (scope ? '?' + scope.slice(1) : '')
-      : '/api/receipts?source=' + encodeURIComponent(item.payload.source) + '&external_id=' + encodeURIComponent(item.payload.external_id) + scope;
-    return api(path, undefined, { timeoutMs: 10000 });
+  // Keep only scoped lookup keys in the current navigation entry. Never
+  // serialize drafts, message bodies, authentication data or server errors.
+  function savePending() {
+    if (typeof history === 'undefined') return;
+    const receipts = state.pending.map(item => ({
+      external: item.payload.external_id, receipt: item.receiptId || '',
+      repository: item.payload.repository, actor: item.actor, project: item.projectId,
+      thread: item.threadKey, threadId: item.threadId || ''
+    }));
+    try {
+      const entry = {...history.state};
+      if (receipts.length) entry.receipts = receipts;
+      else delete entry.receipts;
+      history.replaceState(entry, '');
+    } catch (_) {}
   }
-  async function lookupPersistedEvent(item) {
-    const { events } = await api('/api/events');
-    const match = events.find(row => row.source === item.payload.source && row.external_id === item.payload.external_id && row.repository === item.payload.repository);
-    if (!match) return null;
-    let threadId = item.threadId || null;
-    if (!threadId) {
-      const { threads } = await api('/api/threads');
-      threadId = threads.find(row => row.external_key === item.threadKey)?.id || null;
+  let receiptsLoaded = false;
+  function restorePending() {
+    if (typeof history === 'undefined') return;
+    if (!isAuthed()) {
+      state.pending = [];
+      receiptsLoaded = false;
+      if (history.state?.receipts) savePending();
+      return;
     }
-    return { ...match, duplicate: true, status: 'completed', thread_id: threadId };
-  }
-  async function recoverPending(item) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (attempt) await new Promise(resolve => setTimeout(resolve, 3000));
-      try {
-        const data = await lookupReceipt(item);
-        if (data.status === 'processing') {
-          item.status = 'processing';
-          item.receiptId = data.receipt_id || item.receiptId;
-          updatePendingFeedback();
-          schedulePendingPoll(500);
-          return;
-        }
-        if (data.status === 'completed' || data.status === 'failed') { await finishPending(item, data); return; }
-      } catch (_) {
-        try {
-          const receipt = await lookupPersistedEvent(item);
-          if (receipt) { await finishPending(item, receipt); return; }
-        } catch (_) {}
+    if (receiptsLoaded) return;
+    receiptsLoaded = true;
+    const rows = history.state?.receipts;
+    if (!Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (!row || !['external','receipt','repository','actor','project','thread','threadId']
+        .every(k => typeof row[k] === 'string' && row[k].length <= 512)) continue;
+      if (!row.external.startsWith('manual-') || !row.thread || row.repository !== state.status.repository ||
+          !state.status.allowed_actors?.includes(row.actor) ||
+          (row.project && !state.projects.some(p => p.id === row.project && p.status !== 'blocked')) ||
+          state.pending.some(p => p.payload.external_id === row.external)) continue;
+      const item = {
+        payload: {source:'manual', external_id:row.external, repository:row.repository, actor:row.actor},
+        actor:row.actor, projectId:row.project, threadKey:row.thread, threadId:row.threadId,
+        contextKey:(row.project ? 'project:' + row.project + '|' : '') + 'draft:' + row.thread,
+        receiptId:row.receipt, text:'', restored:true, status:'processing'
+      };
+      state.pending.push(item);
+    }
+    savePending();
+    if (!state.pending.length) return;
+    if (!state.selectedId && !state.sequence && !$('task-text').value.trim()) {
+      const last = state.pending.filter(item => item.actor === currentActor()).pop();
+      if (last) {
+        state.projectId = last.projectId;
+        state.draftKey = last.threadKey;
+        renderProjectBar();
+        renderPendingView();
+        updatePendingFeedback();
       }
     }
-    await finishPending(item, { status: 'failed', decision: 'error', error: '连接中断，暂未确认消息是否已受理，请检查对话列表后再决定是否重发。' });
+    schedulePendingPoll(0);
+  }
+  async function lookupReceipt(item) {
+    const scope = '&actor=' + encodeURIComponent(item.actor) +
+      (item.projectId ? '&project_id=' + encodeURIComponent(item.projectId) : '') +
+      '&thread_key=' + encodeURIComponent(item.threadKey);
+    const keyPath = '/api/receipts?source=manual&external_id=' + encodeURIComponent(item.payload.external_id) + scope;
+    const read = path => api(path, undefined, { timeoutMs:10000 });
+    let data;
+    if (item.receiptId) {
+      try { data = await read('/api/receipts/' + encodeURIComponent(item.receiptId) + '?' + scope.slice(1)); }
+      catch (err) { if (!/HTTP 404/.test(err.message || '')) throw err; }
+    }
+    if (!data) data = await read(keyPath);
+    if (data.source !== 'manual' || data.external_id !== item.payload.external_id ||
+        data.actor !== item.actor || (data.project_id || '') !== item.projectId ||
+        (data.thread_key && data.thread_key !== item.threadKey && !item.threadKey.startsWith('thread:'))) {
+      throw new Error('回执范围不匹配');
+    }
+    return data;
+  }
+  function observeReceipt(item, data) {
+    if (!state.pending.includes(item)) return;
+    if (data.receipt_id && data.receipt_id !== item.receiptId) {
+      item.receiptId = data.receipt_id;
+      savePending();
+    }
+    const control = data.directives?.find(d => d.applied_at);
+    item.notice = data.needs_review ? '处理结果待核实，请勿重复发送。'
+      : control ? '限制指令已生效，正在等待对话处理。'
+      : data.retry_at ? '已收到，正在等待重试。' : '';
+    if (item.notice) rerenderCurrent();
+    updatePendingFeedback();
   }
   function schedulePendingPoll(delay = 600) {
     if (state.pendingTimer) return;
@@ -1106,43 +1155,41 @@ dialog[open]{display:flex;flex-direction:column}
       state.pendingTimer = null;
       const active = state.pending.filter(item => item.status === 'processing');
       for (const item of active) {
-        if (state.pending.indexOf(item) < 0) continue;
+        if (!state.pending.includes(item)) continue;
         try {
           const data = await lookupReceipt(item);
-          if (data.status === 'completed' || data.status === 'failed') await finishPending(item, data);
-          else if (data.receipt_id) item.receiptId = data.receipt_id;
-        } catch (err) {
-          if (err && /HTTP 404/.test(err.message || '')) {
-            item.notFound = (item.notFound || 0) + 1;
-            if (item.notFound >= 3) {
-              try {
-                const receipt = await lookupPersistedEvent(item);
-                if (receipt) await finishPending(item, receipt);
-                else await finishPending(item, { status: 'failed', decision: 'error', error: '消息处理状态未知，请刷新对话列表确认后再决定是否重发。' });
-              } catch (_) {}
-            }
+          item.misses = 0;
+          item.review = Boolean(data.needs_review);
+          if (!item.review && ['completed','failed'].includes(data.status)) await finishPending(item, data);
+          else observeReceipt(item, data);
+        } catch (_) {
+          item.misses = (item.misses || 0) + 1;
+          if (item.misses === 3 && state.pending.includes(item)) {
+            item.notice = '暂时无法确认消息状态，将继续查询，请勿重复发送。';
+            rerenderCurrent();
+            updatePendingFeedback();
           }
         }
       }
-      if (state.pending.some(item => item.status === 'processing')) schedulePendingPoll(800);
+      const pending = state.pending.filter(item => item.status === 'processing');
+      if (pending.length) schedulePendingPoll(pending.every(p => p.review || p.misses >= 3) ? 15000 : 800);
     }, delay);
   }
   async function dispatchPending(item) {
     try {
       const data = await api('/api/events', item.payload, { timeoutMs: 15000, headers: { 'X-Super-Agent-Async': '1' } });
-      if (data && (data.status === 'processing' || data.decision === 'received')) {
+      if (data && (data.status === 'processing' || data.decision === 'received' || data.needs_review)) {
         item.status = 'processing';
-        item.receiptId = data.receipt_id || null;
         item.threadId = data.thread_id || item.threadId;
-        updatePendingFeedback();
+        observeReceipt(item, data);
         schedulePendingPoll(350);
         return;
       }
       await finishPending(item, data);
     } catch (err) {
-      if (err && (err.name === 'TypeError' || err.name === 'AbortError' || /请求超时|network|fetch/i.test(err.message || ''))) {
+      if (!/HTTP 4\d\d/.test(err?.message || '')) {
         item.status = 'processing';
-        void recoverPending(item);
+        schedulePendingPoll(0);
       } else {
         await finishPending(item, { decision: 'error', error: err && err.message ? err.message : '发送失败' });
       }
@@ -2544,7 +2591,9 @@ dialog[open]{display:flex;flex-direction:column}
           const userRow = node('div', undefined, 'msg-row user');
           const userMeta = node('div', undefined, 'msg-meta');
           userMeta.append(node('span', ev.actor || task?.actor || 'user'));
-          if (ev.decision === 'continued') userMeta.append(node('span', '运行中插话', 'badge running'));
+          if (ev.decision === 'continued') userMeta.append(node('span',
+            ev.instruction_status === 'applied' ? '补充要求已应用' :
+            ev.instruction_status === 'delivered' ? '已投递，待应用' : '运行中插话', 'badge running'));
           else if (ev.decision === 'reopened') userMeta.append(node('span', '迭代追问', 'badge queued'));
           userMeta.append(node('span', date(ev.received_at)));
           const userBubble = node('div', ev.text || '', 'msg-bubble');
@@ -2900,6 +2949,7 @@ dialog[open]{display:flex;flex-direction:column}
       }
       renderStatus(); renderTasks(); refreshTraces();
       if (state.selectedId) { const id = state.selectedId; const sequence = state.sequence; await loadDetail(id, sequence); }
+      restorePending();
       error('poll-error', '');
       $('connection').textContent = '已连接';
       $('connection').className = 'badge connected';
@@ -2968,6 +3018,7 @@ dialog[open]{display:flex;flex-direction:column}
       threadId: activeThread?.id || null,
     };
     state.pending.push(item);
+    savePending();
     drafts.delete(draftSlot());
     error('submit-error', '');
     if ($('task-text').value.trim() === taskText) { $('task-text').value = ''; autoSizeComposer(); }

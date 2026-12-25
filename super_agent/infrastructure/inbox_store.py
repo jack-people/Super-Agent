@@ -27,6 +27,13 @@ DDL = (
     "CREATE INDEX IF NOT EXISTS inbox_event ON message_inbox(event_id)",
     "CREATE INDEX IF NOT EXISTS inbox_unfinished ON message_inbox(ordering_key,sequence) "
     "WHERE status IN ('queued','processing','needs_review')",
+    """CREATE TABLE IF NOT EXISTS task_directives (
+        task_id TEXT NOT NULL REFERENCES tasks(id), source_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        version BIGINT NOT NULL, kind TEXT NOT NULL, receipt_id TEXT, assignment_id TEXT,
+        delivered_at TEXT NOT NULL, applied_at TEXT, state_revision BIGINT, instruction_key TEXT UNIQUE,
+        PRIMARY KEY(task_id,source_id,revision), UNIQUE(task_id,version))""",
+    "CREATE INDEX IF NOT EXISTS directives_receipt ON task_directives(receipt_id)",
+    "CREATE INDEX IF NOT EXISTS directives_source ON task_directives(source_id,task_id)",
 )
 
 
@@ -73,9 +80,9 @@ def insert(db, event, ordering_key, thread_id, *, historical_at=None):
     db.execute(
         "INSERT INTO message_inbox(receipt_id,source,external_id,principal_id,actor,repository,project_id,"
         "thread_key,ordering_key,sequence,payload,payload_digest,normalization_version,interaction_id,"
-        "status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)",
+        "status,created_at,updated_at,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
         (rid, event["source"], event["external_id"], actor, actor, repo, project, event.get("thread_key"),
-         ordering_key, sequence, payload, fingerprint, NORMALIZATION_VERSION, interaction, stamp, stamp))
+         ordering_key, sequence, payload, fingerprint, NORMALIZATION_VERSION, interaction, stamp, stamp, thread_id))
     db.execute(
         "INSERT INTO interaction_contents(content_ref,version,interaction_id,digest,size_bytes,visibility,"
         "retention_class,redaction_state) VALUES(?,1,?,?,?,'principal','inbox','reference_only')",
@@ -121,13 +128,13 @@ class InboxStore:
         if not self.lock and not receipt_id:
             # Do not reserve SQLite's single writer on every idle poll.
             with self.store.tx(write=False) as db:
-                if not db.execute("SELECT 1 FROM message_inbox WHERE status='queued' OR "
-                                  "(status='processing' AND lease_until<=?) LIMIT 1", (now(),)).fetchone():
+                if not db.execute("SELECT 1 FROM message_inbox WHERE status IN ('queued','processing') "
+                                  "AND (lease_until IS NULL OR lease_until<=?) LIMIT 1", (now(),)).fetchone():
                     return None
         # SKIP LOCKED may skip a busy topic, never the head within that topic.
         query = (
-            "SELECT m.* FROM message_inbox m WHERE (m.status='queued' OR "
-            "(m.status='processing' AND m.lease_until<=?)) "
+            "SELECT m.* FROM message_inbox m WHERE m.status IN ('queued','processing') "
+            "AND (m.lease_until IS NULL OR m.lease_until<=?) "
             "AND NOT EXISTS (SELECT 1 FROM message_inbox p WHERE p.ordering_key=m.ordering_key "
             "AND p.sequence<m.sequence AND p.status IN ('queued','processing','needs_review')) ")
         params = [now()]
@@ -145,7 +152,7 @@ class InboxStore:
             # evaluation must be reconciled before another provider call.
             claim = db.execute(
                 "UPDATE message_inbox SET status='processing',owner_id=?,generation=generation+1,"
-                "attempts=attempts+1,lease_until=?,updated_at=? WHERE receipt_id=? RETURNING *",
+                "attempts=attempts+1,lease_until=?,error_code=NULL,updated_at=? WHERE receipt_id=? RETURNING *",
                 (self.owner, deadline(self.lease_seconds), now(), row["receipt_id"])).fetchone()
             return dict(claim)
 

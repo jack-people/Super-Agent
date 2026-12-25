@@ -233,7 +233,8 @@ def _origin(db, row, task, lock):
         received = db.execute(
             "SELECT m.interaction_id,m.actor,m.repository,m.project_id FROM event_relations r "
             "JOIN message_inbox m ON m.interaction_id=r.target_id "
-            "WHERE r.origin_id=? AND r.relation='initial_prompt' AND m.task_id=?", (event, task)).fetchone()
+            "WHERE r.origin_id=? AND r.relation IN ('initial_prompt','followup') AND m.task_id=?",
+            (event, task)).fetchone()
         if received:
             if (received["actor"], received["repository"], received["project_id"]) != (owner, repo, project):
                 return _review(db, key, event, "source_binding_changed")

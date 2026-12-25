@@ -11,6 +11,7 @@ from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.events import validate_event
 from ..infrastructure import inbox_store as receipts
+from . import directives
 from .channel_scope import apply_channel_project
 from .evaluation import FastPathEvaluator
 from .router import Router
@@ -62,7 +63,7 @@ def _check_match(row, event):
         raise ReceiptConflict("external_id already exists with a different payload")
 
 
-def _public(row, *, duplicate=False):
+def _public(db, row, *, duplicate=False):
     out = {key: row[key] for key in ("receipt_id", "source", "external_id", "thread_key", "actor", "project_id")}
     if row["status"] == "completed":
         out.update(json.loads(row["result_json"]), status="completed")
@@ -72,6 +73,11 @@ def _public(row, *, duplicate=False):
                    error="处理结果待核实，请勿重复发送。" if review else "消息未完成处理，请检查请求和授权。")
     else:
         out.update(status="processing", decision="received", accepted=True)
+    items = directives.deliveries(db, row["receipt_id"])
+    if items:
+        out["directives"] = items
+    if row["error_code"] == "retry_wait":
+        out["retry_at"] = row["lease_until"]
     out["duplicate"] = bool(duplicate or out.get("duplicate"))
     return out
 
@@ -80,6 +86,27 @@ def _public(row, *, duplicate=False):
 class Delivery:
     inbox: MessageInbox
     claim: dict
+
+    def controls(self, db):
+        return directives.deliveries(db, self.claim["receipt_id"])
+
+    def superseded(self, db):
+        return db.execute(
+            "SELECT 1 FROM message_inbox m JOIN task_directives d ON d.receipt_id=m.receipt_id "
+            "WHERE m.ordering_key=? AND m.sequence>? AND d.kind IN ('pause','hold','cancel','readonly','revoke') "
+            "LIMIT 1", (self.claim["ordering_key"], self.claim["sequence"])).fetchone() is not None
+
+    def newer_control(self, db, task_id):
+        # Explicit ticket IDs may be used from another conversation. Compare
+        # receipt origin versions under the task lock, never wall clocks.
+        self.inbox.store.lock_task(db, task_id)
+        return db.execute(
+            "SELECT 1 FROM task_directives d JOIN message_inbox m ON m.receipt_id=d.receipt_id "
+            "JOIN interaction_versions v ON v.interaction_id=m.interaction_id "
+            "JOIN interaction_versions prior ON prior.scope_id=v.scope_id "
+            "WHERE prior.interaction_id=? AND d.task_id=? AND v.source_version>prior.source_version "
+            "AND d.kind IN ('pause','hold','cancel','readonly','revoke') LIMIT 1",
+            (self.claim["interaction_id"], task_id)).fetchone() is not None
 
     def check(self, db, event):
         row = self.inbox.repository.current(db, self.claim)
@@ -166,7 +193,7 @@ class MessageInbox:
             if row:
                 self._authorize(db, row)
                 _check_match(row, event)
-                return _public(row, duplicate=True)
+                return _public(db, row, duplicate=True)
             existing = _decided(db, event)
             if existing:
                 original = self._historical(db, existing)
@@ -175,7 +202,9 @@ class MessageInbox:
                 if original != event:
                     raise ReceiptConflict("external_id already exists with a different payload")
             row = self._insert(db, event, thread_id, existing)
-            return _public(row, duplicate=bool(existing))
+            if not existing:
+                directives.restrict(db, self.engine, row, event)
+            return _public(db, row, duplicate=bool(existing))
 
     def submit(self, data):
         receipt = self.accept(data)
@@ -206,6 +235,8 @@ class MessageInbox:
                     break
                 time.sleep(0.03)
         if receipt["status"] == "processing":
+            self.start()
+            self._wake.set()
             return 202, {**receipt, "duplicate": duplicate}
         if receipt["status"] == "failed":
             return (409 if receipt["needs_review"] else 400), receipt
@@ -236,7 +267,7 @@ class MessageInbox:
                     self._authorize(db, row, **scope)
                 except ReceiptUnavailable:
                     return None
-                return _public(row)
+                return _public(db, row)
         return None
 
     def find(self, source, external_id, **scope):
@@ -247,7 +278,7 @@ class MessageInbox:
                 row = receipts.by_key(db, source, external_id)
                 if row:
                     self._authorize(db, row, **scope)
-                    return _public(row)
+                    return _public(db, row)
             # Pre-upgrade decisions had no receipt. Materialize a stable ID
             # under the same lock as a simultaneous retry, without re-routing.
             with self.store.tx() as db:
@@ -261,7 +292,7 @@ class MessageInbox:
                     thread = Router._find_thread(db, event.get("thread_key"), event=event)
                     row = self._insert(db, event, thread["id"] if thread else None, existing)
                 self._authorize(db, row, **scope)
-                return _public(row)
+                return _public(db, row)
         except ReceiptUnavailable:
             return None
 
@@ -296,6 +327,11 @@ class MessageInbox:
                 if row["routing_at"]:
                     receipts.transition(db, row, "needs_review", error="outcome_unknown")
                     return
+                # A topic or its first ticket may have appeared while this
+                # receipt was waiting, including during a V9 upgrade.
+                if directives.restriction(event)[0] and not delivery.controls(db):
+                    _, tid = _resolve(db, self.engine.config, event)
+                    directives.restrict(db, self.engine, dict(row, thread_id=tid), event)
                 db.execute("UPDATE message_inbox SET routing_at=? WHERE receipt_id=?", (now(), row["receipt_id"]))
             heartbeat = threading.Thread(target=self._heartbeat, args=(claim, done), daemon=True)
             heartbeat.start()
@@ -312,7 +348,15 @@ class MessageInbox:
                     self.repository.current(db, claim)
                 except receipts.LeaseLost:
                     return
-                if isinstance(exc, UserError):
+                if (not row["routing_at"] and isinstance(exc, (TimeoutError, ConnectionError))
+                        and not isinstance(exc, UserError)):
+                    if row["attempts"] >= 3:
+                        receipts.transition(db, row, "failed", error="retry_exhausted")
+                    else:
+                        receipts.transition(db, row, "queued", error="retry_wait")
+                        db.execute("UPDATE message_inbox SET lease_until=? WHERE receipt_id=?",
+                                   (receipts.deadline(2 ** (row["attempts"] - 1)), row["receipt_id"]))
+                elif isinstance(exc, UserError):
                     receipts.transition(db, row, "failed", error="request_rejected")
                 else:
                     receipts.transition(db, row, "needs_review", error="outcome_unknown")

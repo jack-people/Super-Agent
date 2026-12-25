@@ -31,7 +31,7 @@ class Evaluator:
         return EventDecision("accepted", "synthetic")
 
 
-class ReceiptContract:
+class ReceiptFixture:
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -65,6 +65,8 @@ class ReceiptContract:
         self.other._dispatch(claim)
         return self.first.get(rid)
 
+
+class ReceiptContract(ReceiptFixture):
     def test_commit_precedes_routing_and_ids_survive_reopen(self):
         event = self.event()
         receipt = self.first.accept({**event, "headers": {"ignored": "not-for-storage"}})
@@ -315,7 +317,7 @@ os._exit(0)
         upgraded = self.connect()
         row = upgraded.find("manual", event["external_id"])
         again = self.connect()
-        self.assertEqual(again.store.db.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(again.store.db.execute("PRAGMA user_version").fetchone()[0], 10)
         self.assertEqual(again.get(row["receipt_id"])["task_id"], result["task_id"])
 
     @unittest.skipUnless(os.getenv("SUPER_AGENT_TEST_INBOX_MIGRATION_DSN"), "requires an empty *_test target")
@@ -329,19 +331,25 @@ os._exit(0)
         self.project()
         done = self.dispatch(self.first.accept(self.event())["receipt_id"])
         pending = self.first.accept(self.event("2", thread_key=None, project_id=self.tag))
+        control = self.first.accept(self.event("3", text="先别改代码"))
+        ContextStore(self.first.store).append_instruction(done["task_id"], "ref-" + self.tag, "check")
         self.first.store.close()
         self.other.store.close()
         report = migrate(self.path, dsn, apply=True)
-        self.assertEqual(report["copied"]["message_inbox"], 2)
+        self.assertEqual(report["copied"]["message_inbox"], 3)
+        self.assertEqual(report["copied"]["task_directives"], 1)
+        self.assertEqual(report["copied"]["ctx_instructions"], 1)
         pg = PostgresStore(dsn)
         self.addCleanup(pg.close)
         inbox = MessageInbox(Engine(pg, self.config, evaluator=self.evaluator))
         self.assertEqual(inbox.get(done["receipt_id"]), done)
+        self.assertEqual(inbox.get(control["receipt_id"]), control)
+        self.assertEqual(ContextStore(pg).pending_instructions(done["task_id"], 0)[0]["text"], "check")
         self.assertEqual(inbox.get(pending["receipt_id"], project_id=self.tag), pending)
         self.assertTrue(inbox.accept(self.event("2", thread_key=None, project_id=self.tag))["duplicate"])
 
 
-class PostgresReceipts(ReceiptContract, unittest.TestCase):
+class PostgresFixture:
     @classmethod
     def setUpClass(cls):
         cls.dsn = os.getenv("SUPER_AGENT_TEST_POSTGRES_DSN")
@@ -354,3 +362,7 @@ class PostgresReceipts(ReceiptContract, unittest.TestCase):
     def open_store(self):
         from super_agent.infrastructure.postgres_store import PostgresStore
         return PostgresStore(self.dsn)
+
+
+class PostgresReceipts(PostgresFixture, ReceiptContract, unittest.TestCase):
+    pass

@@ -32,6 +32,10 @@ from .models import (
 SCHEMA_VERSION = 6
 
 
+class InstructionLeaseLost(RuntimeError):
+    """The context owner or execution epoch changed before application."""
+
+
 class SessionLogConflict(RuntimeError):
     """A durable session event id was reused with a different payload digest."""
 
@@ -292,6 +296,7 @@ class ContextStore:
             raise ValueError("ContextStore requires a store or a path")
         self.store = store
         self.backend = backend or getattr(store, "backend", "sqlite")
+        self._instruction = threading.local()
 
     @classmethod
     def sqlite(cls, path: Path) -> "ContextStore":
@@ -378,8 +383,27 @@ class ContextStore:
 
     @contextmanager
     def tx(self, *, write: bool = True) -> Iterator[Any]:
+        active = getattr(self._instruction, "db", None)
+        if active is not None:
+            yield active
+            return
         with self.store.tx(write=write) as db:
             yield db
+
+    @contextmanager
+    def applying(self, task_id, owner):
+        """One short transaction for state CAS, evidence, audit and acknowledgement."""
+        with self.tx() as db:
+            lock = " FOR UPDATE" if self.backend == "postgresql" else ""
+            row = db.execute("SELECT lease_owner,lease_until FROM ctx_task_states WHERE task_id=?" + lock,
+                             (task_id,)).fetchone()
+            if not row or (row["lease_owner"] and (row["lease_owner"] != owner or row["lease_until"] <= now())):
+                raise InstructionLeaseLost("instruction lease lost")
+            self._instruction.db = db
+            try:
+                yield
+            finally:
+                del self._instruction.db
 
     # -- task state -------------------------------------------------------
     def create_state(self, state: TaskState) -> bool:
@@ -490,6 +514,8 @@ class ContextStore:
                            *, kind: str = "text",
                            delta: dict[str, Any] | None = None) -> dict[str, Any] | None:
         with self.tx() as db:
+            if self.backend == "postgresql":
+                db.execute("SELECT task_id FROM ctx_task_states WHERE task_id=? FOR UPDATE", (task_id,))
             if db.execute("SELECT 1 FROM ctx_instructions WHERE event_id=?", (event_id,)).fetchone():
                 return None
             seq = int(_first(db.execute(
@@ -557,6 +583,12 @@ class ContextStore:
     def mark_instruction(self, task_id: str, seq: int) -> None:
         with self.tx() as db:
             db.execute("UPDATE ctx_instructions SET applied=1 WHERE task_id=? AND seq=?", (task_id, seq))
+            if not isinstance(self.store, _SQLiteBackend):
+                db.execute(
+                    "UPDATE task_directives SET applied_at=?,state_revision=(SELECT revision FROM ctx_task_states "
+                    "WHERE task_id=?) WHERE task_id=? AND applied_at IS NULL AND instruction_key="
+                    "(SELECT event_id FROM ctx_instructions WHERE task_id=? AND seq=?)",
+                    (now(), task_id, task_id, task_id, seq))
 
     def lease_state(self, task_id: str) -> dict[str, str]:
         with self.tx(write=False) as db:
@@ -594,6 +626,7 @@ class ContextStore:
                     created=info.created_at, standalone=isinstance(self.store, _SQLiteBackend),
                     initial_prompt=(info.info_type == "user_context" and info.source_step == "instruction"
                                     and info.content_ref == "user_prompt"),
+                    followup=info.source_version if info.content_ref == "user_preference" else None,
                     historical=historical)
                 db.execute(
                     "INSERT INTO interaction_contents(content_ref,version,interaction_id,digest,size_bytes,"

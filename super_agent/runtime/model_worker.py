@@ -352,6 +352,8 @@ def run_tool_loop(
         reviews.append(future)
         return future
 
+    live_state = getattr(cancelled, "execution_state", None)
+    context_version = getattr(context_manager, "request_version", None)
     previous = None
     repeats = failures = truncated = 0
     summary_retried = False
@@ -362,19 +364,30 @@ def run_tool_loop(
         if time.monotonic() > deadline:
             status = "timed_out"
             break
-        if poll_inbox is not None:
-            try:
+        try:
+            authority = live_state() if live_state else None
+            if live_state and authority is None:
+                if getattr(cancelled, "pausing", lambda: False)() or cancelled():
+                    status = "cancelled"
+                    break
+                status, error = "blocked", "execution authority unavailable"
+                break
+            if authority and authority[2] and context_manager is not None:
+                context_manager.append_instruction(event_id=f"{context_manager.task_id}:readonly:{authority[2]}",
+                                                   text="只读，不再修改", author="router")
+            if poll_inbox is not None:
                 for item in poll_inbox() or []:
                     if context_manager is not None:
                         context_manager.ingest_event(item, source="inbox")
-            except Exception as exc:  # message channel failures must not be silently ignored
-                status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
-                break
-        if context_manager is not None:
-            try:
+                    else:
+                        messages.append({"role": "user", "content": str(item.get("payload") or item.get("text") or "")})
+            if context_manager is not None:
                 context_manager.sync_instructions()
-            except Exception:
-                pass
+            if live_state:
+                cancelled.request_state = authority
+        except Exception as exc:
+            status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
+            break
         # Keep the full schema for later revisions. The final turn, including
         # quota checks, replay and transport, has no tools to call.
         summary_only = context_manager is not None and context_manager.state.finished
@@ -411,6 +424,7 @@ def run_tool_loop(
                 raise
         version_at_request = context_manager.state.instruction_version if context_manager else None
         readonly_at_request = context_manager.state.readonly if context_manager else None
+        snapshot = context_version() if context_version else None
         request_messages = assembly.messages if context_manager is not None else messages
         if context_manager is not None:
             try:
@@ -424,6 +438,8 @@ def run_tool_loop(
             except Exception:
                 pass
         try:
+            if live_state and live_state() != authority:
+                continue
             mark_timing("model_request")
             reply = client.complete(request_messages, request_tools, **({"budget": budget} if budget else {}))
             mark_timing("model_response")
@@ -474,6 +490,19 @@ def run_tool_loop(
         completion_tokens += reply.get("completion_tokens", 0)
         content = reply.get("content", "")
         calls = reply.get("tool_calls") or []
+        # Discard a stale final answer as well as stale actions. The provider
+        # turn has already been charged; no unpaired call enters the session.
+        if ((live_state and live_state() != authority) or (context_version and context_version() != snapshot)):
+            if log is not None:
+                log(f"[step {steps}] discarded stale response after task or authorization change")
+            continue
+        if not calls and context_manager is not None and poll_inbox is not None:
+            for item in poll_inbox() or []:
+                context_manager.ingest_event(item, source="inbox")
+        if not calls and context_manager is not None:
+            context_manager.sync_instructions()
+            if context_manager.state.instruction_version != version_at_request:
+                continue
         if summary_only and calls:
             # A non-compliant provider may still return calls. Never dispatch
             # them or retain an unpaired assistant turn. Charge the attempted turn.
@@ -534,8 +563,9 @@ def run_tool_loop(
             if context_manager is not None:
                 try:
                     context_manager.sync_instructions()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    status, error = "blocked", f"inbox: {type(exc).__name__}"
+                    break
             raw_args = call.get("arguments") or "{}"
             args: Any = None
             try:
@@ -544,6 +574,8 @@ def run_tool_loop(
                 args = None
             side_effect = _is_side_effect_tool(name)
             skipped = ""
+            if live_state and (live_state() != authority or (side_effect and authority[2])):
+                skipped = "execution authority changed or read-only"
             if context_manager is not None:
                 current = context_manager.state
                 if side_effect and current.suspended:
@@ -653,6 +685,11 @@ def run_tool_loop(
                         "ok": False, "code": "INTENT_UNAVAILABLE",
                         "error": "side effect intent could not be persisted; refusing to execute",
                     }, ensure_ascii=False)
+                if result is None and live_state and live_state() != authority:
+                    result = json.dumps({"ok": False, "code": "SKIPPED", "error": "execution authority changed"})
+                    if intent and intent.get("intent_key"):
+                        context_manager.confirm_side_effect(intent["intent_key"], {"ok": False, "applied": False},
+                                                            call_id=call["id"])
                 if result is None:
                     try:
                         result = execute_tool(name, args)

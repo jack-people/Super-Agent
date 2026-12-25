@@ -241,12 +241,19 @@ class DirectModelExecutor(OpenSandboxExecutor):
         # only needs the sandbox client. Keep a stable placeholder for the base class.
         return "python3"
 
-    def _permission_verifier(self, task, permissions):
+    def _permission_verifier(self, task, permissions, cancelled=None):
         """Re-validate the task Mandate on every tool call (scope, expiry, grants)."""
         task_permissions = tuple(permissions)
         repository = task.get("repository") or self.config.repository
 
         def verify():
+            current = task_permissions
+            live = getattr(cancelled, "execution_state", None)
+            if live:
+                state = live()
+                if state is None or state != getattr(cancelled, "request_state", state):
+                    return False, "execution authority changed", frozenset()
+                current = state[1].intersection(task_permissions)
             mandate = task.get("mandate")
             if isinstance(mandate, dict):
                 check = verify_mandate(
@@ -256,8 +263,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 )
                 if not check.valid:
                     return False, check.reason, frozenset()
-                return True, "", frozenset(check.permissions).intersection(task_permissions)
-            return True, "", frozenset(task_permissions)
+                return True, "", frozenset(check.permissions).intersection(current)
+            return True, "", frozenset(current)
 
         return verify
 
@@ -775,7 +782,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 mandate=task.get("mandate") if isinstance(task.get("mandate"), dict) else None,
                 repository=task.get("repository") or self.config.repository,
                 executor_mode=self.config.executor_mode,
-                permission_verifier=self._permission_verifier(task, perms),
+                permission_verifier=self._permission_verifier(task, perms, cancelled),
             )
             register_mcp(registry, self.config, context)
             if jit_manager is not None:
@@ -958,7 +965,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     del replacement_trace[:-128]
 
             def _authorization_ok() -> bool:
-                verifier = self._permission_verifier(task, perms)
+                verifier = self._permission_verifier(task, perms, cancelled)
                 try:
                     ok, _reason, _updated = verifier()
                 except Exception:  # noqa: BLE001 - fail closed
@@ -1657,6 +1664,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     if jit_manager is not None:
                         jit_manager.ingest_event(item, source="inbox")
                     acked.append(item)
+                if jit_manager is not None and acked:
+                    jit_manager.sync_instructions()
                 if ack_inbox is not None and acked:
                     try:
                         ack_inbox(acked)

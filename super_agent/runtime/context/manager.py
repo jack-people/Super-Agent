@@ -20,14 +20,14 @@ from .session_log import (
     SessionLog, compare_requests, visible_digest, visible_digest_legacy,
     encode_checkpoint_history,
 )
-from .storage import ContextStore, SessionLogConflict
+from .storage import ContextStore, InstructionLeaseLost, SessionLogConflict
 from .working_set import (
     REPLAY_REVIEW, Assembly, ContextBudgetError, WorkingSetBuilder, verify_tool_pairing,
 )
 
 # Generic safety directives only; business vocabulary must arrive as structured deltas.
 _READONLY_RE = re.compile(
-    r"(只分析|不再修改|不要修改|不许修改|只读|read[- ]?only|do\s+not\s+(modify|write|change)|no\s+more\s+(writes|changes))",
+    r"(只分析|先别改|不改代码|不要改代码|不再修改|不要修改|不许修改|只读|read[- ]?only|do\s+not\s+(modify|write|change)|no\s+more\s+(writes|changes))",
     re.I,
 )
 _ALLOWED_DELTA_KEYS = frozenset({
@@ -45,6 +45,7 @@ _INSTRUCTION_FORBIDDEN = _FORBIDDEN_KEYS | {"acceptance", "constraints_all"}
 _INSTRUCTION_ALLOWED = frozenset({
     "constraints", "add_constraints", "remove_constraints", "revoke_constraints",
     "supersedes", "readonly", "open_issues", "operations", "action", "reason", "text",
+    "goal", "step_objective", "next_action", "additional_acceptance",
 })
 _CHECK_FAILURE_CODES = {
     "failed": "CHECK_FAILED",
@@ -414,6 +415,11 @@ class JITContextManager:
             digest = hashlib.sha256(json.dumps(raw, sort_keys=True, default=str).encode()).hexdigest()[:12]
             stable_key = f"raw:{digest}"
         event_id = f"{self.task_id}:{source}:{thread_id + ':' if thread_id else ''}{stable_key}"
+        revision = int(raw.get("revision") or 1)
+        if revision < 1:
+            raise ValueError("invalid instruction revision")
+        if revision > 1:
+            event_id += f":revision:{revision}"
         author = str(fields.get("actor") or fields.get("author") or "user")
         supersedes = str(fields.get("supersedes") or "")
         malformed = bool(malformed_reason) or (not text and not delta)
@@ -436,7 +442,8 @@ class JITContextManager:
                     "reason": reason, "event_id": event_id, "row": row}
         row = self.store.append_instruction(
             self.task_id, event_id, text, author, supersedes,
-            kind="structured" if delta else "text", delta=delta or None,
+            kind="preference" if raw.get("directive_kind") == "preference" else
+                 ("structured" if delta else "text"), delta=delta or None,
         )
         if row is not None:
             self._session("instruction_received",
@@ -462,6 +469,13 @@ class JITContextManager:
         unknown = set(delta) - _INSTRUCTION_ALLOWED
         if unknown:
             result["invalid"] = "unknown_fields:" + ",".join(sorted(unknown))
+            return result
+        for field in ("goal", "step_objective", "next_action"):
+            if field in delta and (not isinstance(delta[field], str) or not delta[field].strip()):
+                result["invalid"] = "invalid_" + field
+                return result
+        if "additional_acceptance" in delta and _string_list(delta["additional_acceptance"]) is None:
+            result["invalid"] = "invalid_additional_acceptance"
             return result
         if "constraints" in delta:
             value = delta["constraints"]
@@ -575,6 +589,25 @@ class JITContextManager:
 
     def sync_instructions(self) -> list[dict[str, Any]]:
         """Apply durable instructions once; structured deltas shrink or extend constraints."""
+        if not self.store.pending_instructions(self.task_id, 0):
+            return []
+        with self.store.applying(self.task_id, self._effective_owner):
+            if self.epoch and self.state.epoch != self.epoch:
+                raise InstructionLeaseLost("instruction epoch changed")
+            applied = self._apply_pending()
+            if self.store.pending_instructions(self.task_id, 0):
+                raise RuntimeError("instruction application incomplete")
+            return applied
+
+    def request_version(self):
+        state = self.state
+        lease = self.store.lease_state(self.task_id)
+        if self.epoch and (state.epoch != self.epoch or lease["lease_owner"] != self._effective_owner
+                           or lease["lease_until"] <= now()):
+            raise RuntimeError("context execution lease lost")
+        return state.epoch, state.instruction_version, state.revision, self._workset_ref(state)
+
+    def _apply_pending(self) -> list[dict[str, Any]]:
         applied: list[dict[str, Any]] = []
         for item in self.store.pending_instructions(self.task_id, 0):
             seq = int(item["seq"])
@@ -635,6 +668,22 @@ class JITContextManager:
                 adds.append(text.strip())
 
             def mutate(state: TaskState) -> None:
+                if delta.get("goal") or delta.get("step_objective"):
+                    if state.workflow.get("approval_event"):
+                        state.suspended = True
+                        state.open_issues.append(f"instruction@{seq} requires plan approval")
+                    else:
+                        state.goal = delta.get("goal", state.goal)
+                        if delta.get("step_objective"):
+                            state.current_step["objective"] = delta["step_objective"]
+                            for step in state.milestones:
+                                if step.get("id") == state.current_step.get("id") and step.get("status") != "completed":
+                                    step["objective"] = delta["step_objective"]
+                state.next_action = delta.get("next_action", state.next_action)
+                for criterion in _string_list(delta.get("additional_acceptance", [])) or []:
+                    if criterion not in state.acceptance:
+                        state.acceptance.append(criterion)
+                state.final_gate = {}
                 for value in revert["added"]:
                     if value in state.constraints:
                         state.constraints.remove(value)
@@ -660,6 +709,12 @@ class JITContextManager:
 
             result = self.mutate(mutate)
             if result.get("ok"):
+                if kind == "preference" and text:
+                    info = self.memory.save(self.task_id, info_type="user_context", content=text,
+                                            source_step="instruction", content_ref="user_preference",
+                                            source_version=item["event_id"])
+                    self.store.append_memory_event(self.task_id, "memory:" + item["event_id"],
+                                                   info_id=info["id"], kind="user_context")
                 self.store.mark_instruction(self.task_id, seq)
                 self.store.record_event(
                     f"instruction-applied:{self.task_id}:{seq}", self.task_id,
@@ -1350,7 +1405,10 @@ class JITContextManager:
                       snapshot_sha256: str, snapshot_ref: str = "") -> dict[str, Any]:
         """Run program-side acceptance on the latest snapshot and commit only when valid."""
         # A new instruction arriving before verification must invalidate the pending request.
-        self.sync_instructions()
+        try:
+            self.sync_instructions()
+        except InstructionLeaseLost as exc:
+            return {"ok": False, "status": "blocked", "reason_code": "LEASE_LOST", "reason": str(exc)}
         state = self.state
         request = dict(state.pending_completion)
         if not request:
@@ -1608,12 +1666,16 @@ class JITContextManager:
                    file_hashes: dict[str, str] | None = None) -> dict[str, Any]:
         """Program-owned delivery gate with bounded CAS retries and lease ownership check."""
         for _attempt in range(3):
-            self.sync_instructions()
+            try:
+                self.sync_instructions()
+            except InstructionLeaseLost as exc:
+                return {"ok": False, "status": "blocked", "reason_code": "LEASE_LOST", "reason": str(exc)}
             lease = self.store.lease_state(self.task_id)
-            if lease.get("lease_owner") and lease["lease_owner"] != self._effective_owner:
-                return {"ok": False, "status": "blocked", "reason_code": "LEASE_LOST",
-                        "reason": f"lease held by {lease['lease_owner']}"}
             state = self.state
+            if ((lease.get("lease_owner") and lease["lease_owner"] != self._effective_owner)
+                    or (self.epoch and (state.epoch != self.epoch or lease["lease_until"] <= now()))):
+                return {"ok": False, "status": "blocked", "reason_code": "LEASE_LOST",
+                        "reason": "execution lease changed or expired"}
             pending = self.store.pending_instructions(self.task_id, 0)
             if pending:
                 return self._blocked_gate(state, "PENDING_INSTRUCTION",

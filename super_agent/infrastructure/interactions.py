@@ -129,7 +129,7 @@ def task_identity(db, task, *, standalone=False, lock=""):
 
 
 def record_context(db, *, task, source, key, kind, created, standalone, historical=False,
-                   initial_prompt=False):
+                   initial_prompt=False, followup=None):
     binding = task_identity(db, task, standalone=standalone)
     repo, owner, project = (binding.get(k) or None for k in ("repository", "actor", "project_id"))
     scopes = []
@@ -138,6 +138,11 @@ def record_context(db, *, task, source, key, kind, created, standalone, historic
         if source == "ctx_candidate":
             # Human-reviewed lessons are shared within the task's project.
             scopes.append(scope_id(repo, "project", project, None))
+        elif followup and not historical and not standalone:
+            received = db.execute(
+                "SELECT m.interaction_id FROM task_directives d JOIN message_inbox m ON m.receipt_id=d.receipt_id "
+                "WHERE d.instruction_key=? AND d.task_id=? AND d.kind='preference' AND m.status='completed'",
+                (followup, task)).fetchone()
         elif initial_prompt and not historical:
             # Admission precedes worker scheduling. Starting an old task late
             # must never turn the original request into a newer preference.
@@ -154,6 +159,7 @@ def record_context(db, *, task, source, key, kind, created, standalone, historic
                       owner=owner, project=project, task=task, occurred_at=created,
                       epoch="historical" if historical else "live")
     if received:
-        db.execute("INSERT INTO event_relations(origin_id,target_id,relation) VALUES(?,?,'initial_prompt') "
-                   "ON CONFLICT DO NOTHING", (identity, received["interaction_id"]))
+        db.execute("INSERT INTO event_relations(origin_id,target_id,relation) VALUES(?,?,?) "
+                   "ON CONFLICT DO NOTHING", (identity, received["interaction_id"],
+                                              "followup" if followup else "initial_prompt"))
     return identity

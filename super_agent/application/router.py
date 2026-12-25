@@ -13,9 +13,9 @@ from ..ports.repositories import Repository
 from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
 from ..infrastructure.work_items import attach
-from . import work_items, requirements
+from . import directives, work_items, requirements
 from .. import model_management as models
-from .projects import bind_thread
+from .projects import bind_thread, verify_project_binding
 from .decision import decide, resolve_dispatch
 from .intent import extract_resume_extra, local_intent
 from .recovery import consume_recovery_choice, create_recovery_choices, resolve_recovery
@@ -123,7 +123,7 @@ class Router:
         ).fetchall()]
         return {"thread": thread, "events": events, "tickets": tickets}
 
-    def _subscription_route(self, db, thread, event):
+    def _subscription_route(self, db, thread, event, *, all_targets=False):
         """Resolve the active subscription that may receive this event.
 
         Returns ``(target, candidate_count)``. The target is always a single
@@ -135,20 +135,21 @@ class Router:
         the decision reason can make the ambiguity visible.
         """
         if thread is None:
-            return None, 0
+            return [] if all_targets else (None, 0)
         rows = db.execute(
             "SELECT s.id AS subscription_id,s.last_event_seq,s.event_filter,"
-            "a.id AS assignment_id,a.worker_id,a.attempt_no,a.created_at,t.id AS task_id,t.actor "
+            "a.id AS assignment_id,a.worker_id,a.attempt_no,a.created_at,t.id AS task_id,t.actor,"
+            "t.project_id,t.binding_version "
             "FROM subscriptions s JOIN assignments a ON a.id=s.assignment_id "
             "JOIN tasks t ON t.id=a.ticket_id JOIN tickets tk ON tk.id=t.id "
             "WHERE s.thread_id=? AND tk.thread_id=s.thread_id AND s.status='active' "
             "AND (s.event_filter='*' OR s.event_filter=?) AND a.status='running' "
             "AND a.attempt_no=t.attempt AND t.status='running' AND t.cancel_requested=0 "
-            "AND t.repository=? ORDER BY a.created_at DESC,a.id DESC",
+            "AND t.current_assignment_id=a.id AND t.repository=? ORDER BY a.created_at DESC,a.id DESC",
             (thread["id"], event["kind"], event["repository"]),
         ).fetchall()
         if not rows:
-            return None, 0
+            return [] if all_targets else (None, 0)
         views = [
             SubscriptionView(
                 subscription_id=row["subscription_id"], thread_id=thread["id"],
@@ -166,6 +167,12 @@ class Router:
         candidates = [dict(row) for row in rows if row["subscription_id"] in allowed]
         passing = []
         for row in candidates:
+            if event.get("project_id") and event["project_id"] != row["project_id"]:
+                continue
+            if not verify_project_binding(db, row)[0]:
+                continue
+            if event.get("target_task_id") and event["target_task_id"] != row["task_id"]:
+                continue
             if row["actor"] not in self.config.allowed_actors:
                 continue
             if row["actor"] != event["actor"] and event["kind"] != "ci":
@@ -178,6 +185,8 @@ class Router:
                 if selected and selected["work_id"] != selected["running"]:
                     continue
             passing.append((row["subscription_id"], row["assignment_id"], row["task_id"]))
+        if all_targets:
+            return passing
         if not passing:
             return None, 0
         return passing[0], len(passing)
@@ -339,6 +348,15 @@ class Router:
                     )
                 )
                 revision = self._thread_revision(db, thread)
+                controls = intake.controls(db) if intake else []
+                # A control can also carry a substantive amendment. Keep the
+                # permission fence and route the text only to the same ticket.
+                amendment = (len(controls) == 1 and controls[0]["kind"] == "readonly"
+                             and (intent == "update" or directives.is_preference(event)))
+                if controls:
+                    intent = "update" if amendment else "control"
+                elif event["source"] == "manual" and intent is None and directives.is_preference(event):
+                    intent = "update" if self._subscription_target(db, thread, event) else None
                 direct = intent in ("progress", "cancel", "pause", "release", "mixed", "resume", "restart", "manage") and needs_context
                 subscription_intent = (intent == "update"
                                        or event["source"] == "github" and event["kind"] == "ci")
@@ -350,12 +368,14 @@ class Router:
                     if needs_context and subscription_intent
                     and intent not in ("pause", "release", "cancel", "manage") else (None, 0)
                 )
+                if amendment and (target is None or target[2] != controls[0]["task_id"]):
+                    target, subscription_candidates, intent = None, 0, "control"
                 previous = (requirements.latest(db, thread, event)
                             if gated and needs_context and target is None else None)
                 has_draft = bool(previous and previous.get("status") == "draft")
                 explicit_id_resume = intent == "resume" and bool(argument and re.fullmatch(r"[0-9a-f]{32}", argument, re.I))
                 transfer = (gated and needs_context and target is None
-                            and intent not in ("progress", "pause", "release", "manage", "mixed"))
+                            and intent not in ("progress", "pause", "release", "manage", "mixed", "control"))
                 if transfer and intent == "cancel" and not has_draft:
                     transfer = False
                 if transfer and intent == "resume":
@@ -367,7 +387,7 @@ class Router:
                         transfer = False
                 if transfer and intent == "restart" and not has_draft:
                     transfer = False
-                if (needs_context and target is None and not (project_denied or key_conflict)
+                if (needs_context and not controls and target is None and not (project_denied or key_conflict)
                         and (intent == "resume" or event.get("choice_id") or event.get("target_task_id"))):
                     recovery_decision = resolve_recovery(
                         db, event, thread, intent, argument,
@@ -398,8 +418,18 @@ class Router:
             else:
                 if needs_context and subscription_intent:
                     paths.append("subscription")
-                if target is not None:
-                    ambiguity = f"; {subscription_candidates} active subscriptions, latest selected" if subscription_candidates > 1 else ""
+                if controls and target is None:
+                    paths.append("interaction")
+                    answer = directives.response(controls)
+                    hold = controls[0]["kind"] == "hold"
+                    evaluated = EventDecision("clarify" if hold else "answered", "restrictive control applied",
+                                              model="interaction-fast-path", final_answer="" if hold else answer,
+                                              clarification_prompt=answer if hold else "")
+                elif target is not None:
+                    ambiguity = ""
+                    if subscription_candidates > 1:
+                        mode = "shared observation" if event["kind"] == "ci" else "latest selected"
+                        ambiguity = f"; {subscription_candidates} active subscriptions, {mode}"
                     evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
                 elif transfer:
                     allow_project_context = event.get("source") != "manual"
@@ -481,7 +511,7 @@ class Router:
         if on_admitted is not None:
             on_admitted(result)
         if result.get("thread_id") and not result["duplicate"]:
-            if intent not in ("progress", "cancel", "pause", "release", "mixed", "manage") and evaluated.decision != "progress":
+            if intent not in ("progress", "cancel", "pause", "release", "mixed", "manage", "control") and evaluated.decision != "progress":
                 self._refresh_summary(result["thread_id"], event_id, allow_model=target is None and not gated)
         return result
 
@@ -491,6 +521,7 @@ class Router:
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
             if intake:
+                self.store.lock_thread_key(db, "inbox:" + intake.claim["ordering_key"])
                 intake.check(db, event)
             duplicate = self._duplicate(db, event, payload)
             if duplicate is not None:
@@ -501,10 +532,15 @@ class Router:
             if needs_context:
                 # Serialize cross-thread resumes and explicit merges for this owner.
                 self.store.lock_thread_key(db, "owner:" + event["repository"] + ":" + event["actor"])
+            observation = bool(target and event["source"] == "github" and event["kind"] == "ci")
+            recipients = []
             if target is not None:
                 # Freeze subscription closure before locking the Thread. Finish
                 # and Watchdog close subscriptions before updating that Thread.
-                self.store.lock_subscription(db, target[0])
+                recipients = self._subscription_route(db, self._find_thread(db, thread_key, event=event),
+                                                      event, all_targets=True) if observation else [target]
+                for subscription, _, _ in sorted(recipients):
+                    self.store.lock_subscription(db, subscription)
 
             thread = None
             if needs_context and thread_key and getattr(evaluated, "model", "") != "scope-gate":
@@ -518,10 +554,15 @@ class Router:
                     return None
                 if target is not None and self._subscription_target(db, thread, event) != target:
                     return None
+                if observation and self._subscription_route(db, thread, event, all_targets=True) != recipients:
+                    return None
 
             if requirements.enabled(self.config) and evaluated.decision == "inspect":
                 intent = "inspect"
-            action = decide(event, intent, evaluated)
+            # The explicit read_only flag normally creates an inspection.
+            # An admitted amendment already narrowed the existing task.
+            action = decide(dict(event, read_only=False) if intake and target and intake.controls(db)
+                            else event, intent, evaluated)
             decision, reason = action.decision, evaluated.reason
             action_text = action.text
             stamp = now()
@@ -534,6 +575,11 @@ class Router:
             matches = []
             if decision == "rejected":
                 thread = None
+            elif (intake and intent != "control" and intake.superseded(db)
+                  and (decision in ("accepted", "reopened", "inspect", "cancel")
+                       or intent in ("release", "resume", "restart", "mixed", "manage"))):
+                decision, reason = "clarify", "superseded by a newer restriction"
+                clarification = "已收到更新的限制指令，旧请求未执行。请确认下一步操作。"
             elif event.get("choice_id"):
                 err_codes = ("choice_not_found", "choice_forbidden", "choice_project_mismatch",
                              "choice_access_revoked", "choice_already_consumed", "choice_expired")
@@ -552,6 +598,8 @@ class Router:
                         decision, clarification = "clarify", "要继续哪项任务？请提供任务名称或编号，也可以回到原对话继续。"
                     else:
                         decision, clarification = "clarify", work_items.choices(matches)
+                elif intake and intent in ("release", "resume") and intake.newer_control(db, matches[0]["id"]):
+                    decision, clarification = "clarify", "已收到更新的限制指令，请重新确认恢复操作。"
                 elif intent == "release" and matches[0]["status"] not in ("paused", "pausing"):
                     decision, final_answer = "answered", "该任务未暂停，无需恢复。要继续开发，请发送「继续」并指定目标。"
                 elif intent == "pause" or matches[0]["status"] in ("paused", "pausing"):
@@ -754,6 +802,10 @@ class Router:
                     (uuid.uuid4().hex, topic, task_id, json.dumps({"ticket_id": task_id, "thread_id": thread_id}), "pending", stamp),
                 )
             elif decision == "continued" and task_id:
+                for recipient in sorted({item[2] for item in recipients} or {task_id}):
+                    directives.deliver(db, self.store, recipient, event, event_id,
+                                       intake.claim["receipt_id"] if intake else None,
+                                       observation=observation)
                 db.execute(
                     "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
                     (uuid.uuid4().hex, "thread.event", thread_id, json.dumps({"thread_id": thread_id, "event_id": event_id, "ticket_id": task_id}), "pending", stamp),

@@ -166,6 +166,8 @@ class StoreQueries:
     def thread_events(self, db, thread_id):
         rows = db.execute(
             "SELECT te.seq,te.kind,te.received_at,e.id,e.source,e.external_id,e.repository,e.payload,e.decision,e.reason,e.task_id, "
+            "(SELECT CASE WHEN d.applied_at IS NULL THEN 'delivered' ELSE 'applied' END FROM task_directives d "
+            "WHERE d.source_id=e.id AND d.task_id=e.task_id ORDER BY d.revision DESC LIMIT 1) AS instruction_status, "
             "(SELECT ev.plan_json FROM evaluations ev WHERE ev.trigger_id=e.id "
             "ORDER BY ev.created_at DESC,ev.id DESC LIMIT 1) AS clarification_plan "
             "FROM thread_events te JOIN events e ON e.id=te.event_id WHERE te.thread_id=? ORDER BY te.seq",
@@ -464,9 +466,11 @@ class StoreQueries:
             pending = []
             for sub in subs:
                 rows = db.execute(
-                    "SELECT te.seq,te.kind,te.received_at,e.id,e.payload,e.decision,e.task_id FROM thread_events te "
-                    "JOIN events e ON e.id=te.event_id WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
-                    (sub["thread_id"], sub["last_event_seq"]),
+                    "SELECT te.seq,te.kind,te.received_at,e.id,e.payload,e.decision,e.task_id,"
+                    "d.kind AS directive_kind,d.revision FROM thread_events te JOIN events e ON e.id=te.event_id "
+                    "LEFT JOIN task_directives d ON d.source_id=e.id AND d.task_id=? "
+                    "WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
+                    (sub["ticket_id"], sub["thread_id"], sub["last_event_seq"]),
                 ).fetchall()
                 if rows and acknowledge:
                     db.execute("UPDATE subscriptions SET last_event_seq=? WHERE id=?", (rows[-1]["seq"], sub["id"]))
@@ -474,14 +478,21 @@ class StoreQueries:
                     event = dict(row)
                     target = event.pop("task_id")
                     event["thread_id"] = sub["thread_id"]
-                    if event.pop("decision") == "continued" and target == sub["ticket_id"]:
+                    if event.pop("decision") == "continued" and (
+                            target == sub["ticket_id"] or event["directive_kind"] == "observation"):
                         pending.append(event)
             pending.sort(key=lambda ev: ev["seq"])
             return pending
 
-    def ack_assignment_events(self, assignment_id, thread_id, seq) -> bool:
+    def ack_assignment_events(self, assignment_id, thread_id, seq, *, applied=False) -> bool:
         """Advance one subscription cursor after its events were durably ingested."""
         with self.tx() as db:
+            if applied:
+                db.execute(
+                    "UPDATE task_directives SET applied_at=?,assignment_id=? WHERE applied_at IS NULL "
+                    "AND task_id=(SELECT ticket_id FROM assignments WHERE id=? AND status='running') "
+                    "AND source_id=(SELECT event_id FROM thread_events WHERE thread_id=? AND seq=?)",
+                    (now(), assignment_id, assignment_id, thread_id, seq))
             cursor = db.execute(
                 "UPDATE subscriptions SET last_event_seq=? WHERE assignment_id=? AND thread_id=? "
                 "AND status='active' AND last_event_seq < ?",
