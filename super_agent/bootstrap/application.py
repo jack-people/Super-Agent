@@ -80,7 +80,7 @@ class Application:
                     saved_mode = ""
                 default_mode = "simulation" if start_in_simulation else config.executor_mode
                 config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
-            self.store = create_store(self.state_dir, database_url)
+            self.store = create_store(self.state_dir, database_url, config=config)
             self.store.local_state_dir = self.state_dir
             self.store.model_settings_dir = self.budget_dir
             # Stage E: project registry service shared by the HTTP layer.
@@ -154,7 +154,8 @@ class Application:
             self.engine.delivery = self.delivery
             self._executors = {config.executor_mode: self.workers.executor}
             self.thread_manager = ThreadManager(self.store)
-            self.dependency_probe = DependencyProbe(config, database_url=database_url)
+            self.dependency_probe = DependencyProbe(config, database_url=database_url,
+                                                    postgres_check=getattr(self.store, "check_database", None))
             self.watchdog = Watchdog(
                 self.store,
                 config,
@@ -174,7 +175,11 @@ class Application:
             )
             self.github_poller = GitHubPoller(self.engine, config, client=github_client)
         except BaseException:
-            self.lock.close()
+            try:
+                if hasattr(self, "store"):
+                    self.store.close()
+            finally:
+                self.lock.close()
             raise
 
     def get_task_token_limit(self):
@@ -266,6 +271,15 @@ class Application:
             self.memory_scheduler.start()
 
     def close(self):
+        try:
+            self._stop_services()
+        finally:
+            try:
+                self.store.close()
+            finally:
+                self.lock.close()
+
+    def _stop_services(self):
         self.inbox.close()
         if self.memory_scheduler is not None:
             self.memory_scheduler.shutdown(wait=True)
@@ -276,5 +290,3 @@ class Application:
         self.jobs.close()
         self.event_bus.close()
         self.workers.close()
-        self.store.close()
-        self.lock.close()

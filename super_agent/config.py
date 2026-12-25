@@ -210,8 +210,27 @@ class Config:
     timeline_body_access: bool = False
     timeline_export_access: bool = False
     api_v1_port: int | None = None
+    postgres_pool_min_size: int = 1
+    postgres_pool_max_size: int = 8
+    postgres_pool_max_waiting: int = 32
+    postgres_pool_timeout_seconds: float = 5.0
+    postgres_pool_close_timeout_seconds: float = 5.0
+    postgres_statement_timeout_ms: int = 30000
+    postgres_lock_timeout_ms: int = 3000
 
     def __post_init__(self):
+        for name, low, high in (("postgres_pool_min_size", 0, 1024), ("postgres_pool_max_size", 1, 1024),
+                                ("postgres_pool_max_waiting", 1, 65536), ("postgres_statement_timeout_ms", 1, 2147483647),
+                                ("postgres_lock_timeout_ms", 1, 2147483647)):
+            value = getattr(self, name)
+            if type(value) is not int or not low <= value <= high:
+                raise UserError(f"{name} must be an integer between {low} and {high}")
+        if self.postgres_pool_min_size > self.postgres_pool_max_size:
+            raise UserError("postgres_pool_min_size cannot exceed postgres_pool_max_size")
+        for name in ("postgres_pool_timeout_seconds", "postgres_pool_close_timeout_seconds"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not 0 < value <= 300:
+                raise UserError(f"{name} must be positive and at most 300 seconds")
         if type(self.local_dashboard_access) is not bool:
             raise UserError("local_dashboard_access must be boolean")
         from .tools.mcp.config import validate_servers

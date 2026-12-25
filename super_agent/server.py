@@ -18,7 +18,7 @@ from .web_api.access import Access, SECURITY_HEADERS, body_length, boundary_erro
 from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
 from .core import Application, UserError
-from .domain.errors import ModelSettingsConflict
+from .domain.errors import DatabaseUnavailable, ModelSettingsConflict
 
 
 _PICKER_LOCK = threading.Lock()
@@ -156,7 +156,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     delivered += 1
                     if max_events is not None and delivered >= max_events:
                         break
-            except (KeyError, OSError):
+            except (KeyError, OSError, DatabaseUnavailable):
                 pass
             finally:
                 app.event_bus.unsubscribe(thread_id, sub_q)
@@ -270,10 +270,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         return
                     self.send(200, {"events": app.thread_manager.poll_assignment(parts[2])})
                 elif path == "/api/metrics":
-                    memory_scheduler = getattr(app, "memory_scheduler", None)
-                    self.send(200, {**app.rsi.snapshot(),
-                                    "memory": app.memory.recall_metrics(),
-                                    "memory_background": (memory_scheduler.status() if memory_scheduler else {"enabled": False, "running": False})})
+                    self.send(200, queries.metrics(app, parse_qs(urlsplit(self.path).query)))
                 elif path == "/api/dependencies":
                     self.send(200, app.dependency_probe.snapshot())
                 elif path == "/api/metrics/history":
@@ -284,6 +281,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     self.send(200, queries.task_detail(app, path.split("/")[3]))
                 else:
                     self.send(404, {"error": "not found"})
+            except DatabaseUnavailable:
+                self.send(503, {"error": "database temporarily unavailable"}, extra_headers=[("Retry-After", "1")])
             except UserError as exc:
                 self.send(400, {"error": access.error_message(exc)})
             except KeyError:
@@ -448,6 +447,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 self.send(409, {"error": access.error_message(exc)})
             except ReceiptUnavailable:
                 self.send(404, {"error": "receipt not found"})
+            except DatabaseUnavailable:
+                self.send(503, {"error": "database temporarily unavailable"}, extra_headers=[("Retry-After", "1")])
             except UserError as exc:
                 self.send(400, {"error": access.error_message(exc)})
             except KeyError:

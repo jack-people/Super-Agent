@@ -1,4 +1,5 @@
 """Read-only projections of the interaction journal with a separate access audit."""
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -60,10 +61,10 @@ def check_task(app, task_id):
         return Viewer.from_config(app.engine.config).task(db, task_id)["thread_id"]
 
 
-def check_stream(app, thread_id):
+def check_stream(app, thread_id, *, db=None):
     """The existing snapshot includes the whole thread. Do not stream mixed ownership."""
     viewer = Viewer.from_config(app.engine.config)
-    with app.store.tx(write=False) as db:
+    with (app.store.tx(write=False) if db is None else nullcontext(db)) as db:
         row = viewer.thread(db, thread_id)
         foreign = db.execute(
             "SELECT 1 FROM tickets k JOIN tasks t ON t.id=k.id JOIN events v ON v.id=t.event_id "

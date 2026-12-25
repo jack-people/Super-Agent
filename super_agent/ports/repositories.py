@@ -126,6 +126,10 @@ class Repository(Protocol):
     def metrics_snapshot(self) -> dict[str, Any]:
         ...
 
+    def database_metrics(self) -> dict[str, Any]:
+        """Return local storage telemetry without opening a transaction."""
+        ...
+
     def record_metrics(self, snapshot: dict[str, Any]) -> str:
         ...
 

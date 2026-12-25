@@ -108,25 +108,6 @@ def _outbox(app, task_id: str):
     return [json.loads(row["payload"])["status"] for row in rows]
 
 
-class _ChainedChat(long_worker.LongScriptChat):
-    """Long script chat that submits an HTTP supplement at round 10."""
-
-    def __init__(self, http: _Http):
-        super().__init__()
-        self.http = http
-        self.supplement_result = None
-        self._injected = False
-
-    def complete(self, messages, tools=None, *, budget=None):
-        if not self._injected and len(self.main_requests) >= 10:
-            status, result = self.http.request(
-                "POST", "/api/events",
-                _event("p2-a11-supplement", SUPPLEMENT_TEXT, THREAD_KEY, kind="comment"))
-            self.supplement_result = {"status": status, "decision": result.get("decision")}
-            self._injected = True
-        return super().complete(messages, tools, budget=budget)
-
-
 def mode_pre(root: Path, args):
     app, sandbox, config = _open(root, restore=False)
     server = thread = http = None
@@ -143,19 +124,24 @@ def mode_pre(root: Path, args):
         ready = root / "ready.json"
         info = {"task_id": task_id, "breakpoint": BREAKPOINT}
         original = JITContextManager.save_progress_checkpoint
-        holder = {}
+        chat = long_worker.LongScriptChat()
 
         def hooked(self):
             result = original(self)
             if result.get("ok") and not ready.exists():
                 count = int(getattr(self, "_a11_ckpt", 0)) + 1
                 self._a11_ckpt = count
+                # Send once between completed turns. Review runs asynchronously
+                # and can overlap the next executor request. Injecting in the
+                # shared model client races both calls and invalidates a reply.
+                if count == 10:
+                    status, result = http.request(
+                        "POST", "/api/events",
+                        _event("p2-a11-supplement", SUPPLEMENT_TEXT, THREAD_KEY, kind="comment"))
+                    info["supplement_result"] = {"status": status, "decision": result.get("decision")}
                 if count == CRASH_AFTER_ROUND:
-                    chat = holder.get("chat")
-                    if chat is not None:
-                        info["main_requests"] = len(chat.main_requests)
-                        info["review_calls"] = chat.review_calls
-                        info["supplement_result"] = chat.supplement_result
+                    info["main_requests"] = len(chat.main_requests)
+                    info["review_calls"] = chat.review_calls
                     base.write_json_atomic(ready, info)
                     time.sleep(60)
             return result
@@ -163,8 +149,6 @@ def mode_pre(root: Path, args):
         with patch.object(JITContextManager, "save_progress_checkpoint", hooked), \
                 patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
                       return_value=dm._verdict(dm._judgment(ref="file:app.py"))):
-            chat = _ChainedChat(http)
-            holder["chat"] = chat
             app.workers.executor.chat_client = chat
             app.workers.execute(claimed)
     finally:

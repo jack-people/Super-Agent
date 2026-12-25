@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..application.timeline import check_stream, check_task
+from ..domain.errors import DatabaseUnavailable
 from . import live
 
 router = APIRouter(prefix="/api", tags=["streams"])
@@ -52,8 +53,8 @@ def subscribe(request, thread_id):
                 yield frame(item["type"], item)
                 last_ping = time.monotonic()
                 delivered += 1
-        except KeyError:
-            return  # Access revoked or scope changed while subscribed.
+        except (KeyError, DatabaseUnavailable):
+            return  # Do not continue streaming if authorization cannot be rechecked.
         finally:
             bus.unsubscribe(thread_id, sub)
 

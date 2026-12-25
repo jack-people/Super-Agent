@@ -10,6 +10,10 @@ from . import journal, memory_versions
 
 
 class StoreQueries:
+    @property
+    def _for_update(self):
+        return " FOR UPDATE" if self.backend == "postgresql" else ""
+
     def lock_event_key(self, db, source, external_id):
         """No-op for SQLite: BEGIN IMMEDIATE serializes write transactions."""
         return None
@@ -81,8 +85,8 @@ class StoreQueries:
     def tasks(self, *, sidebar=False):
         visible = ("WHERE NOT EXISTS (SELECT 1 FROM sidebar_deletions d WHERE d.kind='task' "
                    "AND d.item_id=t.id AND d.revision=t.updated_at) " if sidebar else "")
-        with self.lock:
-            return [dict(row) for row in self.db.execute(
+        with self._read() as db:
+            return [dict(row) for row in db.execute(
                 "SELECT t.*,k.thread_id,h.title AS thread_title,l.work_id,substr(w.goal,1,120) AS work_goal FROM tasks t "
                 "LEFT JOIN tickets k ON k.id=t.id LEFT JOIN threads h ON h.id=k.thread_id "
                 "LEFT JOIN work_tickets l ON l.ticket_id=t.id LEFT JOIN work_items w ON w.id=l.work_id "
@@ -90,31 +94,31 @@ class StoreQueries:
             )]
 
     def task(self, task_id):
-        with self.lock:
-            row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        with self._read() as db:
+            row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if row is None:
                 raise KeyError(task_id)
-            logs = [dict(r) for r in self.db.execute(
+            logs = [dict(r) for r in db.execute(
                 "SELECT at,level,message FROM logs WHERE task_id=? ORDER BY seq", (task_id,)
             )]
-            thread = self.db.execute(
+            thread = db.execute(
                 "SELECT th.* FROM threads th JOIN tickets tk ON tk.thread_id=th.id WHERE tk.id=?",
                 (task_id,),
             ).fetchone()
             thread_events = []
             if thread:
-                for entry in self.thread_events(self.db, thread["id"]):
+                for entry in self.thread_events(db, thread["id"]):
                     entry["event_id"] = entry.pop("id")
                     for key in ("external_id", "repository", "payload"):
                         entry.pop(key)
                     thread_events.append(entry)
-            assignments = [dict(r) for r in self.db.execute(
+            assignments = [dict(r) for r in db.execute(
                 "SELECT * FROM assignments WHERE ticket_id=? ORDER BY created_at, id", (task_id,)
             )]
-            artifacts = [dict(r) for r in self.db.execute(
+            artifacts = [dict(r) for r in db.execute(
                 "SELECT * FROM artifacts WHERE ticket_id=? ORDER BY created_at, id", (task_id,)
             )]
-            mandate_row = self.db.execute(
+            mandate_row = db.execute(
                 "SELECT * FROM mandates WHERE ticket_id=? ORDER BY created_at DESC LIMIT 1", (task_id,)
             ).fetchone()
             mandate = None
@@ -133,8 +137,8 @@ class StoreQueries:
             }
 
     def events(self):
-        with self.lock:
-            return [dict(row) for row in self.db.execute(
+        with self._read() as db:
+            return [dict(row) for row in db.execute(
                 "SELECT id,source,external_id,repository,decision,reason,task_id,created_at FROM events ORDER BY created_at DESC LIMIT 200"
             )]
 
@@ -143,8 +147,8 @@ class StoreQueries:
                    "AND NOT EXISTS (SELECT 1 FROM tickets WHERE thread_id=th.id) "
                    "AND NOT EXISTS (SELECT 1 FROM sidebar_deletions d WHERE d.kind='thread' "
                    "AND d.item_id=th.id AND d.revision=th.updated_at) " if sidebar else "")
-        with self.lock:
-            return [dict(row) for row in self.db.execute(
+        with self._read() as db:
+            return [dict(row) for row in db.execute(
                 "SELECT th.*, COUNT(te.seq) AS event_count, "
                 "EXISTS(SELECT 1 FROM tickets tk WHERE tk.thread_id=th.id) AS has_tasks FROM threads th "
                 "LEFT JOIN thread_events te ON te.thread_id=th.id "
@@ -152,12 +156,12 @@ class StoreQueries:
             )]
 
     def thread(self, thread_id):
-        with self.lock:
-            row = self.db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
+        with self._read() as db:
+            row = db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
             if row is None:
                 raise KeyError(thread_id)
-            events = self.thread_events(self.db, thread_id)
-            tickets = [dict(r) for r in self.db.execute(
+            events = self.thread_events(db, thread_id)
+            tickets = [dict(r) for r in db.execute(
                 "SELECT tk.*,t.status AS execution_status,t.title,t.text,t.repository,t.actor,t.attempt "
                 "FROM tickets tk JOIN tasks t ON t.id=tk.id WHERE tk.thread_id=? ORDER BY tk.created_at", (thread_id,)
             )]
@@ -196,13 +200,13 @@ class StoreQueries:
         return events
 
     def assignments(self, ticket_id=None):
-        with self.lock:
+        with self._read() as db:
             if ticket_id:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT * FROM assignments WHERE ticket_id=? ORDER BY created_at DESC", (ticket_id,)
                 )
             else:
-                rows = self.db.execute("SELECT * FROM assignments ORDER BY created_at DESC LIMIT 200")
+                rows = db.execute("SELECT * FROM assignments ORDER BY created_at DESC LIMIT 200")
             return [dict(r) for r in rows]
 
     _CURRENT_OWNER_GUARD = (
@@ -228,23 +232,26 @@ class StoreQueries:
         """
         guard, extra = self._owner_guard()
         with self.tx() as db:
+            stamp = now()
             cursor = db.execute(
-                "UPDATE assignments SET heartbeat_at=? WHERE id=? AND status='running' AND " + guard,
-                (now(), assignment_id, *extra),
+                "UPDATE assignments SET heartbeat_at=CASE WHEN heartbeat_at>? THEN heartbeat_at ELSE ? END "
+                "WHERE id=? AND status='running' AND " + guard,
+                (stamp, stamp, assignment_id, *extra),
             )
             return bool(cursor.rowcount and cursor.rowcount > 0)
 
     def record_progress(self, assignment_id, output_bytes=0, force_progress=False, task_id=None):
-        stamp = now()
         guard, extra = self._owner_guard(task_id)
         with self.tx() as db:
             row = db.execute(
-                "SELECT last_output_bytes, progress_at FROM assignments WHERE id=? AND status='running' AND "
-                + guard,
+                "SELECT last_output_bytes, progress_at, heartbeat_at FROM assignments WHERE id=? AND status='running' AND "
+                + guard + self._for_update,
                 (assignment_id, *extra),
             ).fetchone()
             if not row:
                 return False
+            # A waiter may have started before the current owner advanced the row.
+            stamp = max(now(), row["heartbeat_at"])
             prev_bytes = int(row["last_output_bytes"] or 0)
             new_bytes = max(prev_bytes, int(output_bytes or 0))
             changed = False
@@ -275,32 +282,32 @@ class StoreQueries:
             return changed
 
     def stale_assignments(self, cutoff):
-        with self.lock:
-            return [dict(r) for r in self.db.execute(
+        with self._read() as db:
+            return [dict(r) for r in db.execute(
                 "SELECT a.*,t.status AS ticket_execution_status,t.cancel_requested,t.attempt,t.id AS task_id,t.workspace "
                 "FROM assignments a JOIN tasks t ON t.id=a.ticket_id "
                 "WHERE a.status='running' AND a.heartbeat_at < ? ORDER BY a.heartbeat_at", (cutoff,)
             )]
 
     def running_assignments(self):
-        with self.lock:
-            return [dict(r) for r in self.db.execute(
+        with self._read() as db:
+            return [dict(r) for r in db.execute(
                 "SELECT a.*,t.status AS ticket_execution_status,t.cancel_requested,t.attempt,t.id AS task_id,t.workspace "
                 "FROM assignments a JOIN tasks t ON t.id=a.ticket_id "
                 "WHERE a.status='running' ORDER BY a.started_at"
             )]
 
     def recent_failed_attempts(self, ticket_id, limit=5):
-        with self.lock:
-            return [dict(r) for r in self.db.execute(
+        with self._read() as db:
+            return [dict(r) for r in db.execute(
                 "SELECT * FROM assignments WHERE ticket_id=? AND status IN ('failed','interrupted') "
                 "ORDER BY attempt_no DESC, created_at DESC LIMIT ?",
                 (ticket_id, limit),
             )]
 
     def ticket_mandate(self, ticket_id):
-        with self.lock:
-            row = self.db.execute(
+        with self._read() as db:
+            row = db.execute(
                 "SELECT * FROM mandates WHERE ticket_id=? ORDER BY created_at DESC LIMIT 1",
                 (ticket_id,),
             ).fetchone()
@@ -316,15 +323,15 @@ class StoreQueries:
     def thread_by_key(self, external_key):
         if not external_key:
             return None
-        with self.lock:
-            row = self.db.execute("SELECT * FROM threads WHERE external_key=?", (external_key,)).fetchone()
+        with self._read() as db:
+            row = db.execute("SELECT * FROM threads WHERE external_key=?", (external_key,)).fetchone()
             if not row:
                 return None
             return self.thread(row["id"])
 
     def pending_outbox(self, limit=100):
-        with self.lock:
-            return [dict(r) for r in self.db.execute(
+        with self._read() as db:
+            return [dict(r) for r in db.execute(
                 "SELECT * FROM outbox WHERE status='pending' ORDER BY created_at LIMIT ?", (limit,)
             )]
 
@@ -373,15 +380,15 @@ class StoreQueries:
             return delivery_id, False
 
     def due_outbound_deliveries(self, now_iso, channel=None, limit=50):
-        with self.lock:
+        with self._read() as db:
             if channel:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT * FROM outbound_deliveries WHERE status='pending' AND channel=? "
                     "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at LIMIT ?",
                     (channel, now_iso, limit),
                 )
             else:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT * FROM outbound_deliveries WHERE status='pending' "
                     "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at LIMIT ?",
                     (now_iso, limit),
@@ -402,7 +409,7 @@ class StoreQueries:
     def fail_outbound_delivery(self, delivery_id, error, next_retry_at):
         with self.tx() as db:
             row = db.execute(
-                "SELECT attempts, max_attempts, status FROM outbound_deliveries WHERE id=?",
+                "SELECT attempts, max_attempts, status FROM outbound_deliveries WHERE id=?" + self._for_update,
                 (delivery_id,),
             ).fetchone()
             if not row:
@@ -422,7 +429,7 @@ class StoreQueries:
 
     def requeue_outbound_delivery(self, delivery_id):
         with self.tx() as db:
-            row = db.execute("SELECT id, status FROM outbound_deliveries WHERE id=?", (delivery_id,)).fetchone()
+            row = db.execute("SELECT id, status FROM outbound_deliveries WHERE id=?" + self._for_update, (delivery_id,)).fetchone()
             if not row:
                 raise KeyError(delivery_id)
             if row["status"] not in ("dead_letter", "pending"):
@@ -434,14 +441,14 @@ class StoreQueries:
         return {"ok": True, "id": delivery_id, "status": "pending"}
 
     def notifications(self, status=None, limit=100):
-        with self.lock:
+        with self._read() as db:
             if status:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT * FROM outbound_deliveries WHERE status=? ORDER BY created_at DESC LIMIT ?",
                     (status, limit),
                 )
             else:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT * FROM outbound_deliveries ORDER BY created_at DESC LIMIT ?",
                     (limit,),
                 )
@@ -467,10 +474,11 @@ class StoreQueries:
         Thread merely advance the cursor and are never broadcast to the
         Worker's inbox.
         """
-        with self.tx() as db:
+        with self.tx(write=acknowledge) as db:
+            lock = " FOR UPDATE OF s" if acknowledge and self.backend == "postgresql" else ""
             subs = db.execute(
                 "SELECT s.*,a.ticket_id FROM subscriptions s JOIN assignments a ON a.id=s.assignment_id "
-                "WHERE s.assignment_id=? AND s.status='active' ORDER BY s.created_at,s.id", (assignment_id,)
+                "WHERE s.assignment_id=? AND s.status='active' ORDER BY s.created_at,s.id" + lock, (assignment_id,)
             ).fetchall()
             pending = []
             for sub in subs:
@@ -553,21 +561,22 @@ class StoreQueries:
             return cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
 
     def metrics_snapshot(self):
-        with self.lock:
-            counts = {r["status"]: r["count"] for r in self.db.execute(
+        with self._read() as db:
+            counts = {r["status"]: r["count"] for r in db.execute(
                 "SELECT status,COUNT(*) AS count FROM tasks GROUP BY status"
             )}
-            totals = self.db.execute(
+            totals = db.execute(
                 "SELECT COUNT(*) AS total, COALESCE(AVG(attempt),0) AS avg_attempts FROM tasks"
             ).fetchone()
-            return {
-                "generated_at": now(), "task_count": int(totals["total"]),
-                "average_attempts": float(totals["avg_attempts"]),
-                "statuses": counts,
-                "simulation_ready_count": int(counts.get("ready_for_review", 0)),
-                "failed_count": int(counts.get("failed", 0)),
-                "cancelled_count": int(counts.get("cancelled", 0)),
-            }
+        return {
+            "database": self.database_metrics(),
+            "generated_at": now(), "task_count": int(totals["total"]),
+            "average_attempts": float(totals["avg_attempts"]),
+            "statuses": counts,
+            "simulation_ready_count": int(counts.get("ready_for_review", 0)),
+            "failed_count": int(counts.get("failed", 0)),
+            "cancelled_count": int(counts.get("cancelled", 0)),
+        }
 
     def record_metrics(self, snapshot):
         metrics_id = uuid.uuid4().hex
@@ -577,8 +586,8 @@ class StoreQueries:
         return metrics_id
 
     def metrics_history(self, limit=50):
-        with self.lock:
-            return [dict(r) for r in self.db.execute(
+        with self._read() as db:
+            return [dict(r) for r in db.execute(
                 "SELECT * FROM rsi_metrics ORDER BY generated_at DESC LIMIT ?", (limit,)
             )]
 
@@ -594,9 +603,9 @@ class StoreQueries:
         return experiment_id
 
     def experiments(self):
-        with self.lock:
+        with self._read() as db:
             result = []
-            for row in self.db.execute("SELECT * FROM rsi_experiments ORDER BY created_at DESC"):
+            for row in db.execute("SELECT * FROM rsi_experiments ORDER BY created_at DESC"):
                 item = dict(row)
                 item["variant"] = json.loads(item.pop("variant_json"))
                 item["baseline_metrics"] = json.loads(item["baseline_metrics_json"]) if item["baseline_metrics_json"] else None
@@ -696,8 +705,8 @@ class StoreQueries:
 
     def scoped_memory_entries(self, repository, owner, scope, subject, project, limit):
         """Bounded automatic recall, independent of keyword search and other owners."""
-        with self.lock:
-            return [dict(row) for row in self.db.execute(
+        with self._read() as db:
+            return [dict(row) for row in db.execute(
                 "SELECT * FROM memory_entries WHERE repository=? AND owner_id=? AND scope=? "
                 "AND subject_id=? AND status='approved' AND COALESCE(project_id,'')=? "
                 "ORDER BY updated_at DESC,id LIMIT ?",
@@ -715,8 +724,8 @@ class StoreQueries:
             params.append(status)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
-        with self.lock:
-            return [dict(r) for r in self.db.execute(
+        with self._read() as db:
+            return [dict(r) for r in db.execute(
                 f"SELECT * FROM memory_entries {where} ORDER BY updated_at DESC LIMIT ?",
                 tuple(params),
             )]
@@ -748,11 +757,11 @@ class StoreQueries:
             return []
         # project_id is an additive (Stage B) column; some legacy fixtures and
         # backfill paths open a DB before it exists. Detect it defensively.
-        try:
-            columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)").fetchall()}
-        except Exception:
-            columns = set()
-        has_project = "project_id" in columns if columns else True
+        has_project = True
+        if self.backend == "sqlite":
+            with self._read() as db:
+                columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
+                has_project = "project_id" in columns
         project_col = "t.project_id" if has_project else "NULL AS project_id"
         sql = f"SELECT t.id, t.title, t.result, t.updated_at, tk.thread_id, {project_col} " \
               "FROM tasks t JOIN tickets tk ON tk.id=t.id " \
@@ -764,8 +773,8 @@ class StoreQueries:
             sql += "AND t.project_id=? "
             params.append(project_id)
         sql += "ORDER BY t.updated_at DESC LIMIT 100"
-        with self.lock:
-            rows = [dict(r) for r in self.db.execute(sql, tuple(params))]
+        with self._read() as db:
+            rows = [dict(r) for r in db.execute(sql, tuple(params))]
         tokens = self._query_tokens(query_text)
         candidates = []
         for idx, row in enumerate(rows):
@@ -847,22 +856,22 @@ class StoreQueries:
             )
 
     def list_background_jobs(self, *, thread_id=None, limit=100) -> list[dict]:
-        with self.lock:
+        with self._read() as db:
             if thread_id:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT * FROM background_jobs WHERE thread_id=? ORDER BY started_at DESC LIMIT ?",
                     (thread_id, limit),
                 ).fetchall()
             else:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT * FROM background_jobs ORDER BY started_at DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
         return [self._decode_job_row(r) for r in rows]
 
     def get_background_job(self, job_id: str) -> dict | None:
-        with self.lock:
-            row = self.db.execute("SELECT * FROM background_jobs WHERE id=?", (job_id,)).fetchone()
+        with self._read() as db:
+            row = db.execute("SELECT * FROM background_jobs WHERE id=?", (job_id,)).fetchone()
         return self._decode_job_row(row) if row else None
 
     def interrupt_running_background_jobs(self) -> int:
@@ -891,20 +900,20 @@ class StoreQueries:
             return seq
 
     def latest_realtime_event_seq(self) -> int:
-        with self.lock:
-            row = self.db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM realtime_events").fetchone()
+        with self._read() as db:
+            row = db.execute("SELECT COALESCE(MAX(seq),0) AS s FROM realtime_events").fetchone()
             return int(row["s"]) if row else 0
 
     def fetch_realtime_events_after(self, last_seq: int, *, exclude_origin=None, limit=100) -> list[dict]:
-        with self.lock:
+        with self._read() as db:
             if exclude_origin:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT seq,thread_id,event_type,origin_id,payload_json,created_at FROM realtime_events "
                     "WHERE seq > ? AND origin_id <> ? ORDER BY seq LIMIT ?",
                     (int(last_seq), exclude_origin, limit),
                 ).fetchall()
             else:
-                rows = self.db.execute(
+                rows = db.execute(
                     "SELECT seq,thread_id,event_type,origin_id,payload_json,created_at FROM realtime_events "
                     "WHERE seq > ? ORDER BY seq LIMIT ?",
                     (int(last_seq), limit),
@@ -937,8 +946,8 @@ class StoreQueries:
             )
 
     def is_worker_node_alive(self, worker_id: str, cutoff_iso: str) -> bool:
-        with self.lock:
-            row = self.db.execute(
+        with self._read() as db:
+            row = db.execute(
                 "SELECT status, last_seen_at FROM worker_nodes WHERE worker_id=?",
                 (worker_id,),
             ).fetchone()
@@ -947,10 +956,9 @@ class StoreQueries:
         return row["status"] == "alive" and str(row["last_seen_at"] or "") >= cutoff_iso
 
     def list_worker_nodes(self) -> list[dict]:
-        with self.lock:
-            rows = self.db.execute("SELECT * FROM worker_nodes ORDER BY last_seen_at DESC LIMIT 100").fetchall()
+        with self._read() as db:
+            rows = db.execute("SELECT * FROM worker_nodes ORDER BY last_seen_at DESC LIMIT 100").fetchall()
         return [dict(r) for r in rows]
 
-    def close(self):
-        with self.lock:
-            self.db.close()
+    def database_metrics(self):
+        return {"backend": self.backend, "pooled": False}

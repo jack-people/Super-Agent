@@ -1,9 +1,7 @@
 """Optional PostgreSQL 19 adapter (requires psycopg 3)."""
-from contextlib import contextmanager
+
 import hashlib
 import json
-import re
-import threading
 import uuid
 from ..domain.clock import now
 from ..domain.errors import UserError
@@ -12,34 +10,23 @@ from .projects import migrate_projects
 from .work_items import migrate_work_items
 
 
-class _ConnectionAdapter:
-    def __init__(self, connection):
-        self.connection = connection
-
-    @staticmethod
-    def _sql(statement):
-        # The application SQL uses qmark placeholders for SQLite compatibility.
-        return re.sub(r"\?", "%s", statement)
-
-    def execute(self, statement, params=()):
-        return self.connection.execute(self._sql(statement), params)
-
-
 class PostgresStore(StoreQueries):
     backend = "postgresql"
 
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, config=None):
         try:
-            import psycopg
-            from psycopg.rows import dict_row
+            from .postgres_pool import PostgresPool
         except ImportError as exc:
-            raise UserError(
-                "PostgreSQL mode requires psycopg 3. Run pip install '.[postgres]' from the project root."
-            ) from exc
-        self.lock = threading.RLock()
-        self.connection = psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
-        self.db = _ConnectionAdapter(self.connection)
-        self._migrate()
+            raise UserError("PostgreSQL requires psycopg 3 and psycopg-pool. Install '.[postgres]'.") from exc
+        if config is None:
+            from ..config import Config
+            config = Config()
+        self._pool = PostgresPool(dsn, config)
+        try:
+            self._migrate()
+        except BaseException:
+            self.close()
+            raise
 
     def lock_event_key(self, db, source, external_id):
         """Serialize duplicate admission across independent PostgreSQL connections.
@@ -154,39 +141,20 @@ class PostgresStore(StoreQueries):
             "UPDATE assignments SET effective_progress_at = progress_at WHERE effective_progress_at IS NULL",
             "CREATE TABLE IF NOT EXISTS super_agent_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
         ]
-        with self.lock:
-            for statement in statements:
-                self.db.execute(statement)
-            row = self.db.execute("SELECT COALESCE(MAX(version),0) AS version FROM super_agent_schema_migrations").fetchone()
-            if int(row["version"]) < 2:
-                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(2, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            if int(row["version"]) < 3:
-                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(3, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            if int(row["version"]) < 4:
-                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(4, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            if int(row["version"]) < 5:
-                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(5, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            if int(row["version"]) < 6:
-                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(6, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            if int(row["version"]) < 7:
-                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(7, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            if int(row["version"]) < 8:
-                self.db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) VALUES(8, CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-            # Just-in-time context tables are additive and idempotent on both backends.
-            from ..runtime.context.storage import migrate_context_schema
-            from .inbox_store import migrate_inbox
+        from ..runtime.context.storage import migrate_context_schema
+        from .inbox_store import migrate_inbox
 
-            with self.tx() as db:
-                migrate_context_schema(db, "postgresql")
-                # Creates projects before v1 request mappings reference them on a fresh database.
-                self._backfill_legacy_tasks(db)
-                migrate_inbox(db)
+        with self.tx() as db:
+            # Serialize schema initialization across runtimes, including on an empty database.
+            self._lock_key(db, "\0schema\0super-agent")
+            for statement in statements:
+                db.execute(statement)
+            migrate_context_schema(db, "postgresql")
+            self._backfill_legacy_tasks(db)
+            migrate_inbox(db)
+            for version in range(2, 12):
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
-                           "VALUES(9,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-                db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
-                           "VALUES(10,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
-                db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
-                           "VALUES(11,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING")
+                           "VALUES(?,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING", (version,))
 
     def _backfill_legacy_tasks(self, db=None):
         """Create Thread/Ticket records for legacy tasks.
@@ -218,17 +186,18 @@ class PostgresStore(StoreQueries):
         migrate_work_items(db, "postgres")
         migrate_projects(db, "postgres")
 
-    @contextmanager
     def tx(self, *, write=True):
-        with self.lock:
-            self.db.execute("BEGIN" if write else "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            try:
-                yield self.db
-                self.db.execute("COMMIT")
-            except BaseException:
-                self.db.execute("ROLLBACK")
-                raise
+        return self._pool.transaction(write=write)
+
+    def _read(self):
+        return self._pool.read()
+
+    def database_metrics(self):
+        return self._pool.metrics()
+
+    def check_database(self, timeout):
+        with self._pool.transaction(write=False, timeout=timeout) as db:
+            db.execute("SELECT 1").fetchone()
 
     def close(self):
-        with self.lock:
-            self.connection.close()
+        self._pool.close()

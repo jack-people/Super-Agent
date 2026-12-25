@@ -54,9 +54,9 @@ try {
     if ($Database -eq 'sqlite') {
         $env:SUPER_AGENT_DATABASE_URL = $null
     } else {
-        & $pythonExe -c "import psycopg" 2>$null
+        & $pythonExe -c "import psycopg, psycopg_pool" 2>$null
         if ($LASTEXITCODE -ne 0) {
-            throw "psycopg 3 is missing. Run .\install.ps1 -Extras postgres -CurrentRuntime"
+            throw "psycopg 3 or psycopg-pool is missing. Run .\install.ps1 -Extras postgres -CurrentRuntime"
         }
         $databaseUrl = if ($env:SUPER_AGENT_DATABASE_URL) { $env:SUPER_AGENT_DATABASE_URL } else { "postgresql://super_agent_app@127.0.0.1:8001/super_agent" }
         try { $address = [Uri]$databaseUrl } catch { throw "SUPER_AGENT_DATABASE_URL is not a valid PostgreSQL URL." }

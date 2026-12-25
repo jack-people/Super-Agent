@@ -5,3 +5,7 @@ class UserError(ValueError):
 
 class ModelSettingsConflict(UserError):
     """The submitted model settings are based on an obsolete snapshot."""
+
+
+class DatabaseUnavailable(RuntimeError):
+    """Transient storage failure. A caller must not assume a write was rolled back."""

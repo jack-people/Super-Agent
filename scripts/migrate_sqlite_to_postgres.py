@@ -105,15 +105,12 @@ def migrate(sqlite_path: Path, dsn: str, apply: bool = False):
 
         # Schema initialization happens only for the explicit --apply path.
         target = PostgresStore(dsn)
-        target_counts = {
-            table: int(target.db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"])
-            for table in TABLE_ORDER
-        }
-        if any(target_counts.values()):
-            raise RuntimeError("Target became non-empty after preflight; refusing to migrate.")
-
         copied = {}
         with target.tx() as db:
+            # Exclude concurrent writers between the empty-target check and the copy.
+            db.execute("LOCK TABLE " + ", ".join(TABLE_ORDER) + " IN SHARE ROW EXCLUSIVE MODE")
+            if any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in TABLE_ORDER):
+                raise RuntimeError("Target became non-empty after preflight; refusing to migrate.")
             for table in TABLE_ORDER:
                 if table not in existing_tables:
                     continue
@@ -155,13 +152,14 @@ def migrate(sqlite_path: Path, dsn: str, apply: bool = False):
 
         # Verify copied records after commit; source remains untouched.
         final_counts = {}
-        for table, expected in source_counts.items():
-            actual = int(target.db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"])
-            if actual < expected:
-                raise RuntimeError(
-                    f"Post-migration validation failed for {table}: source={expected}, target={actual}"
-                )
-            final_counts[table] = actual
+        with target.tx(write=False) as db:
+            for table, expected in source_counts.items():
+                actual = int(db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"])
+                if actual < expected:
+                    raise RuntimeError(
+                        f"Post-migration validation failed for {table}: source={expected}, target={actual}"
+                    )
+                final_counts[table] = actual
         return {"mode": "applied", "source_counts": source_counts, "copied": copied, "target_counts": final_counts}
     finally:
         source.close()

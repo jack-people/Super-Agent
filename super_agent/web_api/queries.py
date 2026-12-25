@@ -99,6 +99,15 @@ def lookup_choice(app, choice_id: str, query: dict) -> dict | None:
     }
 
 
+def metrics(app, params):
+    if params.get("scope") == ["database"]:
+        # Diagnostic path must work even if every database connection is busy.
+        return {"database": app.store.database_metrics()}
+    scheduler = getattr(app, "memory_scheduler", None)
+    return {**app.rsi.snapshot(), "memory": app.memory.recall_metrics(),
+            "memory_background": scheduler.status() if scheduler else {"enabled": False, "running": False}}
+
+
 def status(app, authenticated, webhook_enabled):
     config = app.engine.config
     poller = app.github_poller.status()

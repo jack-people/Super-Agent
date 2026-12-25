@@ -110,6 +110,7 @@ class DependencyProbe:
         http_get=None,
         docker_runner=None,
         postgres_connect=None,
+        postgres_check=None,
     ):
         self.config = config
         self.database_url = database_url
@@ -117,6 +118,7 @@ class DependencyProbe:
         self._http_get = http_get or _http_get
         self._docker_runner = docker_runner or self._run_docker
         self._postgres_connect = postgres_connect or self._connect_postgres
+        self._postgres_check = postgres_check
         self._cache: tuple[float, tuple[DependencyStatus, ...]] | None = None
 
     # -- individual checks -------------------------------------------------
@@ -129,10 +131,13 @@ class DependencyProbe:
             return DependencyStatus(POSTGRESQL, False, True, "sqlite (local file)", 0.0)
         started = time.monotonic()
         try:
-            with self._postgres_connect(url, timeout) as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT 1")
-                    cursor.fetchone()
+            if self._postgres_check is not None:
+                self._postgres_check(timeout)
+            else:
+                with self._postgres_connect(url, timeout) as connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT 1")
+                        cursor.fetchone()
             return DependencyStatus(POSTGRESQL, True, True, "SELECT 1 ok", self._ms(started))
         except Exception as exc:
             return DependencyStatus(POSTGRESQL, True, False, _transport_detail(exc), self._ms(started))

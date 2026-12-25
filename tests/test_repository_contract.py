@@ -144,8 +144,9 @@ class RepositoryContractMixin:
             migrate_work_items(db, migration_backend)
             migrate_work_items(db, migration_backend)
         self.assertEqual(send("query", "棋盘进度")["work_id"], first["task_id"])
-        count = self.store2.db.execute("SELECT count(*) AS n FROM work_tickets WHERE work_id=?",
-                                       (first["task_id"],)).fetchone()["n"]
+        with self.store2.tx(write=False) as db:
+            count = db.execute("SELECT count(*) AS n FROM work_tickets WHERE work_id=?",
+                                           (first["task_id"],)).fetchone()["n"]
         self.assertEqual(count, 3)
 
     def test_project_inventory_and_legacy_migration_are_backend_portable(self):
@@ -391,7 +392,8 @@ class RepositoryContractMixin:
         self.assertEqual(self.store2.poll_assignment_events(claimed["assignment_id"]), [])
         self.assertEqual(len(self.store1.tasks()), 1)
         self.assertTrue(self.store1.thread(first["thread_id"])["thread"]["summary"])
-        evaluation = self.store1.db.execute("SELECT model FROM evaluations WHERE decision='continued'").fetchone()
+        with self.store1.tx(write=False) as db:
+            evaluation = db.execute("SELECT model FROM evaluations WHERE decision='continued'").fetchone()
         self.assertEqual(evaluation["model"], "subscription-fast-path")
 
     def test_unsubscribed_or_invalid_subscription_keeps_model_evaluation(self):
@@ -511,9 +513,10 @@ class RepositoryContractMixin:
                     ("rollback-event", "test", "rollback-1", "example/demo", "{}", "ignored", "test", None, "2026-01-01T00:00:00Z"),
                 )
                 raise RuntimeError("force rollback")
-        row = self.store1.db.execute(
-            "SELECT COUNT(*) AS count FROM events WHERE id=?", ("rollback-event",)
-        ).fetchone()
+        with self.store1.tx(write=False) as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS count FROM events WHERE id=?", ("rollback-event",)
+            ).fetchone()
         self.assertEqual(int(row["count"]), 0)
 
     def test_database_enforces_event_idempotency_constraint(self):
@@ -526,6 +529,37 @@ class RepositoryContractMixin:
                     ("duplicate-id", "manual", "contract-event", "example/demo", "{}", "ignored", "test", None, "2026-01-01T00:00:00Z"),
                 )
         self.assertEqual(len(self.store1.events()), 1)
+
+    def test_same_store_claim_progress_and_cursor_are_consistent(self):
+        event = dict(self.event("pooled-claim"), thread_key="contract:pooled")
+        created = self.engine.receive(event)
+        self.assertIsNone(self.engine.receipt("manual", event["external_id"], project_id="other-project"))
+        self.assertEqual(self.engine.receipt("manual", event["external_id"], actor="local-user")["task_id"],
+                         created["task_id"])
+        barrier = threading.Barrier(4)
+
+        def race(fn, index):
+            barrier.wait(timeout=10)
+            return fn(index)
+
+        with ThreadPoolExecutor(4) as pool:
+            def together(fn):
+                return list(pool.map(lambda i: race(fn, i), range(4)))
+            owners = [row for row in together(lambda _: self.engine.claim()) if row]
+            self.assertEqual(len(owners), 1)
+            assignment = owners[0]["assignment_id"]
+            together(lambda i: self.store1.record_progress(assignment, output_bytes=(i + 1) * 100))
+            progress = self.store1.assignments(created["task_id"])[0]
+            self.assertEqual(progress["last_output_bytes"], 400)
+            with patch("super_agent.infrastructure.store_queries.now", return_value="2000-01-01T00:00:00.000+00:00"):
+                self.assertTrue(self.store1.heartbeat(assignment))
+                self.assertTrue(self.store1.record_progress(assignment, output_bytes=500))
+            latest = self.store1.assignments(created["task_id"])[0]
+            self.assertGreaterEqual(latest["heartbeat_at"], progress["heartbeat_at"])
+            self.assertGreaterEqual(latest["progress_at"], progress["progress_at"])
+            self.engine.receive(dict(event, external_id="pooled-next", text="补充：检查边界"))
+            results = together(lambda _: self.store1.poll_assignment_events(assignment))
+            self.assertEqual(sum(map(len, results)), 1)
 
     def test_two_independent_connections_cannot_claim_same_task(self):
         created = self.engine.receive(self.event("concurrent-claim"))
@@ -703,11 +737,12 @@ class PostgreSQLRepositoryContractTests(RepositoryContractMixin, unittest.TestCa
         store1 = self.PostgresStore(self.dsn)
         try:
             # The dedicated *_test database is disposable. Clear only its tables.
-            store1.db.execute(
-                "TRUNCATE TABLE assignment_attempts, subscriptions, assignments, artifacts, "
-                "mandates, tickets, thread_events, threads, evaluations, outbox, logs, tasks, events, "
-                "rsi_metrics, rsi_experiments RESTART IDENTITY CASCADE"
-            )
+            with store1.tx() as db:
+                db.execute(
+                    "TRUNCATE TABLE assignment_attempts, subscriptions, assignments, artifacts, "
+                    "mandates, tickets, thread_events, threads, evaluations, outbox, logs, tasks, events, "
+                    "rsi_metrics, rsi_experiments RESTART IDENTITY CASCADE"
+                )
             store2 = self.PostgresStore(self.dsn)
             return store1, store2
         except BaseException:

@@ -13,7 +13,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 from ..application.inbox import ReceiptConflict, ReceiptUnavailable
-from ..domain.errors import ModelSettingsConflict, UserError
+from ..domain.errors import DatabaseUnavailable, ModelSettingsConflict, UserError
 from ..domain.events import validate_event
 from . import compat, dashboard, work, stream, timeline
 from .access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
@@ -127,6 +127,9 @@ class Boundary:
             response = error(409, self.access.error_message(exc))
         except ReceiptUnavailable:
             response = error(404, "receipt not found")
+        except DatabaseUnavailable:
+            response = error(503, "database temporarily unavailable")
+            response.headers["Retry-After"] = "1"
         except UserError as exc:
             response = error(400, self.access.error_message(exc))
         except KeyError:

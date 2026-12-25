@@ -230,7 +230,8 @@ class Router:
                 result["recovery"] = plan["recovery"]
         return result
 
-    def receipt(self, source: str, external_id: str, *, actor: str | None = None):
+    def receipt(self, source: str, external_id: str, *, actor: str | None = None,
+                project_id: str | None = None):
         """Return the persisted decision for a previously admitted event, if any."""
         with self.store.tx(write=False) as db:
             row = db.execute(
@@ -239,11 +240,14 @@ class Router:
             ).fetchone()
             if row is None:
                 return None
-            if actor is not None:
+            if actor is not None or project_id:
                 try:
-                    if json.loads(row["payload"]).get("actor") != actor:
-                        return None
+                    payload = json.loads(row["payload"])
                 except (TypeError, ValueError):
+                    return None
+                if not isinstance(payload, dict) or (actor is not None and payload.get("actor") != actor):
+                    return None
+                if project_id and payload.get("project_id") != project_id:
                     return None
             event = {"source": source, "external_id": external_id}
             return self._duplicate(db, event, row["payload"])

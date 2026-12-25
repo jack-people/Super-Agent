@@ -325,6 +325,19 @@ class Store(StoreQueries):
         return results[:limit]
 
     @contextmanager
+    def _read(self):
+        with self.lock:
+            if self.db.in_transaction:
+                yield self.db
+            else:
+                with self.tx(write=False) as db:
+                    yield db
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+
+    @contextmanager
     def tx(self, *, write=True):
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE" if write else "BEGIN")

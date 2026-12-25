@@ -1,7 +1,7 @@
 """Adapters preserving the channel, settings and maintenance protocols."""
 from fastapi import APIRouter, Request, Response
 
-from . import operations, schema
+from . import operations, queries, schema
 from .schema import query
 
 router = APIRouter(prefix="/api", tags=["integrations"])
@@ -100,10 +100,7 @@ def retry(request: Request, delivery_id: str, data: dict) -> dict:
 
 @router.get("/metrics")
 def metrics(request: Request) -> dict:
-    app = request.app.state.runtime
-    scheduler = getattr(app, "memory_scheduler", None)
-    return {**app.rsi.snapshot(), "memory": app.memory.recall_metrics(),
-            "memory_background": scheduler.status() if scheduler else {"enabled": False, "running": False}}
+    return queries.metrics(request.app.state.runtime, query(request))
 
 
 @router.get("/metrics/history")

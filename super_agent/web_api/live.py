@@ -21,9 +21,10 @@ def _fields(row, names):
 
 
 def _checked_thread(app, thread_id):
-    viewer = check_stream(app, thread_id)
-    # The repository extracts the event actor from the stored JSON on both backends.
-    data = app.thread_manager.get(thread_id)
+    # Authorize and materialize the thread on one snapshot. Release before streaming.
+    with app.store.tx(write=False) as db:
+        viewer = check_stream(app, thread_id, db=db)
+        data = app.thread_manager.get(thread_id)
     if any(row["actor"] != viewer.actor or row["source"] != viewer.channel
            or row["repository"] != viewer.repository for row in data["events"]):
         raise KeyError
