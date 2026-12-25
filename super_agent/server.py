@@ -18,6 +18,7 @@ from .web_api.access import Access, SECURITY_HEADERS, body_length, boundary_erro
 from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
 from .core import Application, UserError
+from .domain.errors import ModelSettingsConflict
 
 
 _PICKER_LOCK = threading.Lock()
@@ -443,7 +444,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         self.send(404, {"error": "not found"})
                 else:
                     self.send(404, {"error": "not found"})
-            except ReceiptConflict as exc:
+            except (ReceiptConflict, ModelSettingsConflict) as exc:
                 self.send(409, {"error": access.error_message(exc)})
             except ReceiptUnavailable:
                 self.send(404, {"error": "receipt not found"})

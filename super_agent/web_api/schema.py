@@ -132,8 +132,23 @@ class Choice(Setting):
     codex: str
 
 
+Revision = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class ModelGroups(Setting):
+    core: dict[str, Choice]
+    special: dict[str, Choice]
+    overrides: dict[str, Choice]
+
+
 class RoleSettings(Setting):
     roles: dict[str, Choice]
+    revision: Revision | None = None
+
+
+class GroupSettings(Setting):
+    groups: ModelGroups
+    revision: Revision
 
 
 class ProfileInput(Setting):
@@ -151,6 +166,7 @@ class ProfileInput(Setting):
 class LibraryRequest(Setting):
     action: Literal["save", "remove", "discover", "verify"]
     profile: ProfileInput
+    revision: Revision | None = None
 
 
 class PublicProfile(StrictModel):
@@ -165,6 +181,11 @@ class PublicProfile(StrictModel):
 
 
 class ModelSettings(StrictModel):
+    schema_version: Literal[2]
+    groups: ModelGroups
+    revision: Revision
+    owners: dict[str, str]
+    independent_planner: bool
     roles: dict[str, Choice]
     labels: dict[str, str]
     defaults: dict[str, str]

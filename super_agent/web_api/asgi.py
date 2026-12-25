@@ -13,7 +13,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 from ..application.inbox import ReceiptConflict, ReceiptUnavailable
-from ..domain.errors import UserError
+from ..domain.errors import ModelSettingsConflict, UserError
 from ..domain.events import validate_event
 from . import compat, dashboard, work, stream, timeline
 from .access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
@@ -123,7 +123,7 @@ class Boundary:
             return
         except asyncio.TimeoutError:
             response = error(400, "incomplete request body")
-        except ReceiptConflict as exc:
+        except (ReceiptConflict, ModelSettingsConflict) as exc:
             response = error(409, self.access.error_message(exc))
         except ReceiptUnavailable:
             response = error(404, "receipt not found")

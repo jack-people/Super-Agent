@@ -40,7 +40,7 @@ class Contract(intake.ReceiptFixture):
             return journal.timeline(db, **{**params, **override})
 
     def attempts(self):
-        return self.rows("SELECT c.model_role,c.status AS outcome,a.*,u.input_tokens,u.output_tokens "
+        return self.rows("SELECT c.model_role,c.legacy_role,c.operation,c.status AS outcome,a.*,u.input_tokens,u.output_tokens "
                          "FROM model_calls c JOIN interaction_events e ON e.interaction_id=c.interaction_id "
                          "JOIN model_call_attempts a ON a.call_id=c.call_id JOIN model_usage u "
                          "ON a.attempt_id=u.attempt_id WHERE e.trace_id=? ORDER BY a.attempt_no", self.tag)
@@ -61,7 +61,13 @@ class Contract(intake.ReceiptFixture):
             with self.assertRaises(KeyboardInterrupt):
                 capture.invoke("watchdog", Mock(side_effect=KeyboardInterrupt()))
         rows = self.attempts()
-        self.assertEqual({r["model_role"] for r in rows}, set(models.ROLES))
+        self.assertEqual({r["legacy_role"] for r in rows}, set(models.ROLES))
+        self.assertEqual({r["model_role"] for r in rows},
+                         {"router", "worker", "verifier", "memory", "planner", "watchdog"})
+        self.assertEqual({r["operation"] for r in rows}, {
+            "execute_task", "analyze_requirements", "route_intent", "plan_router_tool", "compact_context",
+            "verify_step", "generate_test_case", "review_delivery", "summarize_thread", "extract_memory",
+            "diagnose_progress"})
         self.assertEqual(sum(r["input_tokens"] or 0 for r in rows), 77)
         self.assertEqual({r["status"] for r in rows}, {"succeeded", "unknown", "cancelled"})
         events = self.history()

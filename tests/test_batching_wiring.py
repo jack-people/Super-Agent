@@ -147,12 +147,15 @@ class CollectorTests(unittest.TestCase):
 
     def test_missing_entry_degrades_only_that_event(self):
         gateway = RecordingGateway(drop_marker="DROPME")
-        config = _config()
+        # The fake drops an entry only for a merged request. Flush as soon as all
+        # three arrive, allowing scheduling delays under concurrent test load.
+        config = _config(batching_max_batch=3, batching_wait_ms=1000)
         pipeline = EvaluationPipeline(model_gateway=gateway)
         events = [_event("a", "请开发DROPME功能"), _event("b"), _event("c")]
 
         decisions = _run_together(3, lambda i: pipeline.evaluate(events[i], config))
 
+        self.assertEqual(gateway.sizes(), [3])
         dropped = decisions[0]
         self.assertIn("[fallback]", dropped.model)
         self.assertEqual(dropped.decision, "accepted")
@@ -215,6 +218,23 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(gateway.calls, [None])
         self.assertGreaterEqual(elapsed, 0.02)
         self.assertLess(elapsed, 0.5)
+
+    def test_router_and_tool_planner_sharing_a_model_still_batch_separately(self):
+        gateway = RecordingGateway()
+        config = _config(batching_max_batch=4, batching_wait_ms=250)
+        collector = BatchCollector(gateway, BatchingPolicy.from_config(config))
+
+        def run(index):
+            role = "router" if index < 2 else "tool_planner"
+            event = _event(str(index), "请开发" + role)
+            return collector.bind(gateway, role).evaluate_trigger(
+                self._bundle(event, config), self._slow_input(event, config))
+
+        _run_together(4, run)
+        self.assertEqual(gateway.sizes(), [2, 2])
+        for bundle in gateway.bundles:
+            entries = json.loads(bundle["user_prompt"])["triggers"]
+            self.assertEqual(len({item["trigger"]["text"] for item in entries}), 1)
 
     def test_different_permission_boundaries_are_never_mixed(self):
         gateway = RecordingGateway()

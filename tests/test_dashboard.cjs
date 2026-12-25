@@ -82,6 +82,16 @@ function mountDashboard(initialAuthed, options = {}) {
     roles:{executor:{provider:'deepseek', deepseek:'', codex:''}, planner:{provider:'deepseek', deepseek:'', codex:''}},
     defaults:{executor:'deepseek-flash', planner:'deepseek-plan'}
   };
+  if (options.grouped) {
+    const spec = (provider = 'deepseek') => ({provider, deepseek:'', codex:''});
+    models.revision = 'a'.repeat(64);
+    models.groups = {core:{router:spec(), worker:spec(), verifier:spec(), memory:spec()},
+      special:{planner:spec('inherit'), watchdog:spec('inherit')}, overrides:{}};
+    models.owners = {executor:'worker', planner:'planner', router:'router', tool_planner:'router',
+      context_review:'worker', step_verifier:'verifier', test_generator:'verifier', verifier:'verifier',
+      summary:'router', memory:'memory', watchdog:'watchdog'};
+    for (const role of Object.keys(models.owners)) models.labels[role] ||= role;
+  }
   let projects = (options.projects || []).map(p => ({ ...p }));
   let tasks = (options.initialTasks || []).map(t => ({ ...t }));
   let threads = (options.initialThreads || []).map(t => ({ ...t }));
@@ -236,7 +246,12 @@ function mountDashboard(initialAuthed, options = {}) {
       if (url === '/api/settings/models') {
         posts.push({ url, payload });
         if (options.saveError) return result({error:'保存失败'}, 400);
-        models.roles = payload.roles;
+        if (payload.groups) {
+          assert.equal(payload.revision, models.revision);
+          models.revision = 'b'.repeat(64);
+          models.groups = payload.groups;
+          models.roles.executor = payload.groups.overrides.executor || payload.groups.core.worker;
+        } else models.roles = payload.roles;
         return result(models);
       }
       if (url === '/api/settings/tokens') {
@@ -1041,6 +1056,45 @@ async function scenario(test, run) {
     await send(page, '用本地模型执行');
     assert.equal(page.posts.at(-1).payload.executor_provider, id);
     assert.doesNotMatch(JSON.stringify(page.posts), /temporary|11434/);
+  });
+  await scenario('role_defaults_and_overrides', async () => {
+    const page = mountDashboard(true, {models:true, grouped:true, width:390});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('nav-settings').click();
+    await get('tab-models').click();
+    const rows = get('model-rows');
+    const [router, worker, verifier, memory, special, advanced] = rows.children;
+    assert.equal(rows.children.length, 6);
+    assert.equal(special.open || advanced.open, false);
+    assert.equal(special.querySelectorAll('.model-row').length, 2);
+    assert.equal(advanced.querySelectorAll('.model-row').length, 11);
+    router.children[2].value = 'shared-router';
+    await router.children[2].fire('input');
+    const summary = advanced.querySelectorAll('.model-row').find(r => r.children[0].textContent === 'summary');
+    assert.match(summary.children[3].textContent, /shared-router/);
+    advanced.open = true;
+    summary.children[1].value = 'deepseek';
+    await summary.children[1].fire('change');
+    summary.children[2].value = 'own-summary';
+    await summary.children[2].fire('input');
+    worker.children[1].value = 'codex';
+    await worker.children[1].fire('change');
+    await get('model-form').requestSubmit();
+    const {groups, revision} = page.posts.at(-1).payload;
+    assert.equal(revision, 'a'.repeat(64));
+    assert.equal(groups.overrides.summary.deepseek, 'own-summary');
+    assert.equal(groups.special.planner.provider, 'inherit');
+    assert.equal(groups.core.router.deepseek, 'shared-router');
+    assert.equal(get('task-provider').value, 'codex');
+    const again = rows.querySelector('.advanced-models');
+    assert.equal(again.open, true);
+    const select = again.querySelectorAll('.model-row').find(r => r.children[0].textContent === 'summary').children[1];
+    select.value = 'inherit';
+    await select.fire('change');
+    await get('model-form').requestSubmit();
+    assert.equal(page.posts.at(-1).payload.revision, 'b'.repeat(64));
+    assert.deepEqual(page.posts.at(-1).payload.groups.overrides, {});
   });
   await scenario('model_management', async () => {
     const page = mountDashboard(true, {models:true, holdReceipts:true});

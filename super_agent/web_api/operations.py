@@ -165,13 +165,14 @@ def experiment(app, data):
 def settings(app, name, data):
     from ..model_management import manage, save_settings
     if name == "model-library":
-        if set(data) != {"action", "profile"}:
+        if set(data) - {"revision"} != {"action", "profile"}:
             raise UserError("请提供操作类型和模型信息。")
-        return manage(app.budget_dir, app.engine.config, data["action"], data["profile"])
+        return manage(app.budget_dir, app.engine.config, data["action"], data["profile"],
+                      revision=data.get("revision"))
     if name == "models":
-        if set(data) != {"roles"}:
-            raise UserError("请仅提供各环节的模型选择。")
-        return save_settings(app.budget_dir, app.engine.config, data["roles"])
+        if set(data) not in ({"roles"}, {"roles", "revision"}, {"groups", "revision"}):
+            raise UserError("请提供各环节选择或带版本的角色设置。")
+        return save_settings(app.budget_dir, app.engine.config, **data)
     if name == "tokens":
         if set(data) != {"executor_task_tokens"}:
             raise UserError("请仅提供单任务 Token 上限。")

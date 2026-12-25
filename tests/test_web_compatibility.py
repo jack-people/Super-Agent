@@ -105,6 +105,8 @@ class JournalContract(ServerCase):
         self.assertEqual(sum(x["tokens"] for x in first["usage"] if x["role"] == "executor"), 9)
         self.assertEqual(sum(x["unknown"] for x in first["usage"] if x["role"] == "executor"), 1)
         self.assertEqual(sum(x["attempts"] for x in first["usage"] if x["role"] == "executor"), 2)
+        self.assertTrue(any(x["model_role"] == "worker" and x["operation"] == "execute_task"
+                            for x in first["usage"] if x["role"] == "executor"))
         items = first["items"][:]
         cursor = first["next_cursor"]
         while cursor:
@@ -213,6 +215,33 @@ class SQLiteTimeline(JournalContract, unittest.TestCase):
         self.request("/api/tasks/" + task + "/stream?once=1", code=404)
         self.app.engine.config = replace(self.config, dashboard_source="github")
         self.request("/api/timeline" + scope, code=404)
+
+    def test_model_group_revision_and_legacy_compatibility(self):
+        path = "/api/settings/models"
+        before = self.request(path)
+        groups = before["groups"]
+        self.assertEqual(len(before["roles"]), 11)
+        self.assertEqual(before["schema_version"], 2)
+        groups["core"]["router"]["deepseek"] = "new-router"
+        groups["overrides"]["summary"] = dict(before["roles"]["summary"], deepseek="only-summary")
+        payload = {"groups": groups, "revision": before["revision"]}
+        self.request(path, payload, auth=False, code=401)
+        self.request(path, {"groups": groups}, code=400)
+        self.request(path, dict(payload, roles=before["roles"]), code=400)
+        self.request(path, dict(payload, groups=dict(groups, command="invalid")), code=400)
+        saved = self.request(path, payload)
+        self.assertNotEqual(saved["revision"], before["revision"])
+        self.assertEqual(saved["roles"]["tool_planner"]["deepseek"], "new-router")
+        self.assertEqual(saved["roles"]["summary"]["deepseek"], "only-summary")
+        self.request(path, payload, code=409)
+        self.request(path, {"roles": before["roles"]}, code=409)
+        self.request("/api/settings/model-library", {"action": "remove", "profile": {"id": "unused"},
+                     "revision": before["revision"]}, code=409)
+        self.assertEqual(self.request(path), saved)
+        saved["roles"]["memory"]["deepseek"] = "new-memory"
+        edited = self.request(path, {"roles": saved["roles"], "revision": saved["revision"]})
+        self.assertEqual(edited["roles"], saved["roles"])
+        self.assertEqual(set(edited["groups"]["overrides"]), {"summary", "memory"})
 
     def test_settings_models_and_channel_validation_do_not_echo(self):
         settings = self.request("/api/settings/models")

@@ -209,7 +209,7 @@ class ModelLibraryTests(unittest.TestCase):
         self.assertEqual(task["token_usage"]["total_tokens"], 58)
         with app.store.tx(write=False) as db:
             calls = db.execute(
-                "SELECT c.model_role,a.provider,a.status,u.input_tokens,u.output_tokens FROM model_calls c "
+                "SELECT c.model_role,c.legacy_role,c.operation,a.provider,a.status,u.input_tokens,u.output_tokens FROM model_calls c "
                 "JOIN model_call_attempts a ON a.call_id=c.call_id JOIN model_usage u ON u.attempt_id=a.attempt_id "
                 "JOIN interaction_events e ON e.interaction_id=c.interaction_id WHERE e.task_id=?",
                 (created["task_id"],)).fetchall()
@@ -217,7 +217,9 @@ class ModelLibraryTests(unittest.TestCase):
             actions = [r["kind"] for r in db.execute(
                 "SELECT kind FROM interaction_events WHERE assignment_id=?", (claimed["assignment_id"],))]
         self.assertEqual(sum(r["input_tokens"] + r["output_tokens"] for r in calls), 58)
-        self.assertEqual([r["provider"] for r in calls if r["model_role"] == "executor"], [profile["id"]]*2)
+        worker = [r for r in calls if r["model_role"] == "worker"]
+        self.assertEqual([r["operation"] for r in worker if r["legacy_role"] == "planner"], ["analyze_requirements"])
+        self.assertEqual([r["provider"] for r in worker if r["operation"] == "execute_task"], [profile["id"]]*2)
         self.assertIn("tool.authorized", actions)
         self.assertIn("tool.returned", actions)
         self.assertIn("execution.ready_for_review", actions)
@@ -226,6 +228,32 @@ class ModelLibraryTests(unittest.TestCase):
         self.assertNotIn(self.url, json.dumps(task))
         self.assertFalse((repo / "notes.md").exists())
         self.assertEqual((Path(json.loads(task["result"])["worktree"]) / "notes.md").read_text(), "v1")
+
+    def test_group_profiles_legacy_migration_hidden_references_and_planner_boundary(self):
+        from tests.test_execution_book import v2_config
+        profile = self.action("save", self.draft)["profiles"][0]
+        identifier = profile["id"]
+        spec = dict(provider=identifier, deepseek="", codex="")
+        path = self.state / "model-settings.json"
+        path.write_text(json.dumps(dict(router=spec, memory=spec)))
+        saved = models.settings(self.state, self.config)
+        self.assertNotIn(self.key, json.dumps(saved))
+        self.assertNotIn(self.url, json.dumps(saved["groups"]))
+        groups = saved["groups"]
+        groups["overrides"]["memory"] = dict(provider="deepseek", deepseek="", codex="")
+        groups["core"]["router"] = groups["overrides"]["memory"].copy()
+        models.save_settings(self.state, self.config, groups=groups, revision=saved["revision"])
+        with self.assertRaises(UserError):
+            self.action("remove", dict(id=identifier))
+        with self.assertRaises(UserError):
+            self.action("save", dict(self.draft, id=identifier, enabled=False))
+        cfg = v2_config(planner_model="initial-pro")
+        data = models.settings(self.state, cfg)
+        data["groups"]["special"]["planner"] = spec
+        data["groups"]["core"]["worker"] = spec
+        with self.assertRaises(UserError):
+            models.save_settings(self.state, cfg, groups=data["groups"], revision=data["revision"])
+        self.assertFalse(self.calls)
 
     def test_changed_connection_cannot_take_over_confirmed_task(self):
         profile = self.action("save", self.draft)["profiles"][0]

@@ -140,15 +140,16 @@ def _filter(viewer, project, field, target):
 
 def _usage(db, where, params):
     rows = db.execute(
-        "SELECT c.model_role,c.operation,COUNT(DISTINCT c.call_id) AS requests,COUNT(a.attempt_id) AS attempts,"
+        "SELECT c.model_role,c.legacy_role,c.operation,COUNT(DISTINCT c.call_id) AS requests,COUNT(a.attempt_id) AS attempts,"
         "COALESCE(SUM(COALESCE(u.input_tokens,0)+COALESCE(u.output_tokens,0)),0) AS tokens,"
         "SUM(CASE WHEN a.attempt_id IS NOT NULL AND (u.input_tokens IS NULL OR u.output_tokens IS NULL) "
         "THEN 1 ELSE 0 END) AS unknown FROM interaction_events e "
         "JOIN model_calls c ON c.interaction_id=e.interaction_id "
         "LEFT JOIN model_call_attempts a ON a.call_id=c.call_id "
         "LEFT JOIN model_usage u ON u.attempt_id=a.attempt_id WHERE " + where +
-        " GROUP BY c.model_role,c.operation ORDER BY c.model_role,c.operation", params)
-    return [{"role": label(r["model_role"]), "operation": label(r["operation"]),
+        " GROUP BY c.model_role,c.legacy_role,c.operation ORDER BY c.model_role,c.legacy_role,c.operation", params)
+    return [{"role": label(r["legacy_role"] or r["model_role"]), "model_role": label(r["model_role"]),
+             "operation": label(r["operation"]),
              **{k: int(r[k]) for k in ("requests", "attempts", "tokens", "unknown")}} for r in rows]
 
 
@@ -177,7 +178,7 @@ _SELECT = (
     "AND c.visibility='task' AND me.status IN ('active','approved') AND m.status='approved' "
     "AND m.owner_id=e.owner_id AND m.repository=e.repository AND COALESCE(m.project_id,'')=COALESCE(e.project_id,'')) AS fragment,"
     "EXISTS(SELECT 1 FROM interaction_bodies b WHERE b.content_ref=c.content_ref AND b.version=c.version) AS stored,"
-    "c.content_ref,c.version,mc.model_role,mc.operation,mc.status AS model_status,"
+    "c.content_ref,c.version,mc.model_role,mc.legacy_role,mc.operation,mc.status AS model_status,"
     "tc.tool_name,tc.status AS tool_status FROM interaction_events e "
     "LEFT JOIN interaction_contents c ON c.interaction_id=e.interaction_id AND c.version=("
     "SELECT MAX(v.version) FROM interaction_contents v WHERE v.interaction_id=e.interaction_id) "
@@ -217,7 +218,8 @@ def _items(db, rows, viewer, project):
         identity = row["interaction_id"]
         items[identity] = {
             "interaction_id": identity, "at": row["recorded_at"], "kind": label(row["kind"]),
-            "content_state": _state(row), "role": label(row["model_role"]),
+            "content_state": _state(row), "role": label(row["legacy_role"] or row["model_role"]),
+            "model_role": label(row["model_role"]),
             "operation": label(row["operation"]), "tool": label(row["tool_name"]),
             "status": label(row["model_status"] or row["tool_status"]), "memories": [],
             **{name: row[name] for name in ("task_id", "receipt_id", "thread_id") if row[name]},

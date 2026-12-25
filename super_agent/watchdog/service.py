@@ -299,7 +299,11 @@ class Watchdog:
         return None
 
     def _run_llm_semantic_check(self, assignment: dict, entries: list[tuple[str, str]]) -> dict | None:
-        gw = self._semantic_gateway(assignment.get("ticket_id"))
+        try:
+            gw = self._semantic_gateway(assignment.get("ticket_id"))
+        except (ValueError, OSError):
+            # A missing profile or credential must not disable rule-based checks.
+            return None
         if gw is None:
             return None
         aid = assignment["id"]

@@ -85,9 +85,9 @@
 | POST | `/api/github/webhook` | 签名 | GitHub 原始事件及签名头 | 200 路由结果或 ignored，401 验签失败，404 禁用 | GitHub |
 | POST | `/api/github/poll` | 凭据 | 空对象 | 200 轮询结果 | 本机客户端 |
 | POST | `/api/evaluator/test` | 凭据 | 事件样本，可省略字段 | 200 dry_run 与评估详情 | 本机客户端 |
-| GET | `/api/settings/models` | 本机 | 无 | 200 模型和角色配置 | 网页 |
-| POST | `/api/settings/models` | 本机 | roles | 200 配置，400 非法设置 | 网页 |
-| POST | `/api/settings/model-library` | 本机 | action、profile | 200 模型库结果，400 非法设置 | 网页 |
+| GET | `/api/settings/models` | 本机 | 无 | 200 [角色、覆盖及版本](model-roles.md)，含兼容的 11 项 roles | 网页 |
+| POST | `/api/settings/models` | 本机 | groups 与 revision，兼容 roles | 200 配置，400 非法设置，409 版本冲突 | 网页 |
+| POST | `/api/settings/model-library` | 本机 | action、profile，可带 revision | 200 模型库结果，400 非法设置，409 版本冲突 | 网页 |
 | POST | `/api/settings/tokens` | 本机 | executor_task_tokens | 200 用量上限，400 非法上限 | 网页 |
 | POST | `/api/settings/executor-mode` | 凭据 | mode | 200 mode，400 不可切换 | 网页 |
 | GET | `/api/memory` | 读 | status、q | 200 memories | 本机客户端 |

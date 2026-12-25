@@ -396,7 +396,10 @@ dialog[open]{display:flex;flex-direction:column}
 .model-row input::placeholder{color:var(--muted);opacity:1}
 .model-row input:disabled{opacity:.6;background:var(--surface-subtle)}
 .model-row > span{font-size:13px;font-weight:500}
-.model-section{font-size:12px;font-weight:600;margin:20px 0 4px;color:var(--accent)}
+.model-row small{grid-column:1/-1;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.model-section{margin:16px 0 4px}
+.model-section summary{font-size:13px;font-weight:600;color:var(--accent);cursor:pointer;padding:6px 0}
+.model-section p{margin:6px 0}
 .model-status{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 #model-feedback{color:var(--success);overflow-wrap:anywhere}
 #model-feedback.invalid{color:var(--danger)}
@@ -744,8 +747,8 @@ dialog[open]{display:flex;flex-direction:column}
     <input type="search" id="library-search" aria-label="搜索模型" placeholder="搜索名称或模型 ID" hidden>
     <div class="model-stack" id="library-list"></div>
     <form id="model-form">
-      <div class="model-status"><strong>环节分配</strong><span class="token-sub">可单独为每个环节选模型</span></div>
-      <p>“任务执行”是新任务的默认模型。确认需求后锁定执行模型，重试沿用原选择。</p>
+      <div class="model-status"><strong>核心角色</strong><span class="token-sub">可在高级设置中逐环节覆盖</span></div>
+      <p>Worker 用于新任务。确认需求后锁定执行模型，重试沿用原选择。角色共用模型时，各自的权限和验收要求保持独立。</p>
       <datalist id="deepseek-ids"></datalist>
       <datalist id="codex-ids"></datalist>
       <div id="model-rows"></div>
@@ -1467,13 +1470,19 @@ dialog[open]{display:flex;flex-direction:column}
     $('model-apply').disabled = true;
     feedback(action === 'verify' ? '正在验证连接…' : '正在处理…');
     try {
-      const result = await api('/api/settings/model-library', {action, profile}, {timeoutMs:50000});
+      const result = await api('/api/settings/model-library', {action, profile, revision:editingRoles?.revision}, {timeoutMs:50000});
       if (action === 'save' || action === 'remove') {
         modelSettings = result;
         if (editingRoles) {
-          for (const [role, spec] of Object.entries(editingRoles)) {
-            if (!providerNames[spec.provider] && !findProfile(spec.provider)?.enabled)
-              editingRoles[role] = {...result.roles[role]};
+          if (editingRoles.groups) editingRoles.revision = result.revision;
+          const sections = editingRoles.groups || {roles:editingRoles.roles};
+          for (const [section, choices] of Object.entries(sections)) {
+            for (const [role, spec] of Object.entries(choices)) {
+              if (providerNames[spec.provider] || findProfile(spec.provider)?.enabled) continue;
+              const original = result.groups?.[section][role] || (!result.groups && result.roles[role]);
+              if (original) choices[role] = {...original};
+              else delete choices[role];
+            }
           }
         }
         usageSignature = '';
@@ -1562,9 +1571,10 @@ dialog[open]{display:flex;flex-direction:column}
     const data = modelSettings;
     $('model-apply').disabled = !isAuthed() || !data || savingModels || libraryBusy;
     if (!data) { $('model-rows').replaceChildren(); return; }
-    if (!editingRoles) editingRoles = JSON.parse(JSON.stringify(data.roles));
+    if (!editingRoles) editingRoles = JSON.parse(JSON.stringify(data.groups ?
+      {groups:data.groups, revision:data.revision} : {roles:data.roles}));
     renderLibrary();
-    const sections = {planner:'需求与路由', context_review:'执行与验收', summary:'对话与后台'};
+
     for (const [key, candidates] of [['deepseek', Object.values(data.defaults)], ['codex', data.codex_models || []]]) {
       const options = [...new Set(candidates.filter(Boolean))].map(name => {
         const option = node('option');
@@ -1573,38 +1583,106 @@ dialog[open]{display:flex;flex-direction:column}
       });
       $(key + '-ids').replaceChildren(...options);
     }
-    const rows = [];
-    for (const [role, spec] of Object.entries(editingRoles)) {
-      if (sections[role]) rows.push(node('div', sections[role], 'model-section'));
-      const label = data.labels[role];
+    const rows = [], refresh = [];
+    const groups = editingRoles.groups;
+    const names = {router:'Router', worker:'Worker', verifier:'Verifier', memory:'Memory',
+                   planner:'Planner', watchdog:'Watchdog'};
+    function effective(group) {
+      const spec = groups.core[group] || groups.special[group];
+      if (spec.provider !== 'inherit') return spec;
+      if (group === 'watchdog') return groups.core.router;
+      return data.independent_planner ? {provider:'deepseek'} : groups.core.worker;
+    }
+    function describe(spec, role) {
+      const provider = spec.provider;
+      const name = findProfile(provider)?.model || spec[provider] ||
+        (provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '服务默认模型');
+      return modelLabel(provider) + ' · ' + name;
+    }
+    function modelRow(label, role, spec, inherit = '', hint, override = false) {
       const row = node('div', undefined, 'model-row');
       const select = node('select');
       select.setAttribute('aria-label', label + '来源');
-      fillSources(select, role === 'context_review');
+      fillSources(select, inherit);
+      if (inherit) select.options[0].textContent = inherit;
       select.value = spec.provider;
       const field = node('input');
       field.maxLength = 120;
       field.autocomplete = 'off';
       field.setAttribute('aria-label', label + '模型 ID');
+      const note = node('small');
       function showModel() {
         const profile = findProfile(spec.provider);
         field.disabled = Boolean(profile) || spec.provider === 'inherit' || savingModels;
         field.setAttribute('list', spec.provider + '-ids');
         field.value = profile?.model || spec[spec.provider] || '';
-        field.placeholder = spec.provider === 'inherit' ? '与本次执行相同' :
-          spec.provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '配置文件默认模型';
+        field.placeholder = spec.provider === 'inherit' ? '自动选择' :
+          spec.provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '服务默认模型';
+      }
+      function changed() {
+        modelFeedback('');
+        refresh.forEach(fn => fn());
       }
       select.addEventListener('change', () => {
         spec.provider = select.value;
+        if (override) {
+          if (spec.provider === 'inherit') delete groups.overrides[role];
+          else groups.overrides[role] = spec;
+        }
         showModel();
-        modelFeedback('');
+        changed();
       });
-      field.addEventListener('input', () => { spec[spec.provider] = field.value.trim(); modelFeedback(''); });
+      field.addEventListener('input', () => { spec[spec.provider] = field.value.trim(); changed(); });
       select.disabled = savingModels;
       showModel();
       row.append(node('span', label), select, field);
-      rows.push(row);
+      if (hint) {
+        refresh.push(() => { note.textContent = hint(); });
+        row.append(note);
+      }
+      return row;
     }
+    function section(key, title) {
+      const box = node('details', undefined, 'model-section ' + key);
+      box.open = Boolean($('model-rows').querySelector('.' + key)?.open);
+      const head = node('summary');
+      refresh.push(() => { head.textContent = title(); });
+      box.append(head);
+      rows.push(box);
+      return box;
+    }
+    if (groups) {
+      const {core, special, overrides} = groups;
+      for (const [key, title] of Object.entries({router:'路由', worker:'执行', verifier:'验证', memory:'记忆'})) {
+        const role = key === 'worker' ? 'executor' : key;
+        rows.push(modelRow(names[key] + ' · ' + title, role, core[key], '', () => {
+          const scope = Object.keys(data.owners).filter(id => data.owners[id] === key && !overrides[id]);
+          return describe(core[key], role) + ' ｜ ' + (scope.map(id => id === 'context_review' ?
+            '整理跟随本次执行' : data.labels[id]).join('、') || '所辖环节已单独设置');
+        }));
+      }
+      const extra = section('special-models', () => '特殊角色 · Planner 与 Watchdog');
+      for (const key of ['planner','watchdog']) {
+        const follow = key === 'watchdog' ? '跟随 Router' : data.independent_planner ? '独立规划默认值' : '跟随 Worker';
+        extra.append(modelRow(names[key], key, special[key], follow, () =>
+          (key === 'watchdog' ? '独立监控' : data.independent_planner ? 'V2 执行书规划' : 'V1 需求分析') +
+          ' ｜ ' + (overrides[key] ? '已由高级设置覆盖' : describe(effective(key), key))));
+      }
+      const advanced = section('advanced-models', () =>
+        '高级设置 · 逐环节覆盖（' + Object.keys(overrides).length + ' / ' + Object.keys(data.owners).length + '）');
+      advanced.append(node('p', '只改变指定环节。选择“跟随”可恢复继承，已批准任务的执行模型保持不变。'));
+      for (const [role, group] of Object.entries(data.owners)) {
+        const spec = overrides[role] || {provider:'inherit', deepseek:'', codex:''};
+        const review = role === 'context_review';
+        advanced.append(modelRow(data.labels[role], role, spec, review ? '跟随本次执行' : '跟随 ' + names[group],
+          () => spec.provider !== 'inherit' ? '单独指定 ｜ ' + describe(spec, role) :
+            review ? '沿用本次任务锁定的来源与模型' : describe(effective(group), role), true));
+      }
+    } else {
+      for (const [role, spec] of Object.entries(editingRoles.roles))
+        rows.push(modelRow(data.labels[role], role, spec, role === 'context_review' ? '跟随本次执行' : ''));
+    }
+    refresh.forEach(fn => fn());
     $('model-rows').replaceChildren(...rows);
   }
   $('model-form').addEventListener('submit', async event => {
@@ -1614,7 +1692,7 @@ dialog[open]{display:flex;flex-direction:column}
     renderModelSettings();
     modelFeedback('正在保存…');
     try {
-      const saved = await api('/api/settings/models', {roles:editingRoles});
+      const saved = await api('/api/settings/models', editingRoles);
       if (!saved.roles?.executor) throw new Error('保存结果无效。');
       modelSettings = saved;
       editingRoles = null;
@@ -1927,14 +2005,14 @@ dialog[open]{display:flex;flex-direction:column}
       summary.replaceChildren(node('strong', stage + (data.directive_applied ? ' · 指令已应用' : '')));
       if (data.status === 'failed') summary.append(node('small', '请核对本轮失败原因，再使用任务详情中的重试操作。'));
       if (data.status === 'needs_review') summary.append(node('small', '请先刷新回执并核实执行结果，避免重复执行。'));
-      for (const u of data.usage) summary.append(node('small', u.role + ' / ' + u.operation + ' · ' +
+      for (const u of data.usage) summary.append(node('small', (u.model_role || u.role) + ' / ' + u.operation + ' · ' +
         u.requests + ' 次请求 · ' + u.attempts + ' 次尝试 · 已确认 ' + u.tokens + ' Token · ' + u.unknown + ' 次用量未知'));
       for (const c of data.checks) summary.append(node('small', '交付测试' + (c.exit_code === 0 ? '通过' : '未通过') + ' · ' + date(c.checked_at)));
       if (!data.items.length) list.append(node('small', '暂无可查看的交互记录。'));
       for (const item of data.items) {
         const row = node('article');
         row.append(node('strong', timelineNames[item.kind] || item.kind),
-          node('small', [date(item.at), item.role, item.operation, item.tool, item.status].filter(Boolean).join(' · ')));
+          node('small', [date(item.at), item.model_role || item.role, item.operation, item.tool, item.status].filter(Boolean).join(' · ')));
         if (contentLabels[item.content_state]) row.append(node('small', contentLabels[item.content_state]));
         else if (!data.can_read_body) row.append(node('small', '正文需要单独授权'));
         else {

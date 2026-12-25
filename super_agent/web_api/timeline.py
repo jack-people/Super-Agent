@@ -26,6 +26,7 @@ class Item(StrictModel):
     receipt_id: str | None = None
     content_state: str
     role: str
+    model_role: str
     operation: str
     tool: str
     status: str
@@ -34,6 +35,7 @@ class Item(StrictModel):
 
 class Usage(StrictModel):
     role: str
+    model_role: str
     operation: str
     requests: int
     attempts: int

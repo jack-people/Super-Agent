@@ -36,8 +36,8 @@ def models(request: Request) -> dict:
 
 
 @router.post("/settings/models", response_model=schema.ModelSettings)
-def set_roles(request: Request, data: schema.RoleSettings):
-    return operations.settings(request.app.state.runtime, "models", data.model_dump())
+def set_roles(request: Request, data: schema.RoleSettings | schema.GroupSettings):
+    return operations.settings(request.app.state.runtime, "models", data.model_dump(exclude_unset=True))
 
 
 @router.post("/settings/model-library",

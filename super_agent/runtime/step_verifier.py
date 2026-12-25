@@ -11,6 +11,8 @@ import json
 from pathlib import PurePosixPath
 
 from ..application import execution_book as book
+from .. import model_management as models
+from ..adapters.models import HttpJsonModelGateway
 from ..domain.clock import now
 from ..tools.cli.testing import snapshot
 from .acceptance import excerpt, parse_model_json
@@ -56,6 +58,12 @@ def _record(case_id: str, status: str, snapshot_sha256: str, actual: str, *,
 
 
 def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict) -> str:
+    # Preserve the original step/final verifier client unless case generation is overridden.
+    session = models.current()
+    role = "step_verifier"
+    if session and "test_generator" in session.groups["overrides"]:
+        role = "test_generator"
+        gateway = models.gateway(session.config, role, HttpJsonModelGateway)
     prompt = (
         "You are the independent Verifier. Implement executable Python unittest tests for ONE approved "
         "execution-book case. Preserve the case ID, preconditions, actions, assertions and original "
@@ -71,7 +79,8 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict)
     last_error = None
     for _ in range(2):
         try:
-            raw = capture.invoke("step_verifier", gateway.complete_text, prompt, json.dumps(payload, ensure_ascii=False), max_tokens=3000)
+            raw = capture.invoke(role, gateway.complete_text, prompt, json.dumps(payload, ensure_ascii=False),
+                                 operation="generate_test_case", max_tokens=3000)
             data = parse_model_json(raw)
         except Exception as exc:  # noqa: BLE001 - one bounded retry for malformed model output
             last_error = exc

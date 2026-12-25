@@ -104,6 +104,7 @@ def analyze(config, inputs, *, planner=None, allow_project_context=True):
         inputs.setdefault("capabilities", list(book.ALLOWED_PROFILES))
         response_text = capture.invoke("planner", planner.complete_text,
             PLANNER_PROMPT, json.dumps(inputs, ensure_ascii=False), max_tokens=4096,
+            operation="build_execution_book",
         )
         text = str(response_text or "").strip()
     else:

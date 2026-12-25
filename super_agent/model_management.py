@@ -2,26 +2,25 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import uuid
 from types import SimpleNamespace
 
 from . import model_library as library
+from . import model_roles as mapping
 from .adapters import codex_cli
-from .domain.errors import UserError
+from .domain.errors import ModelSettingsConflict, UserError
+from .infrastructure.process_lock import StateLock
 
 
-ROLES = {
-    "executor": "任务执行", "planner": "需求分析与规划", "router": "意图路由与直接答复",
-    "tool_planner": "路由工具规划", "context_review": "执行上下文整理", "step_verifier": "步骤验证",
-    "test_generator": "生成验收用例", "verifier": "交付验收", "summary": "对话摘要",
-    "memory": "后台记忆提取", "watchdog": "运行状态检查",
-}
+ROLES = mapping.LABELS
 _PROVIDERS = ("deepseek", "codex")
 _CURRENT = ContextVar("model_session", default=None)
-_DEFAULT = {"provider": "deepseek", "deepseek": "", "codex": ""}
+_DEFAULT = mapping.DEFAULT
 
 
 def defaults(config):
@@ -46,90 +45,192 @@ def _check_separation(config, roles, profiles, name):
     planner = roles.get("planner", _DEFAULT)
     selected = _name(planner, planner["provider"], "planner", profiles, config)
     if ((selected and selected.casefold() == name.casefold())
-            or re.search(r"(^|[-_/])pro($|[-_/])", name.casefold())
-            or name.casefold() == config.planner_model.casefold()):
+            or re.search(r"(^|[-_/.:])pro($|[-_/.:])", name.casefold())
+            or name.casefold() == config.planner_model.strip().casefold()):
         raise UserError("执行书模式下，初始规划模型与执行、验证模型必须分开，后者不可使用 Pro。")
+
+
+def _check_cli_identity(config, role, provider, model):
+    if (config.planner_model and role in ("planner", "executor", "context_review", "step_verifier",
+                                        "test_generator", "verifier") and provider == "codex" and not model):
+        raise UserError("执行书模式下请填写明确的 Codex 模型 ID，以核对规划隔离。")
+
+
+def _validate_choice(choice, profiles, *, inherit=False):
+    if not isinstance(choice, dict) or choice.keys() != _DEFAULT.keys():
+        raise UserError("请提供模型来源和模型名称。")
+    selected = choice["provider"]
+    if not isinstance(selected, str) or (selected not in _PROVIDERS and not (
+            inherit and selected == "inherit") and not profiles.get(selected, {}).get("enabled")):
+        raise UserError("模型不可用。停用或删除前，请先修改引用该模型的环节并保存。")
+    for provider in _PROVIDERS:
+        name = choice[provider]
+        if name != "" and not library.valid_model(name):
+            raise UserError("模型名只能填写模型 ID，不能填写网址、密钥或命令。")
 
 
 def validate_roles(roles, config, profiles=None):
     profiles = profiles or {}
-    if not isinstance(roles, dict) or set(roles) - ROLES.keys():
+    if not isinstance(roles, dict) or roles.keys() - ROLES.keys():
         raise UserError("模型配置包含未知环节。")
     for role, choice in roles.items():
-        if not isinstance(choice, dict) or set(choice) != set(_DEFAULT):
-            raise UserError("请提供模型来源和模型名称。")
-        selected = choice["provider"]
-        if not isinstance(selected, str) or (selected not in _PROVIDERS and not (
-                role == "context_review" and selected == "inherit") and not profiles.get(selected, {}).get("enabled")):
-            raise UserError("模型不可用。停用或删除前，请先修改引用该模型的环节并保存。")
-        for provider in _PROVIDERS:
-            name = choice[provider]
-            if name != "" and not library.valid_model(name):
-                raise UserError("模型名只能填写模型 ID，不能填写网址、密钥或命令。")
+        _validate_choice(choice, profiles, inherit=role == "context_review")
     if config.planner_model:
         for role in ("executor", "context_review", "step_verifier", "test_generator", "verifier"):
             spec = roles.get(role, _DEFAULT)
             for provider in (*_PROVIDERS, spec["provider"]) if role == "executor" else [spec["provider"]]:
-                if provider == "inherit":
-                    continue
-                _check_separation(config, roles, profiles, _name(spec, provider, role, profiles, config))
+                if provider != "inherit":
+                    _check_separation(config, roles, profiles, _name(spec, provider, role, profiles, config))
     return roles
 
 
+def _resolve(groups, config, profiles):
+    mapping.check_shape(groups)
+    # A hidden default must not retain an invalid profile or bypass planning isolation.
+    for section in ("core", "special"):
+        for spec in groups[section].values():
+            _validate_choice(spec, profiles, inherit=section == "special")
+    independent = bool(config.planner_model)
+    if groups["overrides"]:
+        validate_roles(mapping.expand(dict(groups, overrides={}), independent), config, profiles)
+    for role, spec in groups["overrides"].items():
+        _validate_choice(spec, profiles, inherit=role == "context_review")
+    return validate_roles(mapping.expand(groups, independent), config, profiles)
+
+
+def _load(directory, config, profiles):
+    """Read only. A flat file is converted in memory and backed up at first write."""
+    raw = None
+    if directory is not None:
+        try:
+            raw = (Path(directory) / "model-settings.json").read_bytes()
+            data = json.loads(raw)
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError) as exc:
+            raise UserError("模型设置读取失败，请检查状态目录的 model-settings.json。") from exc
+    if raw is None:
+        return mapping.new_groups(), None, False, None
+    if isinstance(data, dict) and "schema_version" in data:
+        if (data.keys() != {"schema_version", "generation", "grouped", "groups"}
+                or data["schema_version"] != 2 or type(data["grouped"]) is not bool
+                or not isinstance(data["generation"], str) or not re.fullmatch("[0-9a-f]{32}", data["generation"])):
+            raise UserError("模型设置版本或格式无效。")
+        return data["groups"], data["generation"], data["grouped"], None
+    validate_roles(data, config, profiles)
+    return mapping.import_flat(data, bool(config.planner_model)), None, False, raw
+
+
 def read_roles(directory, config, profiles=None):
-    if directory is None:
-        return {}
-    try:
-        raw = (Path(directory) / "model-settings.json").read_text(encoding="utf-8")
-        return validate_roles(json.loads(raw), config, library.read(directory) if profiles is None else profiles)
-    except FileNotFoundError:
-        return {}
-    except (ValueError, OSError) as exc:
-        raise UserError("模型设置读取失败，请检查状态目录的 model-settings.json。") from exc
+    profiles = library.read(directory) if profiles is None else profiles
+    groups, *_ = _load(directory, config, profiles)
+    return _resolve(groups, config, profiles)
+
+
+def _revision(groups, generation, config, profiles):
+    # No credentials, key slots, local paths or client objects in the revision.
+    snapshot = [groups, generation, defaults(config), bool(config.planner_model),
+                {key: [p["version"], p["enabled"], p["name"], p["window"]] for key, p in profiles.items()}]
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
 def settings(directory, config):
     with library.LOCK:
         profiles = library.read(directory)
-        roles = read_roles(directory, config, profiles)
-    return dict(roles={role: roles.get(role, dict(_DEFAULT, provider="inherit" if role == "context_review"
-                                                else "deepseek")) for role in ROLES},
-                labels=ROLES, defaults=defaults(config), codex_available=bool(codex_cli.executable()),
-                codex_models=list(codex_cli.catalog()), profiles=library.public(profiles),
-                per_task=config.executor_mode == "direct_model")
+        groups, generation, _, _ = _load(directory, config, profiles)
+        roles = _resolve(groups, config, profiles)
+        return dict(roles=roles, groups=groups, schema_version=2, owners=mapping.OWNERS,
+                    revision=_revision(groups, generation, config, profiles),
+                    independent_planner=bool(config.planner_model),
+                    labels=ROLES, defaults=defaults(config), codex_available=bool(codex_cli.executable()),
+                    codex_models=list(codex_cli.catalog()), profiles=library.public(profiles),
+                    per_task=config.executor_mode == "direct_model")
 
 
-def manage(directory, config, action, data):
+@contextmanager
+def _writer(directory):
+    with library.LOCK:
+        try:
+            lock = StateLock(Path(directory), "model-settings.lock")
+        except UserError as exc:
+            raise ModelSettingsConflict("其他进程正在更新模型，请重新读取设置。") from exc
+        try:
+            yield
+        finally:
+            lock.close()
+
+
+def _check_revision(revision, groups, generation, config, profiles):
+    if revision != _revision(groups, generation, config, profiles):
+        raise ModelSettingsConflict("模型设置已变化，请重新打开设置后再保存。")
+
+
+def manage(directory, config, action, data, *, revision=None):
     if action in ("discover", "verify"):
         return library.probe(directory, action, data)
     if action not in ("save", "remove"):
         raise UserError("不支持的模型操作。")
-    with library.LOCK:
+    with _writer(directory):
         profiles = library.read(directory)
-        roles = read_roles(directory, config, profiles)
-        library.update(directory, profiles, action, data, lambda rows: validate_roles(roles, config, rows))
+        groups, generation, _, _ = _load(directory, config, profiles)
+        if revision is not None:
+            _check_revision(revision, groups, generation, config, profiles)
+        library.update(directory, profiles, action, data, lambda rows: _resolve(groups, config, rows))
         return settings(directory, config)
 
 
-def save_settings(directory, config, roles):
-    with library.LOCK:
-        return _save_roles(directory, config, roles)
-
-
-def _save_roles(directory, config, roles):
-    validate_roles(roles, config, library.read(directory))
-    if set(roles) != set(ROLES):
-        raise UserError("请提供全部模型环节的配置。")
-    if any(row["provider"] == "codex" for row in roles.values()) and not codex_cli.executable():
-        raise UserError("当前服务未检测到 Codex CLI，请检查安装和 PATH。")
-    path = Path(directory) / "model-settings.json"
+def _atomic_write(path, data):
     tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(roles, sort_keys=True, indent=2), encoding="utf-8")
+        with tmp.open("xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
-    return settings(directory, config)
+
+
+def save_settings(directory, config, roles=None, *, groups=None, revision=None):
+    with _writer(directory):
+        profiles = library.read(directory)
+        current_groups, generation, grouped, legacy = _load(directory, config, profiles)
+        if revision is not None or groups is not None:
+            _check_revision(revision, current_groups, generation, config, profiles)
+        if groups is None:
+            validate_roles(roles, config, profiles)
+            if roles.keys() != ROLES.keys():
+                raise UserError("请提供全部模型环节的配置。")
+            before = _resolve(current_groups, config, profiles)
+            if roles == before and legacy is None:
+                return settings(directory, config)
+            if grouped:
+                if revision is None:
+                    raise ModelSettingsConflict("模型已按角色分组，请刷新页面后携带最新版本保存。")
+                # Flat edits affect only the changed operations, preserving all inheritance.
+                groups = current_groups
+                groups["overrides"].update({k: v for k, v in roles.items() if v != before[k]})
+            else:
+                groups = mapping.import_flat(roles, bool(config.planner_model))
+        elif roles is not None:
+            raise UserError("请只提交一种模型设置格式。")
+        else:
+            grouped = True
+        resolved = _resolve(groups, config, profiles)
+        for role, spec in resolved.items():
+            _check_cli_identity(config, role, spec["provider"], spec["codex"])
+        if any(row["provider"] == "codex" or profiles.get(row["provider"], {}).get("kind") == "codex"
+               for section in groups.values() for row in section.values()) and not codex_cli.executable():
+            raise UserError("当前服务未检测到 Codex CLI，请检查安装和 PATH。")
+        path = Path(directory) / "model-settings.json"
+        if legacy is not None:
+            backup = path.parent / "model-settings.v1" / path.name
+            if not backup.exists():
+                backup.parent.mkdir(exist_ok=True)
+                _atomic_write(backup, legacy)
+        document = dict(schema_version=2, generation=uuid.uuid4().hex, grouped=grouped, groups=groups)
+        _atomic_write(path, json.dumps(document, sort_keys=True, indent=2).encode())
+        return settings(directory, config)
 
 
 class ModelSession:
@@ -138,14 +239,23 @@ class ModelSession:
         self.config = config
         with library.LOCK:
             self.profiles = library.read(directory)
-            self.roles = read_roles(directory, config, self.profiles)
+            self.groups, *_ = _load(directory, config, self.profiles)
+            self.roles = _resolve(self.groups, config, self.profiles)
         self.task_id = task_id
         self.entries = []
         self.cancelled = cancelled
         self.deadline = deadline
 
+    def follows_worker(self):
+        return (not self.config.planner_model and "planner" not in self.groups["overrides"]
+                and self.groups["special"]["planner"]["provider"] == "inherit")
+
     def choose(self, role, override=None):
-        row = self.roles.get(role, _DEFAULT)
+        if role not in ROLES or (override is not None and role != "executor"):
+            raise UserError("未知模型环节或不允许的任务级覆盖。")
+        row = self.roles[role]
+        if role == "context_review" and row["provider"] == "inherit":
+            return self.choose("executor")
         provider = override or row["provider"]
         if provider in self.profiles:
             p = self.profiles[provider]
@@ -157,8 +267,11 @@ class ModelSession:
         if provider not in _PROVIDERS:
             raise UserError("未知执行模型来源。")
         name = row[provider]
+        _check_cli_identity(self.config, role, provider, name)
         if not name and provider == "deepseek":
             name = defaults(self.config)[role]
+        if role == "executor":
+            _check_separation(self.config, self.roles, self.profiles, name)
         return {"provider": provider, "model": name}
 
     def observer(self, role, provider):
@@ -254,7 +367,14 @@ def worker_client(config, role, original, factory, choice=None):
         return original or factory(config)
     if role == "context_review" and ctx.roles.get(role, {}).get("provider", "inherit") == "inherit":
         return original
-    choice = choice or ctx.choose(role)
+    if choice is not None:
+        if (role != "executor" or not isinstance(choice, dict) or not isinstance(choice.get("model"), str)
+                or not isinstance(choice.get("provider"), str)):
+            raise UserError("任务固定的执行模型无效。")
+        _check_cli_identity(config, role, choice["provider"], choice["model"])
+        _check_separation(config, ctx.roles, ctx.profiles, choice["model"])
+    else:
+        choice = ctx.choose(role)
     is_planner = role == "planner"
     observe = ctx.observer(role, choice["provider"]) if is_planner else None
     if choice["provider"] not in _PROVIDERS:

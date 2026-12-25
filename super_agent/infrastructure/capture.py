@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 import uuid
 
 from ..domain.clock import now
+from ..model_roles import OPERATIONS
 from . import journal
 
 _CALL = ContextVar("logical_model_call", default=None)
@@ -117,7 +118,7 @@ def send(client, payload, budget=None):
         journal.after(scope, finish)
 
 
-def invoke(role, method, *args, members=None, **kwargs):
+def invoke(role, method, *args, members=None, operation=None, **kwargs):
     """One call per operation. A merged request has a private parent and per-member views."""
     scope = journal.current()
     if not scope:
@@ -125,12 +126,19 @@ def invoke(role, method, *args, members=None, **kwargs):
     key = uuid.uuid4().hex
     if members:
         scope = journal.Scope(scope.store, key, "batch")
-    operation = getattr(method, "__name__", "invoke")
+    method_name = getattr(method, "__name__", "invoke")
+    _, group, default_operation = OPERATIONS.get(role, ("", role, method_name))
+    operation = operation or default_operation
+    if role == "planner" and operation == "analyze_requirements":
+        from ..model_management import current
+        session = current()
+        if session and session.follows_worker():
+            group = "worker"
     with scope.store.tx() as db:
-        event, _ = scope.event(db, "model.started", key, {"role": role, "operation": operation})
+        event, _ = scope.event(db, "model.started", key, {"role": role, "model_role": group, "operation": operation})
         db.execute("INSERT INTO model_calls(call_id,interaction_id,model_role,operation,legacy_role,"
                    "template_version,status) VALUES(?,?,?,?,?,'manifest-v1','started')",
-                   (key, event, role, operation, role))
+                   (key, event, group, operation, role))
         for member in members or ():
             member.parent, _ = member.scope.event(db, "batch.input", key + member.event_id,
                                                    member.payload, parent=event, relation="member",
@@ -146,7 +154,7 @@ def invoke(role, method, *args, members=None, **kwargs):
         else:
             # Injected gateways expose a single invocation. Never serialize their Python objects.
             client = getattr(method, "__self__", None)
-            visible = args[:1] if operation == "evaluate_trigger" else args
+            visible = args[:1] if method_name == "evaluate_trigger" else args
             with send(client, {"input": visible, "max_tokens": kwargs.get("max_tokens")}) as response:
                 output = response.data = method(*args, **kwargs)
                 if isinstance(output, dict):

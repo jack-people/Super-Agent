@@ -20,6 +20,7 @@ from super_agent.domain.events import validate_event
 from super_agent.runtime.model_worker import ModelWorkerError, worker_chat
 from super_agent.runtime.context.model_window import resolve_window
 from super_agent.runtime.worker_budget import BudgetExceeded, WorkerBudget, task_token_usage
+from tests.test_execution_book import v2_config
 
 
 def result(content, calls=None, usage=True):
@@ -61,6 +62,157 @@ class ModelManagementTests(unittest.TestCase):
         self.assertIsNone(models.current())
         self.assertEqual(models.read_roles(self.root, self.cfg), self.roles)
         self.assertEqual(self.cfg.executor_model, "deepseek-flash")
+
+    def test_inheritance_is_per_operation_and_pins_survive_new_defaults(self):
+        data = models.settings(self.root, self.cfg)
+        groups = data["groups"]
+        self.assertEqual(set(groups["core"]), {"router", "worker", "verifier", "memory"})
+        self.assertEqual(set(groups["special"]), {"planner", "watchdog"})
+        for name, spec in groups["core"].items():
+            spec["deepseek"] = "group-" + name
+        groups["overrides"]["executor"] = dict(groups["core"]["worker"], deepseek="only-execute")
+        groups["overrides"]["summary"] = dict(provider="codex", codex="summary-cli", deepseek="")
+        first = models.save_settings(self.root, self.cfg, groups=groups, revision=data["revision"])
+        with models.model_session(self.root, self.cfg) as session:
+            self.assertEqual({k: session.choose(k)["model"] for k in models.ROLES}, {
+                "router": "group-router", "tool_planner": "group-router", "summary": "summary-cli",
+                "planner": "group-worker", "watchdog": "group-router", "memory": "group-memory",
+                "executor": "only-execute", "context_review": "only-execute",
+                "step_verifier": "group-verifier", "test_generator": "group-verifier", "verifier": "group-verifier"})
+            pinned = session.choose("executor")
+            self.assertEqual(session.choose("executor", "codex")["provider"], "codex")
+            original = session.codex("task", worker=True)
+            self.assertIs(models.worker_client(self.cfg, "context_review", original, worker_chat), original)
+            groups["overrides"].clear()
+            groups["overrides"]["context_review"] = dict(groups["core"]["worker"], deepseek="compact")
+            groups["special"]["watchdog"]["provider"] = "deepseek"
+            groups["special"]["watchdog"]["deepseek"] = "monitor"
+            models.save_settings(self.root, self.cfg, groups=groups, revision=first["revision"])
+            self.assertEqual(session.choose("summary")["model"], "summary-cli")
+        with models.model_session(self.root, self.cfg) as session:
+            self.assertEqual(session.choose("summary")["model"], "group-router")
+            self.assertEqual(session.choose("watchdog")["model"], "monitor")
+            self.assertEqual(session.choose("executor")["model"], "group-worker")
+            for _ in range(2):
+                worker = models.worker_client(self.cfg, "executor", None, worker_chat, pinned)
+                reviewer = models.worker_client(self.cfg, "context_review", worker, worker_chat)
+                self.assertEqual((worker.model, reviewer.model), ("only-execute", "compact"))
+
+    def test_legacy_roundtrip_partial_defaults_and_backup_on_atomic_conversion(self):
+        path = self.root / "model-settings.json"
+        legacy = {role: dict(spec, deepseek="v1-" + role, codex="cli-" + role)
+                  for role, spec in self.roles.items()}
+        legacy["memory"]["provider"] = "codex"
+        legacy["summary"]["deepseek"] = ""
+        raw = json.dumps(legacy).encode()
+        path.write_bytes(raw)
+        data = models.settings(self.root, self.cfg)
+        self.assertEqual(data["roles"], legacy)
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertFalse((self.root / "model-settings.v1").exists())
+        with models.model_session(self.root, self.cfg) as session:
+            before = {r: session.choose(r) for r in legacy}
+        saved = models.save_settings(self.root, self.cfg, groups=data["groups"], revision=data["revision"])
+        self.assertEqual(saved["roles"], legacy)
+        backup = self.root / "model-settings.v1" / path.name
+        self.assertEqual(backup.read_bytes(), raw)
+        self.assertEqual(json.loads(path.read_bytes())["schema_version"], 2)
+        with models.model_session(self.root, self.cfg) as session:
+            self.assertEqual({r: session.choose(r) for r in legacy}, before)
+        with patch.object(Path, "replace", side_effect=OSError("write interrupted")), self.assertRaises(OSError):
+            models.save_settings(self.root, self.cfg, groups=data["groups"], revision=saved["revision"])
+        self.assertEqual(models.settings(self.root, self.cfg), saved)
+        self.assertFalse(list(self.root.glob("*.tmp")))
+        path.write_text(json.dumps({"router": legacy["router"], "executor": legacy["executor"]}))
+        session = models.ModelSession(self.root, self.cfg)
+        self.assertEqual(session.choose("watchdog")["model"], self.cfg.evaluator_model)
+        self.assertEqual(session.choose("tool_planner")["model"], self.cfg.evaluator_model)
+        self.assertEqual(session.choose("planner")["model"], self.cfg.executor_model)
+        self.assertEqual(session.choose("context_review")["model"], "v1-executor")
+
+    def test_version_race_and_cross_process_lock(self):
+        from super_agent.infrastructure.process_lock import StateLock
+        data = models.settings(self.root, self.cfg)
+        lock = StateLock(self.root, "model-settings.lock")
+        try:
+            with self.assertRaises(models.ModelSettingsConflict):
+                models.save_settings(self.root, self.cfg, groups=data["groups"], revision=data["revision"])
+        finally:
+            lock.close()
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def update(name):
+            groups = json.loads(json.dumps(data["groups"]))
+            groups["core"]["memory"]["deepseek"] = name
+            barrier.wait(timeout=10)
+            try:
+                models.save_settings(self.root, self.cfg, groups=groups, revision=data["revision"])
+                outcomes.append(name)
+            except models.ModelSettingsConflict:
+                outcomes.append("conflict")
+
+        threads = [threading.Thread(target=update, args=(name,)) for name in ("one", "two")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(sorted(outcomes), sorted(["conflict", models.ModelSession(
+            self.root, self.cfg).choose("memory")["model"]]))
+
+    def test_planner_isolation_and_invalid_inheritance(self):
+        cfg = v2_config(planner_model="initial-pro")
+        data = models.settings(self.root, cfg)
+        spec = self.roles["executor"]
+        self.assertTrue(data["independent_planner"])
+        for section, role, model in (("core", "worker", "initial-pro"), ("core", "verifier", "other-pro"),
+                                     ("overrides", "context_review", "initial-pro"),
+                                     ("overrides", "test_generator", "initial-pro"),
+                                     ("overrides", "step_verifier", "initial-pro"),
+                                     ("overrides", "planner", self.cfg.executor_model)):
+            groups = models.mapping.new_groups()
+            groups[section][role] = dict(spec, deepseek=model)
+            with self.subTest(role), self.assertRaises(UserError):
+                models.save_settings(self.root, cfg, groups=groups, revision=data["revision"])
+        for section, role, source in (("core", "worker", "inherit"), ("special", "planner", "worker"),
+                                      ("overrides", "unknown", "deepseek"), ("overrides", "summary", "inherit")):
+            groups = models.mapping.new_groups()
+            groups[section][role] = dict(spec, provider=source)
+            with self.subTest(role), self.assertRaises(UserError):
+                models.save_settings(self.root, cfg, groups=groups, revision=data["revision"])
+        groups = data["groups"]
+        groups["core"]["worker"]["deepseek"] = "changed"
+        models.save_settings(self.root, cfg, groups=groups, revision=data["revision"])
+        with models.model_session(self.root, cfg) as session:
+            self.assertEqual(session.choose("planner")["model"], "initial-pro")
+            self.assertEqual(session.choose("executor")["model"], "changed")
+            with self.assertRaises(UserError):
+                session.choose("executor", "codex")
+            with self.assertRaises(UserError):
+                models.worker_client(cfg, "executor", None, worker_chat, dict(provider="deepseek", model="initial-pro"))
+
+    def test_watchdog_can_still_use_rules_when_inherited_gateway_cannot_open(self):
+        from super_agent.watchdog.service import Watchdog
+        service = Watchdog(Mock(), self.cfg)
+        with patch.object(service, "_semantic_gateway", side_effect=UserError("unavailable")):
+            self.assertIsNone(service._run_llm_semantic_check({"ticket_id": "t"}, []))
+
+    def test_v2_case_generator_override_is_scoped_to_the_code_request(self):
+        from super_agent.runtime.step_verifier import _case_code
+        cfg = v2_config(planner_model="initial-pro")
+        data = models.settings(self.root, cfg)
+        groups = data["groups"]
+        groups["overrides"]["test_generator"] = dict(self.roles["executor"], deepseek="generate-only")
+        models.save_settings(self.root, cfg, groups=groups, revision=data["revision"])
+        step_gateway = Mock()
+        response = json.dumps(dict(choices=[dict(message=dict(content='{"code":"assert True"}'))])).encode()
+        with models.model_session(self.root, cfg) as session, patch("urllib.request.urlopen", return_value=BytesIO(response)) as post:
+            code = _case_code(step_gateway, dict(goal="g", scope="s", delivery="d", version=2), {}, {}, {})
+            self.assertEqual(code, "assert True")
+            self.assertEqual(json.loads(post.call_args.args[0].data)["model"], "generate-only")
+            self.assertEqual(session.entries[0][0], "test_generator")
+            self.assertNotEqual(session.choose("step_verifier")["model"], "generate-only")
+            step_gateway.complete_text.assert_not_called()
 
     def test_local_catalog_and_independent_context_reviewer(self):
         (self.root / "models_cache.json").write_text(json.dumps({"models": [
