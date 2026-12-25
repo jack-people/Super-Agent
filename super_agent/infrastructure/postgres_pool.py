@@ -105,6 +105,9 @@ class PostgresPool:
             # COMMIT on a transaction with a swallowed statement error would silently roll back.
             raise RuntimeError("database transaction was aborted or ended prematurely")
 
+    def in_transaction(self):
+        return getattr(self._local, "active", None) is not None
+
     @contextmanager
     def read(self):
         active = getattr(self._local, "active", None)

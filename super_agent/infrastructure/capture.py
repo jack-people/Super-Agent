@@ -42,6 +42,7 @@ class Call:
     scope: journal.Scope
     key: str
     event: str
+    role: str
     attempt: int = 0
     last_status: str = ""
 
@@ -51,6 +52,13 @@ class Response:
     data: object = None
     usage: object = None
     status: str = ""
+    reservation: str | None = None
+
+
+def postgres_accounting(budget=None):
+    scope = journal.current()
+    return (getattr(budget, "postgres", False) is True or
+            getattr(getattr(scope.store if scope else None, "budget_ledger", None), "postgres", False) is True)
 
 
 def _usage(raw):
@@ -63,7 +71,7 @@ def _usage(raw):
 
 
 @contextmanager
-def send(client, payload, budget=None):
+def send(client, payload, budget=None, *, request_bytes=None):
     """Open one durable attempt for this transport invocation, including compatibility retries."""
     result = Response()
     call = _CALL.get()
@@ -71,18 +79,26 @@ def send(client, payload, budget=None):
         yield result
         return
     scope = call.scope
+    accounting = getattr(scope.store, "budget_ledger", None)
+    pooled = getattr(accounting, "postgres", False) is True
+    if budget and (pooled or getattr(budget, "postgres", False) is True):
+        if not pooled or budget.ledger is not accounting or (scope.task and scope.task != budget.task_id):
+            raise RuntimeError("Mismatched model budget scope")
     key = uuid.uuid4().hex
     call.attempt += 1
     provider = getattr(client, "profile_id", None) or getattr(client, "provider", "openai_compatible")
     model = getattr(client, "model_name", None) or getattr(client, "model", None)
     if isinstance(payload, bytes):
+        request_bytes = len(payload)
         payload = json.loads(payload)
     observer = getattr(client, "usage_observer", None) or getattr(client, "observe", None)
-    ledger = "charge" if budget else "activity" if observer and scope.channel != "batch" else None
+    ledger = "charge" if budget else "activity" if pooled or (observer and scope.channel != "batch") else None
     reconciliation = "pending" if ledger else "unlinked"
-    if ledger == "activity" and not (scope.task or getattr(observer, "journal_task", None)):
+    if not pooled and ledger == "activity" and not (scope.task or getattr(observer, "journal_task", None)):
         reconciliation = "unassigned"
-    with scope.store.tx() as db:
+    if pooled and request_bytes is None:
+        request_bytes = len(json.dumps(payload, default=str).encode())
+    with (scope.store.independent_tx() if pooled else scope.store.tx()) as db:
         event, ref = scope.event(db, "attempt.started", key, payload, parent=call.event, relation="attempt")
         db.execute(
             "INSERT INTO model_call_attempts(attempt_id,call_id,attempt_no,provider,model_version,status,"
@@ -92,6 +108,20 @@ def send(client, payload, budget=None):
                    (key, ledger, reconciliation))
         if call.attempt == 1:
             db.execute("UPDATE model_calls SET input_manifest_ref=? WHERE call_id=?", (ref, call.key))
+        if pooled:
+            db.execute("UPDATE model_usage SET budget_ledger_id=? WHERE attempt_id=?", (accounting.id, key))
+            if budget:
+                maximum = getattr(client, "max_tokens", None)
+                if type(maximum) is not int:
+                    maximum = budget.config.executor_max_tokens
+                result.reservation = budget.reserve_in(db, request_bytes, maximum, key, call.key, scope.trace)
+            else:
+                source = getattr(observer, "journal_provider", None) or provider
+                output_limit = getattr(client, "max_tokens", None)
+                if type(output_limit) is not int or output_limit <= 0:
+                    output_limit = accounting.config.evaluator_max_tokens
+                accounting.begin_activity(db, key, call.key, call.role, journal.label(source), scope,
+                                          request_bytes + 256 + output_limit)
     token = _ATTEMPT.set(key)
     started = monotonic()
     error = None
@@ -106,15 +136,30 @@ def send(client, payload, budget=None):
         call.last_status = result.status or _status(error)
         inputs, outputs = _usage(result.usage)
 
+        def record_usage(db):
+            if pooled:
+                # Keep the same lock order as settlement and the recovery scan.
+                db.execute("SELECT 1 FROM budget_entries WHERE ledger_id=? AND attempt_id=? FOR UPDATE",
+                           (accounting.id, key))
+            db.execute("UPDATE model_call_attempts SET status=?,finished_at=?,elapsed_ms=? WHERE attempt_id=?",
+                       (call.last_status, now(), elapsed, key))
+            db.execute("UPDATE model_usage SET input_tokens=?,output_tokens=? WHERE attempt_id=? AND input_tokens IS NULL",
+                       (inputs, outputs, key))
+            if pooled:
+                usage = result.usage if isinstance(result.usage, dict) else {}
+                accounting.finish_attempt(db, key, inputs, outputs,
+                                          usage.get("total_tokens", usage.get("totalTokenCount")))
+
         def finish(db):
+            if not pooled:
+                record_usage(db)
             _, ref = scope.event(db, "attempt." + call.last_status, key,
                                  {"response": result.data, "error_type": type(error).__name__ if error else None,
                                   "http_status": error.code if isinstance(error, HTTPError) else None},
                                  parent=event)
-            db.execute("UPDATE model_call_attempts SET status=?,finished_at=?,elapsed_ms=?,output_ref=? "
-                       "WHERE attempt_id=?", (call.last_status, now(), elapsed, ref, key))
-            db.execute("UPDATE model_usage SET input_tokens=?,output_tokens=? WHERE attempt_id=?",
-                       (inputs, outputs, key))
+            db.execute("UPDATE model_call_attempts SET output_ref=? WHERE attempt_id=?", (ref, key))
+        if pooled:
+            journal.after(scope, record_usage)
         journal.after(scope, finish)
 
 
@@ -145,7 +190,7 @@ def invoke(role, method, *args, members=None, operation=None, **kwargs):
                                                    fragment=member.event_id)
     if role in ("executor", "tool_planner", "router"):
         scope.last_call = key
-    call = Call(scope, key, event)
+    call = Call(scope, key, event, role)
     token = _CALL.set(call)
     output = error = None
     try:
@@ -155,10 +200,15 @@ def invoke(role, method, *args, members=None, operation=None, **kwargs):
             # Injected gateways expose a single invocation. Never serialize their Python objects.
             client = getattr(method, "__self__", None)
             visible = args[:1] if method_name == "evaluate_trigger" else args
-            with send(client, {"input": visible, "max_tokens": kwargs.get("max_tokens")}) as response:
+            budget = kwargs.get("budget")
+            if getattr(budget, "postgres", False) is not True:
+                budget = None
+            with send(client, {"input": visible, "max_tokens": kwargs.get("max_tokens")}, budget) as response:
                 output = response.data = method(*args, **kwargs)
                 if isinstance(output, dict):
                     response.usage = output.get("usage", output)
+                    if budget and response.reservation and _usage(response.usage)[0]:
+                        budget.settle(response.reservation, response.usage)
         return output
     except BaseException as exc:
         error = exc
@@ -180,10 +230,18 @@ def invoke(role, method, *args, members=None, operation=None, **kwargs):
 def transport(method):
     @wraps(method)
     def wrapped(client, *args, **kwargs):
-        if _CALL.get() or not journal.current():
+        if _CALL.get():
             return method(client, *args, **kwargs)
         observer = getattr(client, "usage_observer", None) or getattr(client, "observe", None)
-        role = getattr(observer, "journal_role", None) or getattr(kwargs.get("budget"), "role", None)
+        budget = kwargs.get("budget")
+        role = getattr(observer, "journal_role", None) or getattr(budget, "role", None)
+        if not journal.current():
+            ledger = getattr(budget, "ledger", None) or getattr(observer, "budget_ledger", None)
+            if getattr(ledger, "postgres", False) is not True:
+                return method(client, *args, **kwargs)
+            task = getattr(budget, "task_id", None) or getattr(observer, "journal_task", None)
+            with journal.bind(journal.Scope(ledger.store, uuid.uuid4().hex, "internal", task=task)):
+                return invoke(role or "executor", wrapped.__get__(client), *args, **kwargs)
         return invoke(role or ("executor" if method.__name__ == "complete" else "router"),
                       wrapped.__get__(client), *args, **kwargs)
     wrapped._records_transport = True

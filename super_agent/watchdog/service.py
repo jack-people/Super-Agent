@@ -294,7 +294,8 @@ class Watchdog:
             and (getattr(self.config, "evaluator_endpoint", "") or "").strip()
         ):
             from ..model_management import ModelSession, gateway
-            session = ModelSession(getattr(self.store, "model_settings_dir", None), self.config, task_id)
+            session = ModelSession(getattr(self.store, "model_settings_dir", None), self.config, task_id,
+                                   ledger=getattr(self.store, "budget_ledger", None))
             return gateway(self.config, "watchdog", HttpJsonModelGateway, session=session)
         return None
 

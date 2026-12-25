@@ -212,6 +212,9 @@ def attach_usage(db, scope, decision, entries):
                        "WHERE interaction_id=? AND task_id IS NULL", (scope.task, scope.thread, call["interaction_id"]))
             db.execute("UPDATE model_usage SET reconciliation='pending' WHERE attempt_id=? "
                        "AND reconciliation='unassigned'", (attempt,))
+            if getattr(getattr(scope.store, "budget_ledger", None), "postgres", False):
+                db.execute("UPDATE budget_entries SET task_id=? WHERE ledger_id=? AND attempt_id=? "
+                           "AND kind='activity' AND task_id IS NULL", (scope.task, scope.store.budget_ledger.id, attempt))
 
 
 def outbound(db, outbox_id, kind, body=None):

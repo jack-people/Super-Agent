@@ -220,7 +220,7 @@ class HttpJsonModelGateway:
                     err_body = ""
                 finally:
                     exc.close()
-                if exc.code in _TRANSIENT_HTTP_CODES and attempt == 0:
+                if exc.code in _TRANSIENT_HTTP_CODES and attempt == 0 and not capture.postgres_accounting():
                     time.sleep(0.5)
                     continue
                 raise _VendorHttpError(exc.code, err_body) from exc

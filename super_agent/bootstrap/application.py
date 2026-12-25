@@ -2,7 +2,6 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import sqlite3
 import uuid
 from ..adapters.github_poller import GitHubPoller
 from ..application.engine import Engine
@@ -28,7 +27,7 @@ from ..runtime.memory_worker import (
 )
 from ..runtime.cross_node import cross_node_preflight, explain_preflight
 from ..runtime.jobs import BackgroundJobManager
-from ..runtime.worker_budget import save_task_token_limit, task_token_limit, task_token_usage
+from ..runtime.worker_budget import budget_ledger, save_task_token_limit, task_token_limit
 from ..runtime.workers import Workers
 from ..watchdog.service import Watchdog
 from .storage import prepare_storage
@@ -83,6 +82,7 @@ class Application:
             self.store = create_store(self.state_dir, database_url, config=config)
             self.store.local_state_dir = self.state_dir
             self.store.model_settings_dir = self.budget_dir
+            self.ledger = self.store.budget_ledger = budget_ledger(self.store, config, self.budget_dir)
             # Stage E: project registry service shared by the HTTP layer.
             self.projects = ProjectService(self.store, config, self.state_dir)
             self.context_store = (ContextStore(self.store)
@@ -190,6 +190,8 @@ class Application:
             return None
 
     def set_task_token_limit(self, value):
+        if self.ledger.postgres:
+            return self.ledger.set_limit(value)
         return save_task_token_limit(self.budget_dir, value)
 
     def with_token_usage(self, tasks):
@@ -205,8 +207,9 @@ class Application:
                 except (ValueError, TypeError, AttributeError):
                     continue
         try:
-            usage = task_token_usage(self.budget_dir / "worker-budget.sqlite", [t["id"] for t in tasks])
-        except (OSError, sqlite3.Error):
+            usage = self.ledger.usage([t["id"] for t in tasks])
+        except Exception:
+            # Never report a failed accounting query as zero consumption.
             usage = None
         for task in tasks:
             task["token_usage"] = usage.get(task["id"]) if usage is not None else {"unavailable": True}

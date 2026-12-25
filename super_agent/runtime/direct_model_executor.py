@@ -63,7 +63,8 @@ from .sandbox_start import (
     normalize_sandbox_start_policy,
     workspace_free_exit_allowed,
 )
-from .worker_budget import WorkerBudget, task_token_limit
+from .worker_budget import SQLiteLedger, task_token_limit
+from ..ports.repositories import BudgetLedger
 from .context.config import settings_from_config
 from .context.manager import JITContextManager
 from .context import workflow
@@ -234,7 +235,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
         return models.gateway(replace(self.config, evaluator_model=model), "step_verifier", HttpJsonModelGateway)
 
     def set_budget_path(self, path: Path):
-        self.budget_path = path
+        self.set_budget_ledger(SQLiteLedger(path), path.parent)
+
+    def set_budget_ledger(self, ledger: BudgetLedger, directory):
+        self.ledger = ledger
+        self.model_dir = directory
+        if not ledger.postgres:
+            self.budget_path = ledger.path  # Legacy fixture and extension API.
 
     def _resolve_executable(self, config):
         # Nothing is executed from executor_command in this mode; the host-side loop
@@ -290,6 +297,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
             checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
         if checkpoint is None:
             checkpoint = jit_manager.store.get_checkpoint(jit_manager.task_id)
+        budget_ref = str((checkpoint.budget_ref if checkpoint is not None else "")
+                         or getattr(state, "budget_ref", "") or "")
+        if budget_ref or getattr(getattr(self, "ledger", None), "postgres", False):
+            self._verify_budget_ledger(budget_ref)
         latest = (state.completed_steps or [{}])[-1] if state.completed_steps else {}
         latest_snapshot = str(latest.get("snapshot_sha256") or "")
         latest_ref = str(latest.get("snapshot_ref") or "")
@@ -304,9 +315,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
             reconciled = True
         if checkpoint is None and not ref:
             # Interrupted before the first checkpoint: only verify budget continuity.
-            budget_ref = str(getattr(state, "budget_ref", "") or "")
-            if budget_ref:
-                self._verify_budget_ledger(budget_ref)
             return checkpoint
         baseline_restore = ref.startswith("workspace_snapshot:sha256:")
         if baseline_restore:
@@ -347,10 +355,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if expected and current != expected:
                 raise RuntimeError(
                     "context_resume_blocked[snapshot_mismatch]: workspace does not match checkpoint hash")
-        budget_ref = str((checkpoint.budget_ref if checkpoint is not None else "")
-                         or getattr(state, "budget_ref", "") or "")
-        if budget_ref:
-            self._verify_budget_ledger(budget_ref)
         if reconciled:
             jit_manager.save_checkpoint(
                 snapshot_sha256=expected, snapshot_ref=ref,
@@ -379,21 +383,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
             return {}
 
     def _verify_budget_ledger(self, budget_ref: str) -> None:
-        import sqlite3
-        ledger = Path(budget_ref)
-        if not ledger.is_file():
-            raise RuntimeError(
-                f"context_resume_blocked[budget_unavailable]: shared budget ledger missing: {ledger}")
-        connection = None
         try:
-            connection = sqlite3.connect(ledger.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
-            connection.execute("SELECT count(*) FROM charges").fetchone()
+            ledger = getattr(self, "ledger", None) or SQLiteLedger(budget_ref)
+            ledger.verify(budget_ref)
         except Exception as exc:
-            raise RuntimeError(
-                f"context_resume_blocked[budget_unavailable]: {exc}") from exc
-        finally:
-            if connection is not None:
-                connection.close()
+            raise RuntimeError("context_resume_blocked[budget_unavailable]") from exc
 
     def _verify_pending_intents(self, jit_manager, handle) -> list[dict[str, Any]]:
         """Settle intents left pending by an interrupted executor; block unknown side effects."""
@@ -497,8 +491,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
     def execute(self, task, workspace: Path, *, heartbeat, cancelled, stopping, poll_inbox=None,
                 ack_inbox=None):
-        directory = self.budget_path.parent if hasattr(self, "budget_path") else None
+        directory = getattr(self, "model_dir", None)
         with models.model_session(directory, self.config, task["id"], deadline=self._task_deadline(),
+                                  ledger=getattr(self, "ledger", None),
                                   cancelled=lambda: stopping.is_set() or cancelled()) as session:
             return self._execute_task(task, workspace, heartbeat, cancelled, stopping, poll_inbox, ack_inbox, session)
 
@@ -506,8 +501,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
         # Keep the original assignment, deadline, budget ledger and worktree across corrections.
         reviews = []
         budget_config = self.config
-        if hasattr(self, "budget_path"):
-            limit = task_token_limit(self.budget_path.parent, self.config.executor_task_tokens)
+        if hasattr(self, "model_dir"):
+            limit = task_token_limit(self.model_dir, self.config.executor_task_tokens)
             if limit != self.config.executor_task_tokens:
                 budget_config = replace(self.config, executor_task_tokens=limit)
         choice = task.get("execution_model") or session.choose("executor")
@@ -561,12 +556,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
         budget_config = state_for_review["budget_config"]
         # The HTTP client reports actual usage even with every quota disabled.
         chat = state_for_review["chat"]
-        if (isinstance(chat, (OpenAICompatibleChatClient, CodexClient)) or budget_config.executor_task_tokens
+        if (getattr(getattr(self, "ledger", None), "postgres", False)
+                or isinstance(chat, (OpenAICompatibleChatClient, CodexClient)) or budget_config.executor_task_tokens
                 or budget_config.executor_task_usd or budget_config.executor_daily_usd):
             # Workers allocate <state>/workspaces/<task>/<attempt> across retries and continuations.
             # The ledger object is created only after resume verification so a missing
             # shared ledger is detected instead of being silently recreated.
-            ledger = getattr(self, "budget_path", workspace.parent / "worker-budget.sqlite")
+            ledger = getattr(self, "ledger", None) or SQLiteLedger(workspace.parent / "worker-budget.sqlite")
         writable = "workspace.write" in perms
         jit_enabled = bool(getattr(self.config, "context_management_enabled", False))
         jit_manager = None
@@ -613,7 +609,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         user_prompt=str(task.get("text") or ""),
                         instruction_event_id=f"task:{task['id']}:attempt:{task.get('attempt', 0)}:wave:{wave}",
                         milestones=milestones, first_step=first_step,
-                        budget_ref=str(ledger) if ledger is not None else "",
+                        budget_ref=ledger.reference if ledger is not None else "",
                         required_checks=[str(item) for item in required_checks if str(item or "").strip()],
                     )
                     resume_plan = {"status": "initialized"}
@@ -1674,8 +1670,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return fresh
 
             if ledger is not None:
-                budget = WorkerBudget(ledger, task["id"], budget_config,
-                                      provider=state_for_review["execution_model"]["provider"])
+                budget = ledger.worker(task["id"], budget_config,
+                                       provider=state_for_review["execution_model"]["provider"])
             with self._command_heartbeat(heartbeat):
                 try:
                     mark_timing("model_loop_start")

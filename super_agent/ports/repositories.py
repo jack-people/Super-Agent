@@ -6,6 +6,33 @@ services depend on these operations rather than on a concrete database driver.
 from typing import Any, ContextManager, Protocol
 
 
+class TaskBudget(Protocol):
+    def reserve(self, request_bytes: int, max_output: int) -> int | str: ...
+
+    def settle(self, reservation: int | str, usage: dict | None) -> Any: ...
+
+    def snapshot(self) -> dict: ...
+
+    def task_byte_limit(self, max_output: int) -> int | None: ...
+
+
+class BudgetLedger(Protocol):
+    """One authoritative accounting backend, separate from model configuration."""
+    postgres: bool
+    reference: str
+
+    def worker(self, task: str, config: Any, *, provider: str | None = None,
+               role: str = "executor") -> TaskBudget: ...
+
+    def usage(self, tasks: list[str]) -> dict: ...
+
+    def verify(self, reference: str) -> None: ...
+
+    def record(self, task: str, entries: list, config: Any) -> None: ...
+
+    def reconcile(self, *, grace: int = 300) -> dict: ...
+
+
 class Repository(Protocol):
     backend: str
 

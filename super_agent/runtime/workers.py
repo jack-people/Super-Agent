@@ -65,13 +65,17 @@ class Workers:
     def _configure_snapshot_dir(self, executor, config):
         if hasattr(executor, "set_budget_path"):
             root = self.directory.parent
+            ledger = getattr(self.engine.store, "budget_ledger", None)
             if getattr(config, "cross_node_enabled", False):
                 root = Path(config.shared_state_dir)
                 if (getattr(self.engine.store, "backend", "") != "postgresql"
                         or not root.is_absolute()
-                        or not (root / "worker-budget.sqlite").is_file()):
+                        or (not getattr(ledger, "postgres", False) and not (root / "worker-budget.sqlite").is_file())):
                     raise UserError("跨节点 Worker 缺少已配置的共享预算账本或 PostgreSQL")
-            executor.set_budget_path(root / "worker-budget.sqlite")
+            if ledger and hasattr(executor, "set_budget_ledger"):
+                executor.set_budget_ledger(ledger, root)
+            else:
+                executor.set_budget_path(root / "worker-budget.sqlite")
         if (
             self.snapshot_dir is not None
             and hasattr(executor, "set_snapshot_dir")
@@ -213,7 +217,7 @@ class Workers:
             _audit_stale("stale_assignment")
             return
         if getattr(self.engine.config, "cross_node_enabled", False):
-            checks = cross_node_shared_checks(self.engine.config)
+            checks = cross_node_shared_checks(self.engine.config, ledger=getattr(self.engine.store, "budget_ledger", None))
             failed = [f"{name}={item.get('reason', 'failed')}" for name, item in checks.items()
                       if not item.get("ok")]
             if failed:

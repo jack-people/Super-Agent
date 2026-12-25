@@ -26,13 +26,18 @@ def open_node(root: Path, restore: bool):
     shared = root / "shared"
     repo = shared / "repo"
     config = replace(long_task.long_config(repo, restore=True),
+                     postgres_budget_ledger_id=os.getenv("SUPER_AGENT_P3_LEDGER_ID", ""),
                      cross_node_enabled=True, shared_state_dir=str(shared),
                      artifact_store_dir=str(shared / "snapshots"))
     app = Application(node / "state", config, database_url=dsn)
     try:
         executor = app.workers.executor
         assert app.store.backend == "postgresql"
-        assert executor.budget_path == shared / "worker-budget.sqlite"
+        if config.postgres_budget_ledger_id:
+            assert app.ledger.postgres and app.ledger is executor.ledger
+            assert not (shared / "worker-budget.sqlite").exists()
+        else:
+            assert executor.budget_path == shared / "worker-budget.sqlite"
         assert app.outputs.root == shared / "out"
         sandbox = fixture.PersistentWorkspaceSandbox(shared / "sandbox")
         old = executor.client
@@ -41,7 +46,7 @@ def open_node(root: Path, restore: bool):
             old.close()
         (node / "wiring.json").write_text(json.dumps({
             "backend": app.store.backend,
-            "budget_path": str(executor.budget_path),
+            "budget_path": executor.ledger.reference,
             "output_path": str(app.outputs.root),
             "state_dir": str(app.state_dir),
         }), encoding="utf-8")

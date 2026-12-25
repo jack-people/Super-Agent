@@ -104,7 +104,14 @@ def metrics(app, params):
         # Diagnostic path must work even if every database connection is busy.
         return {"database": app.store.database_metrics()}
     scheduler = getattr(app, "memory_scheduler", None)
-    return {**app.rsi.snapshot(), "memory": app.memory.recall_metrics(),
+    ledger = getattr(app, "ledger", None)
+    budget = {"backend": "sqlite"}
+    if getattr(ledger, "postgres", False):
+        try:
+            budget = ledger.metrics()
+        except Exception:
+            budget = {"backend": "postgresql", "unavailable": True}
+    return {**app.rsi.snapshot(), "budget": budget, "memory": app.memory.recall_metrics(),
             "memory_background": scheduler.status() if scheduler else {"enabled": False, "running": False}}
 
 

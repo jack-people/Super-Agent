@@ -963,7 +963,8 @@ async function scenario(test, run) {
     const page = mountDashboard(true, {
       initialTasks: [
         {id:'t1', title:'第一轮', status:'running', thread_id:'common',
-         token_usage:{total_tokens:12050, prompt_tokens:12000, completion_tokens:50, unconfirmed_requests:1}},
+         token_usage:{total_tokens:12050, prompt_tokens:12000, completion_tokens:50, unconfirmed_requests:1,
+                      execution_tokens:11900, auxiliary_tokens:150, unallocated_requests:2, disputed_requests:1}},
         {id:'t2', title:'第二轮', status:'blocked', thread_id:'common',
          token_usage:{total_tokens:808, prompt_tokens:null, completion_tokens:null, unconfirmed_requests:0}},
         {id:'t3', title:'模拟任务', status:'accepted'}
@@ -982,6 +983,10 @@ async function scenario(test, run) {
     assert.ok(contains(first, '12,050 Token'));
     assert.ok(contains(first, '输入 12,000 · 输出 50'));
     assert.ok(contains(first, '1 次请求未确认'));
+    assert.ok(contains(first, '执行 11,900 Token'));
+    assert.ok(contains(first, '辅助 150 Token'));
+    assert.ok(contains(first, '2 次批量请求未分摊'));
+    assert.ok(contains(first, '1 笔用量有冲突'));
     assert.ok(contains(get('token-history'), '历史记录仅有合计'));
     assert.ok(contains(get('token-history'), '暂无记录'));
     await get('token-limited').click();

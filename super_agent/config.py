@@ -217,9 +217,21 @@ class Config:
     postgres_pool_close_timeout_seconds: float = 5.0
     postgres_statement_timeout_ms: int = 30000
     postgres_lock_timeout_ms: int = 3000
+    postgres_budget_ledger_id: str = ""
+    memory_shadow_daily_calls: int = 100
+    memory_shadow_daily_tokens: int = 1_000_000
 
     def __post_init__(self):
-        for name, low, high in (("postgres_pool_min_size", 0, 1024), ("postgres_pool_max_size", 1, 1024),
+        from uuid import UUID
+        try:
+            if not isinstance(self.postgres_budget_ledger_id, str) or (
+                    self.postgres_budget_ledger_id and str(UUID(self.postgres_budget_ledger_id)) != self.postgres_budget_ledger_id):
+                raise ValueError
+        except ValueError:
+            raise UserError("postgres_budget_ledger_id must be a canonical UUID or empty") from None
+        for name, low, high in (("memory_shadow_daily_calls", 1, 2**31 - 1),
+                                ("memory_shadow_daily_tokens", 1, 2**53 - 1),
+                                ("postgres_pool_min_size", 0, 1024), ("postgres_pool_max_size", 1, 1024),
                                 ("postgres_pool_max_waiting", 1, 65536), ("postgres_statement_timeout_ms", 1, 2147483647),
                                 ("postgres_lock_timeout_ms", 1, 2147483647)):
             value = getattr(self, name)

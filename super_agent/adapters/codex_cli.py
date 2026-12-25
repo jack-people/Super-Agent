@@ -203,8 +203,10 @@ class CodexClient:
             args.append("-")
             manifest = {"instructions": _INSTRUCTIONS, "stdin": json.loads(body.decode()[len(_INSTRUCTIONS):]),
                         "internal_prompt": "unknown"}
-            with capture.send(self, manifest, budget) as attempt_log:
-                reservation = budget.reserve(len(body), self.max_tokens) if budget else None
+            with capture.send(self, manifest, budget, request_bytes=len(body)) as attempt_log:
+                reservation = attempt_log.reservation
+                if budget and not reservation:
+                    reservation = budget.reserve(len(body), self.max_tokens)
                 def report(usage):
                     attempt_log.usage = usage
                     if budget:

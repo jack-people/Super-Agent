@@ -140,7 +140,11 @@ class OutboxDispatcher:
                 next_maintenance = time.monotonic() + 300
                 try:
                     journal_consumer.recover(self.store)
-                    journal_consumer.reconcile(self.store, self.store.model_settings_dir / "worker-budget.sqlite")
+                    ledger = getattr(self.store, "budget_ledger", None)
+                    if ledger is not None:
+                        ledger.reconcile()
+                    else:
+                        journal_consumer.reconcile(self.store, self.store.model_settings_dir / "worker-budget.sqlite")
                 except Exception:
                     logging.getLogger(__name__).warning("Interaction maintenance deferred")
             self.stop_event.wait(self.poll_interval)

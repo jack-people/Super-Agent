@@ -986,6 +986,15 @@ class Router:
                 }, parent=received)
                 if task_id:
                     journal.attach_usage(db, scope, chosen, models.current().entries)
+                    ledger = getattr(self.store, "budget_ledger", None)
+                    if getattr(ledger, "postgres", False):
+                        # Also bind failed attempts without an observer result. A shared
+                        # batch keeps its private trace and one unallocated total.
+                        db.execute("UPDATE budget_entries SET task_id=? WHERE ledger_id=? AND trace_id=? "
+                                   "AND task_id IS NULL AND kind='activity'", (task_id, ledger.id, scope.trace))
+                        db.execute("UPDATE interaction_events SET task_id=? WHERE trace_id=? AND task_id IS NULL "
+                                   "AND kind='batch.input' AND owner_id=? AND repository=?",
+                                   (task_id, scope.trace, scope.actor, scope.repository))
                 if final_answer or out.get("clarification_prompt"):
                     scope.event(db, "router.answer", event_id, final_answer or out["clarification_prompt"],
                                 parent=chosen)

@@ -141,7 +141,31 @@ def _ownership_source_ok(dsn: str) -> dict[str, Any]:
     return {"ok": True, "kind": "postgresql"}
 
 
-def cross_node_shared_checks(config: Any, *, baseline_path: str | None = None) -> dict[str, Any]:
+def _postgres_budget_ok(config, root, ledger, dsn):
+    pool = None
+    try:
+        if ledger is None:
+            # Preflight must not create tables or run application migrations.
+            from types import SimpleNamespace
+            from ..infrastructure.postgres_budget import PostgresLedger
+            from ..infrastructure.postgres_pool import PostgresPool
+            if not dsn:
+                raise ValueError("missing database")
+            pool = PostgresPool(dsn, config)
+            ledger = PostgresLedger(SimpleNamespace(independent_tx=pool.transaction), config, root)
+        if not ledger.postgres or ledger.id != config.postgres_budget_ledger_id:
+            raise ValueError("different ledger")
+        ledger.verify(ledger.reference)
+        return {"ok": True, "kind": "postgresql"}
+    except Exception:
+        return {"ok": False, "kind": "postgresql", "reason": "postgres_budget_unavailable"}
+    finally:
+        if pool:
+            pool.close()
+
+
+def cross_node_shared_checks(config: Any, *, baseline_path: str | None = None, ledger=None,
+                             dsn=None) -> dict[str, Any]:
     """Recheck node-local access to the shared dependencies before using them."""
     state = _shared_path_ok(getattr(config, "shared_state_dir", ""),
                             role="shared_state", writable=True)
@@ -150,7 +174,9 @@ def cross_node_shared_checks(config: Any, *, baseline_path: str | None = None) -
         "shared_state": state,
         "artifact_snapshot_store": _shared_path_ok(
             getattr(config, "artifact_store_dir", ""), role="artifact_snapshot_store", writable=True),
-        "budget_ledger": _ledger_ok(str(root / "worker-budget.sqlite") if root is not None else ""),
+        "budget_ledger": (_postgres_budget_ok(config, root, ledger, dsn)
+                          if getattr(config, "postgres_budget_ledger_id", "") else
+                          _ledger_ok(str(root / "worker-budget.sqlite") if root is not None else "")),
         "fixed_baseline": _baseline_ok(str(baseline_path or getattr(config, "workspace_root", "") or "")),
     }
 
@@ -184,11 +210,11 @@ def cross_node_preflight(config: Any, *, runtime_root: Path | None = None,
             missing_flags or getattr(config, "executor_mode", "") != "direct_model") else "",
         "missing_flags": missing_flags,
     }
-    checks.update(cross_node_shared_checks(config, baseline_path=baseline_path))
+    resolved_dsn = str(dsn if dsn is not None else os.environ.get("SUPER_AGENT_DATABASE_URL", ""))
+    checks.update(cross_node_shared_checks(config, baseline_path=baseline_path, dsn=resolved_dsn))
     if runtime_root is not None:
         checks["runtime_root"] = _shared_path_ok(
             str(runtime_root), role="runtime_root", writable=True)
-    resolved_dsn = str(dsn if dsn is not None else os.environ.get("SUPER_AGENT_DATABASE_URL", ""))
     checks["ownership_source"] = _ownership_source_ok(resolved_dsn)
     ok = all(bool(item.get("ok")) for item in checks.values())
     blocked = [name for name, item in checks.items() if not item.get("ok")]

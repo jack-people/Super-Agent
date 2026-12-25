@@ -234,8 +234,14 @@ def save_settings(directory, config, roles=None, *, groups=None, revision=None):
 
 
 class ModelSession:
-    def __init__(self, directory, config, task_id=None, *, cancelled=None, deadline=None):
+    def __init__(self, directory, config, task_id=None, *, cancelled=None, deadline=None, ledger=None):
         self.directory = directory
+        from .infrastructure import journal
+        scope = journal.current()
+        self.ledger = ledger or getattr(scope.store if scope else None, "budget_ledger", None)
+        if getattr(config, "postgres_budget_ledger_id", "") and (
+                not self.ledger or getattr(self.ledger, "id", "") != config.postgres_budget_ledger_id):
+            raise UserError("PostgreSQL model session requires the configured budget ledger")
         self.config = config
         with library.LOCK:
             self.profiles = library.read(directory)
@@ -289,10 +295,14 @@ class ModelSession:
                 self.entries.append(entry)
         record.journal_role = role
         record.journal_task = self.task_id
+        record.journal_provider = provider
+        record.budget_ledger = self.ledger
         return record
 
     def store(self, task_id, entries):
-        if self.directory and task_id and entries:
+        if self.ledger and task_id and entries:
+            self.ledger.record(task_id, entries, self.config)
+        elif self.directory and task_id and entries:
             from .runtime.worker_budget import record_model_usage
             record_model_usage(Path(self.directory) / "worker-budget.sqlite", task_id, entries, self.config)
 

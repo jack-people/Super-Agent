@@ -100,7 +100,7 @@
 | GET | `/api/notifications` | 读 | status | 200 notifications | 本机客户端 |
 | POST | `/api/notifications/dispatch` | 凭据 | 空对象 | 200 发件统计 | 本机客户端 |
 | POST | `/api/notifications/{delivery_id}/retry` | 凭据 | 空对象 | 200 重试结果 | 本机客户端 |
-| GET | `/api/metrics` | 读 | 可选 `scope=database` | 200 指标和记忆状态，指定范围时只返回[数据库指标](postgresql-pool.md)，无需借用连接 | 运维 |
+| GET | `/api/metrics` | 读 | 可选 `scope=database` | 200 指标、[预算账本](postgresql-budget.md)和记忆状态，指定范围时只返回[数据库指标](postgresql-pool.md)，无需借用连接 | 运维 |
 | GET | `/api/metrics/history` | 读 | 无 | 200 history | 运维 |
 | POST | `/api/metrics/capture` | 凭据 | 空对象 | 201 指标快照 | 运维 |
 | GET | `/api/rsi/experiments` | 读 | 无 | 200 experiments | 运维 |

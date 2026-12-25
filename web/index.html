@@ -1708,11 +1708,20 @@ dialog[open]{display:flex;flex-direction:column}
 
   let savingLimit = false, usageSignature = '';
   const formatTokens = n => n.toLocaleString('zh-CN');
+  function tokenNotes(usage) {
+    if (!usage || usage.unavailable) return [];
+    return [
+      usage.execution_tokens != null && '执行 ' + formatTokens(usage.execution_tokens) + ' Token',
+      usage.auxiliary_tokens != null && '辅助 ' + formatTokens(usage.auxiliary_tokens) + ' Token',
+      usage.disputed_requests && usage.disputed_requests + ' 笔用量有冲突',
+      usage.unallocated_requests && usage.unallocated_requests + ' 次批量请求未分摊'
+    ].filter(Boolean);
+  }
   function tokenSummary(usage) {
     if (!usage) return {amount:'暂无记录', split:'', pending:''};
     if (usage.unavailable) return {amount:'用量读取失败', split:'', pending:''};
     const pending = usage.unconfirmed_requests ? usage.unconfirmed_requests + ' 次请求未确认' : '';
-    if (usage.total_tokens == null) return {amount:'待确认', split:'', pending};
+    if (usage.total_tokens == null) return {amount:usage.unallocated_requests ? '分摊未知' : '待确认', split:'', pending};
     const split = usage.prompt_tokens == null ? '历史记录仅有合计'
       : '输入 ' + formatTokens(usage.prompt_tokens) + ' · 输出 ' + formatTokens(usage.completion_tokens);
     return {amount:formatTokens(usage.total_tokens) + ' Token', split, pending};
@@ -1737,6 +1746,7 @@ dialog[open]{display:flex;flex-direction:column}
       const counts = node('span', undefined, 'token-amount');
       counts.append(node('strong', amount));
       if (split) counts.append(node('span', split, 'token-sub'));
+      for (const note of tokenNotes(task.token_usage)) counts.append(node('span', note, 'token-sub'));
       const bySource = {};
       totals.all += task.token_usage?.total_tokens || 0;
       for (const entry of task.token_usage?.breakdown || []) {
@@ -1754,7 +1764,7 @@ dialog[open]{display:flex;flex-direction:column}
       return row;
     });
     const summary = $('usage-summary');
-    summary.hidden = !totals.all;
+    summary.hidden = !totals.all || tasks.some(t => t.token_usage?.unavailable);
     summary.replaceChildren(...Object.entries(totals).map(([key, value]) => {
       const stat = node('div');
       stat.append(node('small', key === 'all' ? '近期合计' : modelLabel(key)), node('strong', formatTokens(value)));
@@ -2881,6 +2891,8 @@ dialog[open]{display:flex;flex-direction:column}
     if (task.token_usage) {
       const {amount, split, pending} = tokenSummary(task.token_usage);
       agentMeta.append(node('span', [amount, split, pending].filter(Boolean).join(' · '), 'task-tokens'));
+      const notes = tokenNotes(task.token_usage);
+      if (notes.length) agentMeta.append(node('span', notes.join(' · '), 'task-tokens'));
     }
     if (task.cancel_requested && ['queued','running'].includes(task.status)) agentMeta.append(node('span', '已请求取消'));
     const agentBubble = node('div', undefined, 'msg-bubble');

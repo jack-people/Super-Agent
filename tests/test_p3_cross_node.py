@@ -9,6 +9,7 @@ import sys
 import time
 import unittest
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 from super_agent.infrastructure.postgres_store import PostgresStore
 from super_agent.runtime.cross_node import _ownership_source_ok
@@ -25,8 +26,15 @@ class P3CrossNodeTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("SUPER_AGENT_P3_TEST_DATABASE_URL"),
                          "requires a new dedicated PostgreSQL *_test database")
     def test_two_independent_worker_roots_restore_and_deliver(self):
+        self._takeover(os.environ["SUPER_AGENT_P3_TEST_DATABASE_URL"])
+
+    @unittest.skipUnless(os.getenv("SUPER_AGENT_P3_BUDGET_TEST_DATABASE_URL"),
+                         "requires a separate empty PostgreSQL budget takeover *_test database")
+    def test_postgres_budget_survives_independent_worker_takeover(self):
+        self._takeover(os.environ["SUPER_AGENT_P3_BUDGET_TEST_DATABASE_URL"], ledger_id=str(uuid4()))
+
+    def _takeover(self, dsn, ledger_id=""):
         import psycopg
-        dsn = os.environ["SUPER_AGENT_P3_TEST_DATABASE_URL"]
         with psycopg.connect(dsn, autocommit=True) as connection:
             name = connection.execute("SELECT current_database()").fetchone()[0]
             self.assertTrue(name.endswith("_test"), "dedicated test database is required")
@@ -43,8 +51,16 @@ class P3CrossNodeTests(unittest.TestCase):
         shared = root / "shared"
         (shared / "snapshots").mkdir(parents=True)
         repo = ensure_repo(shared, line_ending="lf")
-        WorkerBudget(shared / "worker-budget.sqlite", "fixture", long_config(repo, restore=True))
-        env = dict(os.environ, PYTHONUTF8="1")
+        cfg = long_config(repo, restore=True)
+        if ledger_id:
+            from super_agent.infrastructure.postgres_budget import policy
+            with psycopg.connect(dsn) as connection:
+                connection.execute("INSERT INTO budget_ledgers VALUES(%s,1,'active','UTC',%s,now())",
+                                   (ledger_id, policy(cfg, cfg.executor_task_tokens)))
+        else:
+            WorkerBudget(shared / "worker-budget.sqlite", "fixture", cfg)
+        env = dict(os.environ, PYTHONUTF8="1", SUPER_AGENT_P3_TEST_DATABASE_URL=dsn,
+                   SUPER_AGENT_P3_LEDGER_ID=ledger_id)
         worker = HERE / "p3_cross_node_worker.py"
 
         def diagnostic(stderr):
@@ -112,3 +128,17 @@ class P3CrossNodeTests(unittest.TestCase):
         self.assertEqual(report["outbox_statuses"], ["ready_for_review"])
         self.assertEqual(report["worktree_app"], "def run():\n    return 'v2'\n")
         self.assertEqual(report["shadow"]["diff"], 0)
+        if ledger_id:
+            self.assertFalse((shared / "worker-budget.sqlite").exists())
+            self.assertEqual(wiring_b["budget_path"], "pg-budget:v1:" + ledger_id)
+            with psycopg.connect(dsn) as connection:
+                charges = connection.execute(
+                    "SELECT role,count(*),count(DISTINCT b.attempt_id),count(*) FILTER(WHERE "
+                    "b.status='settled' AND u.reconciliation='matched') FROM budget_entries b "
+                    "LEFT JOIN model_usage u USING(attempt_id) WHERE kind='charge' AND task_id=%s "
+                    "AND ledger_id=%s GROUP BY role", (report["task_id"], ledger_id)).fetchall()
+                by_role = {role: (count, distinct, matched) for role, count, distinct, matched in charges}
+                self.assertEqual(by_role["executor"], (50, 50, 50))
+                self.assertGreater(by_role["context_review"][0], 0)
+                self.assertEqual(connection.execute("SELECT budget_ref FROM ctx_checkpoints WHERE task_id=%s",
+                                                    (report["task_id"],)).fetchone()[0], wiring_b["budget_path"])

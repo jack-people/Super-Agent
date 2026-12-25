@@ -143,6 +143,7 @@ class PostgresStore(StoreQueries):
         ]
         from ..runtime.context.storage import migrate_context_schema
         from .inbox_store import migrate_inbox
+        from .budget_schema import migrate_budget
 
         with self.tx() as db:
             # Serialize schema initialization across runtimes, including on an empty database.
@@ -152,7 +153,8 @@ class PostgresStore(StoreQueries):
             migrate_context_schema(db, "postgresql")
             self._backfill_legacy_tasks(db)
             migrate_inbox(db)
-            for version in range(2, 12):
+            migrate_budget(db)
+            for version in range(2, 13):
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(?,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING", (version,))
 
@@ -188,6 +190,12 @@ class PostgresStore(StoreQueries):
 
     def tx(self, *, write=True):
         return self._pool.transaction(write=write)
+
+    def independent_tx(self):
+        """A pre-send commit must never be an inner savepoint."""
+        if self._pool.in_transaction():
+            raise RuntimeError("Cannot send a model request inside an existing transaction")
+        return self.tx()
 
     def _read(self):
         return self._pool.read()

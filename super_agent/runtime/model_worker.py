@@ -183,7 +183,9 @@ class OpenAICompatibleChatClient:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             try:
                 with capture.send(self, body, budget) as attempt_log:
-                    reservation = budget.reserve(len(body), self.max_tokens) if budget else None
+                    reservation = attempt_log.reservation
+                    if budget and not reservation:
+                        reservation = budget.reserve(len(body), self.max_tokens)
                     opener = urllib.request.urlopen
                     if getattr(self, "profile_id", None):
                         from ..model_library import open_request
@@ -211,14 +213,14 @@ class OpenAICompatibleChatClient:
                     return result
             except urllib.error.HTTPError as exc:
                 exc.close()
-                if retry and exc.code in _TRANSIENT_HTTP_CODES and attempt < 2:
+                if retry and not capture.postgres_accounting(budget) and exc.code in _TRANSIENT_HTTP_CODES and attempt < 2:
                     last_error = ModelWorkerError(f"worker model HTTP {exc.code}")
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise ModelWorkerError(f"worker model HTTP {exc.code}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = ModelWorkerError(f"worker model transport error: {type(exc).__name__}")
-                if retry and attempt < 2:
+                if retry and not capture.postgres_accounting(budget) and attempt < 2:
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise last_error from exc

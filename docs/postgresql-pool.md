@@ -40,4 +40,4 @@
 | 连接故障 | `connections_num`、`connections_errors`、`connections_lost`、`returns_bad` 来自连接池，`disconnects` 记录执行阶段的连接故障。 |
 | 时延 | `acquire_ms`、`transaction_ms`、`locking_query_ms` 各取最近 512 次的 p50、p95、p99，单位为毫秒。最后一项是显式加锁 SQL 总耗时，包含数据库执行和通信，无法单独推算纯等待时间。 |
 
-计数随进程重启重置，不记录 SQL 正文、数据库地址、用户和任务标识。预算预留、结算和历史账本迁移单独实施，现有预算文件保持原位。
+连接池计数随进程重启重置，不记录 SQL 正文、数据库地址、用户和任务标识。[预算账本](postgresql-budget.md)使用持久化流水，未切换的部署继续使用原预算文件。
