@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from super_agent.application.engine import Engine
@@ -67,6 +67,60 @@ class ReceiptFixture:
 
 
 class ReceiptContract(ReceiptFixture):
+    def test_inflight_heartbeat_after_same_claim_commits_is_not_lease_loss(self):
+        rid = self.first.accept(self.event())["receipt_id"]
+        repository = self.first.repository
+        claim = repository.claim(rid)
+        # The renewal tick is already due but admission commits before it gets the row lock.
+        done = Mock()
+        done.wait.side_effect = [False, True]
+        renew = repository.renew
+
+        def delayed(tick):
+            self.first._dispatch(claim)
+            return renew(tick)
+
+        with patch.object(repository, "renew", side_effect=delayed), \
+                patch("super_agent.application.inbox.count_event") as count:
+            self.first._heartbeat(claim, done)
+        self.assertEqual(self.first.get(rid)["status"], "completed")
+        self.assertFalse(any(call.args[-1] == "inbox_lease_failures" for call in count.call_args_list))
+        self.assertEqual(done.wait.call_count, 1)
+        self.assertEqual(self.rows("SELECT owner_id,lease_until FROM message_inbox WHERE receipt_id=?", rid),
+                         [{"owner_id": None, "lease_until": None}])
+        with self.first.store.tx() as db, self.assertRaises(inbox_store.LeaseLost):
+            repository.current(db, claim)
+
+    def test_heartbeat_does_not_extend_retry_delay(self):
+        rid = self.first.accept(self.event())["receipt_id"]
+        claim = self.first.repository.claim(rid)
+        retry = inbox_store.deadline(30)
+        with self.first.store.tx() as db:
+            inbox_store.transition(db, claim, "queued", error="retry_wait")
+            db.execute("UPDATE message_inbox SET lease_until=? WHERE receipt_id=?", (retry, rid))
+        self.assertFalse(self.first.repository.renew(claim))
+        self.assertEqual(self.rows("SELECT lease_until FROM message_inbox WHERE receipt_id=?", rid),
+                         [{"lease_until": retry}])
+
+    def test_heartbeat_after_reassignment_still_reports_loss(self):
+        rid = self.first.accept(self.event())["receipt_id"]
+        claim = self.first.repository.claim(rid)
+        self.assertTrue(self.first.repository.renew(claim))
+        with self.first.store.tx() as db:
+            db.execute("UPDATE message_inbox SET lease_until='' WHERE receipt_id=?", (rid,))
+        with self.assertRaises(inbox_store.LeaseLost):
+            self.first.repository.renew(claim)
+        new = self.other.repository.claim(rid)
+        self.assertGreater(new["generation"], claim["generation"])
+        done = Mock()
+        done.wait.side_effect = [False, True]
+        with patch("super_agent.application.inbox.count_event") as count:
+            self.first._heartbeat(claim, done)
+        count.assert_called_once_with(self.first.store, "inbox_lease_failures")
+        self.other._dispatch(new)
+        with self.assertRaises(inbox_store.LeaseLost):
+            self.first.repository.renew(claim)
+
     def test_commit_precedes_routing_and_ids_survive_reopen(self):
         event = self.event()
         receipt = self.first.accept({**event, "headers": {"ignored": "not-for-storage"}})

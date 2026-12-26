@@ -159,13 +159,24 @@ class InboxStore:
 
     def current(self, db, claim):
         row = by_id(db, claim["receipt_id"], self.lock)
+        self._check_owner(row, claim)
+        return row
+
+    def _check_owner(self, row, claim):
         if (not row or row["status"] != "processing" or row["owner_id"] != self.owner
                 or row["generation"] != claim["generation"] or row["lease_until"] <= now()):
             raise LeaseLost("receipt lease lost")
-        return row
 
-    def renew(self, claim):
+    def renew(self, claim) -> bool:
+        """Stop a queued heartbeat after its own claim has committed a transition."""
         with self.store.tx() as db:
-            self.current(db, claim)
+            row = by_id(db, claim["receipt_id"], self.lock)
+            # For a requeued message lease_until can be a retry time. Never
+            # overwrite that timestamp with a processing lease.
+            if (row and claim["owner_id"] == self.owner and row["generation"] == claim["generation"]
+                    and row["status"] != "processing" and row["owner_id"] is None):
+                return False
+            self._check_owner(row, claim)
             db.execute("UPDATE message_inbox SET lease_until=? WHERE receipt_id=?",
                        (deadline(self.lease_seconds), claim["receipt_id"]))
+            return True

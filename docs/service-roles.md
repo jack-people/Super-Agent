@@ -40,6 +40,8 @@ Windows 可以用 `./run.ps1 -Database postgres -Config runtime.json -Initialize
 
 多进程扩容、账本要求、失联判定与回退步骤见 [Worker 扩容与接管](worker-scaling.md)。
 
+部署前可按[多角色联合故障演练](cluster-recovery.md)在专用空库验证两个 API、主备协调器、两个 Worker 和两个消费者共同运行时的消息恢复、交付去重与预算核对。
+
 独立 API 的两个探针允许回环直连的无参数 GET，不返回任务详情、认证信息或数据库地址。内部主机继续使用原运维接口。
 
 | 探测或场景 | 行为 |

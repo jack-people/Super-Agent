@@ -404,7 +404,8 @@ class MessageInbox(ServiceIntake):
             if self._stop.is_set():
                 return
             try:
-                self.repository.renew(claim)
+                if not self.repository.renew(claim):
+                    return
             except Exception:
                 count_event(self.store, "inbox_lease_failures")
                 return  # The commit guard remains authoritative.
