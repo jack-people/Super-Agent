@@ -223,11 +223,9 @@ def wait(check, limit=20):
         time.sleep(0.2)
 
 
-def verify():
-    token, project = json.loads(Path("/tmp/client.json").read_text())
+def api_client(token, project):
     context = ssl.create_default_context(cafile="/tls/service-ca.pem")
     credentials = {"Authorization": "Bearer " + token}
-    path = "/api/v1/tasks"
 
     def request(url, *, key=None, headers=None, auth=True, expected=200, instruction="Add reporting tests",
                 gateway=None):
@@ -254,7 +252,7 @@ def verify():
     def health(kind, expected):
         wait(lambda: request("/health/" + kind, auth=False, expected=None) == expected)
 
-    def stream(cursor=None):
+    def stream(task, cursor=None):
         conn = HTTPSConnection(HOST, 8443, context=context, timeout=5)
         fields = dict(credentials)
         if cursor is not None:
@@ -267,6 +265,12 @@ def verify():
         assert response.readline().strip() == f"id: {data['cursor']}".encode()
         return conn, response, name, data
 
+    return request, health, stream
+
+
+def verify():
+    request, health, stream = api_client(*json.loads(Path("/tmp/client.json").read_text()))
+    path = "/api/v1/tasks"
     health("ready", 200)
     # Same CA, wrong DNS names. Both active checks must reject the crossed node pair.
     request("/health/read", gateway="crossed", expected=503, auth=False)
@@ -308,7 +312,7 @@ def verify():
     assert request(task)["status"] == "queued"
     step("drain")
     time.sleep(6)
-    conn, response, name, snapshot = stream()
+    conn, response, name, snapshot = stream(task)
     assert name == b"event: snapshot" and snapshot["status"] == "queued"
     step("admit")
     time.sleep(6)
@@ -344,19 +348,19 @@ def verify():
         assert request(path, key="once")["location"] == loc
         print(f"{fault}: first of ten successful reads at {recovered:.2f}s; original receipt intact.")
         if fault == "stop-api":
-            conn, response, name, again = stream()
+            conn, response, name, again = stream(task)
             assert name == b"event: snapshot" and again["cursor"] == snapshot["cursor"]
     with closing(application()) as app:
         assert app.engine.claim()["id"] == identity
         with app.store.tx(write=False) as db:
             for table in ("api_v1_requests", "message_inbox", "tasks"):
                 assert db.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == 1
-    conn, response, name, resumed = stream(snapshot["cursor"])
+    conn, response, name, resumed = stream(task, snapshot["cursor"])
     response.close()
     conn.close()
     assert name == b"event: task.status" and resumed["status"] == "running"
     assert resumed["task_id"] == identity and int(resumed["cursor"]) > int(snapshot["cursor"])
-    conn, response, name, latest = stream()
+    conn, response, name, latest = stream(task)
     response.close()
     conn.close()
     assert name == b"event: snapshot" and latest["status"] == request(task)["status"] == resumed["status"]

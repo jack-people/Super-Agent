@@ -73,6 +73,28 @@ class WorkerLeaseTests(unittest.TestCase):
         with self.store.tx() as db:
             db.execute("UPDATE assignments SET lease_until_ms=0 WHERE ticket_id=?", (self.task,))
 
+    def test_tool_thread_observes_lease_and_cannot_publish_after_expiry(self):
+        from super_agent.tools.dispatcher import ToolDispatcher
+        owner, _ = self.claim()
+
+        def check():
+            with self.store.tx(write=False) as db:
+                return execution_lease.owns(db, self.store, self.task, owner.assignment)
+
+        def publish():
+            with execution_lease.publication():
+                return True
+
+        with owner.bind():
+            self.assertEqual(ToolDispatcher._run_with_timeout(check, (), 5), (True, None, False))
+            self.expire()
+            self.assertEqual(ToolDispatcher._run_with_timeout(check, (), 5), (False, None, False))
+            result, error, timeout = ToolDispatcher._run_with_timeout(publish, (), 5)
+            self.assertIsNone(result)
+            self.assertIsInstance(error, execution_lease.ExecutionLost)
+            self.assertFalse(timeout)
+        self.assertEqual(ToolDispatcher._run_with_timeout(execution_lease.current, (), 5), (None, None, False))
+
     def test_expiry_is_final_before_reclaim_and_startup_preserves_peer(self):
         owner, task = self.claim()
         self.engine.recover()

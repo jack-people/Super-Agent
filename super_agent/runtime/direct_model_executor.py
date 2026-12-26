@@ -709,7 +709,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         shared = self.config.cross_node_enabled
         if shared:
             head = read_repo_head(repo_worktree, git_bin=self.git)
-            tracked = set(subprocess.run(
+            tracked_files = set(subprocess.run(
                 [self.git, "-C", str(repo_worktree), "ls-tree", "-rz", "--name-only", head],
                 capture_output=True, check=True, timeout=15).stdout.decode().split("\0")) - {""}
             binding = self._binding(task)
@@ -724,7 +724,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                                  expected_ticket_id=task["id"])
                 else:
                     item = self.snapshot_store.capture_bundle(
-                        files, tracked, head, ticket=task["id"], attempt=task["attempt"],
+                        files, tracked_files, head, ticket=task["id"], attempt=task["attempt"],
                         assignment=task["assignment_id"], binding=binding)
                     previous_bundle.update(digest=digest, item=item)
             except (OSError, ValueError) as exc:

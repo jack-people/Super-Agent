@@ -155,3 +155,7 @@ a frozen ledger, revoked insert rights for a disposable role, missing
 Git and an unreachable database. Single-host drills cannot establish physical
 host failover, storage durability during a power loss or production RTO/RPO.
 
+For a single v1 request spanning synchronous replication, gateway loss,
+snapshot unavailability, takeover, failback and an isolated backup restore,
+run the [combined recovery drill](phase5-drill.md).
+

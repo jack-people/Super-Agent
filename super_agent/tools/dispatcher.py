@@ -1,6 +1,7 @@
 """Tool dispatcher: lookup, argument validation, authorization, timeout, audit."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import logging
 import threading
 import time
@@ -9,7 +10,7 @@ from typing import Any
 from .builtin.artifacts import archive, cached_execute
 from .base import validate_arguments
 from .context import ToolContext
-from ..infrastructure import capture
+from ..infrastructure import capture, execution_lease
 from .permissions import check_tool_access
 from .result import (
     CANCELLED,
@@ -98,10 +99,14 @@ class ToolDispatcher:
     @staticmethod
     def _run_with_timeout(fn, args, timeout: float):
         box: dict[str, Any] = {}
+        # Carry this dispatch's live lease, not the caller's transaction.
+        # Cancellation and publication still recheck the database deadline.
+        lease = execution_lease.current()
 
         def target() -> None:
             try:
-                box["result"] = fn(*args)
+                with lease.bind() if lease is not None else nullcontext():
+                    box["result"] = fn(*args)
             except BaseException as exc:  # noqa: BLE001 - converted to ToolResult
                 box["error"] = exc
 
