@@ -81,7 +81,7 @@ def migrate(sqlite_path: Path, dsn: str, apply: bool = False):
         # The default preflight must not invoke PostgresStore: its constructor
         # applies schema DDL. Probe PostgreSQL directly so preflight itself is
         # read-only, even when the destination database has not been initialized.
-        probe = psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
+        probe = psycopg.connect(dsn, row_factory=dict_row, autocommit=True, target_session_attrs="read-write")
         object_count = int(probe.execute(
             "SELECT COUNT(*) AS n FROM pg_class c "
             "JOIN pg_namespace n ON n.oid=c.relnamespace "

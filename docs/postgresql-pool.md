@@ -1,5 +1,7 @@
 # PostgreSQL 连接池与事务
 
+使用物理复制时请先阅读[同步主备配置与切换手册](postgresql-ha.md)。普通单库模式沿用以下默认值。主备模式额外校验集群、账本和同步备库，失去冗余时暂停写入。
+
 使用项目的 `postgres` 可选依赖安装 Psycopg 3 与同步连接池。已有安装升级时也要更新这个依赖组。只用 SQLite 时不需要安装这两个包。切换数据库仍沿用原有数据库地址配置，连接池参数写在运行配置 JSON 中。不要把数据库地址或凭据写进监控标签和共享示例。
 
 ## 参数和容量
@@ -37,7 +39,7 @@
 | 排队 | `requests_num`、`requests_queued`、`acquire_timeouts`、`rejected`。先检查慢事务和连接故障，再决定是否调整上限。 |
 | 事务 | `reads`、`writes` 按外层事务开启模式统计。`committed`、`rolled_back`、`commit_unknown` 分别记录正常提交、回滚和提交阶段失联。嵌套保存点不会重复计数。 |
 | 超时和冲突 | `statement_timeouts`、`lock_timeouts`、`deadlocks`、`serialization_failures`。检查写入顺序、持锁时长和并发竞争。 |
-| 连接故障 | `connections_num`、`connections_errors`、`connections_lost`、`returns_bad` 来自连接池，`disconnects` 记录执行阶段的连接故障。 |
+| 连接故障 | `connections_num`、`connections_errors`、`connections_lost`、`returns_bad` 来自连接池，`disconnects` 记录执行阶段的连接故障。`ha_rejections` 记录主备保护检查拒绝的事务次数。 |
 | 时延 | `acquire_ms`、`transaction_ms`、`locking_query_ms` 各取最近 512 次的 p50、p95、p99，单位为毫秒。最后一项是显式加锁 SQL 总耗时，包含数据库执行和通信，无法单独推算纯等待时间。 |
 
 连接池计数随进程重启重置，不记录 SQL 正文、数据库地址、用户和任务标识。[预算账本](postgresql-budget.md)使用持久化流水，未切换的部署继续使用原预算文件。

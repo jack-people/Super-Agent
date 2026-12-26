@@ -159,6 +159,8 @@ def collect(app, seen):
     result = {}
     with (store.monitor_tx() if postgres else store.tx(write=False)) as db:
         if postgres:
+            if db.replication is not None:
+                result["replication"] = db.replication
             db.execute("SELECT set_config('statement_timeout', ?, true)",
                        (str(min(750, app.engine.config.postgres_statement_timeout_ms)),))
         result["schema"] = _schema(db, postgres)

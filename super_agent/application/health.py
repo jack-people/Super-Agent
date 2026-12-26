@@ -120,6 +120,8 @@ class ServiceMonitor:
             sample = {}
             issues["database_unavailable"] = "critical"
         budget = sample.get("budget")
+        if sample.get("replication", {}).get("protected") is False:
+            issues["replication_unprotected"] = "critical"
         if sample.get("schema") is False:
             issues["schema_mismatch"] = "critical"
         if sample.get("schema") and not budget:

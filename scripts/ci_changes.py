@@ -33,6 +33,9 @@ QUICK = ("test_ci_changes", "test_project_layout", "test_limits", "test_super_ag
 # Indirect dependencies and integration tests which exercise a feature through the application.
 # Patterns are project-relative. Values are test module names without the test_ prefix.
 FEATURES = (
+    ("*/infrastructure/postgres_ha.py */postgres_ha.py */infrastructure/postgres_pool.py "
+     "*/infrastructure/coordinator.py */runtime/cross_node.py",
+     "postgres_ha postgres_failover postgres_pool cross_node service_roles"),
     ("*/infrastructure/consumer_leases.py */runtime/background_consumers.py */journal_export.py "
      "*/infrastructure/journal_consumer.py */runtime/journal_memory.py */infrastructure/memory_feed.py "
      "*/infrastructure/operational_metrics.py */bootstrap/application.py */application/outbox.py",

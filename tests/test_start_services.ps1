@@ -117,6 +117,13 @@ try {
         Start-SuperAgentPostgres 'postgresql://127.0.0.1/example?host=db.example.invalid'
         Start-SuperAgentPostgres 'postgresql://one.example.invalid:5432,two.example.invalid:5432/example'
     }
+    Invoke-ServiceTest 'keep_fenced_postgres_stopped' {
+        . $helper
+        function Start-SuperAgentPostgres { throw 'HA controls database startup' }
+        $config = Join-Path $testDir 'ha.json'
+        Set-Content -LiteralPath $config -Value '{"postgres_ha_system_id":"12345","executor_mode":"simulation"}'
+        Start-SuperAgentDependencies -Config $config -PythonExe $stub
+    }
     Invoke-ServiceTest 'simulation' {
         . $helper
         function Start-SuperAgentPostgres {}

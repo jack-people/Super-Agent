@@ -1,8 +1,10 @@
 """Local v1 credential provisioning. No network management endpoint."""
 import argparse
+import json
 import os
 from pathlib import Path
 
+from .config import Config
 from .infrastructure import service_accounts as accounts
 from .infrastructure.store_factory import create_store
 
@@ -10,6 +12,7 @@ from .infrastructure.store_factory import create_store
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Manage Super-Agent service accounts in the application database")
     parser.add_argument("--state-dir", type=Path, default=Path("log"))
+    parser.add_argument("--config", type=Path)
     actions = parser.add_subparsers(dest="action", required=True)
     grant = actions.add_parser("grant", help="set or replace all grants, fencing previous work")
     grant.add_argument("--project", action="append", required=True)
@@ -27,7 +30,8 @@ def main(argv=None):
     if not url and not (args.state_dir / "super-agent.sqlite").is_file():
         parser.error("Select an initialized state directory or set SUPER_AGENT_DATABASE_URL")
     try:
-        store = create_store(args.state_dir, url)
+        cfg = Config(**json.loads(args.config.read_text(encoding="utf-8-sig"))) if args.config else None
+        store = create_store(args.state_dir, url, config=cfg)
         try:
             if args.action == "grant":
                 accounts.configure(store, args.client, token, args.project, args.scope, args.expires)

@@ -49,8 +49,11 @@ if ($PSBoundParameters.ContainsKey('ApiV1Port')) { $arguments += @('--api-v1-por
 if ($InitializeDb) { $arguments += '--initialize-db' }
 if ($Standby) { $arguments += '--standby' }
 $effectiveRole = $Role
-if (!$effectiveRole -and $dependencyConfig) {
-    $effectiveRole = (Get-Content -LiteralPath $dependencyConfig -Raw | ConvertFrom-Json).runtime_role
+$managedHA = $false
+if ($dependencyConfig) {
+    $settings = Get-Content -LiteralPath $dependencyConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (!$effectiveRole) { $effectiveRole = $settings.runtime_role }
+    $managedHA = [bool]($settings.postgres_ha_system_id -or $settings.postgres_ha_standby)
 }
 if ($WebBackend) { $arguments += @('--web-backend', $WebBackend) }
 
@@ -60,7 +63,17 @@ $previousPassword = $env:PGPASSWORD
 $previousTimeout = $env:PGCONNECT_TIMEOUT
 try {
     $owners = $null
-    if ($Database -eq 'sqlite') {
+    if ($managedHA) {
+        if ($Database -ne 'postgres' -or -not $env:SUPER_AGENT_DATABASE_URL) {
+            throw 'PostgreSQL HA requires an explicit SUPER_AGENT_DATABASE_URL.'
+        }
+        # Let libpq parse multiple hosts. Never restart a fenced database,
+        # echo its address or pass connection credentials on the command line.
+        if (-not $InitializeDb) {
+            & $pythonExe -B -m super_agent.postgres_ha primary --config $dependencyConfig | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL HA preflight failed. Check replication and ledger.' }
+        }
+    } elseif ($Database -eq 'sqlite') {
         $env:SUPER_AGENT_DATABASE_URL = $null
     } else {
         & $pythonExe -c "import psycopg, psycopg_pool" 2>$null

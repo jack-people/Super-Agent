@@ -354,7 +354,8 @@ def run(args):
     require(dsn, "SUPER_AGENT_DATABASE_URL required")
     report = {"operation": action}
     with ExitStack() as stack:
-        conn = stack.enter_context(psycopg.connect(dsn, autocommit=True, row_factory=dict_row, connect_timeout=5))
+        conn = stack.enter_context(psycopg.connect(dsn, autocommit=True, row_factory=dict_row, connect_timeout=5,
+                                                  target_session_attrs="read-write"))
         store = Maintenance(conn)
         conn.execute("SET lock_timeout='5s'")
         if action not in ("preflight", "status", "audit"):

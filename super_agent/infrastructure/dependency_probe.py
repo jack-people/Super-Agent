@@ -234,7 +234,8 @@ class DependencyProbe:
         import psycopg
         from psycopg.rows import dict_row
 
-        return psycopg.connect(dsn, row_factory=dict_row, connect_timeout=max(1, math.ceil(timeout)))
+        return psycopg.connect(dsn, row_factory=dict_row, target_session_attrs="read-write",
+                               connect_timeout=max(1, math.ceil(timeout)))
 
     # -- public API --------------------------------------------------------
     def statuses(self, *, force: bool = False) -> tuple[DependencyStatus, ...]:

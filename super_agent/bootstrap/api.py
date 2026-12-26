@@ -30,6 +30,8 @@ class ApiRuntime:
         try:
             with self.store.monitor_tx() as db:
                 db.execute("SET LOCAL statement_timeout='750ms'")
+                if db.replication is not None and not db.replication["protected"]:
+                    return {"ready": False, "coordinator": False, "pending": None}
                 check_schema(db)
                 online = available(db, self.config.repository)
                 depth = db.execute(

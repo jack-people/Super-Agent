@@ -104,7 +104,7 @@ def _ownership_source_ok(dsn: str) -> dict[str, Any]:
         url = urlsplit(dsn)
         if url.scheme not in ("postgresql", "postgres") or not url.hostname or not url.path.strip("/"):
             raise ValueError("invalid PostgreSQL URL")
-        _ = url.port
+        # libpq validates each port in a multi-host URI. urlsplit.port assumes a single host.
     except ValueError:
         return {**result, "reason": "invalid_shared_postgres_dsn"}
     try:
@@ -112,13 +112,13 @@ def _ownership_source_ok(dsn: str) -> dict[str, Any]:
     except ImportError:
         return {**result, "reason": "postgres_driver_unavailable"}
     try:
-        connection = psycopg.connect(
-            dsn, connect_timeout=3, autocommit=True,
-            options="-c statement_timeout=3000 -c default_transaction_read_only=on")
+        connection = psycopg.connect(dsn, connect_timeout=3, target_session_attrs="read-write",
+                                     options="-c statement_timeout=3000")
     except Exception:
         return {**result, "reason": "postgres_unreachable"}
     try:
         with connection:
+            connection.execute("SET TRANSACTION READ ONLY")
             connection.execute(
                 "SELECT lease_owner,lease_until,revision,state_json FROM ctx_task_states LIMIT 0")
             connection.execute("SELECT epoch,assignment,last_seq,history_ref FROM ctx_checkpoints LIMIT 0")

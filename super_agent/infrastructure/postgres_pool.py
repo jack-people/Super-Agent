@@ -1,6 +1,6 @@
 """Synchronous, transaction-scoped PostgreSQL leases for one application runtime."""
 from collections import Counter, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from math import ceil
 import re
 from threading import Condition, local, get_ident
@@ -12,6 +12,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 from ..domain.errors import DatabaseUnavailable
+from .postgres_ha import confirmed_commit, inspect_primary
 
 
 def _summary(samples):
@@ -28,6 +29,7 @@ class Transaction:
         self.write = write
         self._owner = get_ident()
         self._pool = pool
+        self.replication = None
 
     def execute(self, statement, params=()):
         if self._owner != get_ident() or self.connection is None:
@@ -47,6 +49,7 @@ class PostgresPool:
         self._local = local()
         self._state = Condition()
         self._closed = False
+        self._config = config
         self._counts = Counter()
         self._samples = {key: deque(maxlen=512) for key in ("acquire_ms", "transaction_ms", "locking_query_ms")}
         self._timeout = config.postgres_pool_timeout_seconds
@@ -92,7 +95,7 @@ class PostgresPool:
                 result[key] = stats.get(key, 0)
             for key in ("active", "reads", "writes", "committed", "rolled_back", "commit_unknown",
                         "acquire_timeouts", "rejected", "statement_timeouts", "lock_timeouts",
-                        "deadlocks", "disconnects", "serialization_failures"):
+                        "deadlocks", "disconnects", "serialization_failures", "ha_rejections"):
                 result[key] = self._counts[key]
             result.update({name: _summary(values) for name, values in self._samples.items()})
             return result
@@ -147,15 +150,20 @@ class PostgresPool:
             self._counts["active"] += 1
             self._counts["writes" if write else "reads"] += 1
         try:
-            with conn.transaction():
+            guarded = write and self._config.postgres_ha_system_id
+            guard = confirmed_commit(conn, lambda: committing) if guarded else nullcontext()
+            with guard, conn.transaction():
                 if not write:
                     conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 conn.execute("SELECT set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true)",
                              (str(self._statement), str(self._lock)))
+                db.replication = self._replication(conn, write)
                 self._local.active = db
                 try:
                     yield db
                     self._ensure_open(conn)
+                    if guarded:
+                        self._replication(conn, True, refresh=True)
                 finally:
                     del self._local.active
                     db.connection = None
@@ -179,6 +187,14 @@ class PostgresPool:
                     self._counts[outcome] += 1
                     self._counts["active"] -= 1
                     self._state.notify_all()
+
+    def _replication(self, conn, write, *, refresh=False):
+        try:
+            return inspect_primary(conn, self._config, require_sync=write, refresh=refresh)
+        except DatabaseUnavailable:
+            with self._state:
+                self._counts["ha_rejections"] += 1
+            raise
 
     def close(self):
         deadline = monotonic() + self._shutdown

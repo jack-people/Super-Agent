@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from uuid import uuid4
 
 from ..domain.errors import DatabaseUnavailable, UserError
+from .postgres_ha import confirmed_commit, inspect_primary
 
 # Two-int session locks have objsubid=2, distinct from the one-bigint event locks.
 LOCK = (1396787023, 4)
@@ -40,12 +41,14 @@ class Coordinator:
     def __init__(self, dsn, config):
         import psycopg
         self.repo = config.repository
+        self.config = config
         self.instance = uuid4().hex
         self.lost = False
         self.ttl = max(30, 4 * config.monitor_interval_seconds, 4 * config.dependency_probe_timeout_seconds + 5)
         self.conn = None
         try:
             self.conn = psycopg.connect(dsn, autocommit=True, connect_timeout=5,
+                                        target_session_attrs="read-write",
                                         application_name="super-agent-coordinator")
             self.conn.execute("SET lock_timeout = '3s'")
             self.conn.execute("SET statement_timeout = '5s'")
@@ -53,7 +56,7 @@ class Coordinator:
             # the owner, including when a paused host still holds its connection.
             if not self.conn.execute("SELECT pg_try_advisory_lock_shared(%s,%s)", LOCK).fetchone()[0]:
                 raise CoordinatorBusy("A coordinator already owns this database")
-            acquired = self.conn.execute(
+            acquired = self._write(
                 """INSERT INTO runtime_coordinator VALUES(1,%s,%s,1,pg_backend_pid(),false,
                    clock_timestamp()+%s*interval '1 second') ON CONFLICT(singleton) DO UPDATE SET
                    repository=excluded.repository, instance=excluded.instance,
@@ -71,17 +74,24 @@ class Coordinator:
             self.generation = acquired[0]
         except Exception as exc:
             self.close()
-            if isinstance(exc, UserError):
+            if isinstance(exc, (UserError, DatabaseUnavailable)):
                 raise
             if isinstance(exc, psycopg.OperationalError):
                 raise DatabaseUnavailable("Coordinator registration unavailable") from None
             raise UserError("Cannot acquire PostgreSQL coordination ownership") from None
 
+    def _write(self, statement, params):
+        if not self.config.postgres_ha_system_id:
+            return self.conn.execute(statement, params)
+        inspect_primary(self.conn, self.config)
+        with confirmed_commit(self.conn):
+            return self.conn.execute(statement, params)
+
     def heartbeat(self, ready):
         if self.lost:
             return False
         try:
-            if self.conn.execute(
+            if self._write(
                     """UPDATE runtime_coordinator SET ready=%s,deadline=clock_timestamp()+%s*interval '1 second'
                        WHERE singleton=1 AND instance=%s AND generation=%s AND backend_pid=pg_backend_pid()
                        AND deadline>clock_timestamp() AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks

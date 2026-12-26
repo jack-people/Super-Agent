@@ -275,7 +275,10 @@ function Start-SuperAgentDependencies {
         try { $settings = Get-Content -LiteralPath $Config -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
         catch { throw 'Cannot read the application configuration. Check its path and JSON syntax.' }
     }
-    Start-SuperAgentPostgres -DatabaseUrl $env:SUPER_AGENT_DATABASE_URL -ServiceName $PostgresService -TimeoutSeconds $TimeoutSeconds
+    # An HA controller may have intentionally fenced even a loopback endpoint.
+    if (-not ($settings -and ($settings.postgres_ha_system_id -or $settings.postgres_ha_standby))) {
+        Start-SuperAgentPostgres -DatabaseUrl $env:SUPER_AGENT_DATABASE_URL -ServiceName $PostgresService -TimeoutSeconds $TimeoutSeconds
+    }
     if ($settings -and $settings.executor_mode -in @('opensandbox', 'direct_model')) {
         Start-SuperAgentSandbox -Settings $settings -PythonExe $PythonExe -StateDir $StateDir -SandboxPython $SandboxPython -TimeoutSeconds $TimeoutSeconds
     }
