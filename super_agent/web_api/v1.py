@@ -1,5 +1,5 @@
 """Independent loopback API. This listener has no dashboard routes or cookie authentication."""
-from ..infrastructure.traffic import Overloaded, Request as Capacity
+from ..infrastructure.traffic import PROBES, Overloaded, Request as Capacity
 import asyncio
 import json
 import logging
@@ -169,7 +169,16 @@ class Boundary:
         self.read_slots = asyncio.Semaphore(LIMIT)
         self.stream_slots = asyncio.Semaphore(runtime.config.http_max_streams if hasattr(runtime, "config")
                                               else runtime.engine.config.http_max_streams)
-        self.probe_slot = asyncio.Semaphore(1)
+        self.probe = None
+
+    async def readiness(self):
+        # Share only work in flight. A completed probe must never mask a drain or outage.
+        if self.probe is None or self.probe.done():
+            self.probe = asyncio.create_task(run_in_threadpool(self.runtime.readiness))
+        try:
+            return await asyncio.wait_for(asyncio.shield(self.probe), timeout=1.5)
+        except asyncio.TimeoutError:
+            raise service.Failure(503) from None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -206,17 +215,16 @@ class Boundary:
                     or boundary_error(headers, self.port) or "origin" in headers):
                 raise service.Failure(403)
             if (getattr(self.runtime, "readiness", None) and request.method == "GET"
-                    and request.url.path in ("/health/live", "/health/ready")
+                    and request.url.path in PROBES
                     and not scope.get("query_string") and b"%" not in scope.get("raw_path", b"")
                     and len(headers.getlist("content-length")) <= 1
                     and headers.get("content-length", "0") == "0"
                     and "transfer-encoding" not in headers):
                 result = {"live": True}
-                if request.url.path == "/health/ready":
-                    if self.probe_slot.locked():
-                        raise service.Failure(503)
-                    async with self.probe_slot:
-                        state = await run_in_threadpool(self.runtime.readiness)
+                if request.url.path == "/health/read":
+                    result = {"ready": (await self.readiness())["readable"]}
+                elif request.url.path == "/health/ready":
+                    state = await self.readiness()
                     result = {"ready": state["ready"], "coordinator": state["coordinator"],
                               "backlog": bool(state["pending"])}
                 response = (JSONResponse(result) if result.get("ready", True)

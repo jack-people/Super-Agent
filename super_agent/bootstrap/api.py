@@ -25,13 +25,25 @@ class ApiRuntime:
             self.lock.close()
             raise
 
+    def draining(self):
+        try:
+            (self.state_dir / "api.drain").lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
+
     def readiness(self):
         # Short bounded checks on demand, with no background poller.
+        unavailable = {"readable": False, "ready": False, "coordinator": False, "pending": None}
+        if self.draining():
+            return unavailable
         try:
             with self.store.monitor_tx() as db:
                 db.execute("SET LOCAL statement_timeout='750ms'")
                 if db.replication is not None and not db.replication["protected"]:
-                    return {"ready": False, "coordinator": False, "pending": None}
+                    return unavailable
                 check_schema(db)
                 online = available(db, self.config.repository)
                 depth = db.execute(
@@ -41,9 +53,11 @@ class ApiRuntime:
                 limit = self.config.inbox_max_pending
                 if not online:
                     limit = min(limit, self.config.api_offline_max_pending)
-                return {"ready": depth < limit, "coordinator": online, "pending": depth}
+            if self.draining():
+                return unavailable
+            return {"readable": True, "ready": depth < limit, "coordinator": online, "pending": depth}
         except Exception:
-            return {"ready": False, "coordinator": False, "pending": None}
+            return unavailable
 
     def close(self):
         try:

@@ -1,0 +1,41 @@
+# One project per API host. PostgreSQL initialization is a separate deployment step.
+name: super-agent-api-node
+services:
+  relay:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${NODE_IP:?Set a private node address}:9443:9443"
+    volumes:
+      - ./docker/api-node.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${NODE_TLS_DIR:?Set node TLS directory}:/tls:ro
+
+  api:
+    image: ${API_IMAGE:?Set the release image built with postgres}
+    restart: unless-stopped
+    network_mode: service:relay
+    depends_on:
+      relay:
+        condition: service_started
+        restart: true
+    stop_grace_period: 30s
+    environment:
+      SUPER_AGENT_DATABASE_URL: ${SUPER_AGENT_DATABASE_URL:?Set the prepared primary DSN}
+      PGPASSFILE: /run/db/pgpass
+      PGSSLROOTCERT: /run/db/root.crt
+    volumes:
+      - state:/var/lib/super-agent
+      - ${SUPER_AGENT_API_CONFIG:?Set the API JSON path}:/etc/api.json:ro
+      - ${API_DB_DIR:?Set the database client directory}:/run/db:ro
+    command: ["--role", "api", "--config", "/etc/api.json", "--state-dir", "/var/lib/super-agent", "--api-v1-port", "8766"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client as h, sys; c=h.HTTPConnection('127.0.0.1',8766,timeout=2); c.request('GET','/health/live'); sys.exit(c.getresponse().status!=200)"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+volumes:
+  state:

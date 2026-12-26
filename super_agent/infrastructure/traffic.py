@@ -9,7 +9,7 @@ import time
 from ..model_roles import OPERATIONS
 
 _current = ContextVar("request_capacity", default=None)
-PROBES = ("/health/live", "/health/ready")
+PROBES = ("/health/live", "/health/ready", "/health/read")
 memory_mode = ContextVar("memory_mode", default="manual")
 
 

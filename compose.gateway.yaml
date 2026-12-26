@@ -1,0 +1,20 @@
+# Run independently on each of two gateway hosts behind a redundant TCP endpoint.
+name: super-agent-gateway
+services:
+  gateway:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    stop_grace_period: 90s
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${GATEWAY_IP:?Set a private gateway address}:8443:8443"
+    environment:
+      SERVICE_HOST: ${SERVICE_HOST:?Set the service DNS name}
+      API_A: ${API_A:?Set the first private API address}
+      API_B: ${API_B:?Set the second private API address}
+    volumes:
+      - ./docker/gateway.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${GATEWAY_TLS_DIR:?Set the gateway TLS directory}:/tls:ro

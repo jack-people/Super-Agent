@@ -228,12 +228,21 @@ class PostgresRoles(unittest.TestCase):
                 port = server.server_port
                 self.request(port, "/api/status", status=404)
                 self.request(port, "/health/ready?extra=1", auth=False, status=401)
+                self.request(port, "/health/read?extra=1", auth=False, status=401)
                 self.request(port, "/health/%72eady", auth=False, status=401)
                 self.request(port, "/api/v1/tasks", key="first", auth=False, status=401)
                 with patch.object(app.store, "monitor_tx", side_effect=DatabaseUnavailable()):
                     self.assertTrue(self.request(port, "/health/live", auth=False)["live"])
+                    self.assertEqual(self.request(port, "/health/read", auth=False, status=503), {"ready": False})
                     self.assertFalse(self.request(port, "/health/ready", auth=False, status=503)["ready"])
                 self.assertTrue(self.request(port, "/health/ready", auth=False)["ready"])
+                marker = app.state_dir / "api.drain"
+                marker.touch()
+                self.assertTrue(self.request(port, "/health/live", auth=False)["live"])
+                for path in ("/health/read", "/health/ready"):
+                    self.assertFalse(self.request(port, path, auth=False, status=503)["ready"])
+                marker.unlink()
+                self.assertEqual(self.request(port, "/health/read", auth=False), {"ready": True})
             finally:
                 server.server_close()
 
@@ -272,6 +281,7 @@ class PostgresRoles(unittest.TestCase):
         self.assertEqual(len({r["receipt_id"] for r in rows}), 1)
         loc = rows[0]["location"]
         self.assertTrue(health(second, 503)["backlog"])
+        self.assertEqual(self.request(second, "/health/read", auth=False), {"ready": True})
         self.request(first, post, key="over-limit", status=503)
         self.request(first, post, key="once", body=dict(self.body, instruction="changed"), status=409)
         self.assertEqual(self.request(second, loc)["status"], "queued")
