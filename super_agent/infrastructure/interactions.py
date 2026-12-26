@@ -161,7 +161,17 @@ def record(db, *, source, key, kind, scopes=(), repository=None, owner=None, pro
     return identity
 
 
-def allocate_versions(db, identity, scopes):
+def allocate_versions(db, identity, scopes, *, postgres=False):
+    if postgres and scopes:
+        # Preserve Python's scope lock order even on a database with a different collation.
+        db.execute(
+            "WITH versions AS (INSERT INTO interaction_counters(scope_id,last_version) "
+            "SELECT scope,1 FROM unnest(?::text[]) WITH ORDINALITY AS s(scope,ord) ORDER BY ord "
+            "ON CONFLICT(scope_id) DO UPDATE SET last_version=interaction_counters.last_version+1 "
+            "RETURNING scope_id,last_version) "
+            "INSERT INTO interaction_versions(interaction_id,scope_id,source_version) "
+            "SELECT ?,scope_id,last_version FROM versions", (sorted(set(scopes)), identity))
+        return
     if scopes:
         # PostgreSQL holds each counter lock to commit. Consistent ordering avoids
         # deadlocks between overlapping sets of scopes. SQLite uses BEGIN IMMEDIATE.

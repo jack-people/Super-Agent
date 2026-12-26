@@ -254,10 +254,18 @@ class LeaseContract:
         self.job.leases.output(lease, "done", 1)
         self.job.leases.finish(lease, "completed", 0)
         inbox = self.other.inbox
-        with patch.object(inbox, "insert_job_result", side_effect=Overloaded(503)):
+        insert = inbox.insert_job_result
+
+        def refuse_after_insert(db, row):
+            insert(db, row)
+            raise Overloaded(503)
+
+        with patch.object(inbox, "insert_job_result", side_effect=refuse_after_insert):
             self.assertTrue(self.job.leases.relay_one(inbox))
             self.assertFalse(self.job.leases.relay_one(inbox))
         with self.store.tx() as db:
+            self.assertIsNone(db.execute("SELECT receipt_id FROM message_inbox WHERE external_id=?",
+                                         ("job-done-" + job_id,)).fetchone())
             db.execute("UPDATE background_jobs SET callback_due_ms=0 WHERE id=?", (job_id,))
         self.other.engine.config = replace(self.cfg, allowed_actors=("different-user",),
                                            dashboard_actor="different-user")

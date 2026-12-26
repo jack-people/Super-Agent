@@ -150,10 +150,11 @@ class Workers:
     def loop(self, slot=None):
         worker_id = self.identity(slot or threading.get_ident())
         self._touch_worker_node(worker_id, status="alive")
-        idle_ticks = 0
+        next_touch = time.monotonic() + 6
         retry_delay = 1
         try:
             while not self.stop.is_set():
+                self.engine.wake.clear()
                 traffic = getattr(self.engine.store, "traffic", None)
                 if traffic and (not traffic.can_write() or not traffic.executor_available
                                 or not traffic.model_allowed("executor")):
@@ -196,12 +197,11 @@ class Workers:
                 retry_delay = 1
                 if task is None:
                     self.engine.wake.wait(0.3)
-                    self.engine.wake.clear()
-                    idle_ticks += 1
-                    if idle_ticks % 20 == 0 and not self.stop.is_set():
+                    if time.monotonic() >= next_touch and not self.stop.is_set():
                         self._touch_worker_node(worker_id, status="alive")
+                        next_touch = time.monotonic() + 6
                     continue
-                idle_ticks = 0
+                next_touch = time.monotonic() + 6
                 self._touch_worker_node(worker_id, status="alive")
         finally:
             self._touch_worker_node(worker_id, status="stopped")

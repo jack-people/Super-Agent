@@ -58,8 +58,8 @@ class ServiceMonitor:
             if (any(not t.is_alive() for t in self.app.consumers.threads)
                     or self.app.memory_scheduler is not None and not self.app.memory_scheduler.running):
                 return False
-            if not all(t and t.is_alive() for t in (self.app.inbox._thread, self.app.watchdog.thread,
-                                                   self.app.outbox.thread, self.app.jobs.thread)):
+            if not self.app.inbox.running or not all(t and t.is_alive() for t in (
+                    self.app.watchdog.thread, self.app.outbox.thread, self.app.jobs.thread)):
                 return False
         if self.role in ("all", "worker"):
             return any(t.is_alive() for t in self.app.workers.threads)

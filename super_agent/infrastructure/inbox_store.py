@@ -5,7 +5,7 @@ import json
 import uuid
 
 from ..domain.clock import now
-from .interactions import record, scope_id
+from .interactions import allocate_versions, record, scope_id
 from . import service_accounts
 
 
@@ -28,6 +28,11 @@ DDL = (
     "CREATE INDEX IF NOT EXISTS inbox_event ON message_inbox(event_id)",
     "CREATE INDEX IF NOT EXISTS inbox_unfinished ON message_inbox(ordering_key,sequence) "
     "WHERE status IN ('queued','processing','needs_review')",
+    "CREATE INDEX IF NOT EXISTS inbox_pending_counts ON message_inbox(actor,project_id) "
+    "WHERE status IN ('queued','processing','needs_review')",
+    "CREATE INDEX IF NOT EXISTS task_pending_counts ON tasks(actor,project_id) WHERE status='queued'",
+    "CREATE INDEX IF NOT EXISTS inbox_dispatch ON message_inbox(created_at,sequence,receipt_id) "
+    "WHERE status IN ('queued','processing')",
     """CREATE TABLE IF NOT EXISTS task_directives (
         task_id TEXT NOT NULL REFERENCES tasks(id), source_id TEXT NOT NULL, revision INTEGER NOT NULL,
         version BIGINT NOT NULL, kind TEXT NOT NULL, receipt_id TEXT, assignment_id TEXT,
@@ -61,7 +66,7 @@ def by_id(db, receipt_id, lock=""):
     return db.execute("SELECT * FROM message_inbox WHERE receipt_id=?" + lock, (receipt_id,)).fetchone()
 
 
-def insert(db, event, ordering_key, thread_id, *, historical_at=None):
+def insert(db, event, ordering_key, thread_id, *, historical_at=None, admit=None):
     """Caller holds the event and ordering locks. Never insert a placeholder into events."""
     rid = uuid.uuid4().hex
     stamp = now()
@@ -73,22 +78,27 @@ def insert(db, event, ordering_key, thread_id, *, historical_at=None):
         "SELECT COALESCE(MAX(sequence),0)+1 AS n FROM message_inbox WHERE ordering_key=?",
         (ordering_key,)).fetchone()["n"]
     interaction = record(
-        db, source="web_inbox", key=rid, kind="message.received", scopes=scopes, trace_id=rid,
+        db, source="web_inbox", key=rid, kind="message.received", scopes=() if admit else scopes, trace_id=rid,
         repository=repo, owner=actor, project=project, thread=thread_id, principal=actor, receipt=rid,
         occurred_at=historical_at, epoch="historical" if historical_at else "live")
     payload = encode(event)
     fingerprint = digest(payload)
-    db.execute(
+    row = db.execute(
         "INSERT INTO message_inbox(receipt_id,source,external_id,principal_id,actor,repository,project_id,"
         "thread_key,ordering_key,sequence,payload,payload_digest,normalization_version,interaction_id,"
-        "status,created_at,updated_at,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
+        "status,created_at,updated_at,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?) RETURNING *",
         (rid, event["source"], event["external_id"], actor, actor, repo, project, event.get("thread_key"),
-         ordering_key, sequence, payload, fingerprint, NORMALIZATION_VERSION, interaction, stamp, stamp, thread_id))
+         ordering_key, sequence, payload, fingerprint, NORMALIZATION_VERSION, interaction, stamp, stamp, thread_id)).fetchone()
     db.execute(
         "INSERT INTO interaction_contents(content_ref,version,interaction_id,digest,size_bytes,visibility,"
         "retention_class,redaction_state) VALUES(?,1,?,?,?,'principal','inbox','reference_only')",
         ("receipt:" + rid, interaction, fingerprint, len(payload.encode("utf-8"))))
-    return by_id(db, rid)
+    if admit:
+        # PostgreSQL sees this transaction's staged receipt. Capacity precedes the
+        # version locks, including when older instances share this database.
+        admit(db, event)
+        allocate_versions(db, interaction, scopes, postgres=True)
+    return row
 
 
 def transition(db, row, status, *, result=None, error=None, event_id=None):
@@ -134,7 +144,7 @@ class InboxStore:
                     return None
         # SKIP LOCKED may skip a busy topic, never the head within that topic.
         query = (
-            "SELECT m.* FROM message_inbox m WHERE m.status IN ('queued','processing') "
+            "SELECT m.receipt_id FROM message_inbox m WHERE m.status IN ('queued','processing') "
             "AND (m.lease_until IS NULL OR m.lease_until<=?) "
             "AND NOT EXISTS (SELECT 1 FROM message_inbox p WHERE p.ordering_key=m.ordering_key "
             "AND p.sequence<m.sequence AND p.status IN ('queued','processing','needs_review')) ")
@@ -146,6 +156,15 @@ class InboxStore:
         if self.lock:
             query += " FOR UPDATE OF m SKIP LOCKED"
         with self.store.tx() as db:
+            if self.lock:
+                # One statement and snapshot. A locked head remains visible in
+                # the anti-join above even when skipped by another claimant.
+                return db.execute(
+                    "WITH candidate AS (" + query + ") "
+                    "UPDATE message_inbox m SET status='processing',owner_id=?,generation=m.generation+1,"
+                    "attempts=m.attempts+1,lease_until=?,error_code=NULL,updated_at=?"
+                    " FROM candidate c WHERE m.receipt_id=c.receipt_id RETURNING m.*",
+                    (*params, self.owner, deadline(self.lease_seconds), now())).fetchone()
             row = db.execute(query, params).fetchone()
             if not row:
                 return None

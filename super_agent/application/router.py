@@ -553,8 +553,10 @@ class Router:
                     intake.complete_duplicate(db, event, duplicate)
                 return duplicate
 
-            if needs_context:
+            if needs_context and not service_accounts.reserved(event):
                 # Serialize cross-thread resumes and explicit merges for this owner.
+                # v1 has a fresh server-issued topic per request and is forbidden
+                # to resume, merge, or dispatch to an existing thread below.
                 self.store.lock_thread_key(db, "owner:" + event["repository"] + ":" + event["actor"])
             observation = bool(target and event["source"] == "github" and event["kind"] == "ci")
             recipients = []

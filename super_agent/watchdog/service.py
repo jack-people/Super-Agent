@@ -458,6 +458,7 @@ class Watchdog:
                 _, position = _log_window(ws_dir)
             post_tx_nudge = None
             post_tx_bus = []
+            wake_workers = False
             # Phase 4: recovery metadata written back to the task. Reset per candidate.
             retry_after_seconds = 0
             failure_category = self._assignment_failure_category(dict(assignment))
@@ -667,6 +668,7 @@ class Watchdog:
                         "current_assignment_id=NULL WHERE id=?",
                         (task_status, task_err, stamp, next_retry_at, failure_category, task["id"]),
                     )
+                    wake_workers = task_status == "queued" and not next_retry_at
                     db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (task_status, stamp, task["id"]))
                     if thread_id:
                         next_th_status = "active" if task_status == "queued" else task_status
@@ -732,6 +734,8 @@ class Watchdog:
                         }))
 
             # Perform external event injection & event bus notifications strictly outside DB transaction.
+            if wake_workers and self.engine is not None:
+                self.engine.wake_workers()
             if post_tx_nudge and self.engine is not None and post_tx_nudge.get("thread_key"):
                 try:
                     self.engine.receive({

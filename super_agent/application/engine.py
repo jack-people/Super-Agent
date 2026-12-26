@@ -72,8 +72,16 @@ class Engine:
         snapshot = getattr(self.router.evaluator, "batching_snapshot", None)
         return snapshot() if callable(snapshot) else {}
 
-    def _on_admitted(self, data, result):
+    def wake_workers(self):
         self.wake.set()
+        signals = getattr(self.store, "queue_wake", None)
+        if signals and self.config.runtime_role != "worker":
+            signals.publish()
+
+    def _on_admitted(self, data, result):
+        # A resume may identify the work item without returning a new task.
+        if not result.get("duplicate") and (result.get("task_id") or result.get("work_id")):
+            self.wake_workers()
         thread_id = result.get("thread_id")
         if thread_id and not result.get("duplicate"):
             self.event_bus.publish(thread_id, "thread.event", {
@@ -87,7 +95,7 @@ class Engine:
 
     def cancel(self, task_id):
         result = self.tickets.cancel(task_id)
-        self.wake.set()
+        self.wake_workers()
         thread_id = self._task_thread_id(task_id)
         if thread_id:
             self.event_bus.publish(thread_id, "task.status", {
@@ -102,7 +110,7 @@ class Engine:
             result = self.tickets.control(task_id, action)
             if result.get("status") == "ready_for_review" and self.delivery:
                 self.delivery.publish_ready(task_id)
-        self.wake.set()
+        self.wake_workers()
         thread_id = self._task_thread_id(task_id)
         if thread_id:
             self.event_bus.publish(thread_id, "task.status", {"task_id": task_id, "status": result["status"]})
@@ -111,7 +119,7 @@ class Engine:
     def retry(self, task_id):
         with self.execution_operation():
             result = self.tickets.retry(task_id)
-        self.wake.set()
+        self.wake_workers()
         thread_id = self._task_thread_id(task_id)
         if thread_id:
             self.event_bus.publish(thread_id, "task.status", {
@@ -121,7 +129,10 @@ class Engine:
         return result
 
     def recover(self):
-        return self.tickets.recover()
+        result = self.tickets.recover()
+        if result:
+            self.wake_workers()
+        return result
 
     def claim(self, worker_id=None):
         with self.execution_operation():
@@ -169,6 +180,8 @@ class Engine:
     def _publish_finish(self, task_id, out):
         if not out:
             return out
+        if out == "queued":
+            self.wake_workers()
         if out == "ready_for_review" and self.delivery:
             self.delivery.publish_ready(task_id)
         thread_id = self._task_thread_id(task_id)

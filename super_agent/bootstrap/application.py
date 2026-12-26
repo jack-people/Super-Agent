@@ -340,9 +340,13 @@ class Application:
             self.store.expire_stale_subscriptions()
             if role != "all":
                 self.event_bus.start_cross_process_sync()
+            if self.store.backend == "postgresql":
+                self.store.start_queue_wake(self._database_url, config, self.inbox.signal)
             self.inbox.start()
             self.jobs.start()
         if role in EXECUTION:
+            if role == "worker" and self.store.backend == "postgresql":
+                self.store.start_queue_wake(self._database_url, config, self.engine.wake)
             self.workers.start()
         if role in COORDINATION:
             self.outbox.start()

@@ -129,7 +129,9 @@ class RecoveryIntegrationTests(unittest.TestCase):
             app.watchdog.dependency_probe = lambda category: False
             try:
                 task_id, aid = self._stall_assignment(app, "rec-dep-down")
+                app.engine.wake.clear()
                 actions = app.watchdog.inspect_once()
+                self.assertFalse(app.engine.wake.is_set())
                 self.assertEqual(len(actions), 1)
                 self.assertEqual(actions[0]["action"], ACTION_BACKOFF)
                 self.assertGreater(actions[0]["retry_after_seconds"], 0)
@@ -177,7 +179,9 @@ class RecoveryIntegrationTests(unittest.TestCase):
             app = Application(Path(tmp) / "state", Config(step_delay=0, heartbeat_timeout=5, watchdog_interval=60.0))
             try:
                 task_id, aid = self._stall_assignment(app, "rec-dep-ok")
+                app.engine.wake.clear()
                 actions = app.watchdog.inspect_once()
+                self.assertTrue(app.engine.wake.is_set())
                 self.assertEqual(actions[0]["action"], ACTION_RECOVER)
                 with app.store.tx(write=False) as db:
                     row = db.execute("SELECT status,next_retry_at FROM tasks WHERE id=?", (task_id,)).fetchone()

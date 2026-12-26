@@ -2,6 +2,8 @@
 
 调整并发、队列或进程数量前，可先运行[隔离压测与容量评估](capacity-drill.md)，分别核对主动限流、数据库等待、排队和交付耗时。
 
+分离部署的连接预留、同话题顺序和通知降级见[消息容量与并行路由](queue-routing.md)。
+
 ## 接入
 
 健康检查使用内部 Web 端口，FastAPI 和兼容入口均支持。保留原有 Host、Origin 和同站检查。外部 [v1 端口](api-v1.md) 没有内部诊断路由。独立 Worker 不监听 HTTP，使用本地告警日志及控制端采样的共享心跳判断运行状态。
@@ -51,6 +53,8 @@
 | http_max_concurrent / http_max_per_client / http_max_per_project | 12 / 8 / 8 | 每个监听器、每类操作的总并发、客户端并发和项目并发 |
 | http_max_streams / http_streams_per_client / http_streams_per_project | 32 / 8 / 8 | SSE 并发，断开时释放 |
 | inbox_max_pending / inbox_client_max_pending / inbox_project_max_pending | 1000 / 100 / 200 | 共享收件积压总量、主体和项目上限 |
+| inbox_routing_concurrency | 4 | 后台并行路由数，整数 1 到 16 |
+| postgres_queue_notifications | true | 使用独立 PostgreSQL 会话传递空载荷唤醒信号，关闭后继续轮询 |
 | monitor_interval_seconds / monitor_worker_stale_seconds | 5 / 90 | 采样间隔与心跳过期时间 |
 | monitor_queue_age_seconds / monitor_disk_min_mb | 60 / 128 | 最老积压告警秒数与可用空间下限 MiB |
 | monitor_error_percent / monitor_latency_ms | 10 / 3000 | 5xx 比例及 p95 延迟告警阈值 |

@@ -243,6 +243,8 @@ class Config:
     http_streams_per_client: int = 8
     http_streams_per_project: int = 8
     inbox_max_pending: int = 1000
+    inbox_routing_concurrency: int = 4
+    postgres_queue_notifications: bool = True
     api_offline_max_pending: int = 64
     job_lease_seconds: int = 30
     inbox_project_max_pending: int = 200
@@ -279,6 +281,10 @@ class Config:
                      "monitor_latency_ms", "model_failure_threshold", "model_cooldown_seconds"):
             if type(getattr(self, name)) is not int or not 1 <= getattr(self, name) <= 10**7:
                 raise UserError(f"{name} must be a positive integer up to 10000000")
+        if type(self.inbox_routing_concurrency) is not int or not 1 <= self.inbox_routing_concurrency <= 16:
+            raise UserError("inbox_routing_concurrency must be an integer from 1 to 16")
+        if type(self.postgres_queue_notifications) is not bool:
+            raise UserError("postgres_queue_notifications must be a boolean")
         if (not isinstance(self.consumer_jobs, (list, tuple))
                 or any(job not in ("memory", "export", "cleanup", "monitor", "reconcile") for job in self.consumer_jobs)
                 or len(set(self.consumer_jobs)) != len(self.consumer_jobs)):

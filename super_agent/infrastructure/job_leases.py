@@ -218,13 +218,19 @@ class JobLeases:
                 return False
             receipt = None
             attempts = row["callback_attempts"] + 1
+            # A capacity refusal can follow a staged insert. Roll back the
+            # receipt but keep the callback's retry accounting in this transaction.
+            db.execute("SAVEPOINT callback_admission")
             try:
                 receipt = inbox.insert_job_result(db, row)
                 state = "queued"
             except Overloaded:
+                db.execute("ROLLBACK TO SAVEPOINT callback_admission")
                 state = "pending" if attempts < 12 else "needs_review"
             except UserError:
+                db.execute("ROLLBACK TO SAVEPOINT callback_admission")
                 state = "needs_review"
+            db.execute("RELEASE SAVEPOINT callback_admission")
             db.execute(
                 "UPDATE background_jobs SET callback_state=?,callback_receipt_id=?,callback_attempts=?,"
                 "callback_due_ms=?,updated_at=? WHERE id=? AND generation=? AND callback_state='pending'",

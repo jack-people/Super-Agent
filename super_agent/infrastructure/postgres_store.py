@@ -45,6 +45,7 @@ class PostgresStore(StoreQueries):
             from ..config import Config
             config = Config()
         self.coordinator = None
+        self.queue_wake = None
         self._pool = PostgresPool(dsn, config)
         try:
             if migrate:
@@ -265,8 +266,16 @@ class PostgresStore(StoreQueries):
         with self._pool.transaction(write=False, timeout=timeout) as db:
             db.execute("SELECT 1").fetchone()
 
+    def start_queue_wake(self, dsn, config, event=None):
+        if config.postgres_queue_notifications and self.queue_wake is None:
+            from .queue_wake import QueueWake
+            self.queue_wake = QueueWake(self, dsn, config, event)
+            self.queue_wake.start()
+
     def close(self):
         try:
+            if self.queue_wake:
+                self.queue_wake.close()
             self._pool.close()
         finally:
             if self.coordinator:

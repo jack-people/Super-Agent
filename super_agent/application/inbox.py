@@ -136,8 +136,9 @@ class ServiceIntake:
         self.config = config
 
     def wake(self):
-        # Independent consumers poll committed receipts. No local thread to signal.
-        pass
+        signals = getattr(self.store, "queue_wake", None)
+        if signals:
+            signals.publish()
 
     def _capacity(self, db, event):
         # PostgreSQL serializes the final admission check, SQLite already holds BEGIN IMMEDIATE.
@@ -145,28 +146,39 @@ class ServiceIntake:
         if not traffic:
             return
         traffic.ensure_writable()
+        # One more row suffices to prove overload. Keep the lock and count in
+        # separate statements so an admission that waited sees the previous commit.
+        staged = self.store.backend == "postgresql"
         self.store.lock_event_key(db, "capacity", "message_inbox")
         cfg = self.config
+        limit = cfg.inbox_max_pending + staged
+        isolation = "current_setting('transaction_isolation') AS isolation," if staged else ""
         row = db.execute(
-            "SELECT count(*) AS total, count(CASE WHEN actor=? THEN 1 END) AS client_count, "
+            f"SELECT {isolation} count(*) AS total, count(CASE WHEN actor=? THEN 1 END) AS client_count, "
             "count(CASE WHEN project_id=? THEN 1 END) AS project_count FROM ("
             "SELECT actor,project_id FROM message_inbox WHERE status IN ('queued','processing','needs_review') "
-            "UNION ALL SELECT actor,project_id FROM tasks WHERE status='queued') pending",
-            (event["actor"], event.get("project_id"))).fetchone()
-        if row["total"] >= cfg.inbox_max_pending:
+            "UNION ALL SELECT actor,project_id FROM tasks WHERE status='queued' LIMIT ?) pending",
+            (event["actor"], event.get("project_id"), limit)).fetchone()
+        if staged and row["isolation"] != "read committed":
+            # A transaction-wide snapshot can miss the preceding lock holder.
+            traffic.count("queue_isolation_failures")
+            raise Overloaded(503)
+        if row["total"] >= limit:
             traffic.count("queue_rejections")
             raise Overloaded(503)
-        if cfg.runtime_role == "api" and row["total"] >= cfg.api_offline_max_pending:
+        if cfg.runtime_role == "api" and row["total"] >= cfg.api_offline_max_pending + staged:
             from ..infrastructure.coordinator import available
             if not available(db, cfg.repository):
                 traffic.count("coordinator_unavailable")
                 raise Overloaded(503)
-        if (row["client_count"] >= cfg.inbox_client_max_pending or
-                row["project_count"] >= cfg.inbox_project_max_pending):
+        if (row["client_count"] >= cfg.inbox_client_max_pending + staged or
+                row["project_count"] >= cfg.inbox_project_max_pending + staged):
             traffic.count("queue_rejections")
             raise Overloaded()
 
     def _insert(self, db, event, thread_id, existing):
+        if not existing and (traffic := getattr(self.store, "traffic", None)):
+            traffic.ensure_writable()
         key = event.get("thread_key")
         topic = receipts.encode([event["repository"], "thread" if key else "message", key or event["external_id"]])
         self.store.lock_thread_key(db, "inbox:" + topic)
@@ -178,10 +190,14 @@ class ServiceIntake:
                 (topic,)).fetchone()
             if prior and (prior["actor"], prior["project_id"]) != (event["actor"], event.get("project_id")):
                 raise ReceiptUnavailable()
+        admit = None
         if not existing:
-            self._capacity(db, event)
+            if self.store.backend == "postgresql":
+                admit = self._capacity
+            else:
+                self._capacity(db, event)
         row = receipts.insert(db, event, topic, thread_id,
-                              historical_at=existing["created_at"] if existing else None)
+                              historical_at=existing["created_at"] if existing else None, admit=admit)
         if existing:
             result = Router._duplicate(db, event, existing["payload"])
             receipts.transition(db, row, "completed", result=result, event_id=existing["id"])
@@ -194,7 +210,10 @@ class ServiceIntake:
         if (thread or not event["actor"].startswith(service_accounts.PREFIX)
                 or not event["external_id"].startswith(service_accounts.PREFIX)
                 or not event["thread_key"].startswith(service_accounts.PREFIX)
-                or receipts.by_key(db, event["source"], event["external_id"]) or _decided(db, event)):
+                or db.execute(
+                    "SELECT 1 FROM message_inbox WHERE source=? AND external_id=? "
+                    "UNION ALL SELECT 1 FROM events WHERE source=? AND external_id=? LIMIT 1",
+                    (event["source"], event["external_id"]) * 2).fetchone()):
             raise ReceiptUnavailable()
         return self._insert(db, event, None, None)
 
@@ -229,23 +248,37 @@ class MessageInbox(ServiceIntake):
         self.repository = receipts.InboxStore(self.store, max(1, lease_seconds))
         self.sync_wait = sync_wait
         self._lock = threading.Lock()
+        self._scan = threading.Lock()
+        self._threads = []
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = None
 
+    @property
+    def signal(self):
+        return self._wake
+
+    @property
+    def running(self):
+        return bool(self._threads) and all(t.is_alive() for t in self._threads)
+
     def start(self):
         with self._lock:
-            if self._thread and self._thread.is_alive():
+            if self._threads or self._stop.is_set():
                 return
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name="sa-message-inbox", daemon=True)
-            self._thread.start()
+            for slot in range(self.config.inbox_routing_concurrency):
+                thread = threading.Thread(target=self._run, name=f"sa-message-inbox-{slot}", daemon=True)
+                thread.start()
+                self._threads.append(thread)
+            self._thread = self._threads[0]
 
     def close(self):
-        self._stop.set()
-        self._wake.set()
-        if self._thread:
-            self._thread.join(timeout=2)
+        with self._lock:
+            self._stop.set()
+            self._wake.set()
+        end = time.monotonic() + 2
+        for thread in self._threads:
+            thread.join(timeout=max(0, end - time.monotonic()))
         # Do not fail, trim or discard outstanding receipts during shutdown.
 
     def _historical(self, db, existing):
@@ -457,6 +490,8 @@ class MessageInbox(ServiceIntake):
                     receipts.transition(db, row, "needs_review", error="outcome_unknown")
         finally:
             done.set()
+            # A completed head can unblock its successor even if no new input arrives.
+            self._wake.set()
 
     def resolve(self, receipt_id, *, actor, generation, retry=False):
         """Operator reconciliation after checking the provider. No automatic replay."""
@@ -472,11 +507,14 @@ class MessageInbox(ServiceIntake):
                                     error=None if retry else "review_closed")
         self._wake.set()
 
-    def run_once(self):
+    def _claim(self):
         traffic = getattr(self.store, "traffic", None)
         if traffic and not traffic.model_allowed("router"):
-            return False
-        claim = self.repository.claim()
+            return None
+        return self.repository.claim()
+
+    def run_once(self):
+        claim = self._claim()
         if not claim:
             return False
         self._dispatch(claim)
@@ -484,11 +522,19 @@ class MessageInbox(ServiceIntake):
 
     def _run(self):
         while not self._stop.is_set():
-            self._wake.clear()
             try:
-                if self.run_once():
-                    continue
+                # Only one idle scanner per process. Each lane claims directly
+                # before dispatch, never parking a leased receipt in a local queue.
+                with self._scan:
+                    self._wake.clear()
+                    if self._stop.is_set():
+                        return
+                    claim = self._claim()
+                    if not claim:
+                        self._wake.wait(0.5)
+                        continue
+                self._dispatch(claim)
             except Exception:
                 if not self._stop.is_set():
                     logging.getLogger(__name__).warning("Inbox polling interrupted; retrying")
-            self._wake.wait(0.5)
+                self._stop.wait(0.5)

@@ -21,7 +21,10 @@ class ApiRuntime:
             self.store = PostgresStore(database_url, config=config, migrate=False)
             self.store.traffic = self.traffic
             self.inbox = ServiceIntake(self.store, config)
+            self.store.start_queue_wake(database_url, config)
         except BaseException:
+            if hasattr(self, "store"):
+                self.store.close()
             self.lock.close()
             raise
 
@@ -46,13 +49,13 @@ class ApiRuntime:
                     return unavailable
                 check_schema(db)
                 online = available(db, self.config.repository)
-                depth = db.execute(
-                    "SELECT count(*) AS n FROM (SELECT receipt_id FROM message_inbox "
-                    "WHERE status IN ('queued','processing','needs_review') UNION ALL "
-                    "SELECT id FROM tasks WHERE status='queued') pending").fetchone()["n"]
                 limit = self.config.inbox_max_pending
                 if not online:
                     limit = min(limit, self.config.api_offline_max_pending)
+                depth = db.execute(
+                    "SELECT count(*) AS n FROM (SELECT receipt_id FROM message_inbox "
+                    "WHERE status IN ('queued','processing','needs_review') UNION ALL "
+                    "SELECT id FROM tasks WHERE status='queued' LIMIT ?) pending", (max(1, limit),)).fetchone()["n"]
             if self.draining():
                 return unavailable
             return {"readable": True, "ready": depth < limit, "coordinator": online, "pending": depth}

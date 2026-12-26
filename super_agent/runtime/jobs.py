@@ -73,6 +73,7 @@ class BackgroundJobManager:
                 for _ in range(8):
                     if self._stop.is_set() or not self.leases.relay_one(self.inbox):
                         break
+                    self.inbox.signal.set()
             except Exception as exc:
                 logger.warning("Background job recovery paused (%s)", type(exc).__name__)
             self._stop.wait(min(2, self.config.job_lease_seconds / 3))
