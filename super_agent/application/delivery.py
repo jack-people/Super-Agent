@@ -93,6 +93,15 @@ class DeliveryReview:
         result = json.loads(row["result"] or "{}")
         if not digest or result.get("snapshot_sha256") != digest:
             raise UserError("快照已变化或不存在，请刷新后重试。")
+        if config.cross_node_enabled and str(result.get("snapshot_id", "")).startswith("snap-v2-"):
+            owner = db.execute(
+                "SELECT a.id FROM assignments a JOIN artifacts s ON s.assignment_id=a.id AND s.ticket_id=a.ticket_id "
+                "JOIN artifacts r ON r.assignment_id=a.id AND r.ticket_id=a.ticket_id "
+                "WHERE a.ticket_id=? AND a.status='succeeded' AND s.kind='workspace-snapshot' AND s.uri=? "
+                "AND s.sha256=? AND r.kind='execution-report' AND r.uri=? AND r.sha256=?",
+                (ticket, result.get("snapshot_uri"), digest, result.get("artifact"), result.get("sha256"))).fetchone()
+            if not owner or result.get("snapshot_request_id") != f"{ticket}:{owner['id']}":
+                raise UserError("交付物与任务执行记录不一致。")
         executable = "checks.run" in permissions and config.executor_mode in ("opensandbox", "direct_model")
         return dict(row), result, executable
 
@@ -100,6 +109,11 @@ class DeliveryReview:
         artifacts = self.engine.router.artifacts
         try:
             manifest = artifacts.manifest(ticket, result["snapshot_id"], result["snapshot_sha256"])
+            if self.engine.config.cross_node_enabled and manifest.get("format") == 2:
+                store = artifacts.snapshots
+                if (manifest["scope"] != "full" or manifest["request_id"] != result.get("snapshot_request_id")
+                        or result.get("snapshot_uri") != store.uri(result["snapshot_id"])):
+                    raise ValueError
             return manifest, artifacts.entries(manifest)
         except (KeyError, ValueError, OSError, TypeError, AttributeError):
             raise UserError("无法读取交付快照或完整性校验失败。") from None

@@ -20,21 +20,16 @@ raise SystemExit(process.returncode)
 
 
 class ToolArtifacts:
-    def __init__(self, root, executor):
-        self.snapshots = WorkspaceSnapshotStore(Path(root))
+    def __init__(self, root, executor, *, storage_id=""):
+        self.snapshots = WorkspaceSnapshotStore(Path(root), storage_id=storage_id)
         self.executor = executor
 
     def manifest(self, ticket, snapshot_id, digest):
         if not re.fullmatch(r"snap-[a-zA-Z0-9_-]+", snapshot_id):
             raise ValueError
-        root = self.snapshots.root_dir.resolve()
-        path = (root / (snapshot_id + ".json")).resolve()
-        if path.parent != root or path.stat().st_size > 16_000_000:
-            raise ValueError
-        data = json.loads(path.read_text(encoding="utf-8"))
-        owner = data.get("owner") if isinstance(data.get("owner"), dict) else None
-        if (data["ticket_id"] != ticket or data["snapshot_id"] != snapshot_id or data["sha256"] != digest
-                or self.snapshots._compute_manifest_digest(data["files"], data["deleted"], owner) != digest):
+        data = self.snapshots.manifest(snapshot_id, expected_digest=digest)
+        if data["ticket_id"] != ticket or (self.snapshots.storage_id and
+                (data.get("owner", {}).get("ticket_id") != ticket or data.get("complete") is not True)):
             raise ValueError
         return data
 

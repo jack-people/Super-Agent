@@ -78,7 +78,8 @@ class Application:
             output_root = prepare_storage(self.state_dir)
             if config.cross_node_enabled:
                 output_root = Path(config.shared_state_dir) / "out"
-            self.outputs = OutputStore(output_root)
+            storage_id = config.shared_storage_id if config.cross_node_enabled else ""
+            self.outputs = OutputStore(output_root, storage_id=storage_id)
             self._executor_configs = {config.executor_mode: config}
             self._executor_mode_file = self.state_dir / "executor-mode"
             if role == "all" and config.executor_mode != "simulation" and not config.cross_node_enabled:
@@ -187,7 +188,8 @@ class Application:
             self.workers = Workers(self.engine, self.state_dir / "workspaces", snapshot_dir=snapshot_dir,
                                    context_store=self.context_store)
             from ..runtime.tool_artifacts import ToolArtifacts
-            self.engine.router.artifacts = ToolArtifacts(snapshot_dir, lambda: self.workers.executor)
+            self.engine.router.artifacts = ToolArtifacts(snapshot_dir, lambda: self.workers.executor,
+                                                         storage_id=storage_id)
             from ..application.delivery import DeliveryReview
             self.delivery = DeliveryReview(self.engine, self.outputs)
             self.engine.delivery = self.delivery

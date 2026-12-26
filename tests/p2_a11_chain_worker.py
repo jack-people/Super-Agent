@@ -126,8 +126,8 @@ def mode_pre(root: Path, args):
         original = JITContextManager.save_progress_checkpoint
         chat = long_worker.LongScriptChat()
 
-        def hooked(self):
-            result = original(self)
+        def hooked(self, **kwargs):
+            result = original(self, **kwargs)
             if result.get("ok") and not ready.exists():
                 count = int(getattr(self, "_a11_ckpt", 0)) + 1
                 self._a11_ckpt = count
@@ -135,10 +135,10 @@ def mode_pre(root: Path, args):
                 # and can overlap the next executor request. Injecting in the
                 # shared model client races both calls and invalidates a reply.
                 if count == 10:
-                    status, result = http.request(
+                    status, response = http.request(
                         "POST", "/api/events",
                         _event("p2-a11-supplement", SUPPLEMENT_TEXT, THREAD_KEY, kind="comment"))
-                    info["supplement_result"] = {"status": status, "decision": result.get("decision")}
+                    info["supplement_result"] = {"status": status, "decision": response.get("decision")}
                 if count == CRASH_AFTER_ROUND:
                     info["main_requests"] = len(chat.main_requests)
                     info["review_calls"] = chat.review_calls
@@ -184,8 +184,9 @@ def mode_post(root: Path, args):
         task = app.store.task(task_id)["task"]
         result = json.loads(task.get("result") or "{}") if task.get("result") else {}
         worktree_app = ""
-        if result.get("worktree"):
-            candidate = Path(result["worktree"]) / "app.py"
+        if result.get("worktree") or (config.cross_node_enabled and task.get("workspace")):
+            candidate = (Path(task["workspace"]) / "repo" if config.cross_node_enabled
+                         else Path(result["worktree"])) / "app.py"
             if candidate.exists():
                 worktree_app = candidate.read_text(encoding="utf-8")
         report = {
@@ -206,8 +207,13 @@ def mode_post(root: Path, args):
             "mode": "post",
         }
         artifact = result.get("artifact")
-        if artifact and Path(artifact).exists():
-            full = json.loads(Path(artifact).read_text(encoding="utf-8"))
+        if artifact and (artifact.startswith("report:") or Path(artifact).exists()):
+            if artifact.startswith("report:"):
+                from super_agent.runtime.shared_storage import read_report
+                full = read_report(Path(config.artifact_store_dir), config.shared_storage_id,
+                                   artifact, result["sha256"], task_id)
+            else:
+                full = json.loads(Path(artifact).read_text(encoding="utf-8"))
             report["restore"] = full.get("context_restore") or {}
             report["shadow"] = full.get("context_shadow_compare") or {}
         (root / "post_report.json").write_text(

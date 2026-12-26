@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import time
 from uuid import uuid4
@@ -49,10 +48,11 @@ def main():
     a_volume, b_volume = prefix + "-a", prefix + "-b"
     pg_name, a_name, b_name = prefix + "-pg", prefix + "-node-a", prefix + "-node-b"
     password = secrets.token_urlsafe(32)
+    ledger_id = str(uuid4())
     pg_env, worker_env = output / "pg.env", output / "worker.env"
     pg_env.write_text(f"POSTGRES_USER=sa_p3\nPOSTGRES_PASSWORD={password}\n"
                       "POSTGRES_DB=super_agent_p3_test\n", encoding="ascii")
-    worker_env.write_text(f"PGPASSWORD={password}\n"
+    worker_env.write_text(f"PGPASSWORD={password}\nSUPER_AGENT_P3_LEDGER_ID={ledger_id}\n"
                           "SUPER_AGENT_P3_TEST_DATABASE_URL=postgresql://sa_p3@pg:5432/super_agent_p3_test\n"
                           "PYTHONUTF8=1\nPYTHONPATH=/src\n", encoding="ascii")
     containers = []
@@ -97,15 +97,17 @@ def main():
         ).stdout.strip()
         return container
 
+    def sql(statement):
+        return docker("exec", pg_name, "psql", "-XAt", "-U", "sa_p3", "-d", "super_agent_p3_test",
+                      "-v", "ON_ERROR_STOP=1", "-c", statement).stdout.strip()
+
     def budget(task_id):
-        ledger = shared_root / "shared" / "worker-budget.sqlite"
-        connection = sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)
-        try:
-            return list(connection.execute(
-                "SELECT count(*),coalesce(sum(tokens),0),coalesce(sum(nano_usd),0) "
-                "FROM charges WHERE task=?", (task_id,)).fetchone())
-        finally:
-            connection.close()
+        if not task_id.isalnum():
+            raise ValueError("invalid drill task")
+        row = sql("SELECT count(*),coalesce(sum(tokens),0),coalesce(sum(nano_usd),0) "
+                  "FROM budget_entries WHERE kind='charge' AND status='settled' AND role='executor' "
+                  f"AND task_id='{task_id}' AND ledger_id='{ledger_id}'")
+        return list(map(int, row.split("|")))
 
     def verify_block(reason, *, extra_mounts=()):
         code = """import os, pathlib, sys
@@ -116,6 +118,8 @@ from super_agent.bootstrap.application import Application
 from super_agent.domain.errors import UserError
 root = pathlib.Path('/p3/shared')
 cfg = replace(long_config(root / 'repo', restore=True), cross_node_enabled=True,
+              shared_storage_id=os.environ['SUPER_AGENT_P3_STORAGE_ID'],
+              postgres_budget_ledger_id=os.environ['SUPER_AGENT_P3_LEDGER_ID'],
               shared_state_dir=str(root), artifact_store_dir=str(root / 'snapshots'))
 try:
     app = Application(pathlib.Path('/p3/fault-probe-node'), cfg,
@@ -160,17 +164,27 @@ else:
             if time.monotonic() > deadline:
                 raise RuntimeError("isolated PostgreSQL did not become ready")
             time.sleep(1)
-        run_python("""import os, pathlib, sys
+        identity = run_python("""import os, pathlib, sys, psycopg
 sys.path.insert(0, '/src/tests')
 from super_agent.infrastructure.postgres_store import PostgresStore
-from super_agent.runtime.worker_budget import WorkerBudget
+from super_agent.infrastructure.postgres_budget import policy
+from super_agent.runtime.shared_storage import initialize_storage
+from super_agent.runtime.workspace_binding import read_repo_head
 from p2_long_task_worker import ensure_repo, long_config
 root = pathlib.Path('/p3/shared')
 (root/'snapshots').mkdir(parents=True)
 repo = ensure_repo(root, line_ending='lf')
 PostgresStore(os.environ['SUPER_AGENT_P3_TEST_DATABASE_URL']).close()
-WorkerBudget(root/'worker-budget.sqlite', 'fixture', long_config(repo, restore=True))
-""")
+cfg = long_config(repo, restore=True)
+with psycopg.connect(os.environ['SUPER_AGENT_P3_TEST_DATABASE_URL']) as db:
+    db.execute("INSERT INTO budget_ledgers VALUES(%s,1,'active','UTC',%s,now())",
+               (os.environ['SUPER_AGENT_P3_LEDGER_ID'], policy(cfg, cfg.executor_task_tokens)))
+print(initialize_storage(root, root/'snapshots', read_repo_head(repo)))
+""").strip()
+        if len(identity) != 32 or not identity.isalnum():
+            raise RuntimeError("invalid volume identity")
+        with worker_env.open("a", encoding="ascii") as handle:
+            handle.write(f"SUPER_AGENT_P3_STORAGE_ID={identity}\n")
         a_id = launch_node(a_name, a_volume, "pre")
         ready = shared_root / "ready.json"
         deadline = time.monotonic() + 150
@@ -187,6 +201,7 @@ WorkerBudget(root/'worker-budget.sqlite', 'fixture', long_config(repo, restore=T
         pre_budget = budget(before["task_id"])
         wiring_a = json.loads(run_python("import pathlib; print(pathlib.Path('/private/wiring.json').read_text())",
                                        volume=a_volume))
+        started = time.monotonic()
         b_id = launch_node(b_name, b_volume, "post")
         result = docker("wait", b_name, timeout=240).stdout.strip()
         if result != "0":
@@ -194,6 +209,7 @@ WorkerBudget(root/'worker-budget.sqlite', 'fixture', long_config(repo, restore=T
         wiring_b = json.loads(run_python("import pathlib; print(pathlib.Path('/private/wiring.json').read_text())",
                                        volume=b_volume))
         report = json.loads((shared_root / "post_report.json").read_text(encoding="utf-8"))
+        takeover_seconds = round(time.monotonic() - started, 3)
         post_budget = budget(before["task_id"])
         checks = {
             "distinct_containers": a_id != b_id,
@@ -201,6 +217,7 @@ WorkerBudget(root/'worker-budget.sqlite', 'fixture', long_config(repo, restore=T
             "postgresql_on_both": wiring_a["backend"] == wiring_b["backend"] == "postgresql",
             "shared_budget": wiring_a["budget_path"] == wiring_b["budget_path"],
             "budget_not_reset": pre_budget[0] > 0 and all(y >= x for x, y in zip(pre_budget, post_budget)),
+            "postgres_charges": [pre_budget[0], post_budget[0]] == [34, 50],
             "shared_output": wiring_a["output_path"] == wiring_b["output_path"],
             "node_b_restored": report.get("restore", {}).get("status") == "restored"
                                and report.get("restore", {}).get("restore_allowed") is True,
@@ -211,11 +228,24 @@ WorkerBudget(root/'worker-budget.sqlite', 'fixture', long_config(repo, restore=T
             "result_verified": report.get("worktree_app") == "def run():\n    return 'v2'\n",
             "shadow_equal": report.get("shadow", {}).get("diff") == 0,
         }
+        run_python("""from pathlib import Path
+from tests.p3_cross_node_worker import read_delivery
+import json
+root = Path('/p3')
+read_delivery(root, json.loads((root / 'ready.json').read_bytes())['task_id'])
+""")
+        checks["independent_reader"] = True
         report_bytes = (shared_root / "post_report.json").read_bytes()
         checks["fault_missing_artifact_store"] = hide_dependency(
             "snapshots", "artifact_snapshot_store=unreachable")
-        checks["fault_missing_budget_ledger"] = hide_dependency(
-            "worker-budget.sqlite", "budget_ledger=unreachable")
+        checks["fault_missing_marker"] = hide_dependency(
+            "out/.super-agent-output-v1.json", "storage_identity=storage_identity_or_baseline_mismatch")
+        sql("UPDATE budget_ledgers SET state='frozen'")
+        try:
+            verify_block("budget_ledger=postgres_budget_unavailable")
+            checks["fault_frozen_budget"] = True
+        finally:
+            sql("UPDATE budget_ledgers SET state='active'")
         # Mask the baseline only in a fresh node's mount namespace. Moving a
         # Git directory on a Windows Docker bind mount can fail due to handles.
         empty_baseline = output / "empty-baseline"
@@ -235,6 +265,7 @@ WorkerBudget(root/'worker-budget.sqlite', 'fixture', long_config(repo, restore=T
             and (shared_root / "post_report.json").read_bytes() == report_bytes)
         (output / "result.json").write_text(json.dumps({
             "passed": all(checks.values()), "checks": checks, "budget_before": pre_budget,
+            "takeover_seconds": takeover_seconds,
             "budget_after": post_budget, "topology": "two containers; one Docker host"
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         for name, passed in checks.items():

@@ -16,6 +16,7 @@ from ..application.projects import verify_project_binding
 from ..domain.mandates import verify_mandate
 from ..domain.errors import UserError
 from .cross_node import cross_node_shared_checks
+from .shared_storage import publish_report, read_file, read_report
 from .context.storage import InstructionLeaseLost
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
@@ -578,7 +579,14 @@ class Workers:
 
         if _stop_if_not_owner():
             return
-        if session:
+        if getattr(self.engine.config, "cross_node_enabled", False):
+            try:
+                self._verify_workspace(task, directory, result)
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
+                if _stop_if_not_owner():
+                    return
+                result = {"status": "blocked", "error": f"shared_artifact_unverified[{type(exc).__name__}]"}
+        elif session:
             self._verify_workspace(task, directory, result)
         mark_timing('finish_start')
         self.engine.finish(
@@ -594,7 +602,10 @@ class Workers:
     def _verify_workspace(self, task, directory, result):
         if result.get("workspace") and result["workspace"] != str(directory):
             raise RuntimeError("workspace owner mismatch")
-        if result.get("status") not in ("ready_for_review", "accepted") or not result.get("result"):
+        shared = getattr(self.engine.config, "cross_node_enabled", False)
+        if result.get("status") not in ("ready_for_review", "accepted"):
+            return
+        if not result.get("result") and not shared:
             return
         meta = json.loads(result["result"])
         if not isinstance(meta, dict):
@@ -604,12 +615,28 @@ class Workers:
                 path = directory / expected
                 if Path(meta[key]).resolve() != path.absolute() or not path.exists():
                     raise RuntimeError("artifact owner mismatch")
-        if meta.get("artifact") and meta.get("sha256") != hashlib.sha256((directory / "report.json").read_bytes()).hexdigest():
-            raise RuntimeError("report digest mismatch")
+        if shared and (not meta.get("snapshot_id") or not meta.get("artifact") or not result.get("workspace")):
+            raise RuntimeError("missing shared delivery")
+        if meta.get("artifact"):
+            content = read_file(directory / "report.json", 16_000_000)
+            if meta.get("sha256") != hashlib.sha256(content).hexdigest():
+                raise RuntimeError("report digest mismatch")
         if any(meta.get(k) for k in ("snapshot_id", "snapshot_sha256", "snapshot_uri")):
             artifacts = self.engine.router.artifacts
             manifest = artifacts.manifest(task["id"], meta["snapshot_id"], meta["snapshot_sha256"])
-            expected = artifacts.snapshots.root_dir / (meta["snapshot_id"] + ".json")
+            store = artifacts.snapshots
             if (manifest.get("request_id") != f"{task['id']}:{task['assignment_id']}"
-                    or Path(meta["snapshot_uri"]).resolve() != expected.resolve()):
+                    or meta["snapshot_uri"] != store.uri(meta["snapshot_id"])):
                 raise RuntimeError("snapshot owner mismatch")
+            if shared:
+                if (manifest.get("scope") != "full" or manifest.get("attempt") != task["attempt"]
+                        or not store.storage_id or store.storage_id != self.engine.config.shared_storage_id):
+                    raise RuntimeError("shared snapshot scope mismatch")
+                uri = publish_report(store.root_dir, store.storage_id, content, meta["sha256"])
+                report = read_report(store.root_dir, store.storage_id, uri, meta["sha256"], task["id"])
+                if any(report.get(k) != meta[k] for k in ("snapshot_id", "snapshot_uri", "snapshot_sha256")):
+                    raise RuntimeError("report snapshot mismatch")
+                meta["artifact"] = uri
+                meta["snapshot_request_id"] = manifest["request_id"]
+                meta.pop("worktree", None)
+                result["result"] = json.dumps(meta, ensure_ascii=False)

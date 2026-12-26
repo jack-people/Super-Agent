@@ -189,6 +189,7 @@ class Config:
     context_takeover_enabled: bool = False
     cross_node_enabled: bool = False
     shared_state_dir: str = ""
+    shared_storage_id: str = ""
     # V0.5 Section 5 Separation of Compute, State, and Environment
     runtime_role: str = "all"
     artifact_store_dir: str = ""
@@ -698,6 +699,9 @@ class Config:
             raise UserError("context_session_retention_seconds must be a number in (0, 2592000]")
         if not isinstance(self.shared_state_dir, str):
             raise UserError("shared_state_dir must be a string")
+        if not isinstance(self.shared_storage_id, str) or (
+                self.shared_storage_id and not re.fullmatch("[0-9a-f]{32}", self.shared_storage_id)):
+            raise UserError("shared_storage_id must be a lowercase storage ID")
         required_checks = self.context_required_checks
         if isinstance(required_checks, str) or not isinstance(required_checks, (tuple, list)):
             raise UserError("context_required_checks must be a list of check profile IDs")

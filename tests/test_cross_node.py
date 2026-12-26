@@ -18,6 +18,8 @@ from super_agent.config import Config
 from super_agent.domain.errors import UserError
 from super_agent.runtime.cross_node import cross_node_preflight, explain_preflight
 from super_agent.runtime.worker_budget import BudgetExceeded, WorkerBudget
+from super_agent.runtime.shared_storage import initialize_storage
+from super_agent.runtime.workspace_binding import read_repo_head
 from super_agent.runtime.workers import Workers
 from scripts import verify_cross_node
 
@@ -33,6 +35,8 @@ class CrossNodeTests(unittest.TestCase):
             context_restore_enabled=True, context_takeover_enabled=True,
         )
         base.update(overrides)
+        if hasattr(self, "storage_id"):
+            base["shared_storage_id"] = self.storage_id
         return Config(**base)
 
     def _shared(self, root: Path, *, valid=True):
@@ -48,6 +52,7 @@ class CrossNodeTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(baseline), "-c", "user.name=Test",
                             "-c", "user.email=test@example.invalid", "commit",
                             "--allow-empty", "-m", "baseline"], check=True, capture_output=True)
+            self.storage_id = initialize_storage(state, artifacts, read_repo_head(baseline))
         else:
             con = sqlite3.connect(state / "worker-budget.sqlite")
             try:
@@ -75,6 +80,27 @@ class CrossNodeTests(unittest.TestCase):
             probe.assert_called_once_with("postgresql://db.invalid/sa")
             self.assertTrue(result["ok"], explain_preflight(result))
             self.assertEqual(result["status"], "ready")
+            with patch("super_agent.runtime.cross_node.publish_once", side_effect=OSError("unsupported")):
+                blocked = cross_node_preflight(cfg, dsn="invalid")
+                self.assertIn("artifact_snapshot_store=directory_not_read_write", explain_preflight(blocked))
+            self.assertFalse(list(artifacts.glob(".sa-preflight-*")))
+
+    def test_writable_substitute_volume_and_different_baseline_block_startup(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, artifacts, baseline = self._shared(root)
+            cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
+                               artifact_store_dir=str(artifacts), workspace_root=str(baseline))
+            original = artifacts.rename(root / "elsewhere")
+            artifacts.mkdir()
+            self.assertIn("storage_identity", cross_node_preflight(cfg, dsn="invalid")["blocked"])
+            self.assertFalse(list(artifacts.iterdir()))
+            artifacts.rmdir()
+            original.rename(artifacts)
+            subprocess.run(["git", "-C", str(baseline), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", "commit",
+                            "--allow-empty", "-m", "new baseline"], check=True, capture_output=True)
+            self.assertIn("storage_identity", cross_node_preflight(cfg, dsn="invalid")["blocked"])
 
     def test_each_missing_dependency_blocks_explainably(self):
         with TemporaryDirectory(prefix="sa-s6-") as tmp:
@@ -162,6 +188,32 @@ class CrossNodeTests(unittest.TestCase):
             with self.assertRaises(UserError):
                 Workers(engine, node / "workspaces", executor=Mock())
 
+    def test_resume_ignores_a_private_worktree_even_if_the_same_path_exists(self):
+        from tests.p1_test_paths import cleanup_temporary_directory, short_temporary_directory
+        from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
+        temp = short_temporary_directory("sa-volume-")
+        self.addCleanup(cleanup_temporary_directory, temp)
+        root = Path(temp.name).resolve()
+        state, artifacts, baseline = self._shared(root)
+        config = self._config(cross_node_enabled=True, shared_state_dir=str(state),
+                              artifact_store_dir=str(artifacts), workspace_root=str(baseline))
+        executor = OpenSandboxExecutor(config, client=Mock())
+        item = executor.snapshot_store.capture_bundle(
+            {"app.py": b"verified\n"}, set(), read_repo_head(baseline),
+            ticket="ticket-a", assignment="first", attempt=1, binding=None)
+        wrong = root / "untrusted"
+        wrong.mkdir()
+        (wrong / "app.py").write_bytes(b"wrong\n")
+        task = dict(id="ticket-b", resume_source="ticket-a", previous_worktree=str(wrong), attempt=1,
+                    previous_snapshot_id=item["snapshot_id"], previous_snapshot_digest=item["sha256"],
+                    resume_required=True)
+        with self.assertRaises(UserError):
+            executor._prepare_worktree(dict(task, previous_snapshot_digest="f" * 64), root / "blocked")
+        self.assertFalse((root / "blocked/repo").exists())
+        worktree, _ = executor._prepare_worktree(task, root / "verified")
+        self.assertEqual((worktree / "app.py").read_bytes(), b"verified\n")
+        self.assertEqual((wrong / "app.py").read_bytes(), b"wrong\n")
+
     def test_worker_blocks_when_shared_artifact_path_disappears_after_startup(self):
         with TemporaryDirectory(prefix="sa-s6-") as tmp:
             root = Path(tmp)
@@ -230,6 +282,27 @@ class CrossNodeTests(unittest.TestCase):
                         self.assertEqual(verify_cross_node.main(), 2)
                     self.assertEqual(preflight.call_count, 2)
                     self.assertIn(expected, stdout.getvalue())
+
+    def test_provisioning_cli_is_explicit_and_repeatable(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, baseline = self._shared(root)
+            state, artifacts = root / "state-two", root / "snapshots-two"
+            state.mkdir()
+            artifacts.mkdir()
+            config = self._config(shared_state_dir=str(state), workspace_root=str(baseline),
+                                  artifact_store_dir=str(artifacts))
+            params = asdict(config)
+            params["shared_storage_id"] = ""
+            config_file = root / "deploy.json"
+            config_file.write_text(json.dumps(params), encoding="utf-8")
+            args = ["verify_cross_node", "--config", str(config_file), "--initialize-storage"]
+            with patch("sys.argv", args):
+                for _ in range(2):
+                    with redirect_stdout(StringIO()) as stdout:
+                        self.assertEqual(verify_cross_node.main(), 0)
+                    self.assertEqual(json.loads(stdout.getvalue())["shared_storage_id"],
+                                     initialize_storage(state, artifacts, read_repo_head(baseline)))
 
 
 if __name__ == "__main__":

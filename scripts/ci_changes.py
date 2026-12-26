@@ -109,7 +109,9 @@ FEATURES = (
     ("*/runtime/*sandbox* scripts/opensandbox* scripts/verify_opensandbox*",
      "sandbox_start sandbox_session sandbox_replacement sandbox_pipe_recovery"),
     ("*/runtime/*workspace* */runtime/executors.py", "workspace_binding agy_executor p1_assignment_ownership"),
-    ("*/runtime/cross_node.py scripts/verify_cross_node*", "cross_node p3_cross_node"),
+    ("*/runtime/cross_node.py scripts/verify_cross_node* */runtime/shared_storage.py */runtime/workspace_snapshot.py "
+     "*/runtime/output_store.py */runtime/tool_artifacts.py",
+     "shared_storage storage_layout cross_node p3_cross_node delivery authorization_chain workspace_binding tool_planning"),
     ("*/watchdog/*", "watchdog_semantic_nudge escalation_reporting"),
     ("*/tools/* tests/tool_test_support.py", "tool_registry tool_batches_06_07"),
     ("*/tools/analysis/* */tools/mcp/*", "navigation_mcp"),

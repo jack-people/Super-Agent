@@ -69,6 +69,8 @@ from .context.config import settings_from_config
 from .context.manager import JITContextManager
 from .context import workflow
 from .worker_checks import basic_checks
+from .workspace_binding import read_repo_head
+from .shared_storage import SharedCheckpointError
 from .context.models import Checkpoint
 from .context.storage import ContextStore
 from .context.tools import register_context_tools
@@ -315,19 +317,28 @@ class DirectModelExecutor(OpenSandboxExecutor):
         ref = str(checkpoint.snapshot_ref or "") if checkpoint is not None else ""
         expected = str(checkpoint.snapshot_sha256 or "") if checkpoint is not None else ""
         reconciled = False
-        if latest_snapshot and latest_ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES) and latest_snapshot != expected:
+        shared = getattr(getattr(self, "config", None), "cross_node_enabled", False)
+        newer_step = not shared or checkpoint is None or int(latest.get("revision", -1)) >= checkpoint.revision
+        if newer_step and latest_snapshot and latest_ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES) and (
+                latest_snapshot != expected or (shared and not ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES))):
             # The state committed a step but the process died before the checkpoint row
             # was updated; the committed step carries the restorable shared snapshot.
             ref = latest_ref
             expected = latest_snapshot
             reconciled = True
         if checkpoint is None and not ref:
+            if shared and (latest_snapshot or state.completed_steps):
+                raise RuntimeError("context_resume_blocked[snapshot_mismatch]: missing committed step")
             # Interrupted before the first checkpoint: only verify budget continuity.
             return checkpoint
+        if shared and (not expected or not ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES)):
+            raise RuntimeError("context_resume_blocked[snapshot_mismatch]: missing portable checkpoint")
         baseline_restore = ref.startswith("workspace_snapshot:sha256:")
         if baseline_restore:
             baseline_files = self._baseline_upload_files(task)
-            if snapshot(baseline_files) != expected:
+            if snapshot(baseline_files) != expected or (shared and (
+                    ref != "workspace_snapshot:sha256:" + expected
+                    or snapshot(self._collect_upload_files(repo_worktree)) != expected)):
                 raise RuntimeError(
                     "context_resume_blocked[snapshot_mismatch]: baseline restore point does not match checkpoint hash")
         elif ref.startswith("workspace_snapshot:"):
@@ -348,7 +359,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
                             "expected_base_commit": binding.base_commit,
                             "expected_binding_version": binding.binding_version,
                         })
-            self._reset_worktree(repo_worktree)
+            if shared:
+                restore_kwargs["expected_head"] = read_repo_head(repo_worktree, git_bin=self.git)
+            else:
+                self._reset_worktree(repo_worktree)
             try:
                 self.snapshot_store.restore(snapshot_id, repo_worktree, **restore_kwargs)
             except Exception as exc:
@@ -539,6 +553,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 task = dict(task, reuse_existing_workspace=True, follow_up_events=list(state["events"]))
                 heartbeat()
 
+        except SharedCheckpointError as exc:
+            return {"status": "blocked", "error": str(exc)}
         finally:
             self._jit_managers.pop((str(task["id"]), str(task.get("assignment_id") or "")), None)
 
@@ -652,12 +668,17 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if tracked:
             workflow.bind(jit_manager, task["requirements"])
         mark_timing("worktree_start")
-        repo_worktree, branch = self._prepare_worktree(task, workspace)
-        mark_timing("worktree_ready")
-        if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
-            resume_plan["checkpoint"] = self._restore_resume_state(
-                jit_manager, repo_worktree, task,
-                checkpoint=None if resume_plan.get("no_checkpoint") else resume_plan.get("checkpoint"))
+        try:
+            repo_worktree, branch = self._prepare_worktree(task, workspace)
+            mark_timing("worktree_ready")
+            if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
+                resume_plan["checkpoint"] = self._restore_resume_state(
+                    jit_manager, repo_worktree, task,
+                    checkpoint=None if resume_plan.get("no_checkpoint") else resume_plan.get("checkpoint"))
+        except (OSError, ValueError, RuntimeError) as exc:
+            if self.config.cross_node_enabled and (task.get("resume_required") or resume_plan.get("status") == "resumed"):
+                raise SharedCheckpointError("shared_workspace_restore_blocked") from exc
+            raise
         user_prompt = self._build_prompt(task, workspace=workspace)
         if self.config.executor_review_enabled:
             (workspace / "acceptance.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2),
@@ -685,6 +706,31 @@ class DirectModelExecutor(OpenSandboxExecutor):
         env = self._build_env()
         mark_timing("collect_start")
         upload_bundle = self._collect_upload_files(repo_worktree)
+        shared = self.config.cross_node_enabled
+        if shared:
+            head = read_repo_head(repo_worktree, git_bin=self.git)
+            tracked = set(subprocess.run(
+                [self.git, "-C", str(repo_worktree), "ls-tree", "-rz", "--name-only", head],
+                capture_output=True, check=True, timeout=15).stdout.decode().split("\0")) - {""}
+            binding = self._binding(task)
+            previous_bundle = {}
+
+        def shared_checkpoint(files):
+            digest = snapshot(files)
+            try:
+                if previous_bundle.get("digest") == digest:
+                    item = previous_bundle["item"]
+                    self.snapshot_store.manifest(item["snapshot_id"], expected_digest=item["sha256"],
+                                                 expected_ticket_id=task["id"])
+                else:
+                    item = self.snapshot_store.capture_bundle(
+                        files, tracked, head, ticket=task["id"], attempt=task["attempt"],
+                        assignment=task["assignment_id"], binding=binding)
+                    previous_bundle.update(digest=digest, item=item)
+            except (OSError, ValueError) as exc:
+                raise SharedCheckpointError("shared_workspace_checkpoint_unavailable") from exc
+            return digest, "workspace_snapshot:" + item["snapshot_id"]
+
         mark_timing("upload_bundle_ready", bundle=upload_bundle)
         if self.config.executor_review_enabled:
             state_for_review.setdefault("baseline", upload_bundle)
@@ -1006,6 +1052,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     candidate.client.upload_files(candidate_handle.sandbox_id, baseline)
                     return baseline
                 restore_kwargs: dict[str, Any] = {}
+                if self.config.cross_node_enabled:
+                    restore_kwargs["expected_head"] = read_repo_head(repo_worktree, git_bin=self.git)
                 if task.get("id"):
                     restore_kwargs["expected_ticket_id"] = str(task["id"])
                     if str(task.get("project_id") or "").strip():
@@ -1438,12 +1486,35 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     return {"verifiable": True, "applied": str(args.get("path") or "") not in files}
                 return {"verifiable": False, "applied": False}
 
+            def progress_workspace():
+                from ..tools.permissions import revalidate_permissions
+                files = upload_bundle
+                if controller.started:
+                    error, files = _read_current_files("progress_checkpoint")
+                    if error:
+                        raise SandboxInvalid(error)
+                permissions, reason = revalidate_permissions(context)
+                removed = upload_bundle.keys() - files.keys()
+                if reason or "workspace.read" not in permissions:
+                    raise SharedCheckpointError("shared_checkpoint_read_denied")
+                if "workspace.write" not in permissions and any(upload_bundle.get(k) != v for k, v in files.items()):
+                    raise SharedCheckpointError("shared_checkpoint_write_denied")
+                if removed and ("workspace.delete" not in permissions
+                                or not removed <= context.extras.get("deleted_paths", set())):
+                    raise SharedCheckpointError("shared_checkpoint_delete_denied")
+                return shared_checkpoint(files)
+
             def prepare_step_commit(evidence: dict[str, Any]) -> str:
                 """Sync the sandbox worktree and capture the shared snapshot BEFORE state commit.
 
                 The committed step records this snapshot ref, so a crash between the state
                 commit and the checkpoint row update can still be restored exactly.
                 """
+                if shared:
+                    digest, ref = progress_workspace()
+                    if evidence.get("snapshot_sha256") != digest:
+                        raise SandboxInvalid("shared_snapshot_content_mismatch")
+                    return ref
                 if self.snapshot_store is None:
                     return ""
                 error, files = _read_current_files("step_commit")
@@ -1475,7 +1546,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 # snapshot ref of this step is the workspace content hash itself so the
                 # checkpoint stays restorable (restore of the baseline + verification).
                 if not changes.get("changed_files") and snapshot(self._collect_upload_files(repo_worktree)) == snapshot(files):
-                    return f"workspace_snapshot_sha256:{snapshot(files)}"
+                    return f"workspace_snapshot:sha256:{snapshot(files)}"
                 return ""
 
             def commit_step_snapshot(finalized: dict[str, Any]) -> None:
@@ -1708,6 +1779,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         verify_intent=verify_intent if jit_manager is not None else None,
                         on_step_committed=commit_step_snapshot if jit_manager is not None else None,
                         prepare_step_commit=prepare_step_commit if jit_manager is not None else None,
+                        progress_workspace=progress_workspace if shared else None,
                         initial_messages=restore_initial_messages,
                     )
                 except (ModelWorkerError, ModelOutputTruncated) as exc:
@@ -1799,12 +1871,15 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 snapshot_sha256=final_snapshot, file_hashes=final_hashes,
             )
             report_verification = jit_manager.verification_report()
-            jit_manager.save_checkpoint(
-                snapshot_sha256=final_snapshot, snapshot_ref=f"worktree:{branch}",
+            final_ref = shared_checkpoint(worktree_files)[1] if shared else f"worktree:{branch}"
+            saved = jit_manager.save_checkpoint(
+                snapshot_sha256=final_snapshot, snapshot_ref=final_ref,
                 evidence=[report_verification],
                 pending=[{"status": "confirmed" if delivery_gate.get("ok") else "unverified",
                           "result": delivery_gate}],
             )
+            if shared and not saved.get("ok"):
+                raise SharedCheckpointError("shared_delivery_checkpoint_rejected")
         else:
             report_verification = verification or {"status": "not_verified"}
 
@@ -2027,6 +2102,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if returncode == 0:
             self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
                                          include_unchanged=True)
+            if shared and (not report.get("snapshot_id")
+                           or report["snapshot_id"] != previous_bundle.get("item", {}).get("snapshot_id")):
+                return {"status": "blocked", "error": "shared_delivery_snapshot_unverified"}
         result = SimulatedExecutor._write_report(
             workspace,
             task,

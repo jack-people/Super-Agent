@@ -298,6 +298,7 @@ def run_tool_loop(
     verify_intent: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     on_step_committed: Callable[[dict[str, Any]], None] | None = None,
     prepare_step_commit: Callable[[dict[str, Any]], str] | None = None,
+    progress_workspace: Callable[[], tuple[str, str]] | None = None,
     initial_messages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Drive model -> tool -> model turns until a final answer, step cap, deadline or cancel.
@@ -803,9 +804,16 @@ def run_tool_loop(
                 settings = context_manager.settings
                 if bool(getattr(settings, "shadow_rebuild_enabled", False)) or bool(
                         getattr(settings, "restore_enabled", False)):
-                    context_manager.save_progress_checkpoint()
+                    if progress_workspace:
+                        saved = context_manager.save_progress_checkpoint(workspace=progress_workspace())
+                        if not saved.get("ok"):
+                            from .shared_storage import SharedCheckpointError
+                            raise SharedCheckpointError("shared_progress_checkpoint_rejected")
+                    else:
+                        context_manager.save_progress_checkpoint()
             except Exception:
-                pass
+                if progress_workspace:
+                    raise
         if context_manager is not None and executed_side_effects:
             try:
                 if context_manager.state.instruction_version != version_at_request:
@@ -820,6 +828,8 @@ def run_tool_loop(
                 try:
                     snapshot_ref = str(prepare_step_commit(evidence) or "")
                 except Exception:
+                    if progress_workspace:
+                        raise
                     snapshot_ref = ""
             finalized = context_manager.finalize_step(
                 verification=evidence, snapshot_sha256=str(evidence.get("snapshot_sha256") or ""),

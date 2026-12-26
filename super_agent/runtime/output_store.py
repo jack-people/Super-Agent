@@ -1,5 +1,8 @@
 """Publish only the verified exportable snapshot, never the worker's repository."""
+from contextlib import nullcontext
+import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -7,6 +10,7 @@ import zipfile
 
 from ..application.context_builder import redact_sensitive_text
 from ..domain.errors import UserError
+from .shared_storage import check_volume, directory, read_file, redirected, sync_dir, write_file
 from .workspace_snapshot import safe_relative_posix_path
 
 
@@ -14,16 +18,59 @@ def archive_bytes(files):
     if not files:
         raise UserError("没有可导出的安全文件。")
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(buf, "w") as archive:
         for name in sorted(files):
-            archive.writestr(name, files[name])
+            rel = safe_relative_posix_path(name)
+            if not rel or rel.as_posix() != name:
+                raise UserError("快照包含不安全的文件名。")
+            # Stable bytes across OS, clock and zlib versions. The snapshot is size bounded.
+            entry = zipfile.ZipInfo(name)
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            archive.writestr(entry, files[name])
     return buf.getvalue()
 
 
 class OutputStore:
-    def __init__(self, root):
-        self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+    def __init__(self, root, *, storage_id=""):
+        self.storage_id = storage_id
+        self.root = Path(root).absolute() if storage_id else Path(root).resolve()
+        if not storage_id:
+            self.root.mkdir(parents=True, exist_ok=True)
+        self._check()
+
+    def _check(self):
+        if self.storage_id:
+            commit = check_volume(self.root.parent, "state", self.storage_id)
+            check_volume(self.root, "output", self.storage_id, commit)
+        else:
+            directory(self.root)
+
+    @staticmethod
+    def _verify(root, objects, *, editable_copy=False):
+        directory(root)
+        # A single-node project/ is the user's editable copy. Only the
+        # published ZIP and manifest are authoritative on subsequent opens.
+        if editable_copy:
+            directory(root / "project")
+        expected = {name for name in objects if not (editable_copy and name.startswith("project/"))}
+        folders = {parent.as_posix() for name in expected for parent in Path(name).parents if parent.parts}
+        pending = [root]
+        while pending:
+            for item in pending.pop().iterdir():
+                rel = item.relative_to(root).as_posix()
+                if redirected(item):
+                    raise UserError("交付目录包含重定向。")
+                if editable_copy and rel == "project":
+                    continue
+                if rel in folders and item.is_dir():
+                    pending.append(item)
+                elif rel in expected and read_file(item, len(objects[rel])) == objects[rel]:
+                    expected.remove(rel)
+                else:
+                    raise UserError("交付文件校验失败，未覆盖。")
+        if expected:
+            raise UserError("交付文件缺失，未覆盖。")
 
     def publish(self, goal, work_id, number, ticket, digest, files, *, guard=None):
         if (not all(re.fullmatch("[a-f0-9]{32}", value) for value in (work_id, ticket))
@@ -31,33 +78,39 @@ class OutputStore:
             raise UserError("交付版本信息无效。")
         title = re.sub(r"[^\w-]+", "-", redact_sensitive_text(goal, max_chars=120))[:32].strip("-_") or "项目"
         project = self.root / f"{title}-{work_id[:8]}"
-        version = project / f"v{number:03d}-{ticket[:8]}-{digest[:8]}"
-        if version.resolve() != version:
-            raise UserError("输出路径含有重定向，已停止导出。")
-        if version.exists():
-            if not (version / "project").is_dir() or not (version / "delivery.zip").is_file():
-                raise UserError("交付目录已存在且内容不完整，未覆盖。")
-            return version
+        version = project / f"v{number:03d}-{ticket[:8]}-{digest[:12]}"
+        self._check()
+        package = archive_bytes(files)
+        objects = {"delivery.zip": package, **{"project/" + name: content for name, content in files.items()}}
+        record = {"format": 1, "ticket": ticket, "work": work_id, "version": number, "snapshot_sha256": digest,
+                  "files": {name: {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+                            for name, content in objects.items()}}
+        objects["manifest.json"] = json.dumps(record, sort_keys=True, ensure_ascii=False).encode()
         project.mkdir(exist_ok=True)
+        directory(project)
+        sync_dir(self.root)
         with tempfile.TemporaryDirectory(dir=project, prefix=".staging-") as tmp:
             stage = Path(tmp) / "bundle"
-            stage.mkdir()
-            (stage / "delivery.zip").write_bytes(archive_bytes(files))
-            for name, content in files.items():
-                rel = safe_relative_posix_path(name)
-                if not rel or rel.as_posix() != name or ":" in name or any(
-                        p.endswith((" ", ".")) or re.fullmatch(r"(?i)(?:con|aux|prn|nul|com\d|lpt\d)(?:\..*)?", p)
-                        for p in rel.parts):
-                    raise UserError("快照包含不安全的文件名。")
-                target = stage / "project" / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with target.open("xb") as handle:
-                    handle.write(content)
-            from contextlib import nullcontext
+            if not version.exists():
+                stage.mkdir()
+                for name, content in objects.items():
+                    target = stage / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    write_file(target, content)
+                parents = {parent for name in objects for parent in (stage / name).parents
+                           if parent.is_relative_to(stage)}
+                for parent in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+                    sync_dir(parent)
+                self._verify(stage, objects)
             with guard() if guard else nullcontext():
-                if version.exists():
-                    if not (version / "project").is_dir() or not (version / "delivery.zip").is_file():
-                        raise UserError("交付目录已存在且内容不完整，未覆盖。")
-                    return version
-                stage.rename(version)
+                self._check()
+                directory(project)
+                if not version.exists() and stage.exists():
+                    try:
+                        stage.rename(version)
+                    except OSError:
+                        if not version.exists():
+                            raise
+            sync_dir(project)
+            self._verify(version, objects, editable_copy=not self.storage_id)
         return version

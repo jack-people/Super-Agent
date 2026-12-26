@@ -1911,7 +1911,7 @@ class JITContextManager:
             fresh_boundary=fresh_boundary,
         )
 
-    def save_progress_checkpoint(self) -> dict[str, Any]:
+    def save_progress_checkpoint(self, *, workspace: tuple[str, str] | None = None) -> dict[str, Any]:
         """Persist a consistent boundary after a completed tool group (shadow/restore only)."""
         if self.session_log is None or not self.task_id:
             return {"ok": False, "skipped": "session_log_disabled"}
@@ -1949,8 +1949,8 @@ class JITContextManager:
         history_ref = self._store_history_artifact(history)
         return self._save_checkpoint_record(
             history_ref=history_ref,
-            snapshot_sha256=str(previous.snapshot_sha256) if previous is not None else "",
-            snapshot_ref=str(previous.snapshot_ref) if previous is not None else "",
+            snapshot_sha256=workspace[0] if workspace else (str(previous.snapshot_sha256) if previous else ""),
+            snapshot_ref=workspace[1] if workspace else (str(previous.snapshot_ref) if previous else ""),
             cursor=None,
             evidence=list(previous.evidence) if previous is not None else [],
             pending=list(previous.pending) if previous is not None else [],

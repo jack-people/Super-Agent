@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from .shared_storage import check_volume, publish_once
+
 
 def _shared_path_ok(path: str, *, role: str, directory: bool = True,
                     writable: bool = False) -> dict[str, Any]:
@@ -39,12 +41,18 @@ def _shared_path_ok(path: str, *, role: str, directory: bool = True,
         return {"ok": False, "reason": "unreachable", "role": role, "path": value}
     if writable:
         try:
-            with tempfile.TemporaryFile(dir=candidate, prefix=".sa-preflight-") as probe:
-                probe.write(b"super-agent")
-                probe.seek(0)
-                if probe.read() != b"super-agent":
-                    raise OSError("probe mismatch")
-        except OSError:
+            with tempfile.TemporaryDirectory(dir=candidate, prefix=".sa-preflight-") as probe:
+                root = Path(probe)
+                if role == "artifact_snapshot_store":
+                    publish_once(root / "probe", b"super-agent")
+                else:
+                    path = root / "probe"
+                    path.write_bytes(b"super-agent")
+                    if role == "delivery_store":
+                        path = path.rename(root / "published")
+                    if path.read_bytes() != b"super-agent":
+                        raise OSError("probe mismatch")
+        except (OSError, ValueError):
             return {"ok": False, "reason": "directory_not_read_write", "role": role, "path": value}
     return {"ok": True, "role": role, "path": value}
 
@@ -170,14 +178,28 @@ def cross_node_shared_checks(config: Any, *, baseline_path: str | None = None, l
     state = _shared_path_ok(getattr(config, "shared_state_dir", ""),
                             role="shared_state", writable=True)
     root = Path(state["path"]) if state.get("ok") else None
+    baseline = _baseline_ok(str(baseline_path or getattr(config, "workspace_root", "") or ""))
+    artifacts = _shared_path_ok(getattr(config, "artifact_store_dir", ""),
+                                role="artifact_snapshot_store", writable=True)
+    storage_id = getattr(config, "shared_storage_id", "")
+    output = _shared_path_ok(str(root / "out") if root else "", role="delivery_store", writable=True)
+    try:
+        if not storage_id or not root or not artifacts["ok"] or not baseline["ok"]:
+            raise ValueError
+        for path, role in ((root, "state"), (root / "out", "output"), (Path(artifacts["path"]), "artifacts")):
+            check_volume(path, role, storage_id, baseline["commit"])
+        identity = {"ok": True, "id": storage_id}
+    except (ValueError, TypeError, OSError, RecursionError):
+        identity = {"ok": False, "reason": "storage_identity_or_baseline_mismatch"}
     return {
         "shared_state": state,
-        "artifact_snapshot_store": _shared_path_ok(
-            getattr(config, "artifact_store_dir", ""), role="artifact_snapshot_store", writable=True),
+        "storage_identity": identity,
+        "delivery_store": output,
+        "artifact_snapshot_store": artifacts,
         "budget_ledger": (_postgres_budget_ok(config, root, ledger, dsn)
                           if getattr(config, "postgres_budget_ledger_id", "") else
                           _ledger_ok(str(root / "worker-budget.sqlite") if root is not None else "")),
-        "fixed_baseline": _baseline_ok(str(baseline_path or getattr(config, "workspace_root", "") or "")),
+        "fixed_baseline": baseline,
     }
 
 

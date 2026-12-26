@@ -313,7 +313,8 @@ class ConfiguredProcessExecutor:
             raise UserError("configured executor executable was not found")
         art_dir = (getattr(config, "artifact_store_dir", "") or "").strip()
         self.snapshot_store: WorkspaceSnapshotStore | None = (
-            WorkspaceSnapshotStore(Path(art_dir)) if art_dir else None
+            WorkspaceSnapshotStore(Path(art_dir), storage_id=config.shared_storage_id
+                                   if getattr(config, "cross_node_enabled", False) else "") if art_dir else None
         )
 
     def set_snapshot_dir(self, path: Path) -> None:
@@ -362,7 +363,8 @@ class ConfiguredProcessExecutor:
         *,
         include_unchanged: bool = False,
     ) -> None:
-        if self.snapshot_store is None or not git_changes.get("changed_files"):
+        if self.snapshot_store is None or not (git_changes.get("changed_files") or
+                                               include_unchanged and getattr(self.snapshot_store, "storage_id", "")):
             return
         try:
             binding = self._binding(task)
@@ -838,7 +840,8 @@ class ConfiguredProcessExecutor:
         try:
             prev_wt = task.get("previous_worktree")
             prev_wt_path = Path(prev_wt) if prev_wt else None
-            local_source = bool(prev_wt_path and prev_wt_path.is_dir())
+            shared = getattr(getattr(self, "config", None), "cross_node_enabled", False)
+            local_source = bool(not shared and prev_wt_path and prev_wt_path.is_dir())
             if bound and local_source:
                 try:
                     verified_linked_worktree(
@@ -867,6 +870,12 @@ class ConfiguredProcessExecutor:
                     request_id = str(task.get("resume_request_id") or "")
                     if request_id:
                         restore_kwargs["expected_request_id"] = request_id
+                if shared:
+                    if not task.get("previous_snapshot_digest") or not task.get("resume_source"):
+                        raise RuntimeError("missing trusted shared snapshot source")
+                    restore_kwargs.update(expected_ticket_id=task["resume_source"],
+                                          expected_digest=task["previous_snapshot_digest"],
+                                          expected_head=read_repo_head(repo_worktree, git_bin=self.git))
                 self.snapshot_store.restore(task["previous_snapshot_id"], repo_worktree, **restore_kwargs)
             elif task.get("resume_required"):
                 raise RuntimeError("The selected task's worktree or snapshot is unavailable; no fresh implementation was started.")

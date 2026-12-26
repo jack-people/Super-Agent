@@ -1,6 +1,7 @@
 """Optional real-PostgreSQL, independent-root cross-node takeover acceptance."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ from uuid import uuid4
 from super_agent.infrastructure.postgres_store import PostgresStore
 from super_agent.runtime.cross_node import _ownership_source_ok
 from super_agent.runtime.worker_budget import WorkerBudget
+from super_agent.runtime.shared_storage import initialize_storage
+from super_agent.runtime.workspace_binding import read_repo_head
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -60,6 +63,7 @@ class P3CrossNodeTests(unittest.TestCase):
         else:
             WorkerBudget(shared / "worker-budget.sqlite", "fixture", cfg)
         env = dict(os.environ, PYTHONUTF8="1", SUPER_AGENT_P3_TEST_DATABASE_URL=dsn,
+                   SUPER_AGENT_P3_STORAGE_ID=initialize_storage(shared, shared / "snapshots", read_repo_head(repo)),
                    SUPER_AGENT_P3_LEDGER_ID=ledger_id)
         worker = HERE / "p3_cross_node_worker.py"
 
@@ -98,10 +102,18 @@ class P3CrossNodeTests(unittest.TestCase):
 
         # Make A's entire private root inaccessible at its original path.
         # B can only reuse the shared stable Git baseline, ledger, snapshots,
-        # sandbox fixture and the common PostgreSQL store.
+        # and the common PostgreSQL store. The sandbox is also private.
         a = root / "node-a"
         offline = root / "node-a-offline"
         a.rename(offline)
+        with psycopg.connect(dsn) as connection:
+            task_id, ref = connection.execute("SELECT task_id,snapshot_ref FROM ctx_checkpoints").fetchone()
+            self.assertTrue(ref.startswith("workspace_snapshot:snap-v2-"), ref)
+            from super_agent.runtime.tool_artifacts import ToolArtifacts
+            snapshots = ToolArtifacts(shared / "snapshots", None, storage_id=env["SUPER_AGENT_P3_STORAGE_ID"])
+            bundle = snapshots.load(task_id, ref.split(":")[1], ref.split("snap-v2-")[1])
+            self.assertEqual(bundle["notes.txt"], b"note round 30\n")
+        start = time.monotonic()
         post = spawn("post")
         try:
             _, err = post.communicate(timeout=220)
@@ -113,6 +125,7 @@ class P3CrossNodeTests(unittest.TestCase):
                 if stream:
                     stream.close()
         self.assertEqual(post.returncode, 0, diagnostic(err))
+        print(f"P3 to delivery and process exit: {time.monotonic() - start:.3f}s, pg_budget={bool(ledger_id)}")
         self.assertFalse(a.exists(), "node B used node A's private state path")
         wiring_a = json.loads((offline / "wiring.json").read_text(encoding="utf-8"))
         wiring_b = json.loads((root / "node-b" / "wiring.json").read_text(encoding="utf-8"))
@@ -128,6 +141,28 @@ class P3CrossNodeTests(unittest.TestCase):
         self.assertEqual(report["outbox_statuses"], ["ready_for_review"])
         self.assertEqual(report["worktree_app"], "def run():\n    return 'v2'\n")
         self.assertEqual(report["shadow"]["diff"], 0)
+        operations = (root / "node-b/sandbox/ops.jsonl").read_text(encoding="utf-8").splitlines()
+        upload = next(json.loads(op) for op in operations if json.loads(op)["op"] == "upload")
+        self.assertEqual(upload["files"]["notes.txt"]["sha256"], hashlib.sha256(bundle["notes.txt"]).hexdigest())
+        (root / "node-b").rename(root / "node-b-offline")
+        from p3_cross_node_worker import read_delivery
+        from super_agent.domain.errors import UserError
+        path = read_delivery(root, task_id, env)
+        original = (path / "delivery.zip").read_bytes()
+        path.rename(root / "offline-export")
+        self.assertEqual(read_delivery(root, task_id, env), path)
+        self.assertEqual((path / "delivery.zip").read_bytes(), original)
+        self.assertEqual(len(list((shared / "out").glob("*/v*/delivery.zip"))), 1)
+        with psycopg.connect(dsn) as connection:
+            result = json.loads(connection.execute("SELECT result FROM tasks WHERE id=%s", (task_id,)).fetchone()[0])
+        snapshot = shared / "snapshots" / (result["snapshot_id"] + ".json")
+        backup = snapshot.read_bytes()
+        snapshot.write_bytes(backup[:32])
+        with self.assertRaisesRegex(UserError, "完整性"):
+            read_delivery(root, task_id, env)
+        snapshot.write_bytes(backup)
+        self.assertEqual(read_delivery(root, task_id, env), path)
+        self.assertFalse(a.exists() or (root / "node-b").exists())
         if ledger_id:
             self.assertFalse((shared / "worker-budget.sqlite").exists())
             self.assertEqual(wiring_b["budget_path"], "pg-budget:v1:" + ledger_id)

@@ -13,7 +13,7 @@ import subprocess
 from typing import Any
 import uuid
 
-from ..domain.clock import now
+from .shared_storage import check_volume, directory, publish_once, read_file
 from ..domain.errors import UserError
 
 _SHA_RE = re.compile(r"[0-9a-f]{40,64}")
@@ -46,16 +46,28 @@ def safe_relative_posix_path(path_str: str) -> Path | None:
     if not isinstance(path_str, str) or not path_str.strip() or "\x00" in path_str:
         return None
     norm = path_str.replace("\\", "/").strip()
-    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+    if norm.startswith("/") or ":" in norm or any(ord(c) < 32 for c in norm):
         return None
     pure = PurePosixPath(norm)
     parts = pure.parts
-    if pure.is_absolute() or not parts or any(p in ("", "..", ".", ".git") for p in parts):
+    if pure.is_absolute() or not parts or any(
+            p.casefold() == ".git" or p.endswith((" ", ".")) or
+            re.fullmatch(r"(?i)(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", p) for p in parts):
         return None
     return Path(*parts)
 
 
-_safe_rel_posix = safe_relative_posix_path
+def _safe_rel_posix(name: str) -> Path | None:
+    rel = safe_relative_posix_path(name)
+    return rel if rel and rel.as_posix() == name else None
+
+
+def _serialize(data):
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _v2_digest(data):
+    return hashlib.sha256(_serialize({k: v for k, v in data.items() if k not in ("snapshot_id", "sha256")})).hexdigest()
 
 
 class WorkspaceSnapshotStore:
@@ -63,8 +75,21 @@ class WorkspaceSnapshotStore:
 
     MAX_SNAPSHOT_BYTES = 10_000_000
 
-    def __init__(self, root_dir: Path):
-        self.root_dir = Path(root_dir).expanduser().resolve()
+    def __init__(self, root_dir: Path, *, storage_id=""):
+        self.storage_id = storage_id
+        root = Path(root_dir).expanduser()
+        self.root_dir = root.absolute() if storage_id else root.resolve()
+
+    def _check(self):
+        if self.storage_id:
+            check_volume(self.root_dir, "artifacts", self.storage_id)
+        else:
+            directory(self.root_dir)
+
+    def uri(self, snapshot_id):
+        if self.storage_id:
+            return "snapshot:" + snapshot_id
+        return str(self.root_dir / f"{snapshot_id}.json")
 
     @staticmethod
     def _owner_block(project_id: str, binding_version: int, base_commit: str, ticket_id: str) -> dict[str, Any]:
@@ -108,7 +133,9 @@ class WorkspaceSnapshotStore:
             [git_bin, "-C", str(wt_root), "status", "--porcelain"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False,
         )
-        if status_proc.returncode != 0 or not status_proc.stdout.strip():
+        if status_proc.returncode != 0:
+            raise WorkspaceSnapshotIncomplete(["status_unavailable"])
+        if not status_proc.stdout.strip() and not (include_unchanged and self.storage_id):
             return None
 
         head_proc = subprocess.run(
@@ -117,6 +144,8 @@ class WorkspaceSnapshotStore:
         )
         head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
 
+        if not _SHA_RE.fullmatch(head_sha) or (self.storage_id and base_commit and head_sha != base_commit):
+            raise WorkspaceSnapshotIncomplete(["baseline_mismatch"])
         incomplete: list[str] = []
         deleted_proc = subprocess.run(
             [git_bin, "-C", str(wt_root), "ls-files", "--deleted", "-z"],
@@ -164,7 +193,9 @@ class WorkspaceSnapshotStore:
                         orig_rel = tokens[i].decode("utf-8", errors="replace")
                         i += 1
                         safe_orig = _safe_rel_posix(orig_rel)
-                        if safe_orig is not None and safe_orig.as_posix() not in deleted_set:
+                        if safe_orig is None:
+                            incomplete.append("unsafe_path")
+                        elif safe_orig.as_posix() not in deleted_set:
                             deleted_set.add(safe_orig.as_posix())
                             deleted.append(safe_orig.as_posix())
                 if "D" in code:
@@ -208,6 +239,7 @@ class WorkspaceSnapshotStore:
             else:
                 incomplete.append("tracked_list_unavailable")
 
+        hashes: dict[str, str] = {}
         files: dict[str, str] = {}
         total_bytes = 0
         capacity_exceeded = False
@@ -224,14 +256,15 @@ class WorkspaceSnapshotStore:
                 incomplete.append("symlink_or_junction")
                 continue
             src_file = candidate_path.resolve()
-            if not src_file.is_relative_to(wt_root):
+            if src_file != candidate_path or not src_file.is_relative_to(wt_root):
                 incomplete.append("path_escape")
                 continue
             if not src_file.is_file():
                 incomplete.append("non_regular_file")
                 continue
             try:
-                raw_bytes = src_file.read_bytes()
+                with src_file.open("rb") as handle:
+                    raw_bytes = handle.read(self.MAX_SNAPSHOT_BYTES - total_bytes + 1)
             except OSError:
                 incomplete.append("unreadable_file")
                 continue
@@ -239,6 +272,7 @@ class WorkspaceSnapshotStore:
                 incomplete.append("capacity_exceeded")
                 capacity_exceeded = True
                 break
+            hashes[posix] = hashlib.sha256(raw_bytes).hexdigest()
             total_bytes += len(raw_bytes)
             files[posix] = base64.b64encode(raw_bytes).decode("ascii")
 
@@ -249,43 +283,58 @@ class WorkspaceSnapshotStore:
             return None
 
         owner = self._owner_block(project_id, binding_version, base_commit, ticket_id)
-        manifest_sha = self._compute_manifest_digest(files, deleted, owner)
-        snapshot_id = f"snap-{ticket_id[:12]}-a{attempt}-{uuid.uuid4().hex[:8]}"
+        return self._publish(files, deleted, hashes, head_sha, owner, attempt, request_id, include_unchanged)
+
+    def capture_bundle(self, bundle, tracked, head, *, ticket, attempt, assignment, binding):
+        """Checkpoint the sandbox view without writing unverified edits into the worktree."""
+        if not bundle or sum(map(len, bundle.values())) > self.MAX_SNAPSHOT_BYTES:
+            raise WorkspaceSnapshotIncomplete(["empty_or_oversized_bundle"])
+        if not _SHA_RE.fullmatch(head) or (binding and head != binding.base_commit):
+            raise WorkspaceSnapshotIncomplete(["baseline_mismatch"])
+        owner = self._owner_block(binding.project_id if binding else "", binding.binding_version if binding else 0,
+                                  binding.base_commit if binding else "", ticket)
+        files = {name: base64.b64encode(raw).decode("ascii") for name, raw in bundle.items()}
+        hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in bundle.items()}
+        return self._publish(files, sorted(set(tracked) - files.keys()), hashes, head, owner,
+                             attempt, f"{ticket}:{assignment}", True)
+
+    def _publish(self, files, deleted, hashes, head_sha, owner, attempt, request_id, include_unchanged):
+        ticket_id = owner["ticket_id"]
         payload = {
-            "snapshot_id": snapshot_id,
+            "format": 2,
+            "scope": "full" if include_unchanged else "delta",
+            "file_sha256": hashes,
             "ticket_id": ticket_id,
             "attempt": attempt,
             "head_sha": head_sha,
-            "sha256": manifest_sha,
             "request_id": str(request_id or ""),
             "complete": True,
-            "created_at": now(),
             "owner": owner,
             "files": files,
             "deleted": sorted(deleted),
         }
-        self.root_dir.mkdir(parents=True, exist_ok=True)
-        target = self.root_dir / f"{snapshot_id}.json"
-        tmp = self.root_dir / f".{snapshot_id}.json.tmp"
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        manifest_sha = _v2_digest(payload)
+        snapshot_id = "snap-v2-" + manifest_sha
+        payload.update(snapshot_id=snapshot_id, sha256=manifest_sha)
+        encoded = _serialize(payload)
+        if len(encoded) > 16_000_000:
+            raise WorkspaceSnapshotIncomplete(["manifest_size"])
+        self._prepare_entries(payload)
+        if not self.storage_id:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
         from ..infrastructure.execution_lease import publication
-        try:
-            with publication():
-                tmp.replace(target)
-        finally:
-            tmp.unlink(missing_ok=True)
+        publish_once(self.root_dir / f"{snapshot_id}.json", encoded, guard=publication, check=self._check)
         return {
             "snapshot_id": snapshot_id,
-            "uri": str(target),
+            "uri": self.uri(snapshot_id),
             "sha256": manifest_sha,
             "file_count": len(files) + len(deleted),
             "request_id": str(request_id or ""),
         }
 
-    def restore(
+    def manifest(
         self,
         snapshot_id: str,
-        target_worktree: Path,
         *,
         expected_project_id: str | None = None,
         expected_base_commit: str | None = None,
@@ -293,16 +342,16 @@ class WorkspaceSnapshotStore:
         expected_binding_version: int | None = None,
         expected_digest: str | None = None,
         expected_request_id: str | None = None,
-    ) -> int:
-        if not isinstance(snapshot_id, str) or not snapshot_id or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" for c in snapshot_id):
+    ) -> dict[str, Any]:
+        if not isinstance(snapshot_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", snapshot_id):
             raise UserError("invalid snapshot_id")
-        target_file = (self.root_dir / f"{snapshot_id}.json").resolve()
-        if not target_file.is_relative_to(self.root_dir) or not target_file.is_file():
-            raise UserError(f"workspace snapshot not found: {snapshot_id}")
-
+        self._check()
         try:
-            data = json.loads(target_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            raw = read_file(self.root_dir / f"{snapshot_id}.json", 16_000_000)
+            data = json.loads(raw.decode("utf-8"))
+        except FileNotFoundError as exc:
+            raise UserError(f"workspace snapshot not found: {snapshot_id}") from exc
+        except (OSError, ValueError, RecursionError) as exc:
             raise UserError("corrupt workspace snapshot manifest") from exc
         if not isinstance(data, dict):
             raise UserError("corrupt workspace snapshot manifest")
@@ -368,7 +417,15 @@ class WorkspaceSnapshotStore:
         expected_sha = data.get("sha256")
         if not isinstance(expected_sha, str) or not expected_sha:
             raise UserError(f"workspace snapshot integrity mismatch for {snapshot_id}")
-        actual_sha = self._compute_manifest_digest(files, deleted, owner if isinstance(owner, dict) else None)
+        if snapshot_id.startswith("snap-v2-") or "format" in data:
+            actual_sha = _v2_digest(data)
+            if (snapshot_id != "snap-v2-" + actual_sha or _serialize(data) != raw
+                    or data.get("format") != 2 or data.get("complete") is not True
+                    or data.get("scope") not in ("full", "delta") or not head_sha
+                    or not owner_ticket or not manifest_ticket or not (files or deleted)):
+                raise UserError("workspace snapshot integrity mismatch")
+        else:
+            actual_sha = self._compute_manifest_digest(files, deleted, owner)
         if actual_sha != expected_sha:
             raise UserError(f"workspace snapshot integrity mismatch for {snapshot_id}")
         if expected_digest is not None:
@@ -379,6 +436,15 @@ class WorkspaceSnapshotStore:
             if not recorded_request or recorded_request != str(expected_request_id):
                 raise UserError(f"workspace snapshot request mismatch for {snapshot_id}")
 
+        if data.get("format") == 2:
+            self._prepare_entries(data)
+        return data
+
+    def _prepare_entries(self, data):
+        files, deleted = data["files"], data["deleted"]
+        hashes = data.get("file_sha256")
+        if data.get("format") == 2 and (not isinstance(hashes, dict) or hashes.keys() != files.keys()):
+            raise UserError("workspace snapshot missing file digest")
         # Pre-validate every entry before writing anything into the worktree.
         prepared_files: list[tuple[Path, str, bytes]] = []
         prepared_deleted: list[Path] = []
@@ -396,18 +462,20 @@ class WorkspaceSnapshotStore:
             total_bytes += len(raw_bytes)
             if total_bytes > self.MAX_SNAPSHOT_BYTES:
                 raise UserError("workspace snapshot exceeds size limit")
-            if posix in all_paths:
+            if hashes is not None and hashlib.sha256(raw_bytes).hexdigest() != hashes[posix]:
+                raise UserError("workspace snapshot file digest mismatch")
+            if posix.casefold() in all_paths:
                 raise UserError("workspace snapshot path conflict")
-            all_paths.add(posix)
+            all_paths.add(posix.casefold())
             prepared_files.append((safe_rel, posix, raw_bytes))
         for rel_str in deleted:
             safe_rel = _safe_rel_posix(rel_str)
             if safe_rel is None:
                 raise UserError("unsafe workspace snapshot path")
             posix = safe_rel.as_posix()
-            if posix in all_paths:
+            if posix.casefold() in all_paths:
                 raise UserError("workspace snapshot path conflict")
-            all_paths.add(posix)
+            all_paths.add(posix.casefold())
             prepared_deleted.append(safe_rel)
         for posix in all_paths:
             parts = PurePosixPath(posix).parts
@@ -415,6 +483,13 @@ class WorkspaceSnapshotStore:
                 if "/".join(parts[:i]) in all_paths:
                     raise UserError("workspace snapshot path conflict")
 
+        return prepared_files, prepared_deleted
+
+    def restore(self, snapshot_id: str, target_worktree: Path, *, expected_head=None, **expectations) -> int:
+        data = self.manifest(snapshot_id, **expectations)
+        if expected_head and data.get("head_sha") != expected_head:
+            raise UserError("workspace snapshot baseline mismatch")
+        prepared_files, prepared_deleted = self._prepare_entries(data)
         target_path = Path(target_worktree)
         if _is_reparse_or_symlink(target_path):
             raise UserError("workspace snapshot target cannot be a symlink or junction")
