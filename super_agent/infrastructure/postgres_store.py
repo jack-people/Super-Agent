@@ -21,7 +21,8 @@ def check_schema(db):
     names = ("runtime_coordinator", "api_v1_clients", "api_v1_requests", "message_inbox",
              "interaction_events", "interaction_versions", "interaction_counters", "memory_log_sources",
              "projects", "project_access", "tasks", "tickets", "thread_bindings", "threads", "events",
-             "evaluations")
+             "evaluations", "consumer_offsets", "consumer_results", "memory_log_batches",
+             "memory_log_items", "memory_publishers", "interaction_access_audit", "interaction_contents")
     found = db.execute("SELECT count(*) AS n FROM pg_catalog.pg_tables "
                        "WHERE schemaname=current_schema() AND tablename=ANY(?)", (list(names),)).fetchone()
     if found["n"] != len(names):

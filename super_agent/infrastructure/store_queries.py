@@ -6,7 +6,7 @@ import uuid
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.events import clarification_from_plan
-from . import execution_lease, journal, memory_versions
+from . import consumer_leases, execution_lease, journal, memory_versions
 
 
 class StoreQueries:
@@ -657,6 +657,7 @@ class StoreQueries:
         owner_id=None, scope="project", subject_id=None, memory_key="",
         source_event_seq=0, evidence_refs=None, action="upsert",
         source_task_id=None, expected_interaction_id=None, publisher_generation=None,
+        publisher_lease=None,
     ):
         row = memory_versions.make_entry(
             repository=repository, kind=kind, title=title, content=content, tags=tags,
@@ -671,10 +672,21 @@ class StoreQueries:
                         (publisher_generation is not None and
                          (not authority or authority["generation"] != publisher_generation))):
                     raise UserError("context memory publisher generation changed")
-            return memory_versions.decide(
+                if publisher_generation is not None:
+                    progress = db.execute("SELECT * FROM ctx_memory_progress WHERE task_id=?" + lock,
+                                          (source_task_id,)).fetchone()
+                    if (not progress or not progress["lease_token"] or
+                            publisher_lease != (progress["lease_owner"], progress["lease_token"]) or
+                            not progress["cursor"] < source_event_seq <= progress["lease_max_seq"] or
+                            progress["lease_until"] <= consumer_leases.clock(db)):
+                        raise consumer_leases.LeaseLost()
+            result = memory_versions.decide(
                 db, row, action=action, source_task_id=source_task_id,
                 expected_interaction_id=expected_interaction_id,
                 lock=" FOR UPDATE" if self.backend == "postgresql" else "")
+            if source_task_id and publisher_generation is not None and progress["lease_until"] <= consumer_leases.clock(db):
+                raise consumer_leases.LeaseLost()
+            return result
 
     def review_memory_candidate(self, candidate, *, status, title="", content="", snapshot=""):
         with self.tx() as db:

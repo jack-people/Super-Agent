@@ -5,13 +5,11 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import threading
-import logging
-import time
 from typing import Any
 
 from ..adapters.channels import create_channels_from_config
 from ..domain.clock import now
-from ..infrastructure import journal, journal_consumer
+from ..infrastructure import journal
 from ..ports.repositories import Repository
 from .reporting import ReportFormatter, RestrainedReportingPolicy
 
@@ -150,22 +148,10 @@ class OutboxDispatcher:
             self.thread.join(timeout=max(2.0, self.poll_interval + 1))
 
     def _loop(self):
-        next_maintenance = 0
         while not self.stop_event.is_set():
             try:
                 self.dispatch_once()
             except Exception:
                 # Pending records remain durable and will be retried on the next poll.
                 pass
-            if time.monotonic() >= next_maintenance and hasattr(self.store, "model_settings_dir"):
-                next_maintenance = time.monotonic() + 300
-                try:
-                    journal_consumer.recover(self.store)
-                    ledger = getattr(self.store, "budget_ledger", None)
-                    if ledger is not None:
-                        ledger.reconcile()
-                    else:
-                        journal_consumer.reconcile(self.store, self.store.model_settings_dir / "worker-budget.sqlite")
-                except Exception:
-                    logging.getLogger(__name__).warning("Interaction maintenance deferred")
             self.stop_event.wait(self.poll_interval)

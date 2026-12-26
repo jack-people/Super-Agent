@@ -279,9 +279,9 @@ class SQLiteLedger:
     def record(self, task, entries, config):
         record_model_usage(self.path, task, entries, config)
 
-    def reconcile(self, *, grace=300):
+    def reconcile(self, *, grace=300, lease=None):
         from ..infrastructure.journal_consumer import reconcile
-        return reconcile(self.store, self.path, grace=grace)
+        return reconcile(self.store, self.path, grace=grace, lease=lease)
 
     def verify(self, reference):
         if Path(reference).resolve() != self.path.resolve():

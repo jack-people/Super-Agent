@@ -101,7 +101,7 @@ class MemoryService:
             self._handoffs.clear()
 
     def sync_markdown_file(self, project_id: str | None = None, owner_id: str | None = None,
-                           repository: str | None = None) -> Path:
+                           repository: str | None = None, *, publish=None) -> Path:
         self.invalidate_recall()
         content = self._render_project_memory(project_id, owner_id, repository)
         target = self._project_memory_file(project_id, owner_id) if project_id else self.state_memory_file
@@ -111,7 +111,10 @@ class MemoryService:
         tmp = target.with_suffix(f".{uuid.uuid4().hex}.tmp")
         try:
             tmp.write_text(content + "\n", encoding="utf-8")
-            tmp.replace(target)
+            if publish is None:
+                tmp.replace(target)
+            else:
+                publish(tmp, target, content)
         finally:
             tmp.unlink(missing_ok=True)
         return target
@@ -218,6 +221,7 @@ class MemoryService:
         source_task_id: str | None = None,
         expected_interaction_id: str | None = None,
         publisher_generation: int | None = None,
+        publisher_lease: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Commit a validated E/D decision with source-order protection."""
         if kind not in KNOWN_MEMORY_KINDS:
@@ -247,6 +251,7 @@ class MemoryService:
             evidence_refs=evidence_refs or [], action=action,
             source_task_id=source_task_id, expected_interaction_id=expected_interaction_id,
             publisher_generation=publisher_generation,
+            publisher_lease=publisher_lease,
         )
         if result.get("applied") and scope in ("project", "resident"):
             self.sync_markdown_file(result.get("project_id"), owner_id=result.get("owner_id"),

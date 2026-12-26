@@ -7,7 +7,7 @@ import re
 import uuid
 
 from .budget_schema import VERSION
-from . import execution_lease
+from . import consumer_leases, execution_lease
 from .capture import attempt_id as current_attempt
 from ..domain.clock import now
 from ..domain.errors import UserError
@@ -218,9 +218,12 @@ class PostgresLedger:
             (self.id, self.id, min(max(limit, 1), 1000))).fetchall()
         return {r["attempt_id"]: r["issue"] for r in rows}
 
-    def reconcile(self, *, grace=300):
+    def reconcile(self, *, grace=300, lease=None):
         """Bounded scan, no model calls, refunds or automatic releases."""
         with self.store.independent_tx() as db:
+            if lease:
+                lease.check_scope(self.store, consumer_leases.budget_key(self.id))
+                lease.require(db)
             self._identity(db, write=True)
             rows = db.execute("""
                 SELECT b.attempt_id FROM budget_entries b WHERE ledger_id=? AND status='pending'
@@ -242,7 +245,10 @@ class PostgresLedger:
             for row in outstanding:
                 key = row["attempt_id"]
                 report[key] = self._compare(db, key)
+            changed = len(report)
             report.update(self.discrepancies(db=db))
+            if lease:
+                lease.complete(db, changed)
         if report:
             _LOG.warning("Budget reconciliation scanned %d incomplete attempts", len(report))
         return report

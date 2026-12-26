@@ -6,7 +6,7 @@ param(
     [string]$SandboxPython = "",
     [ValidateRange(1, 600)][int]$ServiceTimeout = 120,
     [ValidateSet("postgres", "sqlite")][string]$Database = "postgres",
-    [ValidateSet("all", "control-plane", "api", "coordinator", "worker")][string]$Role,
+    [ValidateSet("all", "control-plane", "api", "coordinator", "worker", "consumer")][string]$Role,
     [ValidateRange(0, 65535)][int]$ApiV1Port,
     [switch]$InitializeDb,
     [switch]$Standby,
@@ -95,7 +95,7 @@ try {
     if (-not $InitializeDb -and [Environment]::OSVersion.Platform -eq 'Win32NT') {
         $owners = Get-SuperAgentStartupOwners -PythonExe $pythonExe -LaunchArgs $arguments -Prepare
     }
-    if (-not $InitializeDb -and $effectiveRole -ne 'api') {
+    if (-not $InitializeDb -and $effectiveRole -notin @('api', 'consumer')) {
         Start-SuperAgentDependencies -Config $dependencyConfig -PythonExe $pythonExe -StateDir $StateDir -PostgresService $PostgresService -SandboxPython $SandboxPython -TimeoutSeconds $ServiceTimeout
     }
     # Keep the existing host running until the replacement's dependencies are ready.

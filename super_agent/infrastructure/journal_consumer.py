@@ -3,8 +3,7 @@ from contextlib import closing
 from dataclasses import dataclass
 import sqlite3
 
-from ..domain.clock import now
-from . import journal
+from . import journal, consumer_leases as leases
 
 
 @dataclass(frozen=True)
@@ -21,8 +20,8 @@ class Consumer:
     def claim(self, db, *, limit=50, seconds=120):
         # Committed events are the queue. A later commit can have an older timestamp.
         # Never infer completion from a maximum ID, timestamp or the completed count.
-        when = now()
-        until = journal.stamp(seconds)
+        when = leases.clock(db)
+        until = leases.shift(when, seconds)
         allowed = " AND e.kind='router.input'" if self.name == "memory" else ""
         rows = db.execute(
             "SELECT e.interaction_id,e.kind FROM interaction_events e LEFT JOIN consumer_results r ON "
@@ -47,7 +46,13 @@ class Consumer:
 
     def finish(self, db, item, *, result_ref=None, retry_at=None, apply=None):
         """Commit the local effect with the receipt. External sinks must deduplicate the event ID."""
-        when = now()
+        suffix = "" if isinstance(db, sqlite3.Connection) else " FOR UPDATE"
+        row = db.execute("SELECT next_attempt_at FROM consumer_results WHERE " + leases.KEY +
+                         " AND object_key=? AND lease_generation=? AND outcome='claimed'" + suffix,
+                         (*self.key, item["interaction_id"], item["generation"])).fetchone()
+        if not row:
+            return False
+        when = leases.clock(db)
         changed = db.execute(
             "UPDATE consumer_results SET outcome=?,result_ref=?,next_attempt_at=?,updated_at=? WHERE "
             "consumer=? AND mode=? AND policy_version=? AND partition_key=? AND object_key=? "
@@ -61,13 +66,19 @@ class Consumer:
                 "INSERT INTO consumer_offsets(consumer,mode,policy_version,partition_key,cursor,updated_at) "
                 "VALUES(?,?,?,?,1,?) ON CONFLICT(consumer,mode,policy_version,partition_key) DO UPDATE SET "
                 "cursor=consumer_offsets.cursor+1,updated_at=excluded.updated_at", (*self.key, when))
+        if changed and row["next_attempt_at"] <= leases.clock(db):
+            raise leases.LeaseLost()
         return bool(changed)
 
 
-def recover(store, *, older_than=3600):
+def recover(store, *, older_than=3600, lease=None):
     """Mark stale sends unknown. No refund, retry, publication or tool replay here."""
-    before = journal.stamp(-older_than)
     with store.tx() as db:
+        if lease:
+            lease.check_scope(store, leases.CLEANUP_KEY)
+            lease.require(db)
+        stamp = leases.clock(db)
+        before = leases.shift(stamp, -older_than)
         attempts = db.execute(
             "UPDATE model_call_attempts SET status='unknown' WHERE attempt_id IN ("
             "SELECT attempt_id FROM model_call_attempts WHERE status='started' AND started_at<? LIMIT 200) "
@@ -79,6 +90,7 @@ def recover(store, *, older_than=3600):
             if parent and parent["source"].startswith("journal:"):
                 journal.from_event(parent).event(db, "attempt.unresolved", attempt["attempt_id"],
                                                  parent=parent["interaction_id"], relation="recovery")
+        count = len(attempts)
         for table in ("tool_calls", "model_calls"):
             rows = db.execute(
                 f"UPDATE {table} SET status=CASE WHEN status='proposed' THEN 'blocked' ELSE 'unknown' END "
@@ -86,6 +98,7 @@ def recover(store, *, older_than=3600):
                 f"SELECT t.interaction_id FROM {table} t JOIN interaction_events e "
                 "ON t.interaction_id=e.interaction_id WHERE t.status IN ('started','proposed') "
                 "AND e.recorded_at<? LIMIT 200) RETURNING interaction_id,status", (before,)).fetchall()
+            count += len(rows)
             for row in rows:
                 parent = db.execute("SELECT * FROM interaction_events WHERE interaction_id=?",
                                     (row["interaction_id"],)).fetchone()
@@ -95,25 +108,32 @@ def recover(store, *, older_than=3600):
                                                      relation="recovery")
         expired = db.execute(
             "SELECT content_ref FROM interaction_contents WHERE retention_class='interaction' "
-            "AND expires_at<=? AND redaction_state<>'expired' ORDER BY expires_at LIMIT 200", (now(),)).fetchall()
+            "AND expires_at<=? AND redaction_state<>'expired' ORDER BY expires_at LIMIT 200", (stamp,)).fetchall()
         for row in expired:
             db.execute("DELETE FROM interaction_bodies WHERE content_ref=?", (row["content_ref"],))
             db.execute("UPDATE interaction_contents SET redaction_state='expired' WHERE content_ref=?",
                        (row["content_ref"],))
+        if lease:
+            lease.complete(db, count + len(expired))
     traffic = getattr(store, "traffic", None)
     if traffic and expired:
         traffic.count("journal_contents_expired", len(expired))
     return len(attempts)
 
 
-def reconcile(store, path, *, grace=300):
+def reconcile(store, path, *, grace=300, lease=None):
     """Read the separate ledger outside the main transaction. Compare actual split usage only."""
+    if lease:
+        lease.check_scope(store, leases.budget_key("local"))
     with store.tx(write=False) as db:
         pending = db.execute(
             "SELECT u.*,a.status FROM model_usage u JOIN model_call_attempts a ON a.attempt_id=u.attempt_id "
             "WHERE u.reconciliation='pending' AND a.status<>'started' AND a.started_at<=? "
-            "ORDER BY a.started_at LIMIT 500", (journal.stamp(-grace),)).fetchall()
+            "ORDER BY a.started_at LIMIT 500", (leases.shift(leases.clock(db), -grace),)).fetchall()
     if not pending:
+        if lease:
+            with store.tx() as db:
+                lease.complete(db, 0)
         return {}
     known = {}
     if path.is_file():
@@ -134,6 +154,8 @@ def reconcile(store, path, *, grace=300):
                     known[key] = ("activity", False, inputs, outputs)
     report = {}
     with store.tx() as db:
+        if lease:
+            lease.require(db)
         for row in pending:
             key = row["attempt_id"]
             match = known.get(key)
@@ -149,7 +171,9 @@ def reconcile(store, path, *, grace=300):
                 status = "matched"
             else:
                 status = "mismatch"
-            db.execute("UPDATE model_usage SET reconciliation=? WHERE attempt_id=? AND reconciliation='pending'",
-                       (status, key))
-            report[key] = status
+            if db.execute("UPDATE model_usage SET reconciliation=? WHERE attempt_id=? AND reconciliation='pending'",
+                          (status, key)).rowcount:
+                report[key] = status
+        if lease:
+            lease.complete(db, len(report))
     return report

@@ -93,7 +93,7 @@ def lock_owner(path):
 
 
 def startup_owners(state, port, config):
-    if config.runtime_role == "worker":
+    if config.runtime_role in ("worker", "consumer"):
         return {"host": None, "feishu": None}
     state = state.resolve()
     if config.runtime_role == "coordinator":

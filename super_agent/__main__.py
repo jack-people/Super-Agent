@@ -67,6 +67,8 @@ def main():
                 raise UserError("PostgreSQL initialization failed. Check connectivity and schema permissions.") from None
             print("PostgreSQL schema ready", flush=True)
             return
+        if role == "consumer" and not (args.database_url or "").startswith(("postgresql://", "postgres://")):
+            raise UserError("The consumer role requires a prepared PostgreSQL database")
         if role == "api":
             if args.host != "127.0.0.1" or args.web_backend == "legacy":
                 raise UserError("Standalone v1 requires loopback and FastAPI")
@@ -116,7 +118,7 @@ def main():
             check_dependencies()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stopping.set())
-        if os.name == "nt" and config.runtime_role != "worker":
+        if os.name == "nt" and config.runtime_role not in ("worker", "consumer"):
             from .infrastructure.windows_processes import HostStopEvent
             stop_event = HostStopEvent()
         if role == "api":
@@ -129,6 +131,12 @@ def main():
                 external.handle_request()
             return
         app = Application(args.state_dir, config, database_url=args.database_url, start_in_simulation=args.config is None)
+        if role == "consumer":
+            app.start()
+            print(f"{product} | CONSUMER | role=consumer | Backend: {app.store.backend}", flush=True)
+            while not stopping.wait(0.5):
+                app.check_running()
+            return
         config = app.engine.config
         for dependency in app.dependency_probe.unhealthy():
             print(f"Dependency warning: {dependency.name} is unhealthy ({dependency.detail}); affected recoveries will wait.", flush=True)

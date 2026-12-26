@@ -7,6 +7,7 @@ from ..domain.clock import now
 from ..domain.errors import UserError
 from .interactions import allocate_versions, scope_id
 from . import memory_versions as versions
+from . import consumer_leases as leases
 
 POLICY = "journal-v1"
 INPUTS = ("journal:manual", "journal:github", "journal:feishu")
@@ -240,20 +241,35 @@ def check_approval(db, entry_id, config, lock):
         raise UserError("journal evidence no longer matches the proposal")
 
 
+def batch_lease(db, batch, store):
+    key = ("memory", batch["mode"], batch["policy"], batch["partition_key"])
+    receipt = db.execute("SELECT lease_generation,result_ref FROM consumer_results WHERE " + leases.KEY +
+                         " AND object_key=? AND outcome='running'", (*key, batch["batch_id"])).fetchone()
+    if not receipt or receipt["result_ref"] != leases.instance(store):
+        raise leases.LeaseLost()
+    lease = leases.Lease(key, receipt["result_ref"], receipt["lease_generation"])
+    lease.require(db)
+    if batch["lease_until"] <= leases.clock(db):
+        raise leases.LeaseLost()
+    return lease
+
+
 def check_send(db, scope):
     """Revalidate this batch in the same transaction as the send intent and budget reservation."""
     lock = " FOR UPDATE" if scope.store.backend == "postgresql" else ""
     auth = authority(db, scope.repository, lock)
     batch = db.execute("SELECT * FROM memory_log_batches WHERE batch_id=?" + lock, (scope.trace,)).fetchone()
     if (not batch or auth["publisher"] == "paused" or batch["state"] != "calling"
-            or batch["generation"] != auth["generation"] or batch["lease_until"] <= now()
+            or batch["generation"] != auth["generation"]
             or (batch["mode"] == "publish" and auth["publisher"] != "journal")):
         raise UserError("journal memory lease lost before send")
+    batch_lease(db, batch, scope.store)
     rows = db.execute(SOURCE + "JOIN memory_log_items i ON i.root_id=s.root_id "
                       "WHERE i.batch_id=? AND i.outcome='claimed'", (scope.trace,)).fetchall()
     if not rows or any(evidence(db, row, scope.store.memory_config, lock)[1]
                        or suppressed(db, row["root_id"]) for row in rows):
         raise UserError("journal evidence unavailable before send")
+    batch_lease(db, batch, scope.store)
 
 
 def publish(db, source, candidate, automatic):

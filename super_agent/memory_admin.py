@@ -9,7 +9,7 @@ from pathlib import Path
 from .config import Config
 from .domain.clock import now
 from .domain.errors import UserError
-from .infrastructure import memory_feed as feed
+from .infrastructure import consumer_leases as leases, memory_feed as feed
 from .infrastructure.store_factory import create_store
 from .runtime.journal_memory import recover
 
@@ -216,13 +216,23 @@ def resolve(store, repo, batch, action):
         feed.authority(db, repo, _lock(store))
         if action == "confirmed-not-sent" and feed.send_recorded(db, batch):
             raise UserError("physical send recorded; automatic replay prohibited")
-        if not db.execute("UPDATE memory_log_batches SET state='resolved',resolution=?,updated_at=?,lease_until=? "
-                          "WHERE repository=? AND batch_id=? AND state='review'",
-                          (action, now(), now(), repo, batch)).rowcount:
+        stamp = leases.clock(db)
+        resolved = db.execute("UPDATE memory_log_batches SET state='resolved',resolution=?,updated_at=?,lease_until=? "
+                              "WHERE repository=? AND batch_id=? AND state='review' "
+                              "RETURNING mode,policy,partition_key", (action, stamp, stamp, repo, batch)).fetchone()
+        if not resolved:
             raise UserError("batch not awaiting review")
         outcome = "retry" if action == "confirmed-not-sent" else "done"
-        db.execute("UPDATE memory_log_items SET outcome=?,reason=? WHERE batch_id=? AND outcome='review'",
-                   (outcome, action, batch))
+        count = db.execute("UPDATE memory_log_items SET outcome=?,reason=? WHERE batch_id=? AND outcome='review'",
+                           (outcome, action, batch)).rowcount
+        key = ("memory", resolved["mode"], resolved["policy"], resolved["partition_key"])
+        # A manual close consumes the reviewed roots once. It must never release
+        # or renew a new owner's lease. Pre-upgrade batches may lack receipts.
+        receipt = db.execute("UPDATE consumer_results SET outcome=?,updated_at=? WHERE " + leases.KEY +
+                             " AND object_key=? AND outcome IN ('review','expired')", (outcome, stamp, *key, batch))
+        if receipt.rowcount and outcome == "done":
+            db.execute("UPDATE consumer_offsets SET cursor=cursor+?,updated_at=? WHERE " + leases.KEY,
+                       (count, stamp, *key))
         return {"batch_id": batch, "outcome": outcome}
 
 

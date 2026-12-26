@@ -1,8 +1,10 @@
 """Read-only service samples. No raw rows, identifiers or error messages leave this module."""
 from contextlib import closing
 from datetime import datetime, timezone
+import json
 import sqlite3
 
+from . import consumer_leases as leases
 from ..domain.clock import now
 from .journal import stamp
 from .traffic import percentiles
@@ -120,6 +122,37 @@ def _journal(db):
             "pending_consumers": pending["n"], "pending_exports": pending["exports"]}
 
 
+def publish_journal(store, lease):
+    """Only the elected sampler publishes the database-wide journal counters."""
+    lease.check_scope(store, leases.MONITOR_KEY)
+    with (store.monitor_tx() if store.backend == "postgresql" else store.tx(write=False)) as db:
+        sample = _journal(db)
+    with store.tx() as db:
+        lease.require(db)
+        db.execute("INSERT INTO consumer_results(consumer,mode,policy_version,partition_key,object_key,"
+                   "lease_generation,outcome,result_ref,updated_at) VALUES(?,?,?,?,'latest',?,'done',?,?) "
+                   "ON CONFLICT(consumer,mode,policy_version,partition_key,object_key) DO UPDATE SET "
+                   "lease_generation=excluded.lease_generation,result_ref=excluded.result_ref,"
+                   "updated_at=excluded.updated_at",
+                   (*leases.MONITOR_KEY, lease.generation, json.dumps(sample), leases.clock(db)))
+        lease.complete(db)
+    return sample
+
+
+def _shared_journal(db, app):
+    if not app.monitor.thread:
+        return _journal(db)  # Explicit local diagnostic before startup.
+    last = db.execute("SELECT result_ref,updated_at FROM consumer_results WHERE " + leases.KEY +
+                      " AND object_key='latest'", leases.MONITOR_KEY).fetchone()
+    if not last and app.monitor.updated is None:
+        # Local probes and the elected sampler start concurrently. Allow one
+        # initial poll for a new database. Query errors and stale samples still alert.
+        return {}
+    if not last or leases.shift(last["updated_at"], 3 * app.engine.config.monitor_interval_seconds) < leases.clock(db):
+        return None
+    return json.loads(last["result_ref"])
+
+
 def collect(app, seen):
     store = app.store
     postgres = store.backend == "postgresql"
@@ -132,9 +165,12 @@ def collect(app, seen):
         if not result["schema"]:
             return result
         result["queues"] = _queues(db, app.engine.config.monitor_worker_stale_seconds, store.backend)
+        result["expired_consumer_leases"] = db.execute(
+            "SELECT COUNT(*) AS n FROM consumer_offsets WHERE lease_owner IS NOT NULL AND lease_until<=?",
+            (leases.clock(db),)).fetchone()["n"]
         # Isolate optional diagnostics and ledger failures from the primary check.
         for name, read in (("budget", lambda: _budget(db, app.ledger, postgres, seen)),
-                           ("journal", lambda: _journal(db))):
+                           ("journal", lambda: _shared_journal(db, app))):
             db.execute("SAVEPOINT monitor_sample")
             try:
                 result[name] = read()

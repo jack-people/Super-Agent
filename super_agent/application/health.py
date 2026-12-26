@@ -55,6 +55,9 @@ class ServiceMonitor:
         if not self.thread:
             return True  # Explicit refresh in a standalone diagnostic.
         if self.role != "worker":
+            if (any(not t.is_alive() for t in self.app.consumers.threads)
+                    or self.app.memory_scheduler is not None and not self.app.memory_scheduler.running):
+                return False
             if not all(t and t.is_alive() for t in (self.app.inbox._thread, self.app.watchdog.thread,
                                                    self.app.outbox.thread, self.app.jobs.thread)):
                 return False
@@ -173,6 +176,8 @@ class ServiceMonitor:
         if queues.get("expired_jobs"):
             issues["job_expired"] = "warning"
         journal = sample.get("journal")
+        if sample.get("expired_consumer_leases"):
+            issues["consumer_lease_expired"] = "warning"
         if sample.get("schema") and journal is None:
             issues["journal_unavailable"] = "warning"
         if journal:

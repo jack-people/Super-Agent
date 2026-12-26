@@ -212,6 +212,11 @@ class Config:
     dashboard_source: str = "manual"
     timeline_body_access: bool = False
     timeline_export_access: bool = False
+    journal_export_enabled: bool = False
+    journal_export_destination: str = "local"
+    consumer_jobs: tuple[str, ...] = ("memory", "export", "cleanup", "monitor", "reconcile")
+    consumer_lease_seconds: int = 30
+    consumer_batch_size: int = 50
     api_v1_port: int | None = None
     postgres_pool_min_size: int = 1
     postgres_pool_max_size: int = 8
@@ -263,7 +268,17 @@ class Config:
                      "monitor_latency_ms", "model_failure_threshold", "model_cooldown_seconds"):
             if type(getattr(self, name)) is not int or not 1 <= getattr(self, name) <= 10**7:
                 raise UserError(f"{name} must be a positive integer up to 10000000")
-        for name, low, high in (("job_lease_seconds", 3, 3600),
+        if (not isinstance(self.consumer_jobs, (list, tuple))
+                or any(job not in ("memory", "export", "cleanup", "monitor", "reconcile") for job in self.consumer_jobs)
+                or len(set(self.consumer_jobs)) != len(self.consumer_jobs)):
+            raise UserError("invalid or repeated consumer job")
+        object.__setattr__(self, "consumer_jobs", tuple(self.consumer_jobs))
+        if (type(self.journal_export_enabled) is not bool or not isinstance(self.journal_export_destination, str)
+                or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", self.journal_export_destination)
+                or (self.journal_export_enabled and self.timeline_export_access is not True)):
+            raise UserError("journal export requires metadata export access and a local destination name")
+        for name, low, high in (("job_lease_seconds", 3, 3600), ("consumer_lease_seconds", 3, 3600),
+                                ("consumer_batch_size", 1, 500),
                                 ("api_offline_max_pending", 0, 10**7), ("monitor_interval_seconds", 1, 300), ("monitor_error_percent", 1, 100),
                                 ("memory_shadow_daily_calls", 1, 2**31 - 1),
                                 ("memory_shadow_daily_tokens", 1, 2**53 - 1),

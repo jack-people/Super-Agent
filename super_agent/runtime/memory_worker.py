@@ -289,6 +289,7 @@ class MemoryExtractionWorker:
                 memory_key=str(decision.get("memory_key") or decision["title"]),
                 source_task_id=task_id, source_event_seq=decision["source_event_seq"],
                 publisher_generation=self.generation,
+                publisher_lease=(self.worker_id, packet["lease_token"]) if self.generation is not None else None,
                 evidence_refs=decision["evidence_refs"], action=decision["action"],
             ))
         last_seq = packet["last_seq"]

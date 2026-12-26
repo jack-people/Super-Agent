@@ -22,6 +22,7 @@ from ..infrastructure.process_lock import StateLock
 from ..infrastructure.store_factory import create_store
 from ..rsi.engine import RSIEngine
 from ..runtime.context.storage import ContextStore
+from ..runtime.background_consumers import BackgroundConsumers
 from ..runtime.journal_memory import JournalMemoryWorker
 from ..runtime.memory_worker import (
     MemoryBackgroundScheduler,
@@ -53,6 +54,9 @@ class Application:
     ):
         if config.runtime_role == "api":
             raise UserError("Use ApiRuntime for the isolated API")
+        self.consumer_only = config.runtime_role == "consumer"
+        if self.consumer_only and not (database_url or "").startswith(("postgresql://", "postgres://")):
+            raise UserError("Independent consumers require a prepared PostgreSQL database")
         self._started = self._closed = False
         self._coordination_lock = None
         self._database_url = database_url
@@ -65,8 +69,8 @@ class Application:
         role = getattr(config, "runtime_role", "all")
         if role in ("control-plane", "coordinator"):
             lock_name = role + ".lock"
-        elif role == "worker":
-            lock_name = f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}.lock"
+        elif role in ("worker", "consumer"):
+            lock_name = f"{role}-{os.getpid()}-{uuid.uuid4().hex[:6]}.lock"
         else:
             lock_name = "host.lock"
         self.lock = StateLock(self.state_dir, lock_name=lock_name)
@@ -88,19 +92,29 @@ class Application:
                     saved_mode = ""
                 default_mode = "simulation" if start_in_simulation else config.executor_mode
                 config = self._executor_configs.get(saved_mode, self._executor_configs[default_mode])
-            if role in ("coordinator", "worker") and database_url:
+            if role in ("coordinator", "worker", "consumer") and database_url:
                 from ..infrastructure.postgres_store import PostgresStore
                 self.store = PostgresStore(database_url, config=config, migrate=False)
             else:
                 self.store = create_store(self.state_dir, database_url, config=config)
             self.store.local_state_dir = self.state_dir
             self.store.model_settings_dir = self.budget_dir
-            self.ledger = self.store.budget_ledger = budget_ledger(self.store, config, self.budget_dir)
+            memory_host = ((role in COORDINATION or self.consumer_only) and "memory" in config.consumer_jobs
+                           and config.memory_enabled and config.memory_background_enabled)
+            if self.consumer_only and memory_host and (
+                    config.memory_background_source != "journal" or not config.postgres_budget_ledger_id):
+                raise UserError("Independent memory extraction requires journal and a shared PostgreSQL ledger")
+            self.ledger = None
+            if not self.consumer_only or memory_host or (
+                    "reconcile" in config.consumer_jobs and config.postgres_budget_ledger_id):
+                self.ledger = self.store.budget_ledger = budget_ledger(self.store, config, self.budget_dir)
             self.traffic = self.store.traffic = Traffic(config)
+            self.consumers = (BackgroundConsumers(self.store, config, self.ledger)
+                              if role in COORDINATION or self.consumer_only else None)
             # Stage E: project registry service shared by the HTTP layer.
             self.projects = ProjectService(self.store, config, self.state_dir)
             self.context_store = (ContextStore(self.store)
-                                  if getattr(config, "context_management_enabled", False) else None)
+                                  if not self.consumer_only and config.context_management_enabled else None)
             resolved_evaluator = evaluator
             if resolved_evaluator is None and model_gateway is not None:
                 resolved_evaluator = EvaluationPipeline(model_gateway=model_gateway)
@@ -113,7 +127,6 @@ class Application:
             self.store.memory_config = config
             self.memory_scheduler = None
             background_gateway = model_gateway
-            memory_host = role in COORDINATION and config.memory_enabled and config.memory_background_enabled
             if memory_host and background_gateway is None:
                 # Keep the scheduler independent from the request evaluator,
                 # but reuse the configured provider when one is available.
@@ -138,7 +151,7 @@ class Application:
                 options = dict(
                     decide=decision_agent,
                     limit=max(1, int(getattr(config, "memory_max_items", 3)) * 4),
-                    lease_seconds=max(30.0, float(getattr(config, "context_lease_seconds", 7200.0))),
+                    lease_seconds=(config.consumer_lease_seconds if use_log else max(30.0, config.context_lease_seconds)),
                     dry_run=(getattr(config, "memory_background_mode", "shadow") == "shadow"
                              or not getattr(config, "memory_auto_publish_enabled", False)),
                     publish_limit=getattr(config, "memory_auto_publish_max_items", 1),
@@ -160,6 +173,12 @@ class Application:
                     interval_seconds=getattr(config, "memory_background_interval_seconds", 5.0),
                     max_tasks_per_tick=getattr(config, "memory_background_max_tasks_per_tick", 4),
                 )
+            if self.consumer_only:
+                if memory_host and self.memory_scheduler is None:
+                    raise UserError("No configured memory gateway for the independent consumer")
+                if not self.consumers.jobs and self.memory_scheduler is None:
+                    raise UserError("No enabled background consumer job")
+                return
             self.engine = Engine(self.store, config, evaluator=resolved_evaluator, memory=self.memory, event_bus=self.event_bus)
             self.inbox = MessageInbox(self.engine)
             self.jobs = BackgroundJobManager(self.engine, config, self.state_dir, self.event_bus, inbox=self.inbox)
@@ -287,6 +306,11 @@ class Application:
             raise
 
     def _start_services(self, standby_stop):
+        if self.consumer_only:
+            if standby_stop:
+                raise UserError("Standby is only for coordinators")
+            self._start_consumers()
+            return
         config = self.engine.config
         role = config.runtime_role
         if standby_stop and (role != "coordinator" or self.store.backend != "postgresql"):
@@ -320,11 +344,18 @@ class Application:
             self.outbox.start()
             self.watchdog.start()
             self.github_poller.start()
-            if self.memory_scheduler is not None:
-                self.memory_scheduler.start()
+            self._start_consumers()
         self.monitor.start()
 
+    def _start_consumers(self):
+        self.consumers.start()
+        if self.memory_scheduler is not None:
+            self.memory_scheduler.start()
+
     def check_running(self):
+        if self.consumer_only and (any(not t.is_alive() for t in self.consumers.threads)
+                                   or self.memory_scheduler is not None and not self.memory_scheduler.running):
+            raise UserError("A background consumer loop stopped")
         owner = getattr(self.store, "coordinator", None)
         if owner and owner.lost:
             raise UserError("Coordinator ownership lost. Stop this host before restarting.")
@@ -334,8 +365,16 @@ class Application:
             return
         self._closed = True
         try:
-            self.monitor.close()
-            self._stop_services()
+            if not self.consumer_only:
+                self.monitor.close()
+            if self.consumers:
+                self.consumers.close()
+            if self.consumer_only:
+                if self.memory_scheduler is not None:
+                    self.memory_scheduler.shutdown(wait=True)
+                self.event_bus.close()
+            else:
+                self._stop_services()
         finally:
             try:
                 self.store.close()
