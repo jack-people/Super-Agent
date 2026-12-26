@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from http.client import HTTPConnection
 import json
 import multiprocessing
@@ -56,6 +57,7 @@ class Meter:
         self.store = store
         self.lock = threading.Lock()
         self.samples = defaultdict(list)
+        self.statements = 0
         pool = store._pool
         sample, acquire = pool.sample, store.lock_event_key
 
@@ -76,13 +78,68 @@ class Meter:
         self.cpu = time.process_time()
         self.last = store.database_metrics()
 
+    def watch(self, stack, target, method, label, *, claimed=False):
+        original = getattr(target, method)
+
+        @wraps(original)
+        def measured(*args, **kwargs):
+            start = time.perf_counter()
+            result = original(*args, **kwargs)
+            if not claimed or result is not None:
+                elapsed = (time.perf_counter() - start) * 1000
+                with self.lock:
+                    self.samples[label].append(elapsed)
+            return result
+
+        stack.enter_context(patch.object(target, method, measured))
+
+    def worker(self, stack, app):
+        from super_agent.application import dispatcher
+        from super_agent.infrastructure.postgres_pool import Transaction
+
+        self.watch(stack, app.engine, "claim", "claim_ms", claimed=True)
+        self.watch(stack, dispatcher, "resolve_task_binding", "binding_ms")
+        self.watch(stack, app.workers, "execute", "worker_ms")
+        self.watch(stack, app.engine, "heartbeat", "heartbeat_ms")
+        self.watch(stack, app.store, "poll_assignment_events", "inbox_ms")
+        self.watch(stack, app.engine, "finish", "finish_ms")
+        self.watch(stack, app.engine.delivery, "publish_ready", "publication_ms")
+        execute = Transaction.execute
+
+        def counted(tx, *args, **kwargs):
+            with self.lock:
+                self.statements += 1
+            return execute(tx, *args, **kwargs)
+
+        stack.enter_context(patch.object(Transaction, "execute", counted))
+
+    def track_worktree(self, stack, git):
+        from super_agent.runtime import executors
+
+        original = executors._worktree_git_lock
+
+        @contextmanager
+        def timed_lock(*args, **kwargs):
+            start = time.perf_counter()
+            with original(*args, **kwargs):
+                acquired = time.perf_counter()
+                yield
+                finished = time.perf_counter()
+            with self.lock:
+                self.samples["git_wait_ms"].append((acquired - start) * 1000)
+                self.samples["git_add_ms"].append((finished - acquired) * 1000)
+
+        stack.enter_context(patch.object(executors, "_worktree_git_lock", timed_lock))
+        self.watch(stack, git, "_prepare_worktree", "worktree_ms")
+
     def take(self):
         current = self.store.database_metrics()
         cpu = time.process_time()
         with self.lock:
             samples, self.samples = self.samples, defaultdict(list)
+            statements, self.statements = self.statements, 0
         result = {k: current[k] - self.last[k] for k in COUNTERS}
-        result.update(cpu_s=round(cpu - self.cpu, 4), peak_mib=peak_mib(),
+        result.update(statements=statements, cpu_s=round(cpu - self.cpu, 4), peak_mib=peak_mib(),
                       **{k: dict(percentiles(v), n=len(v), total=round(sum(v), 2)) for k, v in samples.items()})
         self.cpu, self.last = cpu, current
         return result
@@ -119,6 +176,14 @@ def node(channel, folder, cfg, dsn, delay):
 
                 stack.enter_context(patch.object(postgres_budget, "_lock", measured_lock))
 
+                meter.worker(stack, app)
+                git = None
+                if cfg.workspace_root:
+                    from super_agent.runtime.executors import ConfiguredProcessExecutor
+                    git = ConfiguredProcessExecutor(replace(cfg, executor_command=("git",)))
+                    git.store = app.store
+                    meter.track_worktree(stack, git)
+
                 class Synthetic(SimulatedExecutor):
                     def execute(self, task, workspace, **callbacks):
                         def complete(*, budget):
@@ -127,10 +192,18 @@ def node(channel, folder, cfg, dsn, delay):
                             budget.settle(capture.attempt_id(), usage)
                             return {"usage": usage}
 
+                        if git:
+                            # Exercise real metadata creation and checkout; never launch an Agent CLI.
+                            git._prepare_worktree(task, workspace)
+                            task = dict(task, reuse_existing_workspace=True)
+                        started = time.perf_counter()
                         capture.invoke("executor", complete, budget=app.ledger.worker(task["id"], cfg))
+                        with meter.lock:
+                            meter.samples["model_budget_ms"].append((time.perf_counter() - started) * 1000)
                         return super().execute(task, workspace, **callbacks)
 
                 app.workers.executor = Synthetic(cfg)
+                meter.watch(stack, app.workers.executor, "execute", "executor_ms")
             app.start()
         channel.send(port)
         while True:
@@ -221,6 +294,8 @@ def verify(rows, receipts, tasks):
         result.update(queue_ms=duration(rows, "queued", "started_at"),
                       execution_ms=duration(rows, "started_at", "ended_at"),
                       completion_ms=duration(rows, "created_at", "ended_at"),
+                      notification_ms=duration(rows, "ended_at", "delivered_at"),
+                      delivery_ms=duration(rows, "created_at", "delivered_at"),
                       tokens=len(rows) * 21, nano_usd=len(rows) * 25000)
     else:
         ordered = sorted(rows, key=lambda r: r["sequence"])
@@ -235,7 +310,7 @@ def verify(rows, receipts, tasks):
 DETAIL = """
 SELECT m.receipt_id,m.event_id,m.status,m.created_at,m.completed_at,m.task_id,m.sequence,m.ordering_key,
        t.status AS state,t.created_at AS queued,a.started_at,a.ended_at,a.status AS assignment,
-       a.id AS owner,f.assignment_id AS artifact,d.status AS notification,b.status AS charge,
+       a.id AS owner,f.assignment_id AS artifact,d.status AS notification,d.delivered_at,b.status AS charge,
        b.disputed,b.tokens,b.nano_usd,u.reconciliation
 FROM message_inbox m
 LEFT JOIN tasks t ON t.id=m.task_id AND t.event_id=m.event_id
@@ -249,7 +324,7 @@ WHERE m.receipt_id=ANY(?)
 
 
 class Lab:
-    def __init__(self, root, pair, stack, output):
+    def __init__(self, root, pair, stack, output, *, worktree=False, slots=1):
         from super_agent.bootstrap.application import Application
         from super_agent.config import Config
         from super_agent.infrastructure import service_accounts
@@ -265,7 +340,7 @@ class Lab:
         self.secret = secrets.token_urlsafe(32)
         ledger = str(uuid4())
         cfg = Config(repository="lab/" + client, allowed_actors=["alice", "v1:" + client], dashboard_actor="alice",
-                     consumer_jobs=(), workers=1, step_delay=0.01, watchdog_semantic_enabled=False,
+                     consumer_jobs=(), workers=slots, step_delay=0.01, watchdog_semantic_enabled=False,
                      postgres_budget_ledger_id=ledger, api_offline_max_pending=2,
                      executor_input_usd_per_million=1, executor_output_usd_per_million=2,
                      managed_workspace_root=str(root / "projects"))
@@ -279,13 +354,16 @@ class Lab:
                                                           replace(self.cfg, runtime_role="coordinator"), self.dsn)))
         project = self.app.projects.create_managed_project(
             repository=cfg.repository, owner="alice", source="manual", display_name="capacity")["id"]
+        if worktree:
+            path = self.rows("SELECT root_ref FROM projects WHERE id=?", project)[0]["root_ref"]
+            self.cfg = replace(self.cfg, workspace_root=path)
         service_accounts.configure(self.app.store, client, self.secret, [project], service_accounts.SCOPES,
                                    (datetime.now(timezone.utc) + timedelta(days=1)).isoformat())
         self.body = dict(instruction="Add reporting tests", project_id=project)
         # Use a high-resolution monotonic clock for short pool samples on Windows.
         stack.enter_context(patch("super_agent.infrastructure.postgres_pool.monotonic", time.perf_counter))
         self.meter = Meter(self.app.store)
-        self.emit("environment", os=platform.platform(), cores=os.cpu_count(), python=platform.python_version(),
+        self.emit("environment", slots=slots, worktree=worktree, os=platform.platform(), cores=os.cpu_count(), python=platform.python_version(),
                   postgres=pair.scalar(pair.a, "SHOW server_version"), pool=cfg.postgres_pool_max_size,
                   durability=pair.scalar(pair.a, "SHOW synchronous_commit"), per_client=cfg.http_max_per_client)
 
@@ -332,7 +410,7 @@ class Lab:
         with self.app.store.tx(write=False) as db:
             return db.execute(sql, params).fetchall()
 
-    def drain(self, receipts, tasks):
+    def drain(self, receipts, tasks, *, sustained=False):
         peak = 0
 
         def check():
@@ -350,6 +428,16 @@ class Lab:
                 return rows
             return None
 
+        # A long window can leave a full queue. Avoid flooding the database
+        # with large joins while execution is still in progress.
+        if sustained:
+            def settled():
+                states = self.rows(
+                    "SELECT count(*) AS n FROM message_inbox m LEFT JOIN tasks t ON m.task_id=t.id "
+                    "WHERE m.receipt_id=ANY(?) AND (m.status IN ('queued','processing') "
+                    "OR t.status IN ('queued','running'))", receipts)
+                return states[0]["n"] == 0
+            wait(settled, timeout=480)
         rows = wait(check, timeout=180)
         finished = time.perf_counter()
         stats = verify(rows, receipts, tasks)
@@ -436,7 +524,18 @@ class Lab:
         self.audit()
         self.emit("passed", tasks=len(self.ids), questions=self.questions)
 
-    def window(self, rate, seconds):
+    def steady(self, rate, seconds, processes):
+        self.cfg = replace(self.cfg, consumer_jobs=("monitor",))
+        self.offline()
+        self.add("api")
+        while self.workers < processes:
+            self.add("worker")
+        self.measure("submit", min(8, self.workers * self.cfg.workers), 0)
+        self.window(rate, seconds, scenario="steady")
+        self.audit()
+        self.emit("passed", tasks=len(self.ids), questions=self.questions)
+
+    def window(self, rate, seconds, *, scenario="paced"):
         self.metrics()
         start = time.perf_counter()
 
@@ -449,7 +548,7 @@ class Lab:
 
         counts = []
         with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(send, i) for i in range(rate * seconds)]
+            futures = [pool.submit(send, i) for i in range(int(rate * seconds))]
             for second in range(1, seconds + 1):
                 time.sleep(max(0, start + second - time.perf_counter()))
                 counts.append(self.rows("""
@@ -458,11 +557,17 @@ class Lab:
                            (SELECT count(*) FROM tasks WHERE status='running') AS running,
                            (SELECT count(*) FROM tasks WHERE status='ready_for_review') AS ready
                 """)[0])
+                if scenario == "steady" and (second % 60 == 0 or second == seconds):
+                    self.emit("checkpoint", second=second, depth=counts[-1],
+                              status=dict(Counter(f.result()[0] for f in futures if f.done())))
             results = [f.result() for f in futures]
-        require(all(r[0] == 202 for r in results), "paced request rejected")
-        receipts = [r[1]["receipt_id"] for r in results]
+        summary = summarize(results, 202)
+        require(503 not in summary["status"], "unexpected 503 while coordinator online")
+        if scenario == "paced":
+            require(all(r[0] == 202 for r in results), "paced request rejected")
+        receipts = [r[1]["receipt_id"] for r in results if r[0] == 202]
         completed = counts[-1]["ready"] - len(self.ids)
-        finished, stats = self.drain(receipts, True)
+        finished, stats = self.drain(receipts, True, sustained=scenario == "steady")
         overlap = self.rows("""
             WITH calls AS (
               SELECT b.started_at,b.finished_at FROM budget_entries b JOIN message_inbox m ON m.task_id=b.task_id
@@ -475,10 +580,10 @@ class Lab:
                           "AND updated_at::timestamptz > clock_timestamp()-interval '15 seconds'"),
                 "journal monitor did not publish")
         processes = self.metrics()
-        self.emit("paced", rate=rate, seconds=seconds, dispatch_lag_ms=percentiles(r[3] for r in results),
+        self.emit(scenario, rate=rate, seconds=seconds, slots=self.cfg.workers, dispatch_lag_ms=percentiles(r[3] for r in results),
                   completed_at_cutoff=completed, depth=counts, peak_reservations=overlap,
                   drain_s=round(finished - start - seconds, 3), processes=processes,
-                  **summarize(results, 202), **stats)
+                  all_accepted=len(receipts) == len(results), **summary, **stats)
         require(not any(m[k] for m in processes.values() for k in COUNTERS[2:]), "database failure")
 
     def run(self, smoke):
@@ -529,7 +634,18 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--paced", action="store_true", help="fixed arrival rates with monitoring enabled")
     modes.add_argument("--smoke", action="store_true", help="small functional run only")
+    modes.add_argument("--steady-seconds", type=int, help="one uninterrupted fixed-rate window (30..1800)")
+    parser.add_argument("--worktree", action="store_true", help="create a real linked Git worktree per task")
+    parser.add_argument("--rate", type=float, choices=(0.5, 1, 2), default=1)
+    parser.add_argument("--worker-processes", type=int, choices=(1, 2, 4), default=2)
+    parser.add_argument("--slots", type=int, choices=(1, 2, 4), default=1)
     args = parser.parse_args()
+    if args.steady_seconds is not None and not 30 <= args.steady_seconds <= 1800:
+        parser.error("steady duration must be 30..1800 seconds")
+    if args.steady_seconds and args.rate == 0.5 and args.steady_seconds % 2:
+        parser.error("use an even number of seconds at half rate")
+    if not args.steady_seconds and (args.rate, args.worker_processes, args.slots) != (1, 2, 1):
+        parser.error("rate, process and slot overrides require --steady-seconds")
     with args.output.open("x", encoding="utf-8") as output, TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder)
         pair = Pair(root)
@@ -537,8 +653,10 @@ def main():
         pair.init()
         pair.clone(pair.a, pair.b)
         stack.enter_context(postgres_env(pair.env))
-        lab = Lab(root, pair, stack, output)
-        if args.paced:
+        lab = Lab(root, pair, stack, output, worktree=args.worktree, slots=args.slots)
+        if args.steady_seconds:
+            lab.steady(args.rate, args.steady_seconds, args.worker_processes)
+        elif args.paced:
             lab.paced()
         else:
             lab.run(args.smoke)

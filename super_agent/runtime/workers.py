@@ -20,18 +20,16 @@ from .shared_storage import publish_report, read_file, read_report
 from .context.storage import InstructionLeaseLost
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
+from .worker_resources import IdleProbe, WorkerMetrics, capacity
 
 
-def execution_state(engine, task_id, assignment_id):
+def execution_state(engine, task_id, assignment_id, *, worker=None):
     """Read authority again at model and tool boundaries, including after sandbox waits."""
     with engine.store.tx(write=False) as db:
-        if not execution_lease.owns(db, engine.store, task_id, assignment_id):
-            return None
-        task = db.execute(
-            "SELECT t.* FROM tasks t JOIN assignments a ON a.id=t.current_assignment_id "
-            "WHERE t.id=? AND a.id=? AND a.status='running' AND t.status='running' AND t.cancel_requested=0",
-            (task_id, assignment_id)).fetchone()
-        if not task or task["actor"] not in engine.config.allowed_actors or not verify_project_binding(db, dict(task))[0]:
+        task = execution_lease.owned_state(db, engine.store, task_id, assignment_id,
+                                           worker=worker, allow_cancel=False)
+        if (not task or task["status"] != "running" or task["actor"] not in engine.config.allowed_actors
+                or not verify_project_binding(db, dict(task))[0]):
             return None
         row = db.execute("SELECT * FROM mandates WHERE ticket_id=? ORDER BY created_at DESC LIMIT 1",
                          (task_id,)).fetchone()
@@ -53,6 +51,9 @@ class Workers:
         self.directory = directory
         self.stop = threading.Event()
         self.threads = []
+        self.metrics = WorkerMetrics()
+        self.idle_probe = IdleProbe()
+        self.limits = None
         self.node = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
         self.instance = uuid.uuid4().hex
         self.snapshot_dir = snapshot_dir
@@ -105,10 +106,15 @@ class Workers:
             raise UserError("独立 PostgreSQL 模型 Worker 需要已启用的共享 PostgreSQL 预算账本")
         if getattr(self.engine.config, "runtime_role", "all") == "all":
             self.engine.recover()
-        for i in range(self.engine.config.workers):
+        self.limits = capacity(cfg, self.engine.store.backend)
+        for i in range(self.limits["slots"]):
             thread = threading.Thread(target=self.loop, args=(i + 1,), name=self.identity(i + 1), daemon=False)
             thread.start()
             self.threads.append(thread)
+
+    def snapshot(self):
+        return {**(self.limits or {"configured": self.engine.config.workers, "slots": 0}),
+                "live": sum(t.is_alive() for t in self.threads), **self.metrics.snapshot()}
 
     def close(self):
         self.stop.set()
@@ -152,6 +158,7 @@ class Workers:
         self._touch_worker_node(worker_id, status="alive")
         next_touch = time.monotonic() + 6
         retry_delay = 1
+        probing = False
         try:
             while not self.stop.is_set():
                 self.engine.wake.clear()
@@ -166,7 +173,9 @@ class Workers:
                                                      timeout if isinstance(timeout, (int, float)) else 20, self._pulse)
                 with self.engine.execution_operation(), session.lifetime():
                     try:
+                        start = time.perf_counter()
                         task = self.engine.claim(worker_id=worker_id)
+                        self.metrics.record("claim" if task else "empty_scan", start)
                         if task and os.getenv("SA_TIMING_DIR") and self.engine.config.executor_mode == "direct_model":
                             task["_timing_claim"] = time.perf_counter()
                     except Exception as exc:
@@ -178,8 +187,14 @@ class Workers:
                     else:
                         failed = False
                     if task is not None:
+                        if probing:
+                            # A timer, not a notification, found work. Peers can
+                            # immediately help drain a backlog after a missed signal.
+                            self.engine.wake.set()
+                            probing = False
                         try:
-                            self.execute(task)
+                            with self.metrics.phase("worker"):
+                                self.execute(task)
                         except Exception as exc:
                             try:
                                 self.engine.finish(task["id"], "failed", error=f"{type(exc).__name__}: {exc}"[:1000],
@@ -196,10 +211,17 @@ class Workers:
                     continue
                 retry_delay = 1
                 if task is None:
-                    self.engine.wake.wait(0.3)
-                    if time.monotonic() >= next_touch and not self.stop.is_set():
-                        self._touch_worker_node(worker_id, status="alive")
-                        next_touch = time.monotonic() + 6
+                    probing = False
+                    while not self.stop.is_set():
+                        notified = self.engine.wake.wait(0.3)
+                        if time.monotonic() >= next_touch and not self.stop.is_set():
+                            self._touch_worker_node(worker_id, status="alive")
+                            next_touch = time.monotonic() + 6
+                        if notified:
+                            break
+                        if self.idle_probe.due():
+                            probing = True
+                            break
                     continue
                 next_touch = time.monotonic() + 6
                 self._touch_worker_node(worker_id, status="alive")
@@ -231,13 +253,10 @@ class Workers:
             # Keep the full dispatch UUID without stacking two UUIDs on Windows.
             directory = self.directory / assignment_id[:2] / assignment_id
 
-        def _task_row():
-            return self.engine.store.task(task["id"])["task"]
-
-        def _owns_task() -> bool:
+        def state():
             with self.engine.store.tx(write=False) as db:
-                return execution_lease.owns(db, self.engine.store, task["id"], assignment_id,
-                                            worker=task.get("worker_id"))
+                return execution_lease.owned_state(db, self.engine.store, task["id"], assignment_id,
+                                                   worker=task.get("worker_id"))
 
         def _audit_stale(reason: str) -> None:
             short = str(assignment_id or "unknown")[:12]
@@ -251,19 +270,20 @@ class Workers:
             except Exception:
                 pass
 
-        row = _task_row()
-        service_task = (row.get("actor") or "").startswith("v1:")
+        row = state()
+        if not row:
+            _audit_stale("stale_assignment")
+            return
+        service_task = (row["actor"] or "").startswith("v1:")
 
         def revoked():
-            return service_task and execution_state(self.engine, task["id"], assignment_id) is None
+            return service_task and execution_state(
+                self.engine, task["id"], assignment_id, worker=task.get("worker_id")) is None
 
         if row["cancel_requested"]:
             # Cancellation is already durable; settle the assignment without
             # entering the executor so no side effect can start after it.
             self.engine.finish(task["id"], "cancelled", assignment_id=assignment_id)
-            return
-        if not _owns_task():
-            _audit_stale("stale_assignment")
             return
         if getattr(self.engine.config, "cross_node_enabled", False):
             checks = cross_node_shared_checks(self.engine.config, ledger=getattr(self.engine.store, "budget_ledger", None))
@@ -309,13 +329,19 @@ class Workers:
                 pass
 
         def drain_subscription() -> list[dict]:
-            if not assignment_id or not _owns_task():
-                return []
-            # Peek first; the cursor advances only after durable ingestion (ack).
+            # The read-only peek shares the ownership snapshot. Acks still use
+            # independent writes after ingestion and revalidate the assignment.
+            store = self.engine.store
             try:
-                pulled = self.engine.store.poll_assignment_events(assignment_id, acknowledge=False)
+                with store.tx(write=False) as db:
+                    if not execution_lease.owns(db, store, task["id"], assignment_id, worker=task.get("worker_id")):
+                        return []
+                    pulled = store.poll_assignment_events(assignment_id, acknowledge=False)
             except TypeError:
-                pulled = self.engine.store.poll_assignment_events(assignment_id)
+                # Only legacy single-argument stores may use the consuming API.
+                if "acknowledge" in inspect.signature(store.poll_assignment_events).parameters or not state():
+                    raise
+                pulled = store.poll_assignment_events(assignment_id)
             if pulled:
                 known = {event_key(ev) for ev in inbox_events}
                 for ev in pulled:
@@ -338,7 +364,7 @@ class Workers:
         def _stop_if_not_owner() -> bool:
             if lease_lost.is_set():
                 return True
-            if not _owns_task():
+            if not state():
                 _audit_stale("stale_assignment")
                 return True
             return False
@@ -401,25 +427,16 @@ class Workers:
                     })
 
         def cancelled():
-            row = _task_row()
-            return bool(
-                lease_lost.is_set()
-                or row["cancel_requested"]
-                or not _owns_task()
-                or revoked()
-            )
+            if lease_lost.is_set():
+                return True
+            if service_task:
+                return revoked()
+            current = state()
+            return not current or bool(current["cancel_requested"])
 
         def pausing():
-            if not _owns_task():
-                return False
-            with self.engine.store.tx(write=False) as db:
-                row = db.execute(
-                    "SELECT status,current_assignment_id FROM tasks WHERE id=?", (task["id"],)
-                ).fetchone()
-            return bool(
-                row and row["status"] == "pausing"
-                and str(row["current_assignment_id"] or "") == str(assignment_id)
-            )
+            current = state()
+            return bool(current and current["status"] == "pausing")
 
         cancelled.pausing = pausing
         cancelled.execution_state = lambda: execution_state(self.engine, task["id"], assignment_id)
@@ -526,7 +543,8 @@ class Workers:
                 result = {"status": "failed", "error": "client_access_revoked"}
                 break
             try:
-                result = _invoke_executor(task)
+                with self.metrics.phase("executor"):
+                    result = _invoke_executor(task)
             except InstructionLeaseLost:
                 # A reply may arrive before the next heartbeat detects takeover.
                 # Executor cleanup has run. Only the new owner may settle the task.
@@ -591,14 +609,15 @@ class Workers:
         elif session:
             self._verify_workspace(task, directory, result)
         mark_timing('finish_start')
-        self.engine.finish(
-            task["id"], result.get("status", "failed"),
-            result=result.get("result"), error=result.get("error"),
-            workspace=result.get("workspace"),
-            cursor_seq=max([key[1] for key in consumed_keys] or [task.get("start_seq", 0)]),
-            stage=result.get("stage", task.get("checkpoint_stage", 0)),
-            assignment_id=assignment_id,
-        )
+        with self.metrics.phase("finish"):
+            self.engine.finish(
+                task["id"], result.get("status", "failed"),
+                result=result.get("result"), error=result.get("error"),
+                workspace=result.get("workspace"),
+                cursor_seq=max([key[1] for key in consumed_keys] or [task.get("start_seq", 0)]),
+                stage=result.get("stage", task.get("checkpoint_stage", 0)),
+                assignment_id=assignment_id,
+            )
         mark_timing("finish_done", status=result.get("status"))
 
     def _verify_workspace(self, task, directory, result):

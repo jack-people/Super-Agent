@@ -26,23 +26,30 @@ def timestamp(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
 
 
-def owns(db, store, task, assignment, *, worker=None, lock=False, allow_cancel=True):
+def owned_state(db, store, task, assignment, *, worker=None, lock=False, allow_cancel=True):
     """Lock tasks before assignments on writes. Legacy direct claims have no deadline."""
     if lock:
         store.lock_task(db, task)
     row = db.execute(
-        "SELECT a.worker_id,a.lease_until_ms,t.cancel_requested FROM tasks t "
+        "SELECT a.worker_id,a.lease_until_ms,t.cancel_requested,t.status,t.actor,t.id,"
+        f"t.repository,t.binding_version,t.project_id,{clock_sql(store.backend)} AS checked_ms FROM tasks t "
         "JOIN assignments a ON a.ticket_id=t.id AND a.id=t.current_assignment_id "
         "WHERE t.id=? AND a.id=? AND a.status='running' AND t.status IN ('running','pausing')",
         (task, assignment)).fetchone()
     if not row or (worker is not None and worker != row["worker_id"]) or (not allow_cancel and row["cancel_requested"]):
-        return False
+        return None
     session = current()
     if session is not None and (session.lost.is_set() or session.store is not store
             or (session.task, session.assignment, session.worker) != (task, assignment, row["worker_id"])):
-        return False
+        return None
     deadline = row["lease_until_ms"]
-    return deadline is None or (session is not None and deadline > database_ms(db, store.backend))
+    if deadline is not None and (session is None or deadline <= row["checked_ms"]):
+        return None
+    return row
+
+
+def owns(db, store, task, assignment, *, worker=None, lock=False, allow_cancel=True):
+    return owned_state(db, store, task, assignment, worker=worker, lock=lock, allow_cancel=allow_cancel) is not None
 
 
 def require(db, *, allow_cancel=False):

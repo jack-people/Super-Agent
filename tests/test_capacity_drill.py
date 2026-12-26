@@ -13,6 +13,7 @@ def fixture(number):
                 nano_usd=25000, reconciliation="matched", created_at="2026-01-01T00:00:00.000+00:00",
                 completed_at="2026-01-01T00:00:00.050+00:00", queued="2026-01-01T00:00:00.040+00:00",
                 started_at="2026-01-01T00:00:00.140+00:00", ended_at="2026-01-01T00:00:00.390+00:00",
+                delivered_at="2026-01-01T00:00:00.490+00:00",
                 ordering_key="topic", sequence=number)
 
 
@@ -36,6 +37,15 @@ class Capacity(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(table(incomplete))
 
+    def test_burst_worker_report_uses_median_of_slowest_process_and_normalizes_cost(self):
+        rows = [dict(scenario="submit", iteration=i, clients=4, successes=3, status={"202": 3, "429": 1},
+                     apis=2, workers=2, delay_ms=100, delivery_ms={"p95": 800}, notification_ms={"p95": 60},
+                     processes={"worker1": dict(requests_num=6, statements=55, claim_ms={"p95": claim}),
+                                "worker2": dict(requests_num=3, statements=35, claim_ms={"p95": 7})})
+                for i, claim in enumerate((999, 4, 5, 12))]
+        report = list(table([dict(scenario="environment"), *rows, dict(scenario="passed")], workers=True))
+        self.assertTrue(report[1].startswith("2 2 100 4 9 12 800 60 3.0 30.0 7 -"))
+
     def test_rate_report_does_not_include_earlier_tasks(self):
         inputs = [dict(scenario="environment")]
         for workers, rate in ((1, 1), (2, 1), (2, 2), (4, 1), (4, 2)):
@@ -54,11 +64,34 @@ class Capacity(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 summarize(bad, 202)
 
+    def test_steady_report_separates_workers_and_rejects_missing_samples(self):
+        window = dict(scenario="steady", workers=2, slots=2, seconds=30, rate=1, status={"202": 30},
+                      completed_at_cutoff=28, depth=[{"queued": 1}] * 30, drain_s=2,
+                      processes={"api0": {"requests_num": 900}, "worker1": {
+                          "requests_num": 60, "statements": 90, "worktree_ms": {"n": 16, "p95": 8}},
+                          "worker2": {"requests_num": 30, "statements": 60, "worktree_ms": {"n": 14, "p95": 11}}})
+        for name in ("latency", "route", "queue", "execution", "notification", "delivery"):
+            window[name + "_ms"] = {"p95": 10}
+        records = [dict(scenario="environment", worktree=True), window, dict(scenario="passed")]
+        report = list(table(records))
+        self.assertTrue(report[1].startswith("2 2 30 1 30 30 0 28 1 1 "))
+        self.assertEqual(report[-1], "3.0 5.0 11")
+        for change in (dict(depth=[]), dict(status={"202": 29, "429": 1}), dict(seconds=31)):
+            with self.assertRaises(ValueError):
+                list(table([records[0], dict(window, **change), records[-1]]))
+        window["processes"]["worker1"]["worktree_ms"]["n"] -= 1
+        with self.assertRaises(ValueError):
+            list(table(records))
+        limited = dict(window, status={"202": 29, "429": 1}, all_accepted=False)
+        self.assertIn("30 29 1 28", list(table([records[0], limited, records[-1]]))[1])
+
     def test_distinguishes_routing_queue_and_execution(self):
         stats = verify([fixture(1), fixture(2)], ["1", "2"], True)
         self.assertEqual([stats[k]["p95"] for k in ("route_ms", "queue_ms", "execution_ms", "completion_ms")],
                          [50, 100, 250, 390])
         self.assertEqual((stats["tokens"], stats["nano_usd"]), (42, 50000))
+        self.assertEqual(stats["notification_ms"]["p95"], 100)
+        self.assertEqual(stats["delivery_ms"]["p95"], 490)
         with self.assertRaises(AssertionError):
             duration([fixture(1)], "ended_at", "started_at")
 

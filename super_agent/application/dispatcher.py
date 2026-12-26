@@ -175,10 +175,11 @@ class Dispatcher:
             assignment_id = uuid.uuid4().hex
             db.execute("UPDATE tasks SET status='running',workspace=NULL,next_retry_at=NULL,attempt=?,current_assignment_id=?,updated_at=? WHERE id=?",
                        (task["attempt"], assignment_id, stamp, task["id"]))
-            db.execute("UPDATE tickets SET status='in_progress',updated_at=? WHERE id=?", (stamp, task["id"]))
-            ticket = db.execute("SELECT thread_id FROM tickets WHERE id=?", (task["id"],)).fetchone()
+            ticket = db.execute("UPDATE tickets SET status='in_progress',updated_at=? WHERE id=? RETURNING thread_id",
+                                (stamp, task["id"])).fetchone()
             thread_row = db.execute("SELECT * FROM threads WHERE id=?", (ticket["thread_id"],)).fetchone()
             parent_conv_id = thread_row["last_conversation_id"] if thread_row and "last_conversation_id" in thread_row.keys() else None
+            initial_parent = parent_conv_id
             prev_worktree = thread_row["last_worktree"] if thread_row and "last_worktree" in thread_row.keys() else None
             prev_branch = thread_row["last_branch"] if thread_row and "last_branch" in thread_row.keys() else None
             prev_snapshot_id = thread_row["last_snapshot_id"] if thread_row and "last_snapshot_id" in thread_row.keys() else None
@@ -272,7 +273,7 @@ class Dispatcher:
                 router_plan = f"Resume the selected task: {source_row['title']}\nOriginal request:\n{original_goal}\n{router_plan}".strip()
             elif eval_row and eval_row["decision"] != "reopened":
                 prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
-            if resume_source or eval_row and eval_row["decision"] != "reopened":
+            if parent_conv_id != initial_parent:
                 db.execute("UPDATE assignments SET parent_conversation_id=? WHERE id=?", (parent_conv_id, assignment_id))
 
             trigger_te = db.execute(

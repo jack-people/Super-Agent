@@ -82,8 +82,11 @@ class ServiceMonitor:
         pool = self.app.store.database_metrics()
         with self.lock:
             sample = self.sample
-        return {"role": self.role, "ready": self.ready(), "database": pool, "sample": sample,
-                "alerts": self.alerts(), **self.app.traffic.snapshot()}
+        result = {"role": self.role, "ready": self.ready(), "database": pool, "sample": sample,
+                  "alerts": self.alerts(), **self.app.traffic.snapshot()}
+        if self.role in ("all", "worker"):
+            result["workers"] = self.app.workers.snapshot()
+        return result
 
     def _publish(self, sample, issues):
         when = now()

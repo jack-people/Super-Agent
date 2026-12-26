@@ -107,12 +107,18 @@ def read_repo_head(repo_root: str | Path, git_bin: str = "git") -> str:
     return sha
 
 
+def commit_spec(base_commit: str) -> str:
+    """Require a fixed hexadecimal object name and let Git enforce the commit type."""
+    value = str(base_commit or "").strip()
+    if not _SHA_RE.fullmatch(value):
+        raise WorkspaceBindingError("base_commit is missing or malformed")
+    return f"{value}^{{commit}}"
+
+
 def verify_base_commit(repo_root: str | Path, base_commit: str, git_bin: str = "git") -> str:
     """Prove that base_commit is a commit object belonging to the project repository."""
-    if not _SHA_RE.fullmatch(str(base_commit or "").strip()):
-        raise WorkspaceBindingError("base_commit is missing or malformed")
     repo = Path(repo_root).expanduser().resolve()
-    check = _git(repo, git_bin, "cat-file", "-e", f"{base_commit}^{{commit}}")
+    check = _git(repo, git_bin, "cat-file", "-e", commit_spec(base_commit))
     if check.returncode != 0:
         raise WorkspaceBindingError("base_commit does not belong to the project repository")
     return str(base_commit).strip()

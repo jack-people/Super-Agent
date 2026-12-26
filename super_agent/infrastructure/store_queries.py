@@ -82,6 +82,13 @@ class StoreQueries:
                 )
             return {"ok": True, "count": len(rows)}
 
+    def task_notification(self, task_id):
+        """Read the event target and committed error, reusing any active transaction."""
+        with self._read() as db:
+            return db.execute(
+                "SELECT k.thread_id,t.error FROM tickets k JOIN tasks t ON t.id=k.id WHERE t.id=?",
+                (task_id,)).fetchone()
+
     def tasks(self, *, sidebar=False):
         visible = ("WHERE NOT EXISTS (SELECT 1 FROM sidebar_deletions d WHERE d.kind='task' "
                    "AND d.item_id=t.id AND d.revision=t.updated_at) " if sidebar else "")
@@ -442,10 +449,25 @@ class StoreQueries:
         Thread merely advance the cursor and are never broadcast to the
         Worker's inbox.
         """
-        with self.tx(write=acknowledge) as db:
-            if acknowledge and not self._owns_subscription(db, assignment_id):
+        if not acknowledge:
+            # Reuse the caller's read snapshot. One indexed lookup covers all
+            # subscriptions and returns only events addressed to this ticket.
+            with self._read() as db:
+                rows = db.execute(
+                    "SELECT s.thread_id,te.seq,te.kind,te.received_at,e.id,e.payload,"
+                    "d.kind AS directive_kind,d.revision FROM subscriptions s "
+                    "JOIN assignments a ON a.id=s.assignment_id "
+                    "JOIN thread_events te ON te.thread_id=s.thread_id AND te.seq>s.last_event_seq "
+                    "JOIN events e ON e.id=te.event_id "
+                    "LEFT JOIN task_directives d ON d.source_id=e.id AND d.task_id=a.ticket_id "
+                    "WHERE s.assignment_id=? AND s.status='active' AND e.decision='continued' "
+                    "AND (e.task_id=a.ticket_id OR d.kind='observation') ORDER BY te.seq",
+                    (assignment_id,)).fetchall()
+                return [dict(row) for row in rows]
+        with self.tx() as db:
+            if not self._owns_subscription(db, assignment_id):
                 return []
-            lock = " FOR UPDATE OF s" if acknowledge and self.backend == "postgresql" else ""
+            lock = " FOR UPDATE OF s" if self.backend == "postgresql" else ""
             subs = db.execute(
                 "SELECT s.*,a.ticket_id FROM subscriptions s JOIN assignments a ON a.id=s.assignment_id "
                 "WHERE s.assignment_id=? AND s.status='active' ORDER BY s.created_at,s.id" + lock, (assignment_id,)
@@ -459,7 +481,7 @@ class StoreQueries:
                     "WHERE te.thread_id=? AND te.seq>? ORDER BY te.seq",
                     (sub["ticket_id"], sub["thread_id"], sub["last_event_seq"]),
                 ).fetchall()
-                if rows and acknowledge:
+                if rows:
                     db.execute("UPDATE subscriptions SET last_event_seq=? WHERE id=?", (rows[-1]["seq"], sub["id"]))
                 for row in rows:
                     event = dict(row)

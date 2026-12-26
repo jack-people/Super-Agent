@@ -257,6 +257,8 @@ class Config:
     monitor_latency_ms: int = 3000
     model_failure_threshold: int = 5
     model_cooldown_seconds: int = 60
+    worker_cpus_per_slot: int = 0
+    worker_pool_reserve: int = 0
 
     def __post_init__(self):
         from uuid import UUID
@@ -368,6 +370,10 @@ class Config:
                 raise UserError("github_identities must map allowed Feishu actors to allowed GitHub logins")
         if type(self.workers) is not int or not 1 <= self.workers <= 8:
             raise UserError("workers must be between 1 and 8")
+        if type(self.worker_cpus_per_slot) is not int or not 0 <= self.worker_cpus_per_slot <= 1024:
+            raise UserError("worker_cpus_per_slot must be an integer between 0 and 1024")
+        if type(self.worker_pool_reserve) is not int or not 0 <= self.worker_pool_reserve < self.postgres_pool_max_size:
+            raise UserError("worker_pool_reserve must leave at least one PostgreSQL connection")
         if type(self.auto_accept) is not bool:
             raise UserError("auto_accept must be boolean")
         if not isinstance(self.proactive_kinds, (list, tuple)) or any(k not in ("issue", "comment", "ci") for k in self.proactive_kinds):

@@ -11,8 +11,11 @@ $env:SUPER_AGENT_TEST_PG_BIN = '你的 PostgreSQL bin 目录'
 python -B -m tests.capacity_drill --smoke --output smoke.jsonl
 python -B -m tests.capacity_drill --output burst.jsonl
 python -B -m tests.capacity_report burst.jsonl
+python -B -m tests.capacity_report burst.jsonl --workers
 python -B -m tests.capacity_drill --paced --output paced.jsonl
 python -B -m tests.capacity_report paced.jsonl
+python -B -m tests.capacity_drill --steady-seconds 600 --rate 1 --worker-processes 2 --slots 2 --worktree --output steady.jsonl
+python -B -m tests.capacity_report steady.jsonl
 ```
 
 在 POSIX shell 里用 `export SUPER_AGENT_TEST_PG_BIN=/path/to/bin` 设置目录。只运行报告和统计测试无需安装数据库。执行 `python -B -m unittest tests.test_capacity_drill` 可验证统计和停止条件。
@@ -26,7 +29,13 @@ python -B -m tests.capacity_report paced.jsonl
 3. 每个 Worker 进程一个执行槽，使用模拟执行器和真实 PostgreSQL 预算预留、结算、日志及工作区路径。每笔模拟调用固定 17 个输入和 4 个输出 Token，按每百万分别 1、2 美元计，预期为 25000 纳美元，无真实账单。基础等待 100 毫秒，慢模型对照 800 毫秒。保持一个协调器，依次测试 1 API 配 1、2 个 Worker，再测 2 API 配 2、4 个 Worker。双入口按客户端序号轮询。保留[默认并发与速率保护](service-operations.md)，**不重试**，分别统计拒绝和成功。默认组停用后台消费者以隔离变量，可能出现 `journal_unavailable` 共享统计缺失告警。
 4. `--paced` 单独启动带共享日志监控采样的环境，保持两个 API，每档预热后独立按时钟到达，不等待上次请求返回。1 个 Worker 测每秒 1 个，2 和 4 个 Worker 分别测每秒 1、2 个。每个窗口 12 秒，按秒记录队列、执行中和完成数，停止后排空再升档。校验采样器最近 15 秒内发布过统计。`dispatch_lag_ms` 大时先排查压测端。`--smoke` 只做小规模链路检查，不参与容量对比。
 
+5. `--steady-seconds` 支持 30 至 1800 秒的连续到达窗口，固定两个 API、每秒 0.5、1 或 2 个任务。每秒 0.5 个时使用偶数秒。可选 1、2、4 个 Worker 进程，每进程 1、2、4 个槽。默认每秒 1 个任务、2 个进程、每进程 1 个槽。预热后整个窗口不分批排空。每秒采样，每分钟输出一次在途及状态码计数。先核对截止时积压和压测端发起延迟，再看排空。
+   原定速组仍要求全部 202。稳态组单列 429，按成功数计算交付吞吐并核验每笔受理。出现 429 时 `all_accepted=false` 表示未满足提交容量，即使末行有核账通过标志也不能认定为稳态达标。在线 503、零成功或核账异常仍会中止。
+6. 可追加 `--worktree` 在临时托管仓库为每个合成任务创建真实 Git 工作树，保留到该轮结束。默认只校验 Git 基线并生成模拟报告。两种模式均不调用外部 Agent CLI。工作树大小与元数据数量影响测量，长时间测试需给临时目录预留额外空间。参见 [Worker 配置](worker-capacity.md)。
+
 ## 读数与停止条件
+
+普通并发报告加 `--workers` 只展示任务提交。阶段耗时取各进程 p95 最大值后再取三轮中位数。每笔开销先按本轮成功数归一化。横线表示未采集。稳态报告默认包含 Worker 明细。
 
 [汇总工具](../tests/capacity_report.py)读取带结束标记的完整运行，剔除预热。并发组的请求数为三轮总和，速率及各百分位取三轮对应指标的中位数，非合并分位数。每轮按最近秩法计算，样本少时 p95 和 p99 常等于最大值。定速组每档只有一个窗口，适合查找积压拐点，长期容量需另做稳态和峰谷复测。
 
@@ -36,6 +45,10 @@ python -B -m tests.capacity_report paced.jsonl
 | `route_ms`、`queue_ms`、`execution_ms` | 收件箱创建至路由结束、任务创建至分配开始、分配开始至结束。来自服务时间戳，阶段可能重叠，百分位不可直接相加 |
 | `completion_ms`、`delivered_per_s`、`drain_s` | 消息入库至执行结束。整批吞吐按放行至观察到本地交付确认计算，普通问题只等到路由结束。排空从最后响应或定速窗口截止开始，含约 100 毫秒轮询误差及查询开销 |
 | `processes` | 每进程 CPU 秒增量和进程生命周期峰值常驻内存 MiB，驱动单列。未计 PostgreSQL 和 Git 子进程，多个峰值可能不同步 |
+| `delivery_ms`、`notification_ms` | 从消息入库、从分配结束分别计至本地通知确认。包含发件箱轮询等待 |
+| `claim_ms`、`binding_ms`、`worker_ms`、`executor_ms`、`worktree_ms`、`model_budget_ms`、`finish_ms`、`publication_ms` | 各 Worker 成功领取、绑定、执行全过程、执行器、可选 Git、合成调用含记账、结束处理与发布检查。稳态汇总取各进程 p95 最大值，不合并样本 |
+| `git_wait_ms`、`git_add_ms` | 新建工作树时分别计量等待仓库锁和持锁执行 Git 的时间，两者均包含在 `worktree_ms` 中 |
+| `requests_num_per_task`、`statements_per_task` | Worker 业务池借用次数、Transaction.execute 调用次数分别除以本轮成功数。含空闲探测及心跳，语句数不包括驱动内部 SQL、其他进程或独立通知会话 |
 | `acquire_ms`、`transaction_ms`、`locking_query_ms` | 连接获取含检测，事务耗时含提交，锁语句计时含 SQL 往返。`capacity_lock_ms` 单列收件箱容量锁，`quota_lock_ms` 含额度锁记录准备和加锁。`n` 为样本数，`total` 为累计毫秒，并发时可超过墙钟时间 |
 | `depth`、`peak_reservations` | 定速采样的 ready 为库内累积值，汇总的完成数已扣除前一轮。预留峰值来自预留至结算时间区间交叠，包含记账开销 |
 

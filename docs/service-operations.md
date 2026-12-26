@@ -43,7 +43,7 @@
 
 ## 默认配置与退避
 
-在应用配置中使用以下正整数。变更在重启后生效。建议先保留默认值，根据实际吞吐、池等待、拒绝数和延迟分位数调整。
+以下配置在重启后生效。建议先保留默认值，根据实际吞吐、池等待、拒绝数和延迟分位数调整。执行端的 CPU、连接余量及阶段计时见 [Worker 资源配置](worker-capacity.md)。
 
 | 配置 | 默认值 | 含义 |
 | --- | ---: | --- |
@@ -55,6 +55,7 @@
 | inbox_max_pending / inbox_client_max_pending / inbox_project_max_pending | 1000 / 100 / 200 | 共享收件积压总量、主体和项目上限 |
 | inbox_routing_concurrency | 4 | 后台并行路由数，整数 1 到 16 |
 | postgres_queue_notifications | true | 使用独立 PostgreSQL 会话传递空载荷唤醒信号，关闭后继续轮询 |
+| worker_cpus_per_slot / worker_pool_reserve | 0 / 0 | 每槽逻辑 CPU 数、计算槽数时预留的 PostgreSQL 连接数 |
 | monitor_interval_seconds / monitor_worker_stale_seconds | 5 / 90 | 采样间隔与心跳过期时间 |
 | monitor_queue_age_seconds / monitor_disk_min_mb | 60 / 128 | 最老积压告警秒数与可用空间下限 MiB |
 | monitor_error_percent / monitor_latency_ms | 10 / 3000 | 5xx 比例及 p95 延迟告警阈值 |

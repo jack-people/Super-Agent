@@ -32,7 +32,7 @@ from .workspace_binding import (
     binding_from_task,
     read_repo_head,
     resolve_task_binding,
-    verify_base_commit,
+    commit_spec,
 )
 from .workspace_snapshot import WorkspaceSnapshotIncomplete, WorkspaceSnapshotStore
 
@@ -345,13 +345,6 @@ class ConfiguredProcessExecutor:
         if binding is not None:
             return Path(binding.repo_root).expanduser().resolve()
         return self.repo
-
-    def _base_commit_for(self, task) -> str:
-        """Fixed baseline commit for this ticket; legacy tasks keep HEAD."""
-        binding = self._binding(task)
-        if binding is not None:
-            return verify_base_commit(binding.repo_root, binding.base_commit, git_bin=self.git)
-        return "HEAD"
 
     def _maybe_capture_snapshot(
         self,
@@ -799,7 +792,7 @@ class ConfiguredProcessExecutor:
         repo_worktree = workspace / "repo"
         binding = self._binding(task)
         bound = binding is not None
-        source_repo = self._repo_for(task)
+        source_repo = Path(binding.repo_root).expanduser().resolve() if bound else self._repo_for(task)
         # Detect unusable paths before git writes anything. Raw git errors such
         # as "$GIT_DIR too big" or "Filename too long" do not tell the operator
         # which configured root to shorten.
@@ -814,29 +807,53 @@ class ConfiguredProcessExecutor:
         # worktree reuse and no silent global-dir switch).
         if reuse_existing and repo_worktree.exists():
             if bound:
-                verified_linked_worktree(
+                branch = verified_linked_worktree(
                     source_repo, repo_worktree, ticket_id=task["id"], git_bin=self.git,
                     expected_branch=str(task.get("previous_branch") or ""),
                 )
                 if read_repo_head(repo_worktree, git_bin=self.git) != binding.base_commit:
                     raise WorkspaceBindingError("task worktree HEAD does not match fixed base_commit")
+                return repo_worktree, branch
             branch_proc = subprocess.run(
                 [self.git, "-C", str(repo_worktree), "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, shell=False,
             )
             branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else "HEAD"
             return repo_worktree, branch
-        base_commit = self._base_commit_for(task)
+        # Claim verified the object before dispatch. Git resolves the same
+        # typed revision under the repo lock, without an extra cat-file.
+        base_commit = commit_spec(binding.base_commit) if bound else "HEAD"
         workspace.mkdir(parents=True, exist_ok=reuse_existing)
         suffix = f"{int(time.time() * 1000) % 1_000_000:06d}"
         branch = f"sa/{task['id'][:12]}-{task['attempt']}-{suffix}"
-        with _worktree_git_lock(source_repo):
-            add = subprocess.run(
-                [self.git, "-C", str(source_repo), "worktree", "add", "-b", branch, str(repo_worktree), base_commit],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False,
-            )
-        if add.returncode != 0:
-            raise RuntimeError(f"git worktree creation failed: {add.stderr[-2000:]}")
+        # Avoid the repeated linked-tree scans of 'worktree add -b' on
+        # long-lived projects. Populate the checkout once, creating a fresh
+        # branch without forcing an existing ref. Keep both steps serialized.
+        # Legacy HEAD may move, so retain its single-command semantics.
+        options = ["--no-checkout", "--detach"] if bound else ["-b", branch]
+        created = False
+        try:
+            with _worktree_git_lock(source_repo):
+                add = subprocess.run(
+                    [self.git, "-C", str(source_repo), "worktree", "add", "--quiet", *options,
+                     str(repo_worktree), base_commit],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False,
+                )
+                if add.returncode:
+                    raise RuntimeError(f"git worktree creation failed: {add.stderr[-2000:]}")
+                created = True
+                if bound:
+                    checkout = subprocess.run(
+                        [self.git, "-C", str(repo_worktree), "checkout", "--quiet", "-b", branch, base_commit],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=False,
+                    )
+                    if checkout.returncode:
+                        raise RuntimeError(f"git worktree checkout failed: {checkout.stderr[-2000:]}")
+        except Exception:
+            if created:
+                # A branch-name collision must never remove the existing ref.
+                self._discard_worktree(source_repo, repo_worktree, "")
+            raise
         try:
             prev_wt = task.get("previous_worktree")
             prev_wt_path = Path(prev_wt) if prev_wt else None

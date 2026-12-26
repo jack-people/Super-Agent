@@ -114,6 +114,7 @@ class Store(StoreQueries):
                 received_at TEXT NOT NULL, UNIQUE(thread_id,event_id)
             );
             CREATE INDEX IF NOT EXISTS thread_events_order ON thread_events(thread_id,seq);
+            CREATE INDEX IF NOT EXISTS thread_events_lookup ON thread_events(event_id);
             CREATE TABLE IF NOT EXISTS mandates (
                 id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id),
                 scope TEXT NOT NULL, permissions_json TEXT NOT NULL, expires_at TEXT,
@@ -149,6 +150,9 @@ class Store(StoreQueries):
                 published_at TEXT
             );
             CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(status,created_at);
+            CREATE INDEX IF NOT EXISTS mandate_latest ON mandates(ticket_id,created_at DESC);
+            CREATE INDEX IF NOT EXISTS evaluation_latest ON evaluations(trigger_id,created_at DESC);
+            CREATE INDEX IF NOT EXISTS attempts_by_assignment ON assignment_attempts(assignment_id);
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id),
                 assignment_id TEXT, uri TEXT NOT NULL, sha256 TEXT, kind TEXT NOT NULL,

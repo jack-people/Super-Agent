@@ -533,7 +533,10 @@ def verify_project_binding(db, task: dict) -> tuple[bool, str]:
             return False, "client_access_revoked"
     if not pid:
         return True, ""
-    proj = db.execute("SELECT id, status, binding_version FROM projects WHERE id=?", (pid,)).fetchone()
+    proj = db.execute(
+        "SELECT status,binding_version,EXISTS (SELECT 1 FROM project_access "
+        "WHERE project_id=p.id AND principal=?) AS allowed FROM projects p WHERE id=?",
+        (task.get("actor") or "", pid)).fetchone()
     if not proj:
         return False, "project_not_found"
     if proj["status"] != "active":
@@ -541,10 +544,6 @@ def verify_project_binding(db, task: dict) -> tuple[bool, str]:
     task_ver = int(task.get("binding_version") or 0)
     if task_ver and int(proj["binding_version"] or 0) != task_ver:
         return False, "project_binding_version_mismatch"
-    access = db.execute(
-        "SELECT 1 FROM project_access WHERE project_id=? AND principal=?",
-        (pid, task.get("actor") or ""),
-    ).fetchone()
-    if not access:
+    if not proj["allowed"]:
         return False, "project_access_revoked"
     return True, ""

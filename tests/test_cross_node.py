@@ -233,11 +233,9 @@ class CrossNodeTests(unittest.TestCase):
             engine = Mock(config=replace(cfg, postgres_budget_ledger_id=LEDGER_ID))
             engine.store.backend = "postgresql"
             engine.store.budget_ledger.id = LEDGER_ID
-            engine.store.task.return_value = {"task": {
-                "status": "running", "current_assignment_id": "current", "cancel_requested": 0,
-            }}
             engine.store.tx = MagicMock()
             engine.store.tx.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = {
+                "actor": "local-user", "id": "task",
                 "status": "running", "lease_until_ms": None, "worker_id": "direct", "cancel_requested": 0,
             }
             executor = Mock()
@@ -247,6 +245,8 @@ class CrossNodeTests(unittest.TestCase):
             self.assertEqual(engine.finish.call_args.args[:2], ("task", "blocked"))
             self.assertEqual(engine.finish.call_args.kwargs["assignment_id"], "current")
             self.assertIn("artifact_snapshot_store=unreachable", engine.finish.call_args.kwargs["error"])
+            engine.store.task.assert_not_called()
+            executor.execute.assert_not_called()
             self.assertFalse((root / "node" / "workspaces").exists())
 
     def test_shared_budget_removal_never_recreates_an_empty_ledger(self):

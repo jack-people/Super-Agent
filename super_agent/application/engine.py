@@ -48,9 +48,8 @@ class Engine:
         if not task_id:
             return None
         try:
-            bundle = self.store.task(task_id)
-            th = bundle.get("thread")
-            return th.get("id") if isinstance(th, dict) else None
+            row = self.store.task_notification(task_id)
+            return row["thread_id"] if row else None
         except Exception:
             return None
 
@@ -184,15 +183,18 @@ class Engine:
             self.wake_workers()
         if out == "ready_for_review" and self.delivery:
             self.delivery.publish_ready(task_id)
-        thread_id = self._task_thread_id(task_id)
-        if thread_id:
-            # The event must mirror the committed state, not the caller's
-            # superseded status/error (e.g. cancel followed by a late finish).
-            committed = (self.store.task(task_id) or {}).get("task") or {}
+        # Finish is already committed. Read just the notification fields in
+        # one snapshot without loading the logs, assignments and artifacts.
+        try:
+            committed = self.store.task_notification(task_id)
+        except Exception:
+            return out
+        if committed and committed["thread_id"]:
+            thread_id = committed["thread_id"]
             self.event_bus.publish(thread_id, "task.status", {
                 "task_id": task_id,
                 "status": out,
-                "error": committed.get("error"),
+                "error": committed["error"],
             })
         return out
 
