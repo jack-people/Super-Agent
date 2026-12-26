@@ -30,7 +30,7 @@ from ..runtime.memory_worker import (
     MemoryExtractionWorker,
     MemoryWorkerPool,
 )
-from ..runtime.cross_node import cross_node_preflight, explain_preflight
+from ..runtime.cross_node import cross_node_preflight, explain_preflight, private_runtime
 from ..runtime.jobs import BackgroundJobManager
 from ..runtime.worker_budget import budget_ledger, save_task_token_limit, task_token_limit
 from ..runtime.workers import Workers
@@ -64,6 +64,8 @@ class Application:
             preflight = cross_node_preflight(config, dsn=database_url or "")
             if not preflight["ok"]:
                 raise UserError(f"跨节点执行依赖未通过预检：{explain_preflight(preflight)}")
+            if not private_runtime(config, state_dir):
+                raise UserError("跨节点运行目录必须与共享存储和工作区基线隔离")
         self.state_dir = state_dir.resolve()
         self.budget_dir = Path(config.shared_state_dir) if config.cross_node_enabled else self.state_dir
         role = getattr(config, "runtime_role", "all")

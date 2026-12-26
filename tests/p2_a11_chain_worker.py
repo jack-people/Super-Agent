@@ -25,6 +25,7 @@ sys.path.insert(0, str(HERE.parent))
 import p2_interrupt_worker as base  # noqa: E402
 import test_direct_model_executor as dm  # noqa: E402
 import p2_long_task_worker as long_worker  # noqa: E402
+from super_agent.infrastructure import capture  # noqa: E402
 
 from super_agent.bootstrap.application import Application  # noqa: E402
 from super_agent.runtime.context.manager import JITContextManager  # noqa: E402
@@ -108,6 +109,34 @@ def _outbox(app, task_id: str):
     return [json.loads(row["payload"])["status"] for row in rows]
 
 
+def _claim(app, task_id, *, restore):
+    if restore:
+        with app.context_store.tx() as db:
+            for table in ("ctx_task_states", "ctx_checkpoints"):
+                db.execute(f"UPDATE {table} SET lease_until='2000-01-01T00:00:00.000+00:00' "
+                           "WHERE task_id=?", (task_id,))
+        app.engine.recover()
+    claimed = app.engine.claim("w-a11-post" if restore else "w-a11-pre")
+    assert claimed is not None, "task not claimable"
+    return claimed
+
+
+def _execute(app, claimed):
+    app.workers.execute(claimed)
+
+
+def _before_crash(app, task_id, info):
+    """Optional P3 fault injection after durable progress and before termination."""
+
+
+@capture.transport
+def _scripted_verifier(client, system_prompt, user_prompt, *, max_tokens=384):
+    with capture.send(client, {"system": system_prompt, "user": user_prompt, "max_tokens": max_tokens}) as reply:
+        reply.usage = {"prompt_tokens": 100, "completion_tokens": 20}
+        reply.data = dm._verdict(dm._judgment(ref="file:app.py"))
+        return reply.data
+
+
 def mode_pre(root: Path, args):
     app, sandbox, config = _open(root, restore=False)
     server = thread = http = None
@@ -119,8 +148,7 @@ def mode_pre(root: Path, args):
         created = _submit(http, "p2-a11-submit",
                           "Update app.py so run() returns v2 and verify it", THREAD_KEY)
         task_id = str(created["task_id"])
-        claimed = app.engine.claim("w-a11-pre")
-        assert claimed is not None, "task not claimable"
+        claimed = _claim(app, task_id, restore=False)
         ready = root / "ready.json"
         info = {"task_id": task_id, "breakpoint": BREAKPOINT}
         original = JITContextManager.save_progress_checkpoint
@@ -142,15 +170,15 @@ def mode_pre(root: Path, args):
                 if count == CRASH_AFTER_ROUND:
                     info["main_requests"] = len(chat.main_requests)
                     info["review_calls"] = chat.review_calls
+                    _before_crash(app, task_id, info)
                     base.write_json_atomic(ready, info)
                     time.sleep(60)
             return result
 
         with patch.object(JITContextManager, "save_progress_checkpoint", hooked), \
-                patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                      return_value=dm._verdict(dm._judgment(ref="file:app.py"))):
+                patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", _scripted_verifier):
             app.workers.executor.chat_client = chat
-            app.workers.execute(claimed)
+            _execute(app, claimed)
     finally:
         analysis_patch.stop()
         if server is not None:
@@ -163,21 +191,13 @@ def mode_post(root: Path, args):
     try:
         with app.store.tx(write=False) as db:
             task_id = str(db.execute("SELECT id FROM tasks LIMIT 1").fetchone()["id"])
-        with app.context_store.tx() as db:
-            db.execute("UPDATE ctx_task_states SET lease_until='2000-01-01T00:00:00.000+00:00' "
-                       "WHERE task_id=?", (task_id,))
-            db.execute("UPDATE ctx_checkpoints SET lease_until='2000-01-01T00:00:00.000+00:00' "
-                       "WHERE task_id=?", (task_id,))
-        app.engine.recover()
-        claimed = app.engine.claim("w-a11-post")
-        assert claimed is not None, "task not claimable after restart"
+        claimed = _claim(app, task_id, restore=True)
         chat = long_worker.LongScriptChat()
         app.workers.executor.chat_client = chat
         error = ""
         try:
-            with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                       return_value=dm._verdict(dm._judgment(ref="file:app.py"))):
-                app.workers.execute(claimed)
+            with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", _scripted_verifier):
+                _execute(app, claimed)
         except Exception as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
         state = app.context_store.get_state(task_id)

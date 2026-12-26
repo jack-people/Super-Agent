@@ -64,11 +64,12 @@ class PostgresLedger:
         self.directory = directory
         self.id = config.postgres_budget_ledger_id
         self.reference = f"pg-budget:v{VERSION}:{self.id}"
+        self._timezone = None
 
     def _identity(self, db, *, write=False, exclusive=False, limit=None):
         lock = " FOR UPDATE" if exclusive else " FOR SHARE" if write else ""
         row = db.execute(
-            "SELECT policy, timezone(timezone,statement_timestamp())::date AS day,"
+            "SELECT policy, timezone, timezone(timezone,statement_timestamp())::date AS day,"
             "current_setting('transaction_isolation') AS isolation FROM budget_ledgers "
             "WHERE ledger_id=? AND schema_version=? AND state='active' AND verified_at IS NOT NULL" + lock,
             (self.id, VERSION)).fetchone()
@@ -76,6 +77,10 @@ class PostgresLedger:
             raise UserError("PostgreSQL budget ledger unavailable or incompatible")
         if limit is not None and row["policy"] != policy(self.config, limit):
             raise UserError("PostgreSQL budget policy mismatch")
+        if self.config.cross_node_enabled:
+            if self._timezone is not None and row["timezone"] != self._timezone:
+                raise UserError("PostgreSQL budget timezone changed during execution")
+            self._timezone = row["timezone"]
         return row["day"]
 
     def check_policy(self, db):
@@ -94,12 +99,27 @@ class PostgresLedger:
         return value
 
     def verify(self, reference, *, task=None):
+        self._probe(reference, task)
+
+    def verify_deployment(self):
+        """Return the verified effective policy, never a local path or DSN."""
+        return self._probe(self.reference, None)
+
+    def _probe(self, reference, task):
         class RollbackProbe(Exception):
             pass
 
         try:
             with self.store.independent_tx() as db:
-                day = self._identity(db, write=True, limit=self.limit())
+                limit = self.limit()
+                day = self._identity(db, write=True, limit=limit)
+                if self.config.cross_node_enabled:
+                    db.execute("SELECT assignment_id FROM budget_entries LIMIT 0")
+                    db.execute("SELECT budget_ledger_id FROM model_usage LIMIT 0")
+                    if not db.execute("SELECT bool_and(has_table_privilege(rel,perm)) AS allowed "
+                                      "FROM unnest(ARRAY['model_usage','model_call_attempts','model_calls']) r(rel) "
+                                      "CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE']) p(perm)").fetchone()["allowed"]:
+                        raise UserError("Model usage accounting permissions unavailable")
                 if reference != self.reference:
                     digest = sha256(reference.encode()).hexdigest()
                     if not reference or reference.startswith("pg-budget:") or not db.execute(
@@ -125,7 +145,8 @@ class PostgresLedger:
                 self._audit(db, key, "probe", "system", key)
                 raise RollbackProbe()
         except RollbackProbe:
-            pass
+            return {"ledger": self.reference, "timezone": self._timezone,
+                    "policy_sha256": sha256(policy(self.config, limit).encode()).hexdigest()}
 
     def worker(self, task, config, *, provider=None, role="executor"):
         return PostgresBudget(self, task, config, provider, role)
@@ -442,6 +463,9 @@ class PostgresBudget(WorkerBudget):
         ledger = self.ledger
         if self.execution is not execution_lease.current():
             raise BudgetExceeded("execution_owner_mismatch")
+        if ledger.config.cross_node_enabled and (not self.execution or not self.assignment
+                                                 or self.assignment != self.execution.assignment):
+            raise BudgetExceeded("missing_execution_owner")
         if self.execution:
             if self.execution.task != self.task_id or self.execution.store is not ledger.store:
                 raise BudgetExceeded("execution_owner_mismatch")
@@ -467,7 +491,7 @@ class PostgresBudget(WorkerBudget):
                       "AND kind='charge' AND status<>'released'", (ledger.id, call)).fetchone():
             raise BudgetExceeded("execution_already_reserved")
         totals = _totals(db, ledger.id, day, self.task_id)
-        if totals["unresolved"]:
+        if totals["unresolved"] or (ledger.config.cross_node_enabled and totals["pending"]):
             raise BudgetExceeded("budget_reconciliation_required")
         charge = self._price(request_bytes + self.INPUT_MARGIN, max_output)
         self._check_limits(request_bytes, max_output, charge, totals["tokens"], totals["cost"], totals["daily"])

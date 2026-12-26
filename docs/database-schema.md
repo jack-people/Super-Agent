@@ -8,7 +8,7 @@
 | PostgreSQL | `super_agent_schema_migrations` 最大版本 | 13 |
 | 即时上下文与交互日志（SQLite/PostgreSQL 共用表） | `ctx_schema_version.version` | 6 |
 
-SQLite 状态库默认为 `log/super-agent.sqlite`（WAL 模式）。飞书收件库 `log/feishu-inbox.sqlite` 独立保存。通过 `SUPER_AGENT_DATABASE_URL` 配置 PostgreSQL 业务主库。预算账本在正式迁移前继续使用本机或共享目录的 `worker-budget.sqlite`，切换后使用同一 PostgreSQL 主库。
+SQLite 状态库默认为 `log/super-agent.sqlite`（WAL 模式）。飞书收件库 `log/feishu-inbox.sqlite` 独立保存。通过 `SUPER_AGENT_DATABASE_URL` 配置 PostgreSQL 业务主库。单机兼容模式的预算账本在正式迁移前使用本地 `worker-budget.sqlite`，切换后使用同一 PostgreSQL 主库。
 
 ## 1. 迁移与兼容
 
@@ -123,7 +123,7 @@ Worker 扩容通过增量迁移增加 `assignments.lease_until_ms`，用数据�
 
 ### 独立 SQLite 库
 - `log/feishu-inbox.sqlite`：飞书收件箱与去重记录（2 张表）
-- 迁移前 `worker-budget.sqlite` 保存预留、实际消耗与辅助活动，跨节点使用已初始化的共享文件。业务主库与旧文件分别提交，按 `attempt_id` 比对。启用 [PostgreSQL 预算](postgresql-budget.md)后，预留和调用尝试使用同一事务。`model_usage.reconciliation` 保存比对状态。保留已核验来源和待核实金额，禁止自动补扣或释放。
+- 迁移前 `worker-budget.sqlite` 保存预留、实际消耗与辅助活动，旧共享文件仅作为历史迁移来源。跨节点执行要求已激活的 PostgreSQL 账本。业务主库与旧文件分别提交，按 `attempt_id` 比对。启用 [PostgreSQL 预算](postgresql-budget.md)后，预留和调用尝试使用同一事务。`model_usage.reconciliation` 保存比对状态。保留已核验来源和待核实金额，禁止自动补扣或释放。
 
 ### 对外 API v1
 

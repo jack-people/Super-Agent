@@ -22,9 +22,10 @@ arguments and checked-in files.
    roots including hidden files, and the deployment configuration together.
    Upgrade all readers before publishing v2 snapshots. Older writers must stay
    offline. Keep the old configuration and backups for rollback.
-2. Use the same activated `postgres_budget_ledger_id`, limits, timezone and
-   pricing on all nodes. The SQLite ledger remains for compatibility testing.
-   Use PostgreSQL for multi-host accounting.
+2. Use the same activated `postgres_budget_ledger_id`, limits and pricing on
+   all nodes. The ledger supplies the billing timezone. Complete [budget
+   migration](budget-migration.md) before enabling cross-node execution.
+   A shared SQLite file cannot authorize startup, recovery or a new send.
 3. Prepare absolute, trusted, writable `shared_state_dir` and
    `artifact_store_dir` mounts. Grant access only to service accounts.
    Snapshots include unfiltered workspace files and execution reports may
@@ -49,20 +50,54 @@ For a baseline change, provision a new set of roots offline and migrate and
 validate references before switching. Never initialize an empty fallback
 directory during an outage.
 
-Run the following check with two distinct visible runtime roots. Repeat checks
-from each host. Probes create short-lived files and roll back budget writes.
+Create a separate private runtime root outside the shared mounts and baseline
+on each host. Give the service account write access. Run the first command
+on A. Transfer only its JSON report over a trusted channel to B, then run
+the second on B. Use the local database environment and paths on each host.
+The two private directories may have the same local path on separate hosts.
 
 ```sh
-python -m scripts.verify_cross_node --config deployment.json --node-a-root /srv/node-a --node-b-root /srv/node-b
+python -m scripts.verify_cross_node --config worker.json --node-id node-a --runtime-root /srv/worker > a.json
+python -m scripts.verify_cross_node --config worker.json --node-id node-b --runtime-root /srv/worker --peer-report a.json
 ```
 
-Startup and pre-execution checks require the expected storage identity, roles,
-baseline, recovery tables and working ledger. Markers detect missing or incorrect
+Require exit code 0 and `peer_verified: true` on B. Recreate the report after
+any configuration or deployment change. Check the repository, execution model,
+baseline, storage identity, configured HA system ID, ledger reference, pricing
+and effective limit digest, and billing timezone. Reports omit credentials and
+private paths. They are operator diagnostics. They cannot prove separate
+physical hosts, matching binaries or a live link between storage mounts.
+The older `--node-a-root` and `--node-b-root` mode checks two locally visible
+directories only. The checks roll back budget writes. No mode starts a task.
+
+Start one active coordinator and independent workers with [the service
+roles](service-roles.md). Run this on each Worker host after verification.
+
+```sh
+python -m super_agent --role worker --config worker.json --state-dir /srv/worker
+```
+
+Use the same rollout settings on every process that can claim work in this
+repository. Drain previous versions before switching. Startup and pre-claim
+checks require the expected storage identity, baseline and a writable ledger.
+Startup also checks recovery tables and permissions. Markers detect missing or incorrect
 mounts. A copied marker cannot establish live replication. Verify visibility by
 publishing on one host and reading from the other before enabling traffic.
 
 ## Recovery and integrity
 
+- Claims require the managed Worker loop. Let the database clock expire the
+  old assignment. The coordinator's watchdog rechecks it under a row lock,
+  releases only its own context leases and applies recovery policy. Do not
+  force a takeover by editing timestamps. New attempts run under a fresh
+  assignment and worktree even when the ticket number is unchanged.
+- An unresolved execution charge keeps that ticket queued and consumes
+  capacity. Other eligible tickets remain claimable. A late response can
+  settle its original reservation. Investigate missing or disputed usage
+  using the [ledger procedure](postgresql-budget.md). Release only a verified
+  non-send. The next poll can pick the ticket up after reconciliation.
+  A live change to the billing timezone blocks further use of the old
+  Worker ledger. Drain, audit and restart all nodes together for such changes.
 - A cross-node tool group saves a full sandbox snapshot before the history
   cursor advances. The database checkpoint stores the workspace hash and a
   content-addressed reference. Identical bytes and ownership reuse an existing
@@ -102,7 +137,9 @@ publishing on one host and reading from the other before enabling traffic.
 
 Use two distinct, empty PostgreSQL databases ending in `_test` for
 `SUPER_AGENT_P3_TEST_DATABASE_URL` and `SUPER_AGENT_P3_BUDGET_TEST_DATABASE_URL`.
-The first exercises the legacy ledger and the second uses PostgreSQL.
+Both use PostgreSQL. The second interrupts a reserved call before transport,
+verifies that both pending and unknown states prevent a new claim, then
+resolves the test reservation with non-dispatch evidence.
 
 ```sh
 python -m unittest tests.test_shared_storage tests.test_cross_node tests.test_p3_cross_node
@@ -112,8 +149,9 @@ python tests/p3_container_drill.py --image <local-validation-image> --output <ne
 The Docker drill uses Git, Python and the project's PostgreSQL and sandbox
 dependencies, isolated private volumes, synthetic calls and a disposable
 PostgreSQL instance. It kills A at round 34, starts B with a new sandbox,
-checks 50 settled executor calls and one delivery, then reads from a fresh
-container. It tests missing storage, a lost marker, a frozen ledger, missing
+checks 34 and 16 settled executor calls by assignment and one delivery,
+then reads from a fresh container. It tests missing storage, a lost marker,
+a frozen ledger, revoked insert rights for a disposable role, missing
 Git and an unreachable database. Single-host drills cannot establish physical
 host failover, storage durability during a power loss or production RTO/RPO.
 

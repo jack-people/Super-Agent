@@ -7,7 +7,7 @@
 | 主库与配置 | 启动行为 |
 | --- | --- |
 | SQLite，账本配置为空 | 使用本地 SQLite 账本。 |
-| PostgreSQL，无迁移中的账本、已激活或冻结账本，账本配置为空 | 继续使用原 SQLite 文件。跨节点仍需共享该文件。 |
+| PostgreSQL，无迁移中的账本、已激活或冻结账本，账本配置为空 | 单机兼容模式可继续使用原 SQLite 文件。跨节点及独立 PostgreSQL 直接模型 Worker 必须先迁移并激活账本。 |
 | PostgreSQL，`postgres_budget_ledger_id` 为已核验的活动账本 UUID | 仅使用该 PostgreSQL 账本。所有进程必须使用同一业务库、同一 ID 和匹配的额度策略。 |
 | 账本不匹配、不可写、未激活或缺少必要权限 | 拒绝启动或阻止执行。已切换部署不能通过清空配置退回旧账本。 |
 
@@ -34,4 +34,4 @@
 
 ## 验证
 
-本地无需 PostgreSQL 即可运行原 SQLite 用例。实库用例分别从 `SUPER_AGENT_TEST_BUDGET_DSN` 和 `SUPER_AGENT_P3_BUDGET_TEST_DATABASE_URL` 读入两个不同的全新空库，库名必须以 `_test` 结尾。测试会创建模拟活动账本并写入合成任务，不能复用现有业务库。可运行 `python -m unittest tests.test_postgres_budget tests.test_p3_cross_node`。原共享文件接管测试单独使用 `SUPER_AGENT_P3_TEST_DATABASE_URL`。
+本地无需 PostgreSQL 即可运行单机 SQLite 用例。实库用例分别从 `SUPER_AGENT_TEST_BUDGET_DSN`、`SUPER_AGENT_P3_TEST_DATABASE_URL` 和 `SUPER_AGENT_P3_BUDGET_TEST_DATABASE_URL` 读取三个不同的全新空库，库名必须以 `_test` 结尾。测试会创建模拟活动账本并写入合成任务，不能复用现有业务库。可运行 `python -m unittest tests.test_postgres_budget tests.test_p3_cross_node`。两组跨节点用例均使用 PostgreSQL，分别验证正常接管和未确认预留对账。

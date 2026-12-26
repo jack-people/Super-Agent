@@ -657,7 +657,11 @@ class Watchdog:
                     # Only a backoff recovery defers execution; everything else clears it.
                     next_retry_at = None
                     if action == "RECOVER_BACKOFF" and retry_after_seconds > 0:
-                        next_retry_at = (now_dt + timedelta(seconds=retry_after_seconds)).isoformat(timespec="milliseconds")
+                        if managed and self.config.cross_node_enabled:
+                            from ..infrastructure.execution_lease import database_ms, timestamp
+                            next_retry_at = timestamp(database_ms(db, self.store.backend) + round(1000 * retry_after_seconds))
+                        else:
+                            next_retry_at = (now_dt + timedelta(seconds=retry_after_seconds)).isoformat(timespec="milliseconds")
                     db.execute(
                         "UPDATE tasks SET status=?,error=?,updated_at=?,next_retry_at=?,failure_category=?,"
                         "current_assignment_id=NULL WHERE id=?",

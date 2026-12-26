@@ -4,6 +4,8 @@
 
 使用同一个 PostgreSQL 主库，保留一个活动协调器。每个 `worker` 进程启动配置项 `workers` 指定的线程数。两个进程各配置两个线程就有四个执行位置。API 数量、后台记忆消费者和协调器数量不随之增加。主机故障切换还需要可独立恢复的存储、网络和数据库。
 
+多主机部署按[跨节点部署与接管](cross-node-deployment.md)分别预检。各主机的运行目录和沙箱独立，运行目录与共享卷、Git 基线禁止嵌套。所有会领取同一仓库任务的进程须统一版本、模式和账本。预检通过后再启动独立 Worker，禁止用未启用跨节点保护的进程混跑。
+
 1. 停止新领取，等待已有执行结束。备份主库、检查点引用的快照和共享配置。旧版本不识别执行租约，避免与新版混用。
 2. 按[分离部署说明](service-roles.md)配置数据库连接，单独运行一次 `python -m super_agent --config runtime.json --initialize-db`。协调器和独立 Worker 只打开已准备的数据库。
 3. 同一组进程使用相同仓库、授权范围、执行模式、模型配置、定价和内容存储。独立 PostgreSQL `direct_model` Worker 要求已经启用的 `postgres_budget_ledger_id`。部署前核对共享配置和额度覆盖文件。账本被冻结、标识或策略不符时禁止新领取。模拟执行可以不配置模型账本。
@@ -24,11 +26,12 @@ python -m super_agent --role worker --config runtime.json --state-dir log
 
 - Worker 标识含主机名摘要、进程号、启动实例 UUID 和线程序号。每次领取另外生成派发 UUID。检查点续跑可沿用尝试次数，执行权仍会换代。
 - PostgreSQL 在短事务内跳过被锁的队列行。任务指针、派发、尝试和订阅一起提交。Git 和模型调用在事务外运行。
-- 独立心跳每隔 `min(5 秒, heartbeat_timeout / 3)` 续租一次。数据库时钟决定到期。节点存活、日志增长和有效进展分开记录。长时间无实质进展需结合 `progress_timeout` 排查。
+- 独立心跳每隔 `min(5 秒, heartbeat_timeout / 3)` 续租一次。数据库时钟决定到期。跨节点接管的退避时间也由数据库时钟计算与检查。节点存活、日志增长和有效进展分开记录。长时间无实质进展需结合 `progress_timeout` 排查。
 - 失联后由协调器的 Watchdog 加锁复查。通常在租约过期后的下一轮巡检处理，另计依赖探测、重试退避和排队时间。取消、暂停、最大尝试次数和重复故障限制继续生效。
 - 接管保留订阅游标，释放与旧派发匹配的上下文及检查点租约。直接模型的恢复需要启用上下文管理及 `context_takeover_enabled`，并验证快照、账本和未决操作。已进入工作区的本地命令、CLI 和单次沙箱命令若失联会阻止自动重放。先核查外部副作用再决定是否重试。
 - 每次派发使用独立的 `workspaces/<派发 ID 前两位>/<完整派发 ID>` 目录。报告和快照在发布前校验执行权，任务完成时复核归属。交付包先写临时目录，提交前再核对已提交的任务结果。未引用的临时文件不能作为成功证据。
 - 额度在调用前按日和任务串行检查。迟到回包只能结算原预留，重复结算相同用量不会重复计费。结果不明的调用继续占用额度，走既有对账流程。租约不能撤回已发出的外部请求。
+- 跨节点模式先检查可领取任务，再在队列事务外验证共享存储、Git 基线和账本权限，最后在事务内重新选择并锁定任务。旧执行费用待确认、结果未知或存在争议时，跳过该任务，保留其重试机会。恢复原结算或经证据核实并完成对账后自动恢复领取。运行中发现计费时区变化时，应停止相关节点并核实变更。
 
 ## 观察与回退
 
@@ -46,6 +49,12 @@ WHERE a.status = 'running';
 SELECT assignment_id, status, count(*), sum(tokens), sum(nano_usd)
 FROM budget_entries WHERE kind = 'charge' AND assignment_id IS NOT NULL
 GROUP BY assignment_id, status;
+
+SELECT t.id, b.assignment_id, b.status, b.disputed, b.started_at
+FROM tasks t JOIN budget_entries b ON b.task_id = t.id
+JOIN budget_ledgers l ON l.ledger_id = b.ledger_id
+WHERE t.status = 'queued' AND b.kind = 'charge' AND l.state = 'active'
+  AND (b.status IN ('pending', 'unknown') OR b.disputed);
 ```
 
 缩容时先停止额外实例领取，让已发出的调用完成并核对未结账项，保留一个协调器和至少一个可用 Worker。回退应用版本前先排空全部受租约保护的派发，保留增量字段及账本，禁止手改心跳或删除预留来强制恢复。

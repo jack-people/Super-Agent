@@ -88,7 +88,7 @@ def main():
         node_directory = "node-a" if mode == "pre" else "node-b"
         containers.append(name)
         container = docker(
-            "run", "-d", "--name", name, "--network", net, "--env-file", worker_env,
+            "run", "-d", "--no-healthcheck", "--name", name, "--network", net, "--env-file", worker_env,
             "--mount", f"type=bind,source={source},target=/src,readonly",
             "--mount", f"type=bind,source={shared_root},target=/p3",
             "--mount", f"type=volume,source={volume},target=/p3/{node_directory}",
@@ -113,11 +113,11 @@ def main():
         code = """import os, pathlib, sys
 sys.path.insert(0, '/src/tests')
 from dataclasses import replace
-from p2_long_task_worker import long_config
+from p3_cross_node_worker import node_config
 from super_agent.bootstrap.application import Application
 from super_agent.domain.errors import UserError
 root = pathlib.Path('/p3/shared')
-cfg = replace(long_config(root / 'repo', restore=True), cross_node_enabled=True,
+cfg = replace(node_config(root / 'repo'), cross_node_enabled=True,
               shared_storage_id=os.environ['SUPER_AGENT_P3_STORAGE_ID'],
               postgres_budget_ledger_id=os.environ['SUPER_AGENT_P3_LEDGER_ID'],
               shared_state_dir=str(root), artifact_store_dir=str(root / 'snapshots'))
@@ -170,12 +170,13 @@ from super_agent.infrastructure.postgres_store import PostgresStore
 from super_agent.infrastructure.postgres_budget import policy
 from super_agent.runtime.shared_storage import initialize_storage
 from super_agent.runtime.workspace_binding import read_repo_head
-from p2_long_task_worker import ensure_repo, long_config
+from p2_long_task_worker import ensure_repo
+from p3_cross_node_worker import node_config
 root = pathlib.Path('/p3/shared')
 (root/'snapshots').mkdir(parents=True)
 repo = ensure_repo(root, line_ending='lf')
 PostgresStore(os.environ['SUPER_AGENT_P3_TEST_DATABASE_URL']).close()
-cfg = long_config(repo, restore=True)
+cfg = node_config(repo)
 with psycopg.connect(os.environ['SUPER_AGENT_P3_TEST_DATABASE_URL']) as db:
     db.execute("INSERT INTO budget_ledgers VALUES(%s,1,'active','UTC',%s,now())",
                (os.environ['SUPER_AGENT_P3_LEDGER_ID'], policy(cfg, cfg.executor_task_tokens)))
@@ -197,6 +198,8 @@ print(initialize_storage(root, root/'snapshots', read_repo_head(repo)))
         before = json.loads(ready.read_text(encoding="utf-8"))
         if before["main_requests"] != 34:
             raise RuntimeError("unexpected node A checkpoint")
+        epoch = int(sql("SELECT epoch FROM ctx_checkpoints c JOIN assignments a ON c.assignment=a.id "
+                        "WHERE a.status='running' AND a.lease_until_ms>extract(epoch FROM clock_timestamp())*1000"))
         docker("kill", a_name)
         pre_budget = budget(before["task_id"])
         wiring_a = json.loads(run_python("import pathlib; print(pathlib.Path('/private/wiring.json').read_text())",
@@ -217,7 +220,23 @@ print(initialize_storage(root, root/'snapshots', read_repo_head(repo)))
             "postgresql_on_both": wiring_a["backend"] == wiring_b["backend"] == "postgresql",
             "shared_budget": wiring_a["budget_path"] == wiring_b["budget_path"],
             "budget_not_reset": pre_budget[0] > 0 and all(y >= x for x, y in zip(pre_budget, post_budget)),
-            "postgres_charges": [pre_budget[0], post_budget[0]] == [34, 50],
+            "postgres_charges": pre_budget == [34, 4080, 4760000] and post_budget == [50, 6000, 7000000],
+            "all_usage_matched": sql(
+                "SELECT count(*) FROM budget_entries b FULL JOIN model_usage u USING(attempt_id) "
+                "WHERE b.status IS DISTINCT FROM 'settled' OR u.reconciliation IS DISTINCT FROM 'matched' "
+                "OR b.disputed OR b.ledger_id IS DISTINCT FROM u.budget_ledger_id") == "0",
+            "managed_takeover": sql(
+                "SELECT count(*),count(DISTINCT worker_id),count(lease_until_ms),"
+                "string_agg(status,',' ORDER BY attempt_no) FROM assignments") == "2|2|2|interrupted,succeeded",
+            "checkpoint_fence": int(sql(
+                "SELECT epoch FROM ctx_checkpoints c JOIN assignments a ON a.id=c.assignment "
+                "WHERE a.status='succeeded'")) > epoch,
+            "charges_by_owner": sql(
+                "SELECT a.status,count(*),count(DISTINCT b.attempt_id) FROM budget_entries b "
+                "JOIN assignments a ON a.id=b.assignment_id JOIN model_usage u USING(attempt_id) "
+                "WHERE b.kind='charge' AND b.role='executor' AND b.status='settled' "
+                "AND u.reconciliation='matched' GROUP BY a.status ORDER BY a.status"
+            ).splitlines() == ["interrupted|34|34", "succeeded|16|16"],
             "shared_output": wiring_a["output_path"] == wiring_b["output_path"],
             "node_b_restored": report.get("restore", {}).get("status") == "restored"
                                and report.get("restore", {}).get("restore_allowed") is True,
@@ -240,6 +259,30 @@ read_delivery(root, json.loads((root / 'ready.json').read_bytes())['task_id'])
             "snapshots", "artifact_snapshot_store=unreachable")
         checks["fault_missing_marker"] = hide_dependency(
             "out/.super-agent-output-v1.json", "storage_identity=storage_identity_or_baseline_mismatch")
+        # Restrict only a disposable role, never an existing application account.
+        sql("CREATE ROLE p3_probe; GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA public TO p3_probe")
+        probe = """import os, pathlib, sys
+sys.path.insert(0, '/src/tests')
+from dataclasses import replace
+from p3_cross_node_worker import node_config
+from super_agent.runtime.cross_node import cross_node_preflight
+root = pathlib.Path('/p3/shared')
+cfg = replace(node_config(root/'repo'), cross_node_enabled=True, shared_state_dir=str(root),
+              artifact_store_dir=str(root/'snapshots'), shared_storage_id=os.environ['SUPER_AGENT_P3_STORAGE_ID'],
+              postgres_budget_ledger_id=os.environ['SUPER_AGENT_P3_LEDGER_ID'])
+dsn = os.environ['SUPER_AGENT_P3_TEST_DATABASE_URL'] + '?options=-crole%3Dp3_probe'
+result = cross_node_preflight(cfg, dsn=dsn)
+print(','.join(result['blocked']) or 'ready')
+"""
+        if run_python(probe).strip() != "ready":
+            raise RuntimeError("restricted role failed initial verification")
+        for table in ("budget_entries", "model_usage"):
+            sql(f"REVOKE INSERT ON {table} FROM p3_probe")
+            try:
+                checks[f"fault_{table}_permission"] = run_python(probe).strip() == "budget_ledger"
+            finally:
+                sql(f"GRANT INSERT ON {table} TO p3_probe")
+        checks["ledger_permission_restored"] = run_python(probe).strip() == "ready"
         sql("UPDATE budget_ledgers SET state='frozen'")
         try:
             verify_block("budget_ledger=postgres_budget_unavailable")

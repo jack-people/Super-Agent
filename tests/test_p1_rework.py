@@ -20,8 +20,8 @@ from super_agent.config import Config
 from super_agent.domain.clock import now
 from super_agent.infrastructure.sqlite_store import Store
 from super_agent.application.engine import Engine
-from super_agent.runtime.cross_node import cross_node_preflight, explain_preflight
-from super_agent.runtime.worker_budget import WorkerBudget
+from super_agent.runtime.cross_node import cross_node_preflight
+from super_agent.runtime.worker_budget import SQLiteLedger, WorkerBudget
 from super_agent.runtime.workers import Workers
 
 
@@ -410,8 +410,9 @@ class ReworkPathTests(unittest.TestCase):
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
             WorkerBudget(state / "worker-budget.sqlite", "fixture", self._config())
             result = cross_node_preflight(cfg, dsn="invalid")
-            self.assertTrue(result["checks"]["budget_ledger"]["ok"], explain_preflight(result))
-            self.assertNotIn("budget_ledger", result["blocked"])
+            self.assertIn("budget_ledger", result["blocked"])
+            ledger = SQLiteLedger(state / "worker-budget.sqlite")
+            ledger.verify(ledger.reference)
 
 
 if __name__ == "__main__":

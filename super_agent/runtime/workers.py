@@ -81,8 +81,10 @@ class Workers:
                 root = Path(config.shared_state_dir)
                 if (getattr(self.engine.store, "backend", "") != "postgresql"
                         or not root.is_absolute()
-                        or (not getattr(ledger, "postgres", False) and not (root / "worker-budget.sqlite").is_file())):
-                    raise UserError("跨节点 Worker 缺少已配置的共享预算账本或 PostgreSQL")
+                        or not getattr(ledger, "postgres", False)
+                        or not config.postgres_budget_ledger_id or ledger.id != config.postgres_budget_ledger_id
+                        or not callable(getattr(executor, "set_budget_ledger", None))):
+                    raise UserError("跨节点 Worker 需要同一已激活的 PostgreSQL 预算账本")
             if ledger and hasattr(executor, "set_budget_ledger"):
                 executor.set_budget_ledger(ledger, root)
             else:

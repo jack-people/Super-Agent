@@ -9,7 +9,6 @@ uses the same checks before enabling cross-node execution.
 from __future__ import annotations
 
 import os
-import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -19,7 +18,7 @@ from urllib.parse import urlsplit
 from .shared_storage import check_volume, publish_once
 
 
-def _shared_path_ok(path: str, *, role: str, directory: bool = True,
+def _shared_path_ok(path: str, *, role: str,
                     writable: bool = False) -> dict[str, Any]:
     value = str(path or "").strip()
     if not value:
@@ -33,10 +32,8 @@ def _shared_path_ok(path: str, *, role: str, directory: bool = True,
     try:
         if not candidate.exists():
             return {"ok": False, "reason": "unreachable", "role": role, "path": value}
-        if directory and not candidate.is_dir():
+        if not candidate.is_dir():
             return {"ok": False, "reason": "not_directory", "role": role, "path": value}
-        if not directory and not candidate.is_file():
-            return {"ok": False, "reason": "not_file", "role": role, "path": value}
     except (OSError, ValueError):
         return {"ok": False, "reason": "unreachable", "role": role, "path": value}
     if writable:
@@ -55,34 +52,6 @@ def _shared_path_ok(path: str, *, role: str, directory: bool = True,
         except (OSError, ValueError):
             return {"ok": False, "reason": "directory_not_read_write", "role": role, "path": value}
     return {"ok": True, "role": role, "path": value}
-
-
-def _ledger_ok(path: str) -> dict[str, Any]:
-    result = _shared_path_ok(path, role="budget_ledger", directory=False)
-    if not result.get("ok"):
-        return result
-    try:
-        connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
-        try:
-            columns = {row[1]: row for row in connection.execute("PRAGMA table_info(charges)")}
-            required = {"id": "INTEGER", "task": "TEXT", "day": "TEXT",
-                        "tokens": "INTEGER", "nano_usd": "INTEGER", "pending": "INTEGER"}
-            if not columns:
-                return {**result, "ok": False, "reason": "ledger_schema_missing"}
-            if (any(name not in columns or columns[name][2].upper() != kind
-                    for name, kind in required.items()) or columns["id"][5] != 1):
-                return {**result, "ok": False, "reason": "ledger_schema_mismatch"}
-            # Acquire the same transaction lock used for reservations, then
-            # release it without writing any billing records.
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                "SELECT id,task,day,tokens,nano_usd,pending FROM charges LIMIT 0")
-            connection.rollback()
-        finally:
-            connection.close()
-    except Exception as exc:  # noqa: BLE001 - unreadable shared ledger blocks cross-node
-        return {**result, "ok": False, "reason": f"ledger_unreadable:{type(exc).__name__}"}
-    return result
 
 
 def _baseline_ok(path: str) -> dict[str, Any]:
@@ -129,13 +98,14 @@ def _ownership_source_ok(dsn: str) -> dict[str, Any]:
             connection.execute("SET TRANSACTION READ ONLY")
             connection.execute(
                 "SELECT lease_owner,lease_until,revision,state_json FROM ctx_task_states LIMIT 0")
-            connection.execute("SELECT epoch,assignment,last_seq,history_ref FROM ctx_checkpoints LIMIT 0")
+            connection.execute("SELECT epoch,assignment,last_seq,history_ref,budget_ref FROM ctx_checkpoints LIMIT 0")
             connection.execute("SELECT current_assignment_id FROM tasks LIMIT 0")
-            connection.execute("SELECT 1 FROM assignments LIMIT 0")
+            connection.execute("SELECT worker_id,lease_until_ms FROM assignments LIMIT 0")
             connection.execute("SELECT 1 FROM ctx_session_entries LIMIT 0")
             connection.execute("SELECT 1 FROM ctx_artifacts LIMIT 0")
             ownership_tables = ("ctx_task_states", "ctx_checkpoints", "ctx_session_entries",
-                                "ctx_artifacts", "ctx_intents", "tasks", "assignments")
+                                "ctx_artifacts", "ctx_intents", "tasks", "assignments",
+                                "assignment_attempts", "worker_nodes", "subscriptions")
             writable = connection.execute(
                 "SELECT bool_and(has_table_privilege(rel, perm)) "
                 "FROM unnest(%s::text[]) AS r(rel) CROSS JOIN "
@@ -150,6 +120,8 @@ def _ownership_source_ok(dsn: str) -> dict[str, Any]:
 
 
 def _postgres_budget_ok(config, root, ledger, dsn):
+    if not getattr(config, "postgres_budget_ledger_id", ""):
+        return {"ok": False, "reason": "postgres_budget_ledger_required"}
     pool = None
     try:
         if ledger is None:
@@ -163,8 +135,8 @@ def _postgres_budget_ok(config, root, ledger, dsn):
             ledger = PostgresLedger(SimpleNamespace(independent_tx=pool.transaction), config, root)
         if not ledger.postgres or ledger.id != config.postgres_budget_ledger_id:
             raise ValueError("different ledger")
-        ledger.verify(ledger.reference)
-        return {"ok": True, "kind": "postgresql"}
+        contract = ledger.verify_deployment()
+        return {"ok": True, "kind": "postgresql", "contract": contract}
     except Exception:
         return {"ok": False, "kind": "postgresql", "reason": "postgres_budget_unavailable"}
     finally:
@@ -196,11 +168,23 @@ def cross_node_shared_checks(config: Any, *, baseline_path: str | None = None, l
         "storage_identity": identity,
         "delivery_store": output,
         "artifact_snapshot_store": artifacts,
-        "budget_ledger": (_postgres_budget_ok(config, root, ledger, dsn)
-                          if getattr(config, "postgres_budget_ledger_id", "") else
-                          _ledger_ok(str(root / "worker-budget.sqlite") if root is not None else "")),
+        "budget_ledger": _postgres_budget_ok(config, root, ledger, dsn),
         "fixed_baseline": baseline,
     }
+
+
+def private_runtime(config, runtime_root: Path) -> bool:
+    """A replacement must not put its private state/worktrees inside a shared mount."""
+    try:
+        local = runtime_root.resolve()
+        for value in (config.shared_state_dir, config.artifact_store_dir, config.workspace_root):
+            if value:
+                shared = Path(value).resolve()
+                if local.is_relative_to(shared) or shared.is_relative_to(local):
+                    return False
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def cross_node_preflight(config: Any, *, runtime_root: Path | None = None,
@@ -237,6 +221,8 @@ def cross_node_preflight(config: Any, *, runtime_root: Path | None = None,
     if runtime_root is not None:
         checks["runtime_root"] = _shared_path_ok(
             str(runtime_root), role="runtime_root", writable=True)
+        if not private_runtime(config, runtime_root):
+            checks["runtime_root"] = {"ok": False, "reason": "private_runtime_overlaps_shared_root"}
     checks["ownership_source"] = _ownership_source_ok(resolved_dsn)
     ok = all(bool(item.get("ok")) for item in checks.values())
     blocked = [name for name, item in checks.items() if not item.get("ok")]

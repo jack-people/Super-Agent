@@ -91,12 +91,27 @@ class Dispatcher:
         session = execution_lease.current()
         if session and (session.worker != worker_id or session.store is not self.store or session.task):
             raise execution_lease.ExecutionLost("invalid worker claim")
+        ledger = getattr(self.store, "budget_ledger", None)
+        selection = {"repository": self.config.repository} if session else {}
+        if self.config.cross_node_enabled:
+            from ..runtime.cross_node import cross_node_shared_checks, explain_preflight
+            if (not session or self.store.backend != "postgresql" or not getattr(ledger, "postgres", False)
+                    or not self.config.postgres_budget_ledger_id or ledger.id != self.config.postgres_budget_ledger_id):
+                raise execution_lease.ExecutionLost("cross-node claim requires a managed PostgreSQL worker")
+            selection["ledger_id"] = ledger.id
+            # Do not hold queue locks during Git, storage or ledger probes. A node
+            # with a broken mount must leave the ticket available to its peers.
+            with self.store.tx(write=False) as db:
+                if not self.store.next_queued_task(db, **selection, peek=True):
+                    return None
+            checks = cross_node_shared_checks(self.config, ledger=ledger)
+            blocked = [key for key, item in checks.items() if not item["ok"]]
+            if blocked:
+                raise execution_lease.ExecutionLost(explain_preflight({"checks": checks, "blocked": blocked}))
         with self.store.tx() as db:
-            row = (self.store.next_queued_task(db, repository=self.config.repository)
-                   if session else self.store.next_queued_task(db))
+            row = self.store.next_queued_task(db, **selection)
             if row is None:
                 return None
-            ledger = getattr(self.store, "budget_ledger", None)
             if session and getattr(ledger, "postgres", False):
                 ledger.check_policy(db)
             task = dict(row)

@@ -340,6 +340,38 @@ class PostgresScalingTests(unittest.TestCase):
             artifacts = db.execute("SELECT assignment_id FROM artifacts WHERE ticket_id=?", (task,)).fetchall()
             self.assertEqual([r["assignment_id"] for r in artifacts], [new])
 
+    def test_cross_node_quarantine_skips_only_affected_ticket_and_pins_billing_zone(self):
+        from super_agent.domain.errors import UserError
+        from super_agent.infrastructure.postgres_budget import PostgresLedger
+        self.prepare()
+        cfg = replace(self.app.engine.config, cross_node_enabled=True)
+        ledger = PostgresLedger(self.app.store, cfg, self.root)
+        self.assertEqual(ledger.verify_deployment()["timezone"], "UTC")
+        with self.assertRaisesRegex(BudgetExceeded, "missing_execution_owner"):
+            ledger.worker("no-owner", cfg).reserve(100, 20)
+        first = submit(self.app)
+        second = submit(self.app)
+        with self.store.tx() as db:
+            db.execute("UPDATE tasks SET created_at='2000-01-01' WHERE id=?", (first,))
+            db.execute("INSERT INTO budget_entries(ledger_id,attempt_id,call_id,task_id,kind,billing_day,"
+                       "status,reserved_tokens,reserved_nano_usd) VALUES(?,?,?,?,'charge',current_date,"
+                       "'pending',100,100)", (self.key, "lost", "lost", first))
+            for state in ("pending", "unknown", "disputed", "released"):
+                db.execute("UPDATE budget_entries SET status=?,disputed=? WHERE ledger_id=? AND attempt_id='lost'",
+                           (state if state != "disputed" else "released", state == "disputed", self.key))
+                for peek in (True, False):
+                    selected = self.store.next_queued_task(db, repository=cfg.repository, ledger_id=self.key,
+                                                           peek=peek)
+                    self.assertEqual(selected["id"], first if state == "released" else second)
+            db.execute("UPDATE tasks SET next_retry_at='2090-01-01T00:00:00.000+00:00' WHERE id=?", (first,))
+            with patch("super_agent.infrastructure.postgres_store.now", return_value="2099-01-01"):
+                self.assertEqual(self.store.next_queued_task(db, repository=cfg.repository, ledger_id=self.key)["id"],
+                                 second)
+            db.execute("UPDATE tasks SET status='cancelled' WHERE id IN (?,?)", (first, second))
+            db.execute("UPDATE budget_ledgers SET timezone='Asia/Shanghai' WHERE ledger_id=?", (self.key,))
+        with self.assertRaisesRegex(UserError, "timezone changed"):
+            ledger.verify_deployment()
+
     def test_changed_ledger_policy_stops_claim_before_mutation(self):
         from super_agent.domain.errors import UserError
         self.prepare()

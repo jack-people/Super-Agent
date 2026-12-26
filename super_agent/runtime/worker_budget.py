@@ -137,21 +137,13 @@ class WorkerBudget:
     INPUT_MARGIN = 256
 
     def __init__(self, path, task_id, config, *, provider=None, role="executor"):
-        if getattr(config, "postgres_budget_ledger_id", ""):
+        if getattr(config, "postgres_budget_ledger_id", "") or getattr(config, "cross_node_enabled", False):
             raise BudgetExceeded("refusing_sqlite_budget_fallback")
         self.path = Path(path)
         self.task_id = task_id
         self.config = config
         self.provider = provider
         self.role = role
-        self.require_existing = bool(getattr(config, "cross_node_enabled", False))
-        if self.require_existing:
-            try:
-                with closing(self._connect()) as db:
-                    db.execute("SELECT id,task,day,tokens,nano_usd,pending FROM charges LIMIT 0")
-            except sqlite3.Error as exc:
-                raise BudgetExceeded("shared_budget_ledger_unavailable") from exc
-            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         schema = """
                 CREATE TABLE IF NOT EXISTS charges (
@@ -175,12 +167,7 @@ class WorkerBudget:
                 time.sleep(0.05 * (attempt + 1))
 
     def _connect(self):
-        if not self.require_existing:
-            return sqlite3.connect(self.path, timeout=10)
-        try:
-            return sqlite3.connect(self.path.resolve().as_uri() + "?mode=rw", uri=True, timeout=10)
-        except sqlite3.Error as exc:
-            raise BudgetExceeded("shared_budget_ledger_unavailable") from exc
+        return sqlite3.connect(self.path, timeout=10)
 
     def _price(self, inputs, outputs):
         if self.provider == "codex" or (self.provider or "").startswith("custom-"):
@@ -299,6 +286,8 @@ def budget_ledger(store, config, directory) -> BudgetLedger:
         ledger = PostgresLedger(store, config, directory)
         ledger.verify(ledger.reference)
         return ledger
+    if getattr(config, "cross_node_enabled", False):
+        raise UserError("Cross-node execution requires an active PostgreSQL budget ledger")
     if store.backend == "postgresql":
         with store.tx(write=False) as db:
             if db.execute("SELECT 1 FROM budget_ledgers WHERE state IN ('active','frozen') "

@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from io import StringIO
 import json
 from pathlib import Path
@@ -22,6 +22,9 @@ from super_agent.runtime.shared_storage import initialize_storage
 from super_agent.runtime.workspace_binding import read_repo_head
 from super_agent.runtime.workers import Workers
 from scripts import verify_cross_node
+
+
+LEDGER_ID = "0e45f2c4-3686-4aaf-8f5c-0983f3f42de6"
 
 
 class CrossNodeTests(unittest.TestCase):
@@ -74,14 +77,18 @@ class CrossNodeTests(unittest.TestCase):
             state, artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
-            with patch("super_agent.runtime.cross_node._ownership_source_ok",
-                       return_value={"ok": True, "kind": "postgresql"}) as probe:
+            cfg = replace(cfg, postgres_budget_ledger_id=LEDGER_ID)
+            with (patch("super_agent.runtime.cross_node._ownership_source_ok",
+                        return_value={"ok": True, "kind": "postgresql"}) as probe,
+                  patch("super_agent.runtime.cross_node._postgres_budget_ok", return_value={"ok": True})):
                 result = cross_node_preflight(cfg, dsn="postgresql://db.invalid/sa")
             probe.assert_called_once_with("postgresql://db.invalid/sa")
             self.assertTrue(result["ok"], explain_preflight(result))
             self.assertEqual(result["status"], "ready")
+            overlap = cross_node_preflight(cfg, runtime_root=state, dsn="")
+            self.assertEqual(overlap["checks"]["runtime_root"]["reason"], "private_runtime_overlaps_shared_root")
             with patch("super_agent.runtime.cross_node.publish_once", side_effect=OSError("unsupported")):
-                blocked = cross_node_preflight(cfg, dsn="invalid")
+                blocked = cross_node_preflight(cfg, dsn="")
                 self.assertIn("artifact_snapshot_store=directory_not_read_write", explain_preflight(blocked))
             self.assertFalse(list(artifacts.glob(".sa-preflight-*")))
 
@@ -116,7 +123,7 @@ class CrossNodeTests(unittest.TestCase):
             (state / "worker-budget.sqlite").unlink()
             result = cross_node_preflight(good, dsn="invalid")
             self.assertIn("budget_ledger", result["blocked"])
-            self.assertIn("unreachable", explain_preflight(result))
+            self.assertIn("postgres_budget_ledger_required", explain_preflight(result))
             # Relative state dir rejected (different nodes resolve differently).
             relative = self._config(cross_node_enabled=True, shared_state_dir="relative/state",
                                     artifact_store_dir=str(artifacts), workspace_root=str(baseline))
@@ -174,16 +181,19 @@ class CrossNodeTests(unittest.TestCase):
             node.mkdir()
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
-            with patch("super_agent.runtime.cross_node._ownership_source_ok",
-                       return_value={"ok": True, "kind": "postgresql"}):
+            with patch("super_agent.runtime.cross_node._ownership_source_ok", return_value={"ok": True}):
                 result = cross_node_preflight(cfg, runtime_root=node, dsn="postgresql://db.invalid/sa")
-            self.assertTrue(result["ok"], explain_preflight(result))
-            self.assertEqual(Path(result["checks"]["budget_ledger"]["path"]),
-                             state / "worker-budget.sqlite")
+            self.assertEqual(result["blocked"], ["budget_ledger"])
+            self.assertIn("postgres_budget_ledger_required", explain_preflight(result))
             engine = SimpleNamespace(config=cfg, store=SimpleNamespace(backend="postgresql"))
+            with self.assertRaises(UserError):
+                Workers(engine, node / "workspaces", executor=Mock())
+            engine.config = replace(cfg, postgres_budget_ledger_id=LEDGER_ID)
+            engine.store.budget_ledger = SimpleNamespace(postgres=True, id=LEDGER_ID)
             executor = Mock()
             Workers(engine, node / "workspaces", executor=executor)
-            executor.set_budget_path.assert_called_once_with(state / "worker-budget.sqlite")
+            executor.set_budget_ledger.assert_called_once_with(engine.store.budget_ledger, state)
+            executor.set_budget_path.assert_not_called()
             engine.store.backend = "sqlite"
             with self.assertRaises(UserError):
                 Workers(engine, node / "workspaces", executor=Mock())
@@ -220,8 +230,9 @@ class CrossNodeTests(unittest.TestCase):
             state, artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
-            engine = Mock(config=cfg)
+            engine = Mock(config=replace(cfg, postgres_budget_ledger_id=LEDGER_ID))
             engine.store.backend = "postgresql"
+            engine.store.budget_ledger.id = LEDGER_ID
             engine.store.task.return_value = {"task": {
                 "status": "running", "current_assignment_id": "current", "cancel_requested": 0,
             }}
@@ -245,21 +256,12 @@ class CrossNodeTests(unittest.TestCase):
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
             path = state / "worker-budget.sqlite"
-            budget = WorkerBudget(path, "task", cfg)
-            reservation = budget.reserve(100, 100)
-            snapshot = budget.snapshot()
-            original = path.with_name("ledger-offline.sqlite")
-            path.rename(original)
-            for operation in (
-                    lambda: WorkerBudget(path, "task", cfg),
-                    lambda: budget.reserve(100, 100),
-                    lambda: budget.settle(reservation, {"prompt_tokens": 10, "completion_tokens": 5}),
-                    budget.snapshot):
-                with self.assertRaisesRegex(BudgetExceeded, "shared_budget_ledger_unavailable"):
-                    operation()
-                self.assertFalse(path.exists())
-            original.rename(path)
-            self.assertEqual(budget.snapshot(), snapshot)
+            with self.assertRaisesRegex(BudgetExceeded, "refusing_sqlite_budget_fallback"):
+                WorkerBudget(path, "task", cfg)
+            path.rename(path.with_name("ledger-offline.sqlite"))
+            with self.assertRaisesRegex(BudgetExceeded, "refusing_sqlite_budget_fallback"):
+                WorkerBudget(path, "task", cfg)
+            self.assertFalse(path.exists())
 
     def test_cli_checks_both_distinct_runtime_roots(self):
         with TemporaryDirectory(prefix="sa-s6-") as tmp:
@@ -271,7 +273,8 @@ class CrossNodeTests(unittest.TestCase):
                    "checks": {"runtime_root": {"ok": False, "reason": "unreachable"}}}
             for a, b, a_result, expected in (
                     ("a", "b", bad, "node_a_preflight"),
-                    ("a", "a", good, "distinct_runtime_roots")):
+                    ("a", "a", good, "distinct_runtime_roots"),
+                    ("a", "a/nested", good, "distinct_runtime_roots")):
                 with self.subTest(expected=expected):
                     args = ["verify_cross_node", "--config", str(config_file),
                             "--node-a-root", str(root / a), "--node-b-root", str(root / b)]
@@ -282,6 +285,31 @@ class CrossNodeTests(unittest.TestCase):
                         self.assertEqual(verify_cross_node.main(), 2)
                     self.assertEqual(preflight.call_count, 2)
                     self.assertIn(expected, stdout.getvalue())
+
+    def test_independent_preflight_compares_identity_without_exporting_local_paths(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, artifacts, baseline = self._shared(root)
+            config = self._config(cross_node_enabled=True, shared_state_dir=str(state),
+                                  postgres_budget_ledger_id=LEDGER_ID, artifact_store_dir=str(artifacts),
+                                  workspace_root=str(baseline))
+            report = {"ok": True, "blocked": [], "checks": {
+                "budget_ledger": {"contract": {"timezone": "UTC", "policy_sha256": "digest", "ledger": LEDGER_ID}},
+                "storage_identity": {"id": config.shared_storage_id},
+                "fixed_baseline": {"commit": read_repo_head(baseline), "path": str(baseline)}}}
+            with patch("scripts.verify_cross_node.cross_node_preflight", return_value=report):
+                a = verify_cross_node.node_report(config, root, "a")
+                self.assertNotIn(str(root), json.dumps(a))
+                self.assertTrue(verify_cross_node.node_report(config, root, "b", a)["peer_verified"])
+                self.assertFalse(verify_cross_node.node_report(config, root, "a", a)["ok"])
+                for field in ("baseline", "storage", "repository", "executor_model"):
+                    wrong = json.loads(json.dumps(a))
+                    wrong["deployment"][field] = "different"
+                    self.assertFalse(verify_cross_node.node_report(config, root, "b", wrong)["ok"])
+                for field in ("timezone", "ledger", "policy_sha256"):
+                    wrong = json.loads(json.dumps(a))
+                    wrong["deployment"]["budget"][field] = "different"
+                    self.assertFalse(verify_cross_node.node_report(config, root, "b", wrong)["ok"])
 
     def test_provisioning_cli_is_explicit_and_repeatable(self):
         with TemporaryDirectory() as tmp:
