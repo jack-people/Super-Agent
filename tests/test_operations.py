@@ -227,6 +227,7 @@ class Operations(unittest.TestCase):
         stats = traffic.snapshot()["http"]["internal.submit"]
         self.assertEqual(stats["latency_ms"], {"p50": 0, "p95": 1000, "p99": 1000})
         self.assertEqual(stats["error_percent"], 50)
+        self.assertEqual(traffic.snapshot()["events"]["concurrency_rejections_project"], 1)
         for i in range(3):
             request = Request(traffic, "POST", "/api/events", "internal")
             try:
@@ -234,6 +235,8 @@ class Operations(unittest.TestCase):
                     with self.assertRaises(Overloaded) as caught:
                         request.admit("one")
                     self.assertEqual(caught.exception.retry_after, 29)
+                    self.assertEqual(traffic.snapshot()["events"]["rate_rejections_client"], 1)
+                    self.assertNotIn(self.secret, str(traffic.snapshot()["events"]))
                     tick[0] += 61
                 else:
                     request.admit("one")

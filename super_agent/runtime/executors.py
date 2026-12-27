@@ -62,6 +62,10 @@ def ensure_worktree_paths(*paths: Path | str | None) -> None:
             )
 
 
+class WorktreeLockTimeout(RuntimeError):
+    """A busy repository can be deferred independently during maintenance."""
+
+
 @contextmanager
 def _worktree_git_lock(source_repo: Path, timeout: float = 120.0, *, maintenance=False):
     """Serialize Git worktree metadata mutations for one source repository.
@@ -99,7 +103,7 @@ def _worktree_git_lock(source_repo: Path, timeout: float = 120.0, *, maintenance
             except OSError:
                 now = time.monotonic()
                 if now >= deadline:
-                    raise RuntimeError(
+                    raise WorktreeLockTimeout(
                         "timed out waiting for git worktree lock on source repository"
                     )
                 # Prefer a waiting checkout over another background sweep.
@@ -704,12 +708,14 @@ class ConfiguredProcessExecutor:
 
     def _collect_git_changes(self, repo_worktree: Path) -> dict[str, object]:
         status_proc = subprocess.run(
-            [self.git, "-C", str(repo_worktree), "status", "--porcelain"],
+            [self.git, "-C", str(repo_worktree), "status", "--porcelain", "--untracked-files=normal"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False,
         )
         if status_proc.returncode:
             raise RuntimeError("Unable to verify Git workspace changes")
         changed_files = [line.strip() for line in status_proc.stdout.splitlines() if line.strip()][:200]
+        if not changed_files:
+            return {"changed_files": [], "diff_stat": "", "diff_preview": ""}
         diff_stat_proc = subprocess.run(
             [self.git, "-C", str(repo_worktree), "diff", "--stat"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False,

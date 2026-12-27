@@ -78,6 +78,7 @@ class Meter:
         store.lock_event_key = event
         self.cpu = time.process_time()
         self.last = store.database_metrics()
+        self.rejections = Counter()
 
     def watch(self, stack, target, method, label, *, claimed=False):
         original = getattr(target, method)
@@ -92,6 +93,8 @@ class Meter:
                     self.samples[label].append(elapsed)
             return result
 
+        if isinstance(target, type) and isinstance(vars(target).get(method), staticmethod):
+            measured = staticmethod(measured)
         stack.enter_context(patch.object(target, method, measured))
 
     def worker(self, stack, app):
@@ -140,6 +143,11 @@ class Meter:
             samples, self.samples = self.samples, defaultdict(list)
             statements, self.statements = self.statements, 0
         result = {k: current[k] - self.last[k] for k in COUNTERS}
+        with self.store.traffic.lock:
+            reasons = Counter({k: v for k, v in self.store.traffic.events.items() if "_rejections_" in k})
+            result["exports"] = {k: self.store.traffic.events[k] for k in ("export_retries", "export_failures")}
+        result["rejections"] = dict(reasons - self.rejections)
+        self.rejections = reasons
         result.update(statements=statements, cpu_s=round(cpu - self.cpu, 4), peak_mib=peak_mib(),
                       **{k: dict(percentiles(v), n=len(v), total=round(sum(v), 2)) for k, v in samples.items()})
         self.cpu, self.last = cpu, current
@@ -179,7 +187,13 @@ def node(channel, folder, cfg, dsn, delay):
 
                 meter.worker(stack, app)
                 git = None
-                if cfg.workspace_root:
+                local = cfg.executor_mode == "local_process"
+                if local:
+                    from tests.mixed_capacity import instrument
+                    git = app.workers.executor
+                    meter.track_worktree(stack, git)
+                    instrument(meter, stack, git)
+                elif cfg.workspace_root:
                     from super_agent.runtime.executors import ConfiguredProcessExecutor
                     git = ConfiguredProcessExecutor(replace(cfg, executor_command=("git",)))
                     git.store = app.store
@@ -193,7 +207,7 @@ def node(channel, folder, cfg, dsn, delay):
                             budget.settle(capture.attempt_id(), usage)
                             return {"usage": usage}
 
-                        if git:
+                        if git and not local:
                             # Exercise real metadata creation and checkout; never launch an Agent CLI.
                             git._prepare_worktree(task, workspace)
                             task = dict(task, reuse_existing_workspace=True)
@@ -201,6 +215,8 @@ def node(channel, folder, cfg, dsn, delay):
                         capture.invoke("executor", complete, budget=app.ledger.worker(task["id"], cfg))
                         with meter.lock:
                             meter.samples["model_budget_ms"].append((time.perf_counter() - started) * 1000)
+                        if local:
+                            return git.execute(task, workspace, **callbacks)
                         return super().execute(task, workspace, **callbacks)
 
                 app.workers.executor = Synthetic(cfg)
@@ -211,7 +227,10 @@ def node(channel, folder, cfg, dsn, delay):
             if channel.poll(0.2):
                 if channel.recv() == "stop":
                     return
-                channel.send(meter.take())
+                data = meter.take()
+                if cfg.runtime_role == "worker" and app.workers.worktrees:
+                    data["worktree_counts"] = app.workers.worktrees.snapshot()
+                channel.send(data)
             if not api:
                 app.check_running()
 
@@ -278,7 +297,7 @@ def duration(rows, start, end):
     return percentiles(values)
 
 
-def verify(rows, receipts, tasks):
+def verify(rows, receipts, tasks, expected=None):
     require(len(rows) == len(receipts) == len(set(receipts)) and
             {r["receipt_id"] for r in rows} == set(receipts), "missing or duplicate receipt or join")
     require(all(r["status"] == "completed" and r["event_id"] for r in rows), "routing failed")
@@ -287,7 +306,8 @@ def verify(rows, receipts, tasks):
         ids = {r["task_id"] for r in rows}
         require(len(ids) == len(rows) and None not in ids, "missing or duplicate task")
         for r in rows:
-            require(r["state"] == "ready_for_review" and r["assignment"] == "succeeded"
+            terminal = "ready_for_review" if expected is None else expected[r["receipt_id"]]
+            require(r["state"] == terminal and r["assignment"] == "succeeded"
                     and r["artifact"] == r["owner"] and r["notification"] == "delivered",
                     "execution or delivery mismatch")
             require((r["charge"], r["disputed"], r["tokens"], r["nano_usd"], r["reconciliation"])
@@ -316,8 +336,8 @@ SELECT m.receipt_id,m.event_id,m.status,m.created_at,m.completed_at,m.task_id,m.
 FROM message_inbox m
 LEFT JOIN tasks t ON t.id=m.task_id AND t.event_id=m.event_id
 LEFT JOIN assignments a ON a.ticket_id=t.id
-LEFT JOIN artifacts f ON f.ticket_id=t.id
-LEFT JOIN outbound_deliveries d ON d.ticket_id=t.id AND d.milestone='ready_for_review'
+LEFT JOIN artifacts f ON f.ticket_id=t.id AND f.kind='execution-report'
+LEFT JOIN outbound_deliveries d ON d.ticket_id=t.id AND d.milestone=t.status
 LEFT JOIN budget_entries b ON b.task_id=t.id AND b.assignment_id=a.id AND b.kind='charge'
 LEFT JOIN model_usage u ON u.attempt_id=b.attempt_id AND u.budget_ledger_id=b.ledger_id
 WHERE m.receipt_id=ANY(?)
@@ -392,12 +412,12 @@ class Lab:
             channel.send("metrics")
         return dict(driver=self.meter.take(), **{k: receive(v) for k, v in self.channels.items()})
 
-    def http(self, i, path=TASKS, key=None):
-        fields = {"Authorization": "Bearer " + self.secret}
+    def http(self, i, path=TASKS, key=None, *, body=None, secret=None):
+        fields = {"Authorization": "Bearer " + (secret or self.secret)}
         if key:
             fields.update({"Idempotency-Key": key, "Content-Type": "application/json"})
         with closing(HTTPConnection("127.0.0.1", self.ports[i % len(self.ports)], timeout=15)) as conn:
-            conn.request("POST" if key else "GET", path, json.dumps(self.body) if key else None, fields)
+            conn.request("POST" if key else "GET", path, json.dumps(body or self.body) if key else None, fields)
             with conn.getresponse() as response:
                 if response.status in (429, 503):
                     require(int(response.getheader("Retry-After", 0)) > 0, "missing retry delay")
@@ -408,13 +428,15 @@ class Lab:
                             "invalid SSE cursor")
                 else:
                     data = json.loads(response.read())
+                if response.status in (429, 503):
+                    data["retry_after"] = int(response.getheader("Retry-After"))
                 return response.status, data
 
     def rows(self, sql, *params):
         with self.app.store.tx(write=False) as db:
             return db.execute(sql, params).fetchall()
 
-    def drain(self, receipts, tasks, *, sustained=False):
+    def drain(self, receipts, tasks, *, sustained=False, expected=None):
         peak = 0
 
         def check():
@@ -423,10 +445,11 @@ class Lab:
             require(len(rows) == len(receipts), "receipt count or join mismatch")
             pending = 0
             for row in rows:
+                terminal = "ready_for_review" if expected is None else expected[row["receipt_id"]]
                 require(row["status"] not in ("failed", "needs_review") and
-                        row["state"] in (None, "queued", "running", "ready_for_review"),
+                        row["state"] in (None, "queued", "running", terminal),
                         f"unexpected state {row['status']} / {row['state']}")
-                pending += row["status"] != "completed" or tasks and row["state"] != "ready_for_review"
+                pending += row["status"] != "completed" or tasks and row["state"] != terminal
             peak = max(peak, pending)
             if not pending and (not tasks or all(r["notification"] == "delivered" for r in rows)):
                 return rows
@@ -444,7 +467,7 @@ class Lab:
             wait(settled, timeout=480)
         rows = wait(check, timeout=180)
         finished = time.perf_counter()
-        stats = verify(rows, receipts, tasks)
+        stats = verify(rows, receipts, tasks, expected)
         if tasks:
             self.ids.extend(r["task_id"] for r in rows)
         else:
@@ -487,10 +510,11 @@ class Lab:
                    (SELECT count(*) FROM api_v1_requests) AS requests,
                    (SELECT count(*) FROM tasks) AS tasks,
                    (SELECT count(*) FROM assignments) AS assignments,
-                   (SELECT count(*) FROM artifacts) AS artifacts,
+                   (SELECT count(*) FROM artifacts WHERE kind='execution-report') AS artifacts,
                    (SELECT count(*) FROM budget_entries) AS charges,
                    (SELECT count(*) FROM model_usage) AS usages,
-                   (SELECT count(*) FROM outbound_deliveries WHERE milestone='ready_for_review') AS deliveries
+                   (SELECT count(*) FROM outbound_deliveries
+                    WHERE milestone IN ('ready_for_review','inspection_completed')) AS deliveries
             """)[0]
         require(totals.pop("messages") == count + self.questions and set(totals.values()) == {count}
                 and len(set(self.ids)) == count and not self.app.ledger.discrepancies(),
@@ -670,14 +694,22 @@ def main():
     modes.add_argument("--smoke", action="store_true", help="small functional run only")
     modes.add_argument("--steady-seconds", type=int, help="one uninterrupted fixed-rate window (30..1800)")
     parser.add_argument("--worktree", action="store_true", help="create a real linked Git worktree per task")
-    parser.add_argument("--rate", type=float, choices=(0.5, 1, 2), default=1)
+    parser.add_argument("--history", type=Path, help="trusted local Python Git checkout for isolated mixed tasks")
+    parser.add_argument("--projects", type=int, choices=(1, 3), default=3)
+    parser.add_argument("--spikes", action="store_true", help="follow history window with burst and retry probes")
+    parser.add_argument("--rate", type=float, choices=(0.2, 0.25, 0.5, 1, 2), default=1)
     parser.add_argument("--worker-processes", type=int, choices=(1, 2, 4), default=2)
     parser.add_argument("--slots", type=int, choices=(1, 2, 4), default=1)
     args = parser.parse_args()
+    if args.history:
+        if not args.steady_seconds or args.worktree or args.steady_seconds * args.rate > 600:
+            parser.error("--history requires --steady-seconds, up to 600 arrivals, and implies --worktree")
+    elif args.spikes or args.projects != 3:
+        parser.error("project and spike overrides require --history")
     if args.steady_seconds is not None and not 30 <= args.steady_seconds <= 1800:
         parser.error("steady duration must be 30..1800 seconds")
-    if args.steady_seconds and args.rate == 0.5 and args.steady_seconds % 2:
-        parser.error("use an even number of seconds at half rate")
+    if args.steady_seconds and not float(args.steady_seconds * args.rate).is_integer():
+        parser.error("select whole arrivals for the requested steady window")
     if not args.steady_seconds and (args.rate, args.worker_processes, args.slots) != (1, 2, 1):
         parser.error("rate, process and slot overrides require --steady-seconds")
     with args.output.open("x", encoding="utf-8") as output, TemporaryDirectory() as folder, ExitStack() as stack:
@@ -687,6 +719,11 @@ def main():
         pair.init()
         pair.clone(pair.a, pair.b)
         stack.enter_context(postgres_env(pair.env))
+        if args.history:
+            from tests.mixed_capacity import MixedLab
+            lab = MixedLab(root, pair, stack, output, worktree=True, slots=args.slots)
+            lab.exercise(args)
+            return
         lab = Lab(root, pair, stack, output, worktree=args.worktree, slots=args.slots)
         if args.steady_seconds:
             lab.steady(args.rate, args.steady_seconds, args.worker_processes)

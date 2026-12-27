@@ -165,15 +165,17 @@ class ServiceIntake:
             raise Overloaded(503)
         if row["total"] >= limit:
             traffic.count("queue_rejections")
+            traffic.count("queue_rejections_global")
             raise Overloaded(503)
         if cfg.runtime_role == "api" and row["total"] >= cfg.api_offline_max_pending + staged:
             from ..infrastructure.coordinator import available
             if not available(db, cfg.repository):
                 traffic.count("coordinator_unavailable")
                 raise Overloaded(503)
-        if (row["client_count"] >= cfg.inbox_client_max_pending + staged or
-                row["project_count"] >= cfg.inbox_project_max_pending + staged):
+        client_full = row["client_count"] >= cfg.inbox_client_max_pending + staged
+        if client_full or row["project_count"] >= cfg.inbox_project_max_pending + staged:
             traffic.count("queue_rejections")
+            traffic.count("queue_rejections_client" if client_full else "queue_rejections_project")
             raise Overloaded()
 
     def _insert(self, db, event, thread_id, existing):

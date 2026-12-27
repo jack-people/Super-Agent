@@ -241,6 +241,7 @@ class Boundary:
                 slots = self.stream_slots
             if slots.locked():
                 self.runtime.traffic.count("concurrency_rejections")
+                self.runtime.traffic.count("concurrency_rejections_listener")
                 raise service.Failure(429)
             async with slots:
                 auth = await bearer(request)

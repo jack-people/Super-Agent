@@ -15,7 +15,8 @@ def worker_stats(row):
     stats = {key: round(sum(m[key] for m in workers) / n, 2) for key in ("requests_num", "statements")}
     for stage in ("claim", "binding", "worker", "worktree", "git_wait", "git_add",
                   "executor", "model_budget", "heartbeat",
-                  "inbox", "finish", "publication"):
+                  "inbox", "finish", "publication", "fingerprint", "register", "retire", "diff",
+                  "snapshot", "manifest", "filter", "export"):
         samples = [m[stage + "_ms"] for m in workers if stage + "_ms" in m]
         if samples:
             stats[stage] = max(s["p95"] for s in samples)
@@ -49,9 +50,82 @@ def steady_table(item, env):
     yield " ".join(map(str, stats.values()))
 
 
+def mixed_table(records):
+    def only(scenario):
+        items = [row for row in records if row["scenario"] == scenario]
+        if len(items) != 1:
+            raise ValueError("missing or repeated " + scenario)
+        return items[0]
+
+    history, window, storage = map(only, ("history", "mixed", "retention"))
+    depth, kinds = window["depth"], window["kinds"]
+    spikes = [r for r in records if r["scenario"] == "spike"]
+    reads = [r for r in records if r["scenario"] == "reads"]
+    count = window["status"].get("202", 0)
+    rejected = window["status"].get("429", 0)
+    total = count + sum(r["recovered"] for r in spikes)
+    protected = sum(v["n"] for k, v in kinds.items() if k != "read")
+    required = [(1, 1), (4, 1)] if history["spikes"] else []
+    if required and history["projects"] > 1:
+        required.append((4, history["projects"]))
+    if (len(depth) != history["seconds"] or not depth or count + rejected != window["seconds"] * window["rate"]
+            or history["seconds"] != window["seconds"] or history["rate"] != window["rate"]
+            or sum(v["n"] for v in kinds.values()) != count
+            or sum(v["n"] for v in window["projects"].values()) != count
+            or sum(p.get("worktree_ms", {}).get("n", 0) for p in window["processes"].values()) != count
+            or [(r["clients"], r["projects_used"]) for r in spikes] != required
+            or [r["same"] for r in reads] != [True, False]
+            or any(r["recovered"] != 32 or r["retries"] < r["status"].get("429", 0) for r in spikes)
+            or not (storage["linked"] == storage["branches"] == storage["counts"].get("protected", 0) == protected)
+            or storage["counts"].get("reclaimed", 0) != total - protected or records[-1]["tasks"] != total):
+        raise ValueError("incomplete mixed workload or retention audit")
+    for row in [window, *reads, *spikes]:
+        expected = "200" if row["scenario"] == "reads" else "202"
+        if (set(row["status"]) - {expected, "429"} or not row["status"].get(expected)
+                or sum(row["reasons"].values()) != row["status"].get("429", 0)
+                or row is not window and sum(row["status"].values()) != 32):
+            raise ValueError("unreconciled mixed request counts")
+    yield "repos workers slots seconds rate/s accepted 429 peak_queue end_queue peak_projects drain_s delivered/s"
+    yield " ".join(map(str, (history["projects"], window["workers"], history["slots"], window["seconds"],
+                             window["rate"], count, rejected, max(d["queued"] for d in depth), depth[-1]["queued"],
+                             max(d["active_projects"] for d in depth), window["drain_s"], window["delivered_per_s"])))
+    yield "group n queue_p95_ms execution_p95_ms delivery_p95_ms"
+    for label, groups in (("kind", kinds), ("project", window["projects"])):
+        for key, item in sorted(groups.items()):
+            yield " ".join(map(str, (f"{label}-{key}", item["n"],
+                                     *(item[k]["p95"] for k in ("queue", "execution", "delivery")))))
+    stats = worker_stats(window)
+    yield " ".join(k + ("_per_task" if k in ("requests_num", "statements") else "_p95_ms") for k in stats)
+    yield " ".join(map(str, stats.values()))
+    workers = [p for name, p in window["processes"].items() if name.startswith("worker")]
+    yield "worker_cpu_s max_worker_peak_mib worker_pool_queued worker_pool_acquire_p95_ms export_wait_s"
+    yield " ".join(map(str, (round(sum(w["cpu_s"] for w in workers), 2),
+                             max(w["peak_mib"] for w in workers),
+                             sum(w["requests_queued"] for w in workers),
+                             max(w["acquire_ms"]["p95"] for w in workers), window["export_wait_s"])))
+    yield "scenario success 429 p95_ms retries rejection_counts"
+    for row in [window, *reads, *spikes]:
+        name = row["scenario"]
+        if name == "reads":
+            name = "hot" if row["same"] else "spread"
+        if name == "spike":
+            name = f'spike-{row["clients"]}c-{row["projects_used"]}p'
+        yield " ".join(map(str, (name, row["status"].get("202") or row["status"]["200"],
+                                 row["status"].get("429", 0), row["latency_ms"]["p95"], row.get("retries", 0),
+                                 json.dumps(row["reasons"], sort_keys=True))))
+    yield "protected reclaimed retention_bytes checkout_and_admin_per_retained_bytes maintenance_tail_s busy_batches export_retries"
+    yield " ".join(map(str, (protected, total-protected, sum(storage["logical_bytes"].values()),
+                             storage["per_retained_bytes"], storage["tail_s"], storage.get("deferred_batches", "-"),
+                             storage.get("export_retries", "-"))))
+    yield json.dumps(storage["logical_bytes"], sort_keys=True)
+
+
 def table(records, *, workers=False):
     if not records or records[0]["scenario"] != "environment" or records[-1]["scenario"] != "passed":
         raise ValueError("incomplete run")
+    if any(r["scenario"] in ("history", "mixed") for r in records):
+        yield from mixed_table(records)
+        return
     groups = defaultdict(list)
     paced = []
     steady = [r for r in records if r["scenario"] == "steady"]

@@ -16,7 +16,7 @@ from ..domain.clock import now
 from ..domain.errors import UserError
 from ..infrastructure import execution_lease
 from ..infrastructure.process_lock import StateLock
-from .executors import _worktree_git_lock
+from .executors import _worktree_git_lock, WorktreeLockTimeout
 from .workspace_binding import ensure_no_reparse_components, WorkspaceBindingError
 
 
@@ -205,18 +205,38 @@ class WorktreeMaintenance:
                 "SELECT w.* FROM worker_worktrees w JOIN assignments a ON a.id=w.assignment_id "
                 "WHERE w.node=? AND w.state IN ('registered','removing') AND a.ended_at<=? "
                 "ORDER BY w.updated_at,w.assignment_id LIMIT 8", (self.node, cutoff)).fetchall()
+        busy = set()
+        deferred = []
         for raw in rows:
             if self.stop.is_set():
                 break
             row = dict(raw)
+            if row["project_id"] in busy:
+                deferred.append(row)
+                continue
             try:
                 with self.metrics.phase("worktree_gc"):
                     self.retire(row)
+            except WorktreeLockTimeout:
+                busy.add(row["project_id"])
+                deferred.append(row)
             except (Preserve, WorkspaceBindingError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 self._record(row, "protected", str(exc) if isinstance(exc, Preserve) else "unverified")
-        return len(rows) + self._release_refs(defer_refs)
+        if deferred:
+            self._defer(deferred)
+        return len(rows) - len(deferred) + self._release_refs(defer_refs, busy)
 
-    def _release_refs(self, defer):
+    def _defer(self, rows):
+        # Move the busy group behind other projects without advancing its state.
+        # Do not overwrite a newer decision made by another maintenance pass.
+        with self.store.tx() as db:
+            for row in rows:
+                db.execute("UPDATE worker_worktrees SET updated_at=?,reason='repo_busy' "
+                           "WHERE node=? AND assignment_id=? AND state=? AND updated_at=?",
+                           (now(), self.node, row["assignment_id"], row["state"], row["updated_at"]))
+        self.count("busy_batches")
+
+    def _release_refs(self, defer, busy):
         # A branch is no longer on the worktree hot path. Amortize two Git
         # launches across several retirements, including after a restart.
         with self.store.tx(write=False) as db:
@@ -229,11 +249,15 @@ class WorktreeMaintenance:
         for raw in pending:
             row = dict(raw)
             groups[row["project_id"]].append(row)
+        deferred = []
         for project, items in groups.items():
+            if project in busy:
+                deferred.extend(items)
+                continue
             try:
                 repo, _ = self.paths(project, items[0]["assignment_id"])
                 ensure_no_reparse_components(repo / ".git")
-                with _worktree_git_lock(repo, timeout=10, maintenance=True):
+                with _worktree_git_lock(repo, timeout=3, maintenance=True):
                     eligible = []
                     with self.store.tx(write=False) as db:
                         for row in items:
@@ -259,15 +283,19 @@ class WorktreeMaintenance:
                         marks = ",".join("?" for _ in done)
                         with self.store.tx() as db:
                             count = db.execute(
-                                "UPDATE worker_worktrees SET state='reclaimed',updated_at=? WHERE node=? "
+                                "UPDATE worker_worktrees SET state='reclaimed',reason='',updated_at=? WHERE node=? "
                                 f"AND state='ref_pending' AND assignment_id IN ({marks})",
                                 (now(), self.node, *done)).rowcount
                         with self.lock:
                             self.counts["reclaimed"] += count
+            except WorktreeLockTimeout:
+                deferred.extend(items)
             except (Preserve, WorkspaceBindingError, OSError, ValueError, subprocess.SubprocessError):
                 for row in items:
                     self._record(row, "protected", "ref_unverified")
-        return len(pending)
+        if deferred:
+            self._defer(deferred)
+        return len(pending) - len(deferred)
 
     def _record(self, row, state, reason=""):
         with self.store.tx() as db:
@@ -338,7 +366,7 @@ class WorktreeMaintenance:
                          "--untracked-files=all", "--ignore-submodules=none")
             check(status.splitlines() == [b"# branch.oid " + base.encode(), b"# branch.head " + branch.encode()],
                   "dirty_or_moved")
-        with _worktree_git_lock(repo, timeout=10, maintenance=True):
+        with _worktree_git_lock(repo, timeout=3, maintenance=True):
             digest = self._reserve(row, repo, tree)
             if not digest:
                 return

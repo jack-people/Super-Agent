@@ -13,7 +13,8 @@ from super_agent.bootstrap.application import Application
 from super_agent.config import Config
 from super_agent.domain.errors import UserError
 from super_agent.infrastructure import execution_lease
-from super_agent.runtime.executors import ConfiguredProcessExecutor, SimulatedExecutor
+from super_agent.runtime.executors import (ConfiguredProcessExecutor, SimulatedExecutor,
+                                           WorktreeLockTimeout, _worktree_git_lock)
 from super_agent.runtime.worktree_lifecycle import WorktreeMaintenance, Preserve, git, release_branches
 from super_agent.runtime.worker_resources import WorkerMetrics
 
@@ -224,6 +225,40 @@ class TreeTests(unittest.TestCase):
         self.gc.sweep()
         self.assertEqual(self.row()["reason"], "locked")
         self.assertTrue(self.tree.is_dir())
+
+    def test_busy_project_does_not_block_retirement_in_other_project(self):
+        self.allocate()
+        first, first_repo = self.tree, self.repo
+        self.a = self.project()
+        self.repo = Path(self.a["root_ref"])
+        with patch.object(self.gc, "sweep", return_value=0):
+            self.allocate()
+
+        def lock(repo, **kw):
+            if repo == first_repo:
+                raise WorktreeLockTimeout()
+            return _worktree_git_lock(repo, **kw)
+
+        with patch("super_agent.runtime.worktree_lifecycle._worktree_git_lock", side_effect=lock):
+            self.assertGreater(self.gc.sweep(), 0)
+        self.assertTrue(first.exists())
+        self.assertFalse(self.tree.exists())
+        self.assertEqual(self.gc.snapshot()["busy_batches"], 1)
+        self.gc.sweep()
+        self.assertFalse(first.exists())
+        self.assertEqual(self.gc.snapshot()["reclaimed"], 2)
+
+    def test_ref_timeout_leaves_retryable_progress(self):
+        self.allocate()
+        with patch("super_agent.runtime.worktree_lifecycle.release_branches", side_effect=WorktreeLockTimeout):
+            self.gc.sweep()
+        self.assertEqual(self.row()["state"], "ref_pending")
+        self.assertEqual(self.row()["reason"], "repo_busy")
+        self.assertTrue(git(self.repo, "branch", "--list", self.branch))
+        self.gc.sweep()
+        self.assertEqual(self.row()["state"], "reclaimed")
+        self.assertEqual(self.row()["reason"], "")
+        self.assertFalse(git(self.repo, "branch", "--list", self.branch))
 
     def test_batch_keeps_checked_out_and_moved_refs(self):
         self.allocate()

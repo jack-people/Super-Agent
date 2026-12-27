@@ -1,5 +1,6 @@
 """Dashboard delivery endpoints with real SQLite, immutable snapshots and a fake offline client."""
 import base64
+import errno
 from contextlib import closing
 import io
 import json
@@ -8,7 +9,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import uuid
 import zipfile
 
@@ -78,6 +79,47 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(saved.namelist(), downloaded.namelist())
             for name in saved.namelist():
                 self.assertEqual(saved.read(name), downloaded.read(name))
+
+    @patch("super_agent.application.delivery.time.sleep")
+    def test_transient_export_conflict_reuses_the_published_version(self, sleep):
+        original = self.api.outputs.publish
+        calls = []
+
+        def conflict(*args, **kwargs):
+            path = original(*args, **kwargs)
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError(errno.EBUSY, "busy after rename")
+            return path
+
+        with patch.object(self.api.outputs, "publish", side_effect=conflict):
+            self.api.publish_ready(self.first[0])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(len(list((self.root / "out").glob("*/v*/delivery.zip"))), 1)
+        self.assertEqual(self.app.traffic.events["export_retries"], 1)
+
+    def test_export_retry_rechecks_digest_and_never_runs_with_changed_ownership(self):
+        ticket = self.first[0]
+
+        def change():
+            with self.app.store.tx() as db:
+                db.execute("UPDATE tasks SET result='{}' WHERE id=?", (ticket,))
+
+        with patch.object(self.api.outputs, "publish", side_effect=OSError(errno.EBUSY, "busy")) as publish, \
+                patch("super_agent.application.delivery.time.sleep", side_effect=lambda _: change()), \
+                self.assertLogs(level="WARNING"):
+            self.api.publish_ready(ticket)
+        self.assertEqual(publish.call_count, 1)
+        self.assertEqual(self.app.traffic.events["export_failures"], 1)
+
+    def test_export_retry_limit_and_permanent_error(self):
+        for code, calls in ((errno.EBUSY, 3), (errno.ENOSPC, 1)):
+            with patch.object(self.api.outputs, "publish", side_effect=OSError(code, "sensitive path")) as publish, \
+                    patch("super_agent.application.delivery.time.sleep"), self.assertLogs(level="WARNING") as errors:
+                self.api.publish_ready(self.first[0])
+            self.assertNotIn("sensitive path", str(errors.output))
+            self.assertEqual(publish.call_count, calls)
 
     def test_authenticated_download_and_listing(self):
         token = uuid.uuid4().hex

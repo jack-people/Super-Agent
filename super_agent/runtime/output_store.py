@@ -93,13 +93,15 @@ class OutputStore:
             stage = Path(tmp) / "bundle"
             if not version.exists():
                 stage.mkdir()
-                for name, content in objects.items():
-                    target = stage / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    write_file(target, content)
                 parents = {parent for name in objects for parent in (stage / name).parents
                            if parent.is_relative_to(stage)}
-                for parent in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+                ordered = sorted(parents, key=lambda p: len(p.parts))
+                for parent in ordered:
+                    if parent != stage:
+                        parent.mkdir(exist_ok=True)
+                for name, content in objects.items():
+                    write_file(stage / name, content)
+                for parent in reversed(ordered):
                     sync_dir(parent)
                 self._verify(stage, objects)
             with guard() if guard else nullcontext():

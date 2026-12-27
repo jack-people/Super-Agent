@@ -129,13 +129,15 @@ class WorkspaceSnapshotStore:
         if not wt_root.exists() or not wt_root.is_dir():
             return None
 
-        status_proc = subprocess.run(
-            [git_bin, "-C", str(wt_root), "status", "--porcelain"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False,
+        # One NUL-delimited inventory for both the clean check and capture.
+        # Explicit inventory also covers status.showUntrackedFiles=no.
+        porcelain_z = subprocess.run(
+            [git_bin, "-C", str(wt_root), "status", "--porcelain", "-z", "--untracked-files=all"],
+            capture_output=True, text=False, timeout=15, shell=False,
         )
-        if status_proc.returncode != 0:
+        if porcelain_z.returncode:
             raise WorkspaceSnapshotIncomplete(["status_unavailable"])
-        if not status_proc.stdout.strip() and not (include_unchanged and self.storage_id):
+        if not porcelain_z.stdout and not (include_unchanged and self.storage_id):
             return None
 
         head_proc = subprocess.run(
@@ -171,13 +173,8 @@ class WorkspaceSnapshotStore:
         else:
             incomplete.append("deleted_list_unavailable")
 
-        # Collect modified & untracked paths via `git status --porcelain -z` or plain lines
-        porcelain_z = subprocess.run(
-            [git_bin, "-C", str(wt_root), "status", "--porcelain", "-z", "--untracked-files=all"],
-            capture_output=True, text=False, timeout=15, shell=False,
-        )
         candidate_paths: list[str] = []
-        if porcelain_z.returncode == 0 and porcelain_z.stdout:
+        if porcelain_z.stdout:
             tokens = porcelain_z.stdout.split(b"\x00")
             i = 0
             while i < len(tokens):
@@ -207,8 +204,6 @@ class WorkspaceSnapshotStore:
                         incomplete.append("unsafe_path")
                     continue
                 candidate_paths.append(rel)
-        elif porcelain_z.returncode != 0:
-            incomplete.append("status_list_unavailable")
 
         # Git can report a staged deletion while the same path has already been
         # recreated in the working tree. Snapshots describe the final worktree,

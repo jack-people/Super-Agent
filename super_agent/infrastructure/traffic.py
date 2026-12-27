@@ -149,6 +149,7 @@ class Traffic:
                 raise Overloaded(503)
             if self.active[key] >= maximum:
                 self.count("concurrency_rejections")
+                self.count("concurrency_rejections_" + scope)
                 raise Overloaded()
             if scope != "global":
                 now = self.clock()
@@ -163,6 +164,7 @@ class Traffic:
                 credit = min(rate, credit + (now - previous) * rate / 60)
                 if credit < 1:
                     self.count("rate_rejections")
+                    self.count("rate_rejections_" + scope)
                     raise Overloaded(429, max(1, ceil((1 - credit) * 60 / rate)))
                 buckets[key] = (now, credit - 1)
                 buckets.move_to_end(key)

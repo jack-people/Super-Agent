@@ -4,6 +4,8 @@
 
 ## 复现
 
+真实 Git 历史、只读检查、代码修改、跨租期长任务、多仓库与突发限流的组合见[历史仓库混合负载验证](mixed-capacity.md)。
+
 使用有 Git、项目 Web 和 PostgreSQL Python 依赖的开发环境。准备同一版本的 PostgreSQL 服务端、`initdb`、`pg_ctl`、`pg_basebackup` 和 `pg_verifybackup`。用普通用户在项目根目录执行。每次选择新的输出文件，避免与其他压测、编译或全量测试竞争资源。
 
 ```powershell

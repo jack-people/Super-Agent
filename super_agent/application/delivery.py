@@ -2,21 +2,28 @@
 import base64
 from contextlib import contextmanager
 import difflib
+import errno
 import logging
 import os
 import json
 from pathlib import Path
 import re
 import subprocess
+import time
 
 from ..domain.clock import now
 from ..domain.errors import UserError
+from ..infrastructure.traffic import count_event
 from ..domain.mandates import effective_permission_ceiling, verify_mandate
 from ..runtime.review_sandbox import ReviewSandbox, entries, test_dirs
 from ..runtime.output_store import archive_bytes
 from ..runtime.workspace_binding import WorkspaceBindingError, resolve_task_binding
 from ..runtime.workspace_snapshot import safe_relative_posix_path
 from .context_builder import redact_sensitive_text
+
+
+class _ExportBusy(UserError):
+    """A temporary file conflict, distinct from a rejected delivery."""
 
 
 class DeliveryReview:
@@ -43,9 +50,23 @@ class DeliveryReview:
                          result.get("snapshot_sha256"))).fetchone():
                     return
             if isinstance(result, dict) and result.get("snapshot_id"):
-                self.handle(ticket, {"action": "export", "digest": result.get("snapshot_sha256")})
-        except Exception:
-            logging.warning("Could not export ticket %s to out. Retry from the review panel.", ticket)
+                for delay in (0.15, 0.5, None):
+                    try:
+                        # Re-read the grant, pinned digest and assignment on each
+                        # attempt. OutputStore verifies an already published winner.
+                        self.handle(ticket, {"action": "export", "digest": result.get("snapshot_sha256")})
+                        return
+                    except _ExportBusy:
+                        if delay is None:
+                            raise
+                        count_event(self.store, "export_retries")
+                        time.sleep(delay)
+        except Exception as exc:
+            count_event(self.store, "export_failures")
+            reason = exc.__context__ if isinstance(exc.__context__, OSError) else exc
+            logging.warning("Could not export ticket %s to out (%s, code=%s). Retry from the review panel.",
+                            ticket, type(reason).__name__, getattr(reason, "winerror", None)
+                            or getattr(reason, "errno", None))
 
     def _publish(self, task, digest, files):
         with self.store.tx(write=False) as db:
@@ -230,8 +251,11 @@ class DeliveryReview:
         if action in ("export", "folder"):
             try:
                 folder = self._publish(task, digest, files)
-            except OSError:
-                raise UserError("无法导出到 out，请检查磁盘空间、路径长度和目录权限。") from None
+            except OSError as exc:
+                busy = (exc.errno in (errno.EBUSY, errno.EAGAIN, errno.EINTR)
+                        or getattr(exc, "winerror", None) in (5, 32, 33))
+                error = _ExportBusy if busy else UserError
+                raise error("无法导出到 out，请检查磁盘空间、路径长度和目录权限。") from None
             opened = False
             if action == "folder" and os.name == "nt":
                 try:
