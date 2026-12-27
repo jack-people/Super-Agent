@@ -16,12 +16,14 @@ from ..application.projects import verify_project_binding
 from ..domain.mandates import verify_mandate
 from ..domain.errors import UserError
 from .cross_node import cross_node_shared_checks
+from . import delivery_storage as assets
+from .output_store import archive_bytes
 from .shared_storage import publish_report, read_file, read_report
 from .context.storage import InstructionLeaseLost
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
 from .worker_resources import IdleProbe, WorkerMetrics, capacity
-from .worktree_lifecycle import WorktreeMaintenance
+from .worktree_lifecycle import WorktreeMaintenance, Preserve, fingerprint
 
 
 def execution_state(engine, task_id, assignment_id, *, worker=None):
@@ -304,6 +306,23 @@ class Workers:
                 self.engine.finish(task["id"], "blocked",
                                    error="cross_node_dependency_unavailable[" + ", ".join(failed) + "]",
                                    assignment_id=assignment_id)
+                return
+
+        config = self.engine.config
+        project = task.get("project_id")
+        if project in config.delivery_storage:
+            try:
+                root = self.snapshot_dir or self.directory.parent / "snapshots"
+                for path in (self.directory, root):
+                    assets.check_space(path, 0, config.monitor_disk_min_mb)
+                if not task.get("_inspection"):
+                    used = sum(assets.inventory(assets.vault(root, project), sampling=True).values())
+                    if used >= config.delivery_storage[project]["quota_bytes"]:
+                        raise assets.StorageLimit("delivery_quota_exceeded")
+            except (OSError, UserError) as exc:
+                count_event(self.engine.store, "delivery_storage_blocked")
+                reason = str(exc) if isinstance(exc, assets.StorageLimit) else "delivery_storage_unavailable"
+                self.engine.finish(task["id"], "blocked", error=reason, assignment_id=assignment_id)
                 return
 
         if session or "checkpoint_stage" in task:
@@ -647,6 +666,14 @@ class Workers:
                 path = directory / expected
                 if Path(meta[key]).resolve() != path.absolute() or not path.exists():
                     raise RuntimeError("artifact owner mismatch")
+        configured = task.get("project_id") in self.engine.config.delivery_storage
+        if configured and (meta.get("snapshot_error") or meta.get("changed_files")
+                           and not assets.VERSION.fullmatch(meta.get("snapshot_id") or "")):
+            count_event(self.engine.store, "delivery_storage_blocked")
+            reason = meta.get("snapshot_error")
+            result.update(status="blocked", error=reason if reason in (
+                "storage_low", "delivery_storage_busy", "delivery_quota_exceeded") else "delivery_snapshot_incomplete")
+            return
         if shared and (not meta.get("snapshot_id") or not meta.get("artifact") or not result.get("workspace")):
             raise RuntimeError("missing shared delivery")
         if meta.get("artifact"):
@@ -660,6 +687,30 @@ class Workers:
             if (manifest.get("request_id") != f"{task['id']}:{task['assignment_id']}"
                     or meta["snapshot_uri"] != store.uri(meta["snapshot_id"])):
                 raise RuntimeError("snapshot owner mismatch")
+            if configured and assets.VERSION.fullmatch(meta["snapshot_id"]):
+                owner = manifest["owner"]
+                if (owner["project_id"] != task["project_id"] or owner["binding_version"] != task["binding_version"]
+                        or owner["base_commit"] != task["base_commit"] or manifest["head_sha"] != task["base_commit"]
+                        or manifest["attempt"] != task["attempt"] or manifest["scope"] != "full"):
+                    raise RuntimeError("delivery project mismatch")
+                # Use the same immutable files for the working snapshot and
+                # filtered delivery. Materialize a private editable copy on demand.
+                files = artifacts.entries(manifest)
+                package = archive_bytes(files) if files else b""
+                meta["delivery_archive"] = {"files": len(files), "bytes": len(package),
+                                            "sha256": hashlib.sha256(package).hexdigest()}
+                meta["snapshot_request_id"] = manifest["request_id"]
+                if not meta.get("conversation_id"):
+                    try:
+                        meta["archive_fingerprint"] = fingerprint(directory / "repo", expected=manifest["file_sha256"])
+                    except (Preserve, OSError):
+                        # The snapshot can still be delivered. No cleanup is authorized.
+                        meta["archive_fingerprint"] = ""
+                    meta.pop("worktree", None)
+                    meta.pop("branch", None)
+                if meta.get("mode") == "local_process":
+                    meta["summary"] = "已保存可恢复的版本快照，等待人工审查。"
+                result["result"] = json.dumps(meta, ensure_ascii=False)
             if shared:
                 if (manifest.get("scope") != "full" or manifest.get("attempt") != task["attempt"]
                         or not store.storage_id or store.storage_id != self.engine.config.shared_storage_id):

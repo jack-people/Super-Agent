@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import secrets
 import shutil
 import subprocess
@@ -16,6 +17,9 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from super_agent.infrastructure import service_accounts
+from super_agent.application.delivery import DeliveryReview
+from super_agent.runtime.delivery_storage import PACK, inventory, packed, vault
+from super_agent.runtime.tool_artifacts import ToolArtifacts
 from super_agent.runtime.workspace_snapshot import WorkspaceSnapshotStore
 from tests import capacity_job as job
 from tests.capacity_drill import (COUNTERS, DETAIL, TASKS, Lab, burst, duration, percentiles,
@@ -137,9 +141,18 @@ class MixedLab(Lab):
         self.cfg = replace(self.cfg, consumer_jobs=("monitor",), allowed_actors=actors,
                            executor_mode="local_process", task_timeout=120,
                            executor_command=(sys.executable, "-I", "-B", str(Path(job.__file__).resolve())))
+        self.archive = args.archive
+        if self.archive:
+            self.asset_root = self.root / "archive"
+            self.asset_root.mkdir()
+            self.cfg = replace(self.cfg, artifact_store_dir=str(self.asset_root), delivery_storage={
+                pid: dict(quota_bytes=128 * 2**20, retain_seconds=0, keep_latest=1) for pid in self.repos})
+            self.artifacts = ToolArtifacts(self.asset_root, lambda: None)
+            self.review = DeliveryReview(SimpleNamespace(store=self.app.store, config=self.cfg,
+                                         router=SimpleNamespace(artifacts=self.artifacts)), self.app.outputs)
         self.kinds = {}
         self.projects = {}
-        self.emit("history", **source, projects=args.projects, slots=args.slots,
+        self.emit("history", **source, projects=args.projects, slots=args.slots, archive=self.archive,
                   repo_limit=self.cfg.worker_repo_limit, spikes=args.spikes, seconds=args.steady_seconds,
                   rate=args.rate, project_limit=self.cfg.http_max_per_project,
                   global_limit=self.cfg.http_max_concurrent, base_bytes=sum(map(tree_bytes, self.repos.values())))
@@ -163,7 +176,7 @@ class MixedLab(Lab):
             expected[receipt] = "inspection_completed" if kind == "read" else "ready_for_review"
         receipts = list(expected)
         finished, stats = self.drain(receipts, True, sustained=True, expected=expected)
-        expected_exports = sum(v != "read" for v in self.kinds.values())
+        expected_exports = 0 if self.archive else sum(v != "read" for v in self.kinds.values())
         deadline = time.monotonic() + 120
         while len(self.exports()) != expected_exports:
             if time.monotonic() >= deadline:
@@ -263,8 +276,15 @@ class MixedLab(Lab):
 
     def check_worktrees(self):
         start = time.monotonic()
+        edits = sum(k != "read" for k in self.kinds.values())
+        keep = len({self.projects[k] for k, kind in self.kinds.items() if kind != "read"}) if self.archive else 0
         def terminal():
             states = self.worktree_counts()
+            if self.archive:
+                if states.get("protected"):
+                    raise AssertionError("unexpected protection: " + str(self.rows(
+                        "SELECT reason, count(*) AS n FROM worker_worktrees WHERE state='protected' GROUP BY reason")))
+                return states.get("retained", 0) == keep and states.get("reclaimed", 0) == len(self.ids)-keep
             return states.get("protected", 0) + states.get("reclaimed", 0) == len(self.ids)
 
         wait(terminal, timeout=240)
@@ -295,6 +315,9 @@ class MixedLab(Lab):
             exports[record["ticket"]] = record["snapshot_sha256"]
             sizes["exports"] += tree_bytes(path.parent)
         child_cpu = 0
+        object_refs = defaultdict(set)
+        restore_ms = []
+        restored_bytes = 0
         for row in rows:
             pid = row["project_id"]
             rid = row["receipt_id"]
@@ -318,24 +341,52 @@ class MixedLab(Lab):
                         and not any(k in obj for obj in (meta, content) for k in ("worktree", "branch")),
                         "inspection pin or missing retirement")
                 continue
-            require(row["state"] == "protected" and exports.pop(row["id"]) == row["digest"]
-                    and meta["worktree"] == str(tree)
-                    and meta["branch"] == row["branch"] and meta["snapshot_uri"] == row["snapshot"]
-                    and (tree / job.TARGET).read_bytes() == job.CORRECTED, "lost published change")
             snapshot = Path(row["snapshot"])
-            manifest = WorkspaceSnapshotStore(snapshot.parent).manifest(
+            store = WorkspaceSnapshotStore(self.asset_root if self.archive else snapshot.parent)
+            manifest = store.manifest(
                 meta["snapshot_id"], expected_ticket_id=row["id"], expected_project_id=pid,
                 expected_base_commit=row["base_commit"], expected_binding_version=row["binding_version"],
-                expected_digest=row["digest"])
+                expected_digest=row["digest"], expected_request_id=row["id"] + ":" + row["assignment_id"])
             require(manifest["file_sha256"][job.TARGET] == hashlib.sha256(job.CORRECTED).hexdigest(),
                     "wrong snapshot content")
+            sizes["snapshots"] += snapshot.stat().st_size
+            require(meta["snapshot_uri"] == row["snapshot"] == store.uri(meta["snapshot_id"]), "archive path")
+            if self.archive:
+                require(not meta.get("worktree") and not meta.get("branch") and meta.get("archive_fingerprint"),
+                        "published live path or incomplete checkout")
+                object_refs[pid].update(manifest["file_sha256"].values())
+                object_refs[pid].add(snapshot.name)
+                began = time.monotonic()
+                copy = self.review.handle(row["id"], dict(action="restore", digest=row["digest"]))
+                restore_ms.append((time.monotonic()-began)*1000)
+                path = Path(copy["path"])
+                restored_bytes += tree_bytes(path)
+                require(path.is_relative_to(self.root) and (path / "project" / job.TARGET).read_bytes() == job.CORRECTED
+                        and hashlib.sha256((path / "delivery.zip").read_bytes()).hexdigest() ==
+                        meta["delivery_archive"]["sha256"], "invalid restored delivery")
+                if row["state"] == "reclaimed":
+                    require(not tree.exists(), "checkout not removed")
+                    continue
+                require(row["state"] == "retained", "missing retention")
+            else:
+                require(row["state"] == "protected" and exports.pop(row["id"]) == row["digest"]
+                        and meta["worktree"] == str(tree) and meta["branch"] == row["branch"], "lost published change")
+            require((tree / job.TARGET).read_bytes() == job.CORRECTED, "checkout has wrong contents")
             trees[pid].add(tree.resolve())
             branches[pid].add(row["branch"])
             sizes["checkouts"] += tree_bytes(tree)
             sizes["admin"] += tree_bytes(self.repos[pid] / ".git" / "worktrees" / row["admin_id"])
-            sizes["snapshots"] += snapshot.stat().st_size
 
         for pid, repo in self.repos.items():
+            if self.archive:
+                folder = vault(self.asset_root, pid)
+                objects = inventory(folder)
+                seed_files = packed(folder)
+                require((objects.keys() - {PACK}) | seed_files.keys() == object_refs[pid] and
+                        not objects.keys() & seed_files.keys() and
+                        sum(objects.values()) <= self.cfg.delivery_storage[pid]["quota_bytes"]
+                        and len(trees[pid]) == int(bool(objects)), "object inventory or project retention mismatch")
+                sizes["unique_files"] += sum(size for key, size in objects.items() if not key.endswith(".json"))
             entries = git(repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
             linked = {Path(os.fsdecode(s[9:])).resolve() for s in entries if s.startswith(b"worktree ")}
             refs = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/sa/").decode().splitlines()
@@ -343,15 +394,22 @@ class MixedLab(Lab):
                     and git(repo, "rev-parse", "HEAD").decode().strip() == self.bases[pid]
                     and not git(repo, "status", "--porcelain"), "unexpected worktree, ref or source modification")
         n = sum(map(len, trees.values()))
-        require(not exports and n == counts.get("protected", 0) == sum(k != "read" for k in self.kinds.values())
-                and self.rows("SELECT count(*) AS n FROM artifacts")[0]["n"] == len(rows) + n,
+        require(not exports and n == (keep if self.archive else edits)
+                and self.rows("SELECT count(*) AS n FROM artifacts")[0]["n"] == len(rows) + edits,
                 "retention or artifact count drift")
+        if self.archive:
+            require(len(restore_ms) == edits and not self.exports(), "incomplete history recovery")
+            self.emit("recovery", restored=edits, projects_with_edits=keep, restore_ms=percentiles(restore_ms),
+                      retries=self.app.traffic.events["restore_retries"],
+                      copy_bytes=restored_bytes)
+            self.audit()
         workers = self.metrics()
         deferred = sum(p.get("worktree_counts", {}).get("busy_batches", 0) for p in workers.values())
+        empty_roots = sum(p.get("worktree_counts", {}).get("empty_root_recovered", 0) for p in workers.values())
         retries = sum(p["exports"]["export_retries"] for p in workers.values())
         require(not any(p["exports"]["export_failures"] for p in workers.values()), "export failure")
         self.emit("retention", counts=counts, logical_bytes=dict(sizes), child_cpu_s=round(child_cpu, 3),
-                  deferred_batches=deferred, export_retries=retries,
+                  deferred_batches=deferred, export_retries=retries, empty_roots_recovered=empty_roots,
                   per_retained_bytes=round((sizes["checkouts"]+sizes["admin"])/n) if n else 0,
                   linked=n, branches=n, tail_s=round(tail, 3), verify_s=round(time.monotonic()-start-tail, 3))
 

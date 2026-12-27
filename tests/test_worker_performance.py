@@ -16,6 +16,7 @@ from super_agent.runtime import worker_resources
 from super_agent.runtime.executors import ConfiguredProcessExecutor
 from super_agent.runtime.workspace_binding import WorkspaceBindingError, read_repo_head
 from tests import test_worker_scaling as scaling
+from tests.p1_test_paths import git_temporary_directory
 from tests.test_workspace_binding import _init_repo
 
 
@@ -86,7 +87,7 @@ class WorkerPerformance(unittest.TestCase):
                     self.assertIsNone(current())
 
     def test_git_checkout_requires_fixed_commit_and_protects_existing_branch(self):
-        with TemporaryDirectory() as folder:
+        with git_temporary_directory() as folder:
             root = Path(folder)
             repo = root / "origin"
             base = _init_repo(repo, "first")

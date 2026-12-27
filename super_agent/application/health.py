@@ -1,12 +1,15 @@
 """Role-aware health and transition alerts. HTTP probes never run dependency checks."""
 from collections import deque
 import logging
+from pathlib import Path
 import shutil
 import threading
 from time import monotonic
 
 from ..domain.clock import now
+from ..domain.errors import UserError
 from ..infrastructure import operational_metrics
+from ..runtime import delivery_storage as assets
 from ..infrastructure.dependency_probe import DOCKER, MODEL_SERVICE, OPENSANDBOX
 
 logger = logging.getLogger(__name__)
@@ -136,10 +139,38 @@ class ServiceMonitor:
                 issues["budget_unconfirmed"] = "warning"
         try:
             free = min(shutil.disk_usage(path).free for path in (self.app.state_dir, self.app.budget_dir))
+            if self.cfg.delivery_storage:
+                root = Path(self.cfg.artifact_store_dir or self.app.state_dir / "snapshots").expanduser().absolute()
+                volumes = {"snapshots": root, "output": self.app.outputs.root,
+                           "workspaces": self.app.state_dir / "workspaces"}
+                if self.cfg.managed_workspace_root:
+                    volumes["projects"] = Path(self.cfg.managed_workspace_root).expanduser().absolute()
+                space = {name: assets.available(path) for name, path in volumes.items()}
+                sample["storage_free_bytes"] = space
+                free = min(free, *space.values())
+                usage = {}
+                for project, policy in self.cfg.delivery_storage.items():
+                    used = sum(assets.inventory(assets.vault(root, project), sampling=True).values())
+                    limit = policy["quota_bytes"]
+                    usage[project] = {"bytes": used, "quota_bytes": limit, "remaining_bytes": max(0, limit-used)}
+                    if used * 10 >= limit * 8:
+                        issues["delivery_quota_high"] = "warning"
+                    if "export_quota_bytes" in policy:
+                        try:
+                            copies = assets.export_usage(assets.vault(self.app.outputs.root, project, copies=True))
+                            usage[project].update(export_bytes=copies, export_quota_bytes=policy["export_quota_bytes"])
+                            if copies * 10 >= policy["export_quota_bytes"] * 8:
+                                issues["delivery_export_quota_high"] = "warning"
+                        except (UserError, OSError):
+                            # A user editing a copy must not take the service offline.
+                            issues["delivery_export_usage_unknown"] = "warning"
+                sample["delivery_storage"] = usage
             sample["free_mb"] = free // (1024 * 1024)
             if sample["free_mb"] < self.cfg.monitor_disk_min_mb:
                 issues["storage_low"] = "critical"
-        except OSError:
+            elif self.cfg.delivery_storage and sample["free_mb"] < 2 * self.cfg.monitor_disk_min_mb:
+                issues["storage_warning"] = "warning"
+        except (OSError, UserError):
             issues["storage_unavailable"] = "critical"
         if not self._running():
             issues["service_loop_stopped"] = "critical"
@@ -205,7 +236,7 @@ class ServiceMonitor:
             issues["model_payment_required"] = "warning"
         for key in ("worker_lease_failures", "inbox_lease_failures", "journal_write_failures",
                     "heartbeat_failures", "attempt_not_started", "queue_rejections", "rate_rejections",
-                    "concurrency_rejections", "quota_capacity_rejections"):
+                    "concurrency_rejections", "quota_capacity_rejections", "delivery_storage_blocked"):
             if traffic.recent(key):
                 issues[key] = "warning"
         for label, values in stats["http"].items():

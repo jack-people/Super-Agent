@@ -390,6 +390,10 @@ class TicketManager:
                     (assignment_status, stamp, stamp, error, branch, conv_id,
                      json.dumps(evidence, ensure_ascii=False), effective_at, assignment["id"]),
                 )
+                if assignment_status == "succeeded" and result_obj.get("delivery_archive") and not worktree:
+                    db.execute("UPDATE worker_worktrees SET state='retained',updated_at=? "
+                               "WHERE assignment_id=? AND task_id=? AND state='registered'",
+                               (stamp, assignment["id"], task_id))
                 db.execute("UPDATE assignment_attempts SET status=?,ended_at=?,error=? WHERE assignment_id=? AND status=?",
                            (assignment_status, stamp, error, assignment["id"], prior_state))
                 db.execute("UPDATE subscriptions SET status='closed' WHERE assignment_id=?", (assignment["id"],))
@@ -403,10 +407,12 @@ class TicketManager:
                 next_thread_status = "awaiting_review" if status == "ready_for_review" else ("active" if status == "queued" else status)
                 if status == "ready_for_review":
                     db.execute(
-                        "UPDATE threads SET status=?, last_worktree=COALESCE(?,last_worktree), "
-                        "last_branch=COALESCE(?,last_branch), last_conversation_id=COALESCE(?,last_conversation_id), "
+                        "UPDATE threads SET status=?, last_worktree=CASE WHEN ?=1 THEN NULL ELSE COALESCE(?,last_worktree) END, "
+                        "last_branch=CASE WHEN ?=1 THEN NULL ELSE COALESCE(?,last_branch) END, "
+                        "last_conversation_id=COALESCE(?,last_conversation_id), "
                         "last_snapshot_id=COALESCE(?,last_snapshot_id), updated_at=? WHERE id=?",
-                        (next_thread_status, worktree, branch, conv_id, snapshot_id, stamp, thread_id),
+                        (next_thread_status, int(bool(result_obj.get("delivery_archive"))), worktree,
+                         int(bool(result_obj.get("delivery_archive"))), branch, conv_id, snapshot_id, stamp, thread_id),
                     )
                 else:
                     db.execute("UPDATE threads SET status=?, updated_at=? WHERE id=?", (next_thread_status, stamp, thread_id))

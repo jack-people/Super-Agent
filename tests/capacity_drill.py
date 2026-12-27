@@ -697,6 +697,7 @@ def main():
     parser.add_argument("--history", type=Path, help="trusted local Python Git checkout for isolated mixed tasks")
     parser.add_argument("--projects", type=int, choices=(1, 3), default=3)
     parser.add_argument("--spikes", action="store_true", help="follow history window with burst and retry probes")
+    parser.add_argument("--archive", action="store_true", help="verify deduplication, retention and restore")
     parser.add_argument("--rate", type=float, choices=(0.2, 0.25, 0.5, 1, 2), default=1)
     parser.add_argument("--worker-processes", type=int, choices=(1, 2, 4), default=2)
     parser.add_argument("--slots", type=int, choices=(1, 2, 4), default=1)
@@ -704,7 +705,7 @@ def main():
     if args.history:
         if not args.steady_seconds or args.worktree or args.steady_seconds * args.rate > 600:
             parser.error("--history requires --steady-seconds, up to 600 arrivals, and implies --worktree")
-    elif args.spikes or args.projects != 3:
+    elif args.spikes or args.archive or args.projects != 3:
         parser.error("project and spike overrides require --history")
     if args.steady_seconds is not None and not 30 <= args.steady_seconds <= 1800:
         parser.error("steady duration must be 30..1800 seconds")

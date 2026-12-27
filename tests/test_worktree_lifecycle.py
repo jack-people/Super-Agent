@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
@@ -17,12 +16,13 @@ from super_agent.runtime.executors import (ConfiguredProcessExecutor, SimulatedE
                                            WorktreeLockTimeout, _worktree_git_lock)
 from super_agent.runtime.worktree_lifecycle import WorktreeMaintenance, Preserve, git, release_branches
 from super_agent.runtime.worker_resources import WorkerMetrics
+from tests.p1_test_paths import cleanup_temporary_directory, short_temporary_directory
 
 
 class TreeTests(unittest.TestCase):
     def setUp(self):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = short_temporary_directory("sa-tree-")
+        self.addCleanup(cleanup_temporary_directory, tmp)
         self.root = Path(tmp.name)
         self.cfg = Config(managed_workspace_root=str(self.root / "managed"), worker_repo_limit=1,
                           worker_worktree_grace_seconds=0, step_delay=0, workers=1)
@@ -225,6 +225,34 @@ class TreeTests(unittest.TestCase):
         self.gc.sweep()
         self.assertEqual(self.row()["reason"], "locked")
         self.assertTrue(self.tree.is_dir())
+
+    def test_empty_residual_root_only_after_git_deregistration(self):
+        self.allocate()
+        def partial(repo, *args, **kwargs):
+            value = git(repo, *args, **kwargs)
+            if args[:2] == ("worktree", "remove"):
+                self.tree.mkdir()
+                raise Preserve("git_rejected")
+            return value
+        with patch("super_agent.runtime.worktree_lifecycle.git", side_effect=partial):
+            self.gc.sweep()
+        self.assertEqual(self.row()["state"], "reclaimed")
+        self.assertFalse(self.tree.exists())
+        self.assertEqual(self.gc.snapshot()["empty_root_recovered"], 1)
+
+    def test_new_files_stop_residual_root_cleanup(self):
+        self.allocate()
+        def partial(repo, *args, **kwargs):
+            value = git(repo, *args, **kwargs)
+            if args[:2] == ("worktree", "remove"):
+                self.tree.mkdir()
+                (self.tree / "new").write_bytes(b"keep")
+                raise Preserve("git_rejected")
+            return value
+        with patch("super_agent.runtime.worktree_lifecycle.git", side_effect=partial):
+            self.gc.sweep()
+        self.assertEqual(self.row()["state"], "protected")
+        self.assertEqual((self.tree / "new").read_bytes(), b"keep")
 
     def test_busy_project_does_not_block_retirement_in_other_project(self):
         self.allocate()

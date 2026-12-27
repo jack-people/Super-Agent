@@ -262,6 +262,7 @@ class Config:
     worker_repo_limit: int = 4
     worker_worktree_gc: bool = True
     worker_worktree_grace_seconds: int = 5
+    delivery_storage: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def __post_init__(self):
         from uuid import UUID
@@ -379,6 +380,22 @@ class Config:
             raise UserError("worker_pool_reserve must leave at least one PostgreSQL connection")
         if type(self.worker_repo_limit) is not int or not 0 <= self.worker_repo_limit <= 1024:
             raise UserError("worker_repo_limit must be an integer between 0 and 1024")
+        if not isinstance(self.delivery_storage, dict):
+            raise UserError("delivery_storage must map project IDs to policies")
+        for project, policy in self.delivery_storage.items():
+            if (not isinstance(project, str) or not re.fullmatch("[a-f0-9]{32}", project)
+                    or not isinstance(policy, dict) or "quota_bytes" not in policy
+                    or policy.keys() - {"quota_bytes", "retain_seconds", "keep_latest", "export_quota_bytes"}
+                    or any(type(v) is not int for v in policy.values())
+                    or not 1 <= policy["quota_bytes"] <= 2**60
+                    or not 1 <= policy.get("export_quota_bytes", 1) <= 2**60
+                    or not 0 <= policy.get("retain_seconds", 0) <= 315360000
+                    or not 0 <= policy.get("keep_latest", 1) <= 1000000):
+                raise UserError("invalid delivery storage policy")
+        if self.delivery_storage and self.runtime_role != "all":
+            from pathlib import Path
+            if not isinstance(self.artifact_store_dir, str) or not Path(self.artifact_store_dir).is_absolute():
+                raise UserError("independent services require one absolute shared artifact_store_dir for delivery_storage")
         if type(self.worker_worktree_gc) is not bool:
             raise UserError("worker_worktree_gc must be boolean")
         if type(self.worker_worktree_grace_seconds) is not int or not 0 <= self.worker_worktree_grace_seconds <= 2592000:

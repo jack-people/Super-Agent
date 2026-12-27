@@ -14,6 +14,7 @@ from super_agent.runtime.workspace_snapshot import WorkspaceSnapshotStore
 from tests.capacity_drill import COUNTERS, verify
 from tests.capacity_report import table
 from tests.mixed_capacity import breakdown, history, reject_counts
+from tests.p1_test_paths import cleanup_temporary_directory
 from tests.test_capacity_drill import fixture
 
 
@@ -50,6 +51,15 @@ class Accounting(unittest.TestCase):
                         linked=1, branches=1, per_retained_bytes=30, tail_s=1),
                    dict(scenario="passed", tasks=1)]
         self.assertIn("kind-edit 1", "\n".join(table(records)))
+        archived = deepcopy(records)
+        archived[1]["archive"] = True
+        archived[5].update(counts={"retained": 1}, logical_bytes={"unique_files": 40, "snapshots": 12})
+        archived.insert(-1, dict(scenario="recovery", restored=1, projects_with_edits=1,
+                                 restore_ms={"p95": 5}, copy_bytes=100))
+        self.assertIn("restored restore_p95_ms", "\n".join(table(archived)))
+        archived[-2]["restored"] = 0
+        with self.assertRaises(ValueError):
+            list(table(archived))
         for index, change in ((1, dict(spikes=True)), (2, dict(depth=[])), (2, dict(kinds={})),
                               (3, dict(status={"200": 31, "429": 1})), (5, dict(linked=0)), (6, dict(tasks=2))):
             broken = deepcopy(records)
@@ -88,8 +98,10 @@ class CostControls(unittest.TestCase):
                 self.assertEqual(screen.call_count, 3)
 
     def test_clean_tree_skips_diff_and_untracked_setting_does_not_hide_changes(self):
-        with TemporaryDirectory() as d:
-            root = Path(d)
+        tmp = TemporaryDirectory()
+        self.addCleanup(cleanup_temporary_directory, tmp)
+        with self.subTest("git status respects explicit untracked inventory"):
+            root = Path(tmp.name)
             repo = root / "src"
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
 

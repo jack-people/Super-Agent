@@ -2,7 +2,7 @@
 import base64
 from contextlib import contextmanager
 import difflib
-import errno
+import hashlib
 import logging
 import os
 import json
@@ -10,13 +10,16 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from uuid import uuid4
 
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..infrastructure.traffic import count_event
 from ..domain.mandates import effective_permission_ceiling, verify_mandate
 from ..runtime.review_sandbox import ReviewSandbox, entries, test_dirs
-from ..runtime.output_store import archive_bytes
+from ..runtime.output_store import archive_bytes, temporary_conflict
+from ..runtime import delivery_storage as assets
+from .projects import verify_project_binding
 from ..runtime.workspace_binding import WorkspaceBindingError, resolve_task_binding
 from ..runtime.workspace_snapshot import safe_relative_posix_path
 from .context_builder import redact_sensitive_text
@@ -49,6 +52,10 @@ class DeliveryReview:
                         (ticket, session.assignment, session.worker, result.get("snapshot_uri"),
                          result.get("snapshot_sha256"))).fetchone():
                     return
+            if isinstance(result, dict) and result.get("delivery_archive"):
+                # Archive and its deterministic ZIP digest committed with the
+                # ticket. Never create writable aliases into shared objects.
+                return
             if isinstance(result, dict) and result.get("snapshot_id"):
                 for delay in (0.15, 0.5, None):
                     try:
@@ -68,7 +75,7 @@ class DeliveryReview:
                             ticket, type(reason).__name__, getattr(reason, "winerror", None)
                             or getattr(reason, "errno", None))
 
-    def _publish(self, task, digest, files):
+    def _publish(self, task, digest, files, *, restore=""):
         with self.store.tx(write=False) as db:
             work = db.execute(
                 "SELECT w.id,w.goal FROM work_items w JOIN work_tickets l ON l.work_id=w.id "
@@ -86,15 +93,24 @@ class DeliveryReview:
         def commit_export():
             with self.store.tx() as db:
                 self.store.lock_task(db, task["id"])
-                current, _, _ = self._ticket(db, task["id"], digest)
+                current, _, _ = self._ticket(db, task["id"], digest, restore=bool(restore))
                 if (current["result"] != task["result"] or current["attempt"] != task["attempt"]
                         or current["current_assignment_id"]):
                     raise UserError("交付归属已变化，请刷新后重试。")
                 yield
 
-        return self.outputs.publish(work["goal"], work["id"], number, task["id"], digest, files, guard=commit_export)
+        options = {}
+        if restore:
+            options["restore"] = restore
+        policy = self.engine.config.delivery_storage.get(task.get("project_id"))
+        if restore or policy:
+            options["floor_mb"] = self.engine.config.monitor_disk_min_mb
+        if policy and "export_quota_bytes" in policy:
+            options.update(export_project=task["project_id"], export_quota=policy["export_quota_bytes"])
+        return self.outputs.publish(work["goal"], work["id"], number, task["id"], digest, files,
+                                    guard=commit_export, **options)
 
-    def _ticket(self, db, ticket, digest):
+    def _ticket(self, db, ticket, digest, *, restore=False):
         row = db.execute(
             "SELECT t.*,k.thread_id FROM tasks t JOIN tickets k ON t.id=k.id WHERE t.id=?", (ticket,)
         ).fetchone()
@@ -114,13 +130,22 @@ class DeliveryReview:
         result = json.loads(row["result"] or "{}")
         if not digest or result.get("snapshot_sha256") != digest:
             raise UserError("快照已变化或不存在，请刷新后重试。")
-        if config.cross_node_enabled and str(result.get("snapshot_id", "")).startswith("snap-v2-"):
+        compact = assets.VERSION.fullmatch(str(result.get("snapshot_id", "")))
+        if restore and not (compact or re.fullmatch(r"snap-v2-[0-9a-f]{64}", str(result.get("snapshot_id", "")))):
+            raise UserError("历史恢复需要可核验的完整版本。")
+        if ((compact or restore) and (not row["project_id"] or not verify_project_binding(db, dict(row))[0])
+                or compact and compact[1] != row["project_id"]):
+            raise UserError("当前项目授权或绑定已变化。")
+        if (compact or restore or config.cross_node_enabled) and str(result.get("snapshot_id", "")).startswith("snap-v2-"):
             owner = db.execute(
                 "SELECT a.id FROM assignments a JOIN artifacts s ON s.assignment_id=a.id AND s.ticket_id=a.ticket_id "
                 "JOIN artifacts r ON r.assignment_id=a.id AND r.ticket_id=a.ticket_id "
                 "WHERE a.ticket_id=? AND a.status='succeeded' AND s.kind='workspace-snapshot' AND s.uri=? "
                 "AND s.sha256=? AND r.kind='execution-report' AND r.uri=? AND r.sha256=?",
                 (ticket, result.get("snapshot_uri"), digest, result.get("artifact"), result.get("sha256"))).fetchone()
+            if restore and owner and not compact and not config.cross_node_enabled:
+                # Old local v2 results carried the request only in the manifest.
+                result.setdefault("snapshot_request_id", f"{ticket}:{owner['id']}")
             if not owner or result.get("snapshot_request_id") != f"{ticket}:{owner['id']}":
                 raise UserError("交付物与任务执行记录不一致。")
         executable = "checks.run" in permissions and config.executor_mode in ("opensandbox", "direct_model")
@@ -231,30 +256,67 @@ class DeliveryReview:
         return {"status": "accepted"}
 
     def handle(self, ticket, data):
+        if data.get("action") != "restore":
+            return self._handle(ticket, data)
+        # A lost acknowledgement after a successful rename must not create
+        # another user copy. Re-authenticate on each retry of this request.
+        attempt = uuid4().hex
+        for delay in (0.15, 0.5, None):
+            try:
+                return self._handle(ticket, data, restore=attempt)
+            except _ExportBusy as exc:
+                if delay is None:
+                    count_event(self.store, "restore_failures")
+                    raise
+                reason = exc.__context__
+                logging.info("Retrying delivery restore (%s, code=%s)", type(reason).__name__,
+                             getattr(reason, "winerror", None) or getattr(reason, "errno", None))
+                count_event(self.store, "restore_retries")
+                time.sleep(delay)
+
+    def _handle(self, ticket, data, *, restore=""):
         action, digest = data.get("action"), data.get("digest")
         owner = (ticket, digest)
         if action == "stop":
             self.sandbox.stop(data.get("session"), owner)
             return {"ok": True}
         with self.store.tx(write=False) as db:
-            task, result, runnable = self._ticket(db, ticket, digest)
+            task, result, runnable = self._ticket(db, ticket, digest, restore=bool(restore))
         if action in ("run", "tests", "request", "console") and not runnable:
             raise UserError("运行和测试需要 OpenSandbox 模式及 checks.run 授权。")
         if action == "request":
             return self.sandbox.request(data.get("session"), owner, data)
         manifest, files = self._read(ticket, result)
+        archive = result.get("delivery_archive")
+        if archive or restore:
+            binding = manifest.get("owner", {})
+            if (binding.get("project_id") != task["project_id"] or binding.get("binding_version") != task["binding_version"]
+                    or binding.get("base_commit") != task["base_commit"] or manifest.get("head_sha") != task["base_commit"]
+                    or manifest.get("request_id") != result.get("snapshot_request_id")
+                    or manifest.get("attempt") != task["attempt"] or manifest.get("scope") != "full"
+                    or result["snapshot_uri"] != self.engine.router.artifacts.snapshots.uri(result["snapshot_id"])):
+                raise UserError("历史版本不属于当前交付。")
+            if archive and action in ("zip", "folder", "export", "restore"):
+                package = archive_bytes(files)
+                if (archive["sha256"] != hashlib.sha256(package).hexdigest() or archive["bytes"] != len(package)
+                        or archive["files"] != len(files)):
+                    raise UserError("交付文件清单已变化，拒绝导出。")
         path = data.get("path")
         if action == "accept":
             return self._accept(task, digest)
         if action == "zip":
-            return archive_bytes(files)
-        if action in ("export", "folder"):
+            return package if archive else archive_bytes(files)
+        if action in ("export", "folder", "restore"):
             try:
-                folder = self._publish(task, digest, files)
+                folder = self._publish(task, digest, files, restore=restore)
+            except assets.StorageLimit:
+                count_event(self.store, "delivery_storage_blocked")
+                raise
             except OSError as exc:
-                busy = (exc.errno in (errno.EBUSY, errno.EAGAIN, errno.EINTR)
-                        or getattr(exc, "winerror", None) in (5, 32, 33))
-                error = _ExportBusy if busy else UserError
+                error = _ExportBusy if temporary_conflict(exc) else UserError
+                if restore:
+                    logging.warning("Delivery restore I/O error (%s, code=%s)", type(exc).__name__,
+                                    getattr(exc, "winerror", None) or exc.errno)
                 raise error("无法导出到 out，请检查磁盘空间、路径长度和目录权限。") from None
             opened = False
             if action == "folder" and os.name == "nt":

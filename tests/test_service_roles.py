@@ -23,6 +23,7 @@ from super_agent.config import Config
 from super_agent.domain.errors import DatabaseUnavailable, UserError
 from super_agent.infrastructure import service_accounts, windows_processes
 from super_agent.infrastructure.postgres_store import PostgresStore
+from tests.p1_test_paths import cleanup_temporary_directory
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,7 +47,7 @@ def stop(process):
 class Roles(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(cleanup_temporary_directory, temp)
         self.state = Path(temp.name)
 
     def test_api_rejects_unprepared_local_storage_without_side_effects(self):
@@ -160,7 +161,7 @@ class PostgresRoles(unittest.TestCase):
 
     def setUp(self):
         tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(cleanup_temporary_directory, tmp)
         self.root = Path(tmp.name)
         client = "app" + uuid4().hex
         self.credential = secrets.token_urlsafe(32)

@@ -2473,6 +2473,20 @@ dialog[open]{display:flex;flex-direction:column}
       bar.append(reviewButton(label, () => openReview(ctx, key), key === 'run' ? 'primary' : ''));
     }
     bar.append(reviewButton('下载 ZIP', () => downloadDelivery(ctx)));
+    if (result.delivery_archive || (task.project_id && result.snapshot_id.startsWith('snap-v2-'))) {
+      bar.append(reviewButton('恢复到新目录', async (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          const restored = await deliveryRequest(ctx, 'restore');
+          if (state.selectedId === ctx.id) {
+            error('action-error', '');
+            $('action-feedback').textContent = '已恢复到 ' + restored.path;
+          }
+        } catch (err) { error('action-error', err.message); }
+        finally { button.disabled = false; }
+      }));
+    }
     bar.append(reviewButton('打开文件夹', async () => {
       try {
         const result = await deliveryRequest(ctx, 'folder');

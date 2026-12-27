@@ -189,7 +189,7 @@ def delivery(app, task_id, data):
     fields = {
         "file": {"path"}, "diff": {"path"}, "run": {"path"}, "console": {"path", "stdin"},
         "request": {"session", "method", "path", "body"}, "stop": {"session"},
-        "list": set(), "accept": set(), "tests": set(), "zip": set(), "export": set(), "folder": set(),
+        "list": set(), "accept": set(), "tests": set(), "zip": set(), "export": set(), "folder": set(), "restore": set(),
     }
     digest = data.get("digest")
     if (not isinstance(action, str) or action not in fields or set(data) - fields[action] - {"action", "digest"}

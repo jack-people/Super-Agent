@@ -34,6 +34,7 @@ from .workspace_binding import (
     resolve_task_binding,
     commit_spec,
 )
+from .delivery_storage import StorageLimit
 from .workspace_snapshot import WorkspaceSnapshotIncomplete, WorkspaceSnapshotStore
 
 
@@ -323,12 +324,17 @@ class ConfiguredProcessExecutor:
             raise UserError("configured executor executable was not found")
         art_dir = (getattr(config, "artifact_store_dir", "") or "").strip()
         self.snapshot_store: WorkspaceSnapshotStore | None = (
-            WorkspaceSnapshotStore(Path(art_dir), storage_id=config.shared_storage_id
+            self._snapshots(Path(art_dir), storage_id=config.shared_storage_id
                                    if getattr(config, "cross_node_enabled", False) else "") if art_dir else None
         )
 
+    def _snapshots(self, path, storage_id=""):
+        return WorkspaceSnapshotStore(path, storage_id=storage_id,
+                                      policies=getattr(self.config, "delivery_storage", {}),
+                                      floor_mb=getattr(self.config, "monitor_disk_min_mb", 0))
+
     def set_snapshot_dir(self, path: Path) -> None:
-        self.snapshot_store = WorkspaceSnapshotStore(Path(path))
+        self.snapshot_store = self._snapshots(Path(path))
 
     def _binding(self, task):
         binding = binding_from_task(task, verify=False, git_bin=self.git)
@@ -392,7 +398,7 @@ class ConfiguredProcessExecutor:
             else:
                 report["snapshot_resumable"] = False
                 extra_meta["snapshot_resumable"] = False
-        except WorkspaceSnapshotIncomplete as exc:
+        except (WorkspaceSnapshotIncomplete, StorageLimit) as exc:
             # Never record a partial bundle as a resumable recovery point.
             report["snapshot_error"] = str(exc)
             report["snapshot_resumable"] = False

@@ -13,6 +13,7 @@ import subprocess
 from typing import Any
 import uuid
 
+from . import delivery_storage as assets
 from .shared_storage import check_volume, directory, publish_once, read_file
 from ..domain.errors import UserError
 
@@ -75,7 +76,9 @@ class WorkspaceSnapshotStore:
 
     MAX_SNAPSHOT_BYTES = 10_000_000
 
-    def __init__(self, root_dir: Path, *, storage_id=""):
+    def __init__(self, root_dir: Path, *, storage_id="", policies=None, floor_mb=0):
+        self.policies = policies or {}
+        self.floor_mb = floor_mb
         self.storage_id = storage_id
         root = Path(root_dir).expanduser()
         self.root_dir = root.absolute() if storage_id else root.resolve()
@@ -89,7 +92,7 @@ class WorkspaceSnapshotStore:
     def uri(self, snapshot_id):
         if self.storage_id:
             return "snapshot:" + snapshot_id
-        return str(self.root_dir / f"{snapshot_id}.json")
+        return str(assets.manifest_path(self.root_dir, snapshot_id))
 
     @staticmethod
     def _owner_block(project_id: str, binding_version: int, base_commit: str, ticket_id: str) -> dict[str, Any]:
@@ -309,16 +312,26 @@ class WorkspaceSnapshotStore:
             "deleted": sorted(deleted),
         }
         manifest_sha = _v2_digest(payload)
-        snapshot_id = "snap-v2-" + manifest_sha
+        project = owner["project_id"]
+        policy = self.policies.get(project) if include_unchanged else None
+        snapshot_id = "snap-v2-" + (project + "-" if policy else "") + manifest_sha
         payload.update(snapshot_id=snapshot_id, sha256=manifest_sha)
         encoded = _serialize(payload)
         if len(encoded) > 16_000_000:
             raise WorkspaceSnapshotIncomplete(["manifest_size"])
-        self._prepare_entries(payload)
+        prepared, _ = self._prepare_entries(payload)
         if not self.storage_id:
             self.root_dir.mkdir(parents=True, exist_ok=True)
         from ..infrastructure.execution_lease import publication
-        publish_once(self.root_dir / f"{snapshot_id}.json", encoded, guard=publication, check=self._check)
+        target = assets.manifest_path(self.root_dir, snapshot_id)
+        if policy:
+            if len(files) > 10000:
+                raise WorkspaceSnapshotIncomplete(["file_count"])
+            compact = _serialize({k: v for k, v in payload.items() if k != "files"})
+            blobs = {hashes[name]: raw for _, name, raw in prepared}
+            assets.publish(target, compact, blobs, policy["quota_bytes"], self.floor_mb, self._check)
+        else:
+            publish_once(target, encoded, guard=publication, check=self._check)
         return {
             "snapshot_id": snapshot_id,
             "uri": self.uri(snapshot_id),
@@ -342,7 +355,9 @@ class WorkspaceSnapshotStore:
             raise UserError("invalid snapshot_id")
         self._check()
         try:
-            raw = read_file(self.root_dir / f"{snapshot_id}.json", 16_000_000)
+            target = assets.manifest_path(self.root_dir, snapshot_id)
+            directory(target.parent)
+            raw = read_file(target, 16_000_000)
             data = json.loads(raw.decode("utf-8"))
         except FileNotFoundError as exc:
             raise UserError(f"workspace snapshot not found: {snapshot_id}") from exc
@@ -354,6 +369,16 @@ class WorkspaceSnapshotStore:
             raise UserError(f"workspace snapshot manifest identity mismatch for {snapshot_id}")
         if data.get("complete") is False:
             raise UserError(f"workspace snapshot is incomplete: {snapshot_id}")
+        compact = assets.VERSION.fullmatch(snapshot_id)
+        if compact:
+            if ("files" in data or data.get("scope") != "full" or _serialize(data) != raw
+                    or not isinstance(data.get("owner"), dict) or data["owner"].get("project_id") != compact[1]
+                    or expected_project_id is not None and expected_project_id != compact[1]):
+                raise UserError("invalid project delivery manifest")
+            try:
+                data["files"] = assets.expand(target.parent, data.get("file_sha256"), self.MAX_SNAPSHOT_BYTES)
+            except OSError as exc:
+                raise UserError("missing delivery object") from exc
         files = data.get("files")
         deleted = data.get("deleted")
         if not isinstance(files, dict) or not isinstance(deleted, list):
@@ -414,7 +439,8 @@ class WorkspaceSnapshotStore:
             raise UserError(f"workspace snapshot integrity mismatch for {snapshot_id}")
         if snapshot_id.startswith("snap-v2-") or "format" in data:
             actual_sha = _v2_digest(data)
-            if (snapshot_id != "snap-v2-" + actual_sha or _serialize(data) != raw
+            if (snapshot_id != "snap-v2-" + (compact[1] + "-" if compact else "") + actual_sha
+                    or (not compact and _serialize(data) != raw)
                     or data.get("format") != 2 or data.get("complete") is not True
                     or data.get("scope") not in ("full", "delta") or not head_sha
                     or not owner_ticket or not manifest_ticket or not (files or deleted)):

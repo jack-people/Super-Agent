@@ -1,17 +1,27 @@
 """Publish only the verified exportable snapshot, never the worker's repository."""
 from contextlib import nullcontext
+import errno
 import hashlib
 import io
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import zipfile
 
 from ..application.context_builder import redact_sensitive_text
 from ..domain.errors import UserError
+from .delivery_storage import StorageLimit, check_space, export_usage, vault, writer
 from .shared_storage import check_volume, directory, read_file, redirected, sync_dir, write_file
 from .workspace_snapshot import safe_relative_posix_path
+
+
+def temporary_conflict(exc):
+    return (exc.errno in (errno.EBUSY, errno.EAGAIN, errno.EINTR)
+            or getattr(exc, "winerror", None) in (5, 32, 33))
 
 
 def archive_bytes(files):
@@ -72,13 +82,19 @@ class OutputStore:
         if expected:
             raise UserError("交付文件缺失，未覆盖。")
 
-    def publish(self, goal, work_id, number, ticket, digest, files, *, guard=None):
+    def publish(self, goal, work_id, number, ticket, digest, files, *, guard=None, floor_mb=None, restore="",
+                export_project="", export_quota=None):
         if (not all(re.fullmatch("[a-f0-9]{32}", value) for value in (work_id, ticket))
                 or not re.fullmatch("[a-f0-9]{64}", digest) or type(number) is not int or number < 1):
             raise UserError("交付版本信息无效。")
         title = re.sub(r"[^\w-]+", "-", redact_sensitive_text(goal, max_chars=120))[:32].strip("-_") or "项目"
-        project = self.root / f"{title}-{work_id[:8]}"
+        project = (vault(self.root, export_project, copies=True) if export_quota is not None
+                   else self.root / f"{title}-{work_id[:8]}")
         version = project / f"v{number:03d}-{ticket[:8]}-{digest[:12]}"
+        if restore:
+            if not re.fullmatch("[a-f0-9]{32}", restore):
+                raise UserError("恢复标识无效。")
+            version = project / ("restore-" + restore)
         self._check()
         package = archive_bytes(files)
         objects = {"delivery.zip": package, **{"project/" + name: content for name, content in files.items()}}
@@ -89,6 +105,17 @@ class OutputStore:
         project.mkdir(exist_ok=True)
         directory(project)
         sync_dir(self.root)
+        with writer(project) if export_quota is not None else nullcontext():
+            if not version.exists():
+                size = sum(map(len, objects.values()))
+                if export_quota is not None and export_usage(project) + size > export_quota:
+                    raise StorageLimit("delivery_export_quota_exceeded")
+                if floor_mb is not None:
+                    check_space(self.root, size, floor_mb)
+            self._install(project, version, objects, restore, guard)
+        return version
+
+    def _install(self, project, version, objects, restore, guard):
         with tempfile.TemporaryDirectory(dir=project, prefix=".staging-") as tmp:
             stage = Path(tmp) / "bundle"
             if not version.exists():
@@ -104,15 +131,36 @@ class OutputStore:
                 for parent in reversed(ordered):
                     sync_dir(parent)
                 self._verify(stage, objects)
+            self._commit(stage, version, objects, guard)
+            sync_dir(project)
+            self._verify(version, objects, editable_copy=not (self.storage_id or restore))
+
+    def _commit(self, stage, version, objects, guard):
+        # Windows scanners can have a just-written file open. Rebuilding the
+        # entire tree on every attempt also restarts that conflict. Wait with
+        # no transaction held, and recheck both the bundle and publication grant.
+        # Repeated Windows exports of large trees can need several seconds
+        # before a rename succeeds. Keep both the count and total wait bounded.
+        delays = (0.15, 2.0, 4.0, 6.0) if os.name == "nt" else (0.15, 0.5, 1.0, 2.0)
+        for delay in (*delays, None):
             with guard() if guard else nullcontext():
                 self._check()
-                directory(project)
-                if not version.exists() and stage.exists():
-                    try:
-                        stage.rename(version)
-                    except OSError:
-                        if not version.exists():
-                            raise
-            sync_dir(project)
-            self._verify(version, objects, editable_copy=not self.storage_id)
-        return version
+                directory(version.parent)
+                if version.exists():
+                    return
+                try:
+                    stage.rename(version)
+                    return
+                except OSError as exc:
+                    if version.exists():
+                        return
+                    if delay is None or not temporary_conflict(exc):
+                        raise
+                    logging.info("Transient delivery rename conflict (code=%s)",
+                                 getattr(exc, "winerror", None) or exc.errno)
+            # Reopening hundreds of files can itself trigger a new round of
+            # Windows sharing conflicts. Leave a quiet interval *after* the
+            # readback, then re-acquire the grant. _install verifies the final
+            # directory byte for byte before returning it to the caller.
+            self._verify(stage, objects)
+            time.sleep(delay)

@@ -65,6 +65,18 @@ def mixed_table(records):
     rejected = window["status"].get("429", 0)
     total = count + sum(r["recovered"] for r in spikes)
     protected = sum(v["n"] for k, v in kinds.items() if k != "read")
+    state = "protected"
+    if history.get("archive"):
+        recovery = only("recovery")
+        if (recovery["restored"] != protected or storage["counts"].get("protected")
+                or (protected and (not storage["logical_bytes"].get("unique_files") or not recovery["copy_bytes"]))):
+            raise ValueError("incomplete archive recovery")
+        state = "retained"
+        protected = recovery["projects_with_edits"]
+        if not 0 <= protected <= min(history["projects"], recovery["restored"]):
+            raise ValueError("invalid archive retention")
+        yield "restored restore_p95_ms restored_copy_bytes"
+        yield f"{recovery['restored']} {recovery['restore_ms'].get('p95', '-')} {recovery['copy_bytes']}"
     required = [(1, 1), (4, 1)] if history["spikes"] else []
     if required and history["projects"] > 1:
         required.append((4, history["projects"]))
@@ -76,7 +88,7 @@ def mixed_table(records):
             or [(r["clients"], r["projects_used"]) for r in spikes] != required
             or [r["same"] for r in reads] != [True, False]
             or any(r["recovered"] != 32 or r["retries"] < r["status"].get("429", 0) for r in spikes)
-            or not (storage["linked"] == storage["branches"] == storage["counts"].get("protected", 0) == protected)
+            or not (storage["linked"] == storage["branches"] == storage["counts"].get(state, 0) == protected)
             or storage["counts"].get("reclaimed", 0) != total - protected or records[-1]["tasks"] != total):
         raise ValueError("incomplete mixed workload or retention audit")
     for row in [window, *reads, *spikes]:

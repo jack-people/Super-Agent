@@ -39,7 +39,7 @@ class Element {
   }
   scrollIntoView() { Element.lastScroll = this.textContent; }
   setAttribute(name, value) { this[name] = value; }
-  async fire(name) { if (this.events[name]) await this.events[name]({ preventDefault() {}, key: '' }); }
+  async fire(name) { if (this.events[name]) await this.events[name]({ currentTarget: this, preventDefault() {}, key: '' }); }
   click() { return this.fire('click'); }
   requestSubmit() { return this.fire('submit'); }
   showModal() { this.open = true; }
@@ -273,6 +273,7 @@ function mountDashboard(initialAuthed, options = {}) {
         if (payload.action === 'list') return result({ files: [{ name: 'web.py', size: 12, kind: '本轮加入' }], baseline: '上一轮快照' });
         if (payload.action === 'file') return result({ text: '<script>untrusted file</script>' });
         if (payload.action === 'folder') return result({ opened: false, path: 'out/example' });
+        if (payload.action === 'restore') return result({ opened: false, path: 'out/restored' });
         if (payload.action === 'accept') { tasks[0].status = 'accepted'; return result({ status: 'accepted' }); }
       }
       if (['/api/tasks/task-1/pause', '/api/tasks/task-1/resume'].includes(url)) {
@@ -700,7 +701,7 @@ async function scenario(test, run) {
   await scenario('review_delivery', async () => {
     const page = mountDashboard(true, { actors: ['other-user', 'local-user'], initialTasks: [{
       id: 'reviewed', actor: 'local-user', thread_id: 'one', title: 'Review', status: 'ready_for_review',
-      result: JSON.stringify({ snapshot_id: 'snap', snapshot_sha256: 'snapshot-digest' })
+      result: JSON.stringify({ snapshot_id: 'snap', snapshot_sha256: 'snapshot-digest', delivery_archive: { files: 1 } })
     }] });
     await page.settle();
     await page.elements.get('task-list').querySelector('.conv-item').click();
@@ -722,6 +723,9 @@ async function scenario(test, run) {
     assert.equal(page.elements.get('chat-status').textContent, '已验收');
     await btn('打开文件夹').click();
     assert.ok(page.elements.get('action-feedback').textContent.includes('out/example'));
+    await btn('恢复到新目录').click();
+    assert.ok(page.elements.get('action-feedback').textContent.includes('out/restored'));
+    assert.equal(btn('恢复到新目录').disabled, false);
   });
   await scenario('amend_pause_resume', async () => {
     const page = mountDashboard(true, { clarifyFirst: true });

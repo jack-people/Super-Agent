@@ -12,6 +12,7 @@ that the directory is really gone after the last attempt.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import tempfile
@@ -33,6 +34,16 @@ def short_temporary_directory(prefix: str) -> TemporaryDirectory:
     root = root.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     return TemporaryDirectory(prefix=prefix, dir=str(root))
+
+
+@contextmanager
+def git_temporary_directory(prefix="sa-git-"):
+    """Use the same strict cleanup with the temporary directory context syntax."""
+    tmp = short_temporary_directory(prefix)
+    try:
+        yield tmp.name
+    finally:
+        cleanup_temporary_directory(tmp)
 
 
 def cleanup_temporary_directory(tmp: TemporaryDirectory) -> None:

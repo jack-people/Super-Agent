@@ -17,6 +17,7 @@ from super_agent.infrastructure import capture, journal
 from super_agent.runtime.context.config import ContextSettings
 from super_agent.runtime.context.memory import ContextMemory
 from super_agent.server import make_server
+from tests.p1_test_paths import cleanup_temporary_directory
 
 
 class ServerCase:
@@ -24,7 +25,7 @@ class ServerCase:
 
     def setUp(self):
         temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(cleanup_temporary_directory, temp)
         self.tag = uuid.uuid4().hex
         self.actor = "alice"
         self.config = Config(repository="demo/" + self.tag, allowed_actors=(self.actor, "bob"),

@@ -212,7 +212,7 @@ class ExecutorMode(Setting):
 
 
 class DeliveryRequest(Setting):
-    action: Literal["list", "file", "diff", "accept", "zip", "export", "folder", "run",
+    action: Literal["list", "file", "diff", "accept", "zip", "export", "folder", "restore", "run",
                     "request", "console", "tests", "stop"]
     digest: str = Field(pattern="^[0-9a-f]{64}$")
     path: str = Field(default="", max_length=4096)

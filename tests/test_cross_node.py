@@ -8,7 +8,6 @@ from dataclasses import asdict, replace
 from io import StringIO
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -22,6 +21,7 @@ from super_agent.runtime.shared_storage import initialize_storage
 from super_agent.runtime.workspace_binding import read_repo_head
 from super_agent.runtime.workers import Workers
 from scripts import verify_cross_node
+from tests.p1_test_paths import cleanup_temporary_directory, git_temporary_directory, short_temporary_directory
 
 
 LEDGER_ID = "0e45f2c4-3686-4aaf-8f5c-0983f3f42de6"
@@ -72,7 +72,7 @@ class CrossNodeTests(unittest.TestCase):
         self.assertIn("cross_node_disabled", explain_preflight(result))
 
     def test_all_shared_dependencies_present_is_ready(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -93,7 +93,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertFalse(list(artifacts.glob(".sa-preflight-*")))
 
     def test_writable_substitute_volume_and_different_baseline_block_startup(self):
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -110,7 +110,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertIn("storage_identity", cross_node_preflight(cfg, dsn="invalid")["blocked"])
 
     def test_each_missing_dependency_blocks_explainably(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             good = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -132,7 +132,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertIn("not_absolute", explain_preflight(result))
 
     def test_missing_artifact_store_is_blocked_until_created(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, _artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -143,7 +143,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertIn("artifact_snapshot_store", result["blocked"])
 
     def test_invalid_or_unreachable_ownership_source_is_blocked(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             state, artifacts, baseline = self._shared(Path(tmp))
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
@@ -154,7 +154,7 @@ class CrossNodeTests(unittest.TestCase):
                     self.assertIn("ownership_source", result["blocked"])
 
     def test_non_git_baseline_and_wrong_ledger_schema_are_blocked(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             state, artifacts, baseline = self._shared(Path(tmp), valid=False)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
                                artifact_store_dir=str(artifacts), workspace_root=str(baseline))
@@ -163,7 +163,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertFalse(result["checks"]["budget_ledger"]["ok"])
 
     def test_runtime_rejects_cross_node_without_shared_postgres(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -174,7 +174,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertFalse((node / "super-agent.sqlite").exists())
 
     def test_runtime_uses_shared_ledger_instead_of_node_private_root(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             node = root / "node"
@@ -199,7 +199,6 @@ class CrossNodeTests(unittest.TestCase):
                 Workers(engine, node / "workspaces", executor=Mock())
 
     def test_resume_ignores_a_private_worktree_even_if_the_same_path_exists(self):
-        from tests.p1_test_paths import cleanup_temporary_directory, short_temporary_directory
         from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
         temp = short_temporary_directory("sa-volume-")
         self.addCleanup(cleanup_temporary_directory, temp)
@@ -225,7 +224,7 @@ class CrossNodeTests(unittest.TestCase):
         self.assertEqual((wrong / "app.py").read_bytes(), b"wrong\n")
 
     def test_worker_blocks_when_shared_artifact_path_disappears_after_startup(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -250,7 +249,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertFalse((root / "node" / "workspaces").exists())
 
     def test_shared_budget_removal_never_recreates_an_empty_ledger(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             cfg = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -264,7 +263,7 @@ class CrossNodeTests(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_cli_checks_both_distinct_runtime_roots(self):
-        with TemporaryDirectory(prefix="sa-s6-") as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             config_file = root / "config.json"
             config_file.write_text(json.dumps(asdict(self._config())), encoding="utf-8")
@@ -287,7 +286,7 @@ class CrossNodeTests(unittest.TestCase):
                     self.assertIn(expected, stdout.getvalue())
 
     def test_independent_preflight_compares_identity_without_exporting_local_paths(self):
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             state, artifacts, baseline = self._shared(root)
             config = self._config(cross_node_enabled=True, shared_state_dir=str(state),
@@ -312,7 +311,7 @@ class CrossNodeTests(unittest.TestCase):
                     self.assertFalse(verify_cross_node.node_report(config, root, "b", wrong)["ok"])
 
     def test_provisioning_cli_is_explicit_and_repeatable(self):
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory("sa-s6-") as tmp:
             root = Path(tmp)
             _, _, baseline = self._shared(root)
             state, artifacts = root / "state-two", root / "snapshots-two"
