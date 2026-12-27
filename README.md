@@ -3,69 +3,88 @@
 [![CI](https://github.com/jack-people/Super-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/jack-people/Super-Agent/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Super-Agent is a local Python runtime for engineering tasks. Use the chat dashboard to follow up while a task is running, run tasks in parallel, and review changes in isolated workspaces.
+Super-Agent is a self-hosted assistant for engineering tasks. Send a request in the dashboard or Feishu, add constraints while work is in progress, and review the diff, checks, and deliverables in the same thread. Workers can handle separate tasks in parallel using isolated Git workspaces.
 
-[Quick start](#quick-start) · [Just-in-time context](#just-in-time-context-management) · [Real execution](#real-execution) · [中文指南](docs/quickstart.zh-CN.md) · [Known limitations](Pending.md)
+[Quick start](#quick-start) · [Real execution](#real-execution) · [Context and memory](#context-and-memory) · [Delivery and recovery](#delivery-and-recovery) · [Deployment](#deployment) · [中文指南](docs/quickstart.zh-CN.md)
 
 ## Quick start
 
-With Python 3.10 or later, run this command from the repository root.
+Use Python 3.10 or later. From the repository root, preferably in a virtual environment, run the following commands.
 
 ```sh
-python -m super_agent --config config/default.example.json
+python -m pip install .
+python -m super_agent --config config/default.example.json --database-url= --state-dir log/demo --port 0
 ```
 
-Open the **Dashboard login link** printed in the terminal. Keep the link private. Using the default `local-user` account, send these messages in the same conversation.
+Open the **Dashboard** login link printed in the terminal. Keep the link private. As `local-user`, send these two messages in the same thread.
 
-> Investigate why disabled accounts can still sign in.
->
-> Start with a read-only review. List the files you would check.
+> Investigate why disabled accounts can still sign in. Start with a read-only review and list the files to inspect.
 
-Watch how the follow-up stays with the original task. **The example runs in simulation.** It needs no API key and does not read your repository, change files, or run tests. Press `Ctrl+C` to stop the service.
+> Also focus on sessions created before the account was disabled.
 
-[Install on Windows, Linux, or macOS, or run with Docker →](docs/installation.md)
+Watch the receipts and task status, then refresh the page and reopen the thread. **Simulation** needs no model key and does not inspect your repository, edit files, or run tests. The empty `--database-url=` overrides any PostgreSQL URL in your environment. The demo uses SQLite under `log/demo` and a free port. Press `Ctrl+C` to stop it.
 
 ## How a task works
 
-1. **Submit a request.** The router checks the repository and user permissions. One worker owns each task. Separate tasks can run in parallel.
-2. **Follow up in the same thread.** The worker receives the updated requirements within its existing permissions. SQLite or PostgreSQL stores task state across restarts.
-3. **Review the result.** With a real executor, inspect the changes and check results. Ask for revisions in the original thread.
-
-## Just-in-time context management
-
-**Each piece of information has its own lifecycle.** Structured task state keeps the goal, constraints, and next action in view. A worker investigating a login failure might keep the full log while tracing the error, retain a summary once it finds the cause, then archive the log after the fix. If the bug returns, the worker can retrieve the original by reference.
-
-The runtime removes duplicates first. If input still reaches **80% of the budget**, the same worker decides what to keep, summarize, or archive based on the task at hand. This feature is experimental and off by default. Set `"context_management_enabled": true` in a `direct_model` configuration to try it.
-
-[Information lifecycle (中文)](docs/即时上下文.md#信息生命周期) · [Design, examples, and offline tests (中文) →](docs/即时上下文.md)
+| Stage | What happens |
+| --- | --- |
+| Submit | The dashboard gets a receipt after the database stores the message. HTTP `202` means accepted. Retrying the same submission with its original idempotency key reuses the receipt. |
+| Follow up | The router processes messages in order within a thread. Other threads can progress concurrently. A follow-up does not grant extra permissions. |
+| Reconnect | Server-sent events (SSE) resume from a persisted cursor. If the cursor is unavailable, the client receives a fresh snapshot. Access is checked again during streaming. |
+| Review | Inspect changes and verification evidence, request revisions, or download the deliverable. The authorized timeline links model calls, tool operations, and results. |
 
 ## Real execution
 
-Choose an [executor template](config/README.md). Copy it to `config.local.json` or merge it into your existing file. Set `repository`, `allowed_actors`, and the absolute path to your Git checkout in `workspace_root`. Keep credentials in environment variables.
+Choose an [executor template](config/README.md) and merge the required fields into `config.local.json`. Set `repository`, `allowed_actors`, and the absolute path to a trusted Git checkout in `workspace_root`. Supply credentials through the environment. Check tool permissions, model pricing, and budget limits before running tasks.
 
-| Goal | Executor |
+| Executor | Use it to |
 | --- | --- |
-| Let a model call built-in tools in a sandbox | [direct_model](config/executors/direct-model.json) requires a tool-calling model API and OpenSandbox |
-| Run a coding command in a container | [opensandbox](config/executors/opensandbox.json) |
-| Use an installed Antigravity CLI | [agy_cli](config/executors/agy.json) |
-| Run a trusted command directly on the host | `local_process` runs without container isolation |
+| [direct_model](config/executors/direct-model.json) | Call a tool-capable model from the host and run its file, search, and check tools in OpenSandbox. |
+| [opensandbox](config/executors/opensandbox.json) | Run a coding command in a prepared container image. |
+| [agy_cli](config/executors/agy.json) | Use an installed Antigravity CLI. |
+| `local_process` | Run trusted commands on the host without container isolation. |
 
-Start `python -m super_agent --config config.local.json` and check the active mode in the terminal. A saved mode in an existing state directory takes precedence. On a trusted single-user machine, setting `local_dashboard_access` to `true` allows dashboard access without a session on a loopback-only listener. Other local processes can also control tasks. Do not forward the port.
+The [tool dispatcher](super_agent/tools/dispatcher.py) checks each call. Preset checks require `checks.run` and `workspace.read`. Custom commands require `commands.run` and `workspace.write`. The default permission ceiling excludes `commands.run`.
 
-## Worker tools
+### Start an existing configuration
 
-In `direct_model` mode the host holds the API credentials. The model can use `find_symbol` to locate a function, `read_file` to inspect it, `edit_file` to change it, and `get_diff` to review the patch. The [dispatcher](super_agent/tools/dispatcher.py) checks permissions on each call.
+Choose one command. The single-host `all` role runs the dashboard, coordinator, workers, and configured background jobs. No second instance is needed if the service is already running.
 
-Preset checks require `checks.run` and `workspace.read`. Custom commands require both `commands.run` and `workspace.write`. The default permission ceiling excludes `commands.run`. See the [configuration guide](config/README.md) before enabling it.
+| Environment | Command |
+| --- | --- |
+| Windows with PostgreSQL configured | `.\run.ps1 -Config config.local.json -Role all` |
+| Windows with SQLite | `.\run.ps1 -Database sqlite -Config config.local.json -Role all` |
+| Python with dependencies running | `python -m super_agent --config config.local.json --role all` |
 
-## Documentation
+The Windows launcher loads `.env.local` and `.env` and defaults to PostgreSQL. The Python entry point reads the process environment and uses SQLite when `SUPER_AGENT_DATABASE_URL` is unset. Changing the connection does not migrate data.
+
+Use the printed login link. The dashboard defaults to `http://127.0.0.1:8765/`. Check `/health/ready` and confirm `mode`, `database_backend`, and `runtime_role` in the authenticated `/api/status` response. A saved execution mode can take precedence on a single host. The startup banner can mislabel `direct_model` as a local process. Use the `mode` field to verify the executor.
+
+**Shared dashboards use one operating identity.** With multiple allowed users, set `dashboard_actor` to an authorized user and `dashboard_source` to the intended channel, such as `manual`. A mismatch can cause a `404` for timelines, streams, and downloads. Timeline body access and export are separate, disabled permissions. Only enable `local_dashboard_access` on a trusted single-user machine. Other local processes can control tasks. Keep the port private.
+
+## Context and memory
+
+- **Task context** tracks goals, constraints, progress, and next actions. With experimental [context management](docs/即时上下文.md) enabled, the worker decides what to keep, summarize, or archive when deduplicated input reaches 80% of the effective budget. Set `"context_management_enabled": true` in `direct_model` to opt in.
+- **Long-term memory** uses eligible evidence from the [interaction journal](docs/journal-memory.md). Recalled memories and model repetitions do not count as fresh evidence. Background extraction is off by default. Its initial shadow mode tracks progress separately and can incur model charges. Publishing and automatic approval require explicit configuration.
+- **Model selection** groups 11 operations under Router, Worker, Verifier, and Memory, with separate Planner and Watchdog settings. [Per-operation overrides](docs/model-roles.md) preserve each step’s tool permissions and verification requirements.
+
+## Delivery and recovery
+
+Download a ZIP for the files eligible for export. To keep local edits while revisiting a verified full version, restore it into a new directory. Older snapshots may support only ZIP download or export.
+
+Enable [delivery storage](docs/delivery-storage.md) per project to deduplicate new full snapshots and set separate quotas for archives and exported copies. Before [retiring a worktree](docs/worktree-lifecycle.md), the service checks retention, ownership, integrity, and local changes.
+
+## Deployment
+
+A single host can queue messages and tasks in the database without Redis or a separate message broker. For independent services, prepare PostgreSQL first. Run `control-plane` to keep the dashboard and Feishu, or `coordinator` for headless operation. Scale `api`, `worker`, and `consumer` separately as needed. The optional v1 API uses a separate port, client credentials, and project grants.
 
 | Topic | Guides |
 | --- | --- |
-| Deployment | [Installation, Docker, and PostgreSQL](docs/installation.md) · [Cross-node takeover](docs/cross-node-deployment.md) · [GitHub and Feishu settings](config/README.md) |
-| Internals | [Architecture](docs/architecture/CURRENT_ARCHITECTURE.md) · [Routing](docs/router-work-items.md) · [Tool registry](super_agent/tools/builtin/__init__.py) |
-| Extensions | [Code navigation and MCP](docs/worker-navigation.md) · [Offline tool comparison](docs/worker-tool-comparison.md) |
-| Development | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) |
+| Installation and integrations | [Windows, Linux, macOS, Docker](docs/installation.md) · [GitHub and Feishu](config/README.md) · [FastAPI v1](docs/api-v1.md) · [Dashboard API](docs/internal-http-routes.md) |
+| Scheduling and recovery | [Queue ordering](docs/queue-routing.md) · [Service roles](docs/service-roles.md) · [Worker scaling](docs/worker-scaling.md) · [Consumers](docs/background-consumers.md) · [Cross-node takeover](docs/cross-node-deployment.md) |
+| Data and spending | [Schema](docs/database-schema.md) · [PostgreSQL failover](docs/postgresql-ha.md) · [Budget ledger](docs/postgresql-budget.md) · [Ledger migration](docs/budget-migration.md) |
+| Operations | [Health, alerts, rate limits](docs/service-operations.md) · [Capacity tests](docs/capacity-drill.md) · [Mixed workloads](docs/mixed-capacity.md) |
+| Development | [Architecture](docs/architecture/CURRENT_ARCHITECTURE.md) · [Routing](docs/router-work-items.md) · [Code navigation and MCP](docs/worker-navigation.md) · [Tool comparison](docs/worker-tool-comparison.md) |
 
 <details>
 <summary>Run the tests</summary>
@@ -80,4 +99,4 @@ PostgreSQL tests require a dedicated database ending in `_test`. See [test setup
 
 </details>
 
-[MIT](LICENSE) © 2026 jack-people.
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Known limitations](Pending.md) · [Changes](CHANGELOG.md) · [MIT](LICENSE) © 2026 jack-people.
