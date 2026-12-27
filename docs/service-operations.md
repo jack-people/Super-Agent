@@ -56,6 +56,8 @@
 | inbox_routing_concurrency | 4 | 后台并行路由数，整数 1 到 16 |
 | postgres_queue_notifications | true | 使用独立 PostgreSQL 会话传递空载荷唤醒信号，关闭后继续轮询 |
 | worker_cpus_per_slot / worker_pool_reserve | 0 / 0 | 每槽逻辑 CPU 数、计算槽数时预留的 PostgreSQL 连接数 |
+| worker_repo_limit | 4 | 每个项目同时运行的任务上限，跨 Worker 生效 |
+| worker_worktree_gc / worker_worktree_grace_seconds | true / 5 | [托管临时树回收](worktree-lifecycle.md)开关和结束后最短等待秒数 |
 | monitor_interval_seconds / monitor_worker_stale_seconds | 5 / 90 | 采样间隔与心跳过期时间 |
 | monitor_queue_age_seconds / monitor_disk_min_mb | 60 / 128 | 最老积压告警秒数与可用空间下限 MiB |
 | monitor_error_percent / monitor_latency_ms | 10 / 3000 | 5xx 比例及 p95 延迟告警阈值 |

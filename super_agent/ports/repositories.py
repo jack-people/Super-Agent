@@ -55,7 +55,7 @@ class Repository(Protocol):
         """Order admission and summary writes against changes to an existing Thread."""
         ...
 
-    def next_queued_task(self, db: Any, *, repository: str | None = None) -> Any:
+    def next_queued_task(self, db: Any, *, repository: str | None = None, repo_limit: int = 0) -> Any:
         """Select and lock the next queued task within the caller transaction."""
         ...
 

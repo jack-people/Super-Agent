@@ -259,6 +259,9 @@ class Config:
     model_cooldown_seconds: int = 60
     worker_cpus_per_slot: int = 0
     worker_pool_reserve: int = 0
+    worker_repo_limit: int = 4
+    worker_worktree_gc: bool = True
+    worker_worktree_grace_seconds: int = 5
 
     def __post_init__(self):
         from uuid import UUID
@@ -374,6 +377,12 @@ class Config:
             raise UserError("worker_cpus_per_slot must be an integer between 0 and 1024")
         if type(self.worker_pool_reserve) is not int or not 0 <= self.worker_pool_reserve < self.postgres_pool_max_size:
             raise UserError("worker_pool_reserve must leave at least one PostgreSQL connection")
+        if type(self.worker_repo_limit) is not int or not 0 <= self.worker_repo_limit <= 1024:
+            raise UserError("worker_repo_limit must be an integer between 0 and 1024")
+        if type(self.worker_worktree_gc) is not bool:
+            raise UserError("worker_worktree_gc must be boolean")
+        if type(self.worker_worktree_grace_seconds) is not int or not 0 <= self.worker_worktree_grace_seconds <= 2592000:
+            raise UserError("worker_worktree_grace_seconds must be between 0 and 2592000")
         if type(self.auto_accept) is not bool:
             raise UserError("auto_accept must be boolean")
         if not isinstance(self.proactive_kinds, (list, tuple)) or any(k not in ("issue", "comment", "ci") for k in self.proactive_kinds):

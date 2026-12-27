@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+from pathlib import Path
 from uuid import uuid4
 
 from ..domain.clock import now
@@ -88,6 +89,14 @@ class JobLeases:
     def create(self, job, total_limit, thread_limit):
         with self._change() as (db, emit):
             self.store.lock_event_key(db, "capacity", "background_jobs")
+            # Cleanup takes the same short admission lock before retiring a
+            # checkout. A caller may have resolved cwd just before that commit.
+            for directory in (Path(job["cwd"]), *Path(job["cwd"]).parents):
+                if directory.name.lower() == "repo" and len(directory.parent.name) == 32:
+                    if db.execute("SELECT 1 FROM worker_worktrees WHERE assignment_id=? "
+                                  "AND state IN ('removing','ref_pending','reclaimed')",
+                                  (directory.parent.name.lower(),)).fetchone():
+                        raise UserError("Background job workspace has been retired")
             counts = db.execute(
                 "SELECT count(*) AS total,count(CASE WHEN thread_id=? THEN 1 END) AS local_count "
                 "FROM background_jobs WHERE status='running' AND generation>0", (job["thread_id"],)).fetchone()

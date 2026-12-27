@@ -30,17 +30,9 @@ class StoreQueries:
     def lock_task(self, db, task_id):
         """SQLite write transactions already serialize task changes."""
 
-    def next_queued_task(self, db, *, repository=None):
-        """Select the next queued task inside the caller's transaction.
-
-        SQLite serializes writers with BEGIN IMMEDIATE. PostgreSQL overrides this
-        with row-level locking so independent processes cannot claim the same task.
-        """
-        return db.execute(
-            "SELECT * FROM tasks WHERE status='queued' " + ("AND repository=? " if repository else "") +
-            "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at,id LIMIT 1",
-            (repository, now()) if repository else (now(),),
-        ).fetchone()
+    def next_queued_task(self, db, *, repository=None, repo_limit=0):
+        from .repository_queue import queued
+        return queued(db, postgres=False, repository=repository, repo_limit=repo_limit)
 
     def log(self, db, task_id, message, level="info"):
         db.execute(

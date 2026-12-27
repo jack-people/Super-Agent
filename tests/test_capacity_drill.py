@@ -76,6 +76,8 @@ class Capacity(unittest.TestCase):
         report = list(table(records))
         self.assertTrue(report[1].startswith("2 2 30 1 30 30 0 28 1 1 "))
         self.assertEqual(report[-1], "3.0 5.0 11")
+        cleanup = dict(scenario="worktrees", counts={"reclaimed": 30}, linked=0, branches=0, tail_s=7)
+        self.assertEqual(list(table([*records[:-1], cleanup, records[-1]]))[-1], "30 0 0 0 7")
         for change in (dict(depth=[]), dict(status={"202": 29, "429": 1}), dict(seconds=31)):
             with self.assertRaises(ValueError):
                 list(table([records[0], dict(window, **change), records[-1]]))

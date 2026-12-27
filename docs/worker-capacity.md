@@ -10,6 +10,8 @@
 | `worker_cpus_per_slot` | 0 | 0 关闭 CPU 限制。正整数时按可见逻辑 CPU 数整除，最少保留 1 个槽 |
 | `worker_pool_reserve` | 0 | PostgreSQL 池上限中留给心跳、监控等操作的估算余量。必须小于 `postgres_pool_max_size` |
 
+跨进程的单项目限制、工作树保护范围及后台维护指标另见[按仓库领取与安全回收](worktree-lifecycle.md)。
+
 启动时取上述适用上限的最小值。PostgreSQL 的槽数不会超过池上限减去余量。SQLite 忽略数据库余量。CPU 优先使用进程亲和性，其次用解释器报告的处理器数。同机多个进程可能看到相同 CPU。这里限制执行槽数量，不绑定处理器或划出独占连接，容器的 CPU 时间配额和内存限制仍需独立配置。
 
 例如一个进程可见 6 个逻辑 CPU，设置 `workers=6`、`worker_cpus_per_slot=2`、`postgres_pool_max_size=4`、`worker_pool_reserve=2`，生效 2 个槽。修改配置后重启 Worker。建议从小规模开始，每次只调整进程数或单进程槽数中的一项，使用[隔离压测](capacity-drill.md)复测。回退时恢复原始 workers 和池大小，将新增选项设为 0。回退旧程序时移除新增键。

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -354,6 +355,7 @@ class Lab:
                                                           replace(self.cfg, runtime_role="coordinator"), self.dsn)))
         project = self.app.projects.create_managed_project(
             repository=cfg.repository, owner="alice", source="manual", display_name="capacity")["id"]
+        self.worktree = worktree
         if worktree:
             path = self.rows("SELECT root_ref FROM projects WHERE id=?", project)[0]["root_ref"]
             self.cfg = replace(self.cfg, workspace_root=path)
@@ -368,6 +370,8 @@ class Lab:
                   durability=pair.scalar(pair.a, "SHOW synchronous_commit"), per_client=cfg.http_max_per_client)
 
     def emit(self, scenario, **fields):
+        if scenario == "passed" and self.worktree:
+            self.check_worktrees()
         print(json.dumps(dict(scenario=scenario, apis=len(self.ports), workers=self.workers,
                               delay_ms=self.delay.value, **fields)), file=self.output, flush=True)
 
@@ -447,6 +451,34 @@ class Lab:
             self.questions += len(rows)
         self.audit()
         return finished, dict(peak_unfinished_after_burst=peak, **stats)
+
+    def worktree_counts(self):
+        return {r["state"]: r["n"] for r in self.rows(
+            "SELECT state,count(*) AS n FROM worker_worktrees GROUP BY state")}
+
+    def check_worktrees(self):
+        # This fixture publishes only report.json, never a path into a tree.
+        # Measure maintenance tail separately, after delivery and accounting.
+        started = time.monotonic()
+        expected = len(self.ids)
+        enabled = getattr(self.cfg, "worker_worktree_gc", False)
+        counts = {}
+        if enabled:
+            while True:
+                counts = self.worktree_counts()
+                if (counts.get("reclaimed", 0) == expected or counts.get("protected")
+                        or sum(counts.values()) != expected or time.monotonic() - started > 180):
+                    break
+                time.sleep(0.5)
+        def git(*args):
+            return subprocess.check_output(["git", "-C", self.cfg.workspace_root, *args], timeout=30).splitlines()
+        trees = sum(s.startswith(b"worktree ") for s in git("worktree", "list", "--porcelain")) - 1
+        branches = len(git("for-each-ref", "--format=%(refname)", "refs/heads/sa/"))
+        self.emit("worktrees", counts=counts, linked=trees, branches=branches,
+                  tail_s=round(time.monotonic() - started, 3))
+        if enabled:
+            require(counts == {"reclaimed": expected} and trees == branches == 0,
+                    "unreconciled temporary worktrees or branches")
 
     def audit(self):
         count = len(self.ids)
@@ -559,6 +591,8 @@ class Lab:
                 """)[0])
                 if scenario == "steady" and (second % 60 == 0 or second == seconds):
                     self.emit("checkpoint", second=second, depth=counts[-1],
+                              worktrees=self.worktree_counts() if self.worktree and
+                              getattr(self.cfg, "worker_worktree_gc", False) else {},
                               status=dict(Counter(f.result()[0] for f in futures if f.done())))
             results = [f.result() for f in futures]
         summary = summarize(results, 202)

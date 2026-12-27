@@ -20,7 +20,7 @@ def check_schema(db):
         raise UserError("Incompatible PostgreSQL schema or read-only replica")
     names = ("runtime_coordinator", "api_v1_clients", "api_v1_requests", "message_inbox",
              "interaction_events", "interaction_versions", "interaction_counters", "memory_log_sources",
-             "projects", "project_access", "tasks", "tickets", "thread_bindings", "threads", "events",
+             "projects", "project_access", "tasks", "tickets", "thread_bindings", "threads", "events", "worker_worktrees",
              "evaluations", "consumer_offsets", "consumer_results", "memory_log_batches",
              "memory_log_items", "memory_publishers", "interaction_access_audit", "interaction_contents")
     found = db.execute("SELECT count(*) AS n FROM pg_catalog.pg_tables "
@@ -85,37 +85,10 @@ class PostgresStore(StoreQueries):
         lock_key = int.from_bytes(hashlib.sha256(key_material).digest()[:8], "big", signed=True)
         db.execute("SELECT pg_advisory_xact_lock(?)", (lock_key,))
 
-    def next_queued_task(self, db, *, repository=None, ledger_id=None, peek=False):
-        """Claim candidates with a PostgreSQL row lock.
-
-        SKIP LOCKED lets concurrent workers/processes move on rather than wait
-        for a row another dispatcher has already claimed. The lock is held until
-        Dispatcher.claim commits its task + Assignment + Subscription writes.
-        """
-        columns = "id" if peek else "*"
-        args = [repository] if repository else []
-        query = f"SELECT {columns} FROM tasks WHERE status='queued' "
-        if repository:
-            query += "AND repository=? "
-        if ledger_id:
-            # The coordinator and the new host may disagree on local wall time.
-            # Compare with the same UTC millisecond representation as the watchdog.
-            query += ("AND (next_retry_at IS NULL OR next_retry_at <= "
-                      "to_char(statement_timestamp() AT TIME ZONE 'UTC', "
-                      "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')) ")
-            # A worker may have died after the provider accepted a send. Skip this
-            # ticket without consuming a retry or starving healthy tickets behind it.
-            query += ("AND NOT EXISTS (SELECT 1 FROM budget_entries b WHERE b.ledger_id=? "
-                      "AND b.task_id=tasks.id AND b.kind='charge' "
-                      "AND (b.status IN ('pending','unknown') OR b.disputed)) ")
-            args.append(ledger_id)
-        else:
-            query += "AND (next_retry_at IS NULL OR next_retry_at <= ?) "
-            args.append(now())
-        query += "ORDER BY created_at,id LIMIT 1"
-        if not peek:
-            query += " FOR UPDATE SKIP LOCKED"
-        return db.execute(query, tuple(args)).fetchone()
+    def next_queued_task(self, db, *, repository=None, ledger_id=None, peek=False, repo_limit=0):
+        from .repository_queue import queued
+        return queued(db, postgres=True, repository=repository, ledger_id=ledger_id, peek=peek,
+                      repo_limit=repo_limit)
 
     def _migrate(self):
         statements = [

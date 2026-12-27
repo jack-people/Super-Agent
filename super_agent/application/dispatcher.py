@@ -92,7 +92,7 @@ class Dispatcher:
         if session and (session.worker != worker_id or session.store is not self.store or session.task):
             raise execution_lease.ExecutionLost("invalid worker claim")
         ledger = getattr(self.store, "budget_ledger", None)
-        selection = {"repository": self.config.repository} if session else {}
+        selection = {"repository": self.config.repository, "repo_limit": self.config.worker_repo_limit} if session else {}
         if self.config.cross_node_enabled:
             from ..runtime.cross_node import cross_node_shared_checks, explain_preflight
             if (not session or self.store.backend != "postgresql" or not getattr(ledger, "postgres", False)
@@ -115,6 +115,9 @@ class Dispatcher:
             if session and getattr(ledger, "postgres", False):
                 ledger.check_policy(db)
             task = dict(row)
+            if session and task.get("project_id") and self.config.worker_worktree_gc:
+                event = db.execute("SELECT decision FROM events WHERE id=?", (task["event_id"],)).fetchone()
+                task["_inspection"] = bool(event and event["decision"] == "inspect")
             stamp = now()
             checkpoint = db.execute(
                 "SELECT * FROM task_pauses WHERE ticket_id=? AND outcome IN ('queued','recovery')",

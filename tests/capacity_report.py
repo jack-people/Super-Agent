@@ -59,6 +59,11 @@ def table(records, *, workers=False):
         if len(steady) != 1 or any(r["scenario"] == "paced" or r.get("iteration") for r in records):
             raise ValueError("expected one steady window")
         yield from steady_table(steady[0], records[0])
+        for r in records:
+            if r["scenario"] == "worktrees":
+                yield "reclaimed protected remaining_linked remaining_branches maintenance_tail_s"
+                yield " ".join(map(str, (r["counts"].get("reclaimed", 0), r["counts"].get("protected", 0),
+                                         r["linked"], r["branches"], r["tail_s"])))
         return
     for item in records[1:-1]:
         if item["scenario"] == "paced":

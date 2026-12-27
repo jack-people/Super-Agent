@@ -100,6 +100,12 @@ def migrate_projects(db, backend: str = "sqlite") -> None:
         "digest TEXT NOT NULL DEFAULT '', "
         "updated_at TEXT NOT NULL)",
         "CREATE INDEX IF NOT EXISTS execution_bindings_project ON execution_bindings(project_id, task_id)",
+        "CREATE TABLE IF NOT EXISTS worker_worktrees ("
+        "assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL REFERENCES tasks(id), "
+        "project_id TEXT NOT NULL REFERENCES projects(id), binding_version INTEGER NOT NULL, "
+        "base_commit TEXT NOT NULL, branch TEXT NOT NULL, admin_id TEXT NOT NULL, fingerprint TEXT NOT NULL, "
+        "node TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS worker_worktrees_due ON worker_worktrees(node,state,updated_at)",
         "CREATE TABLE IF NOT EXISTS task_baseline_migrations ("
         "task_id TEXT PRIMARY KEY REFERENCES tasks(id), "
         "status TEXT NOT NULL, "
@@ -129,6 +135,8 @@ def migrate_projects(db, backend: str = "sqlite") -> None:
     for idx in (
         "CREATE INDEX IF NOT EXISTS work_items_project ON work_items(repository, owner, project_id)",
         "CREATE INDEX IF NOT EXISTS tasks_project_actor_status ON tasks(project_id, actor, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS tasks_active_repo ON tasks(repository,project_id) "
+        "WHERE status IN ('running','pausing')",
         "CREATE INDEX IF NOT EXISTS memory_entries_project ON memory_entries(repository, project_id, status)",
         "CREATE INDEX IF NOT EXISTS memory_entries_scope_key ON memory_entries(repository, scope, subject_id, memory_key, status)",
         "CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_active_owner_key ON memory_entries(repository, scope, subject_id, memory_key, owner_id) WHERE owner_id IS NOT NULL AND memory_key<>'' AND status IN ('approved','active')",

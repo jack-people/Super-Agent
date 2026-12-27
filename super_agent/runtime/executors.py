@@ -63,7 +63,7 @@ def ensure_worktree_paths(*paths: Path | str | None) -> None:
 
 
 @contextmanager
-def _worktree_git_lock(source_repo: Path, timeout: float = 120.0):
+def _worktree_git_lock(source_repo: Path, timeout: float = 120.0, *, maintenance=False):
     """Serialize Git worktree metadata mutations for one source repository.
 
     Concurrent ``git worktree add`` calls create and prune the same
@@ -78,7 +78,8 @@ def _worktree_git_lock(source_repo: Path, timeout: float = 120.0):
     else:
         digest = hashlib.sha256(str(source_repo.resolve()).encode("utf-8")).hexdigest()[:16]
         lock_path = Path(tempfile.gettempdir()) / f"super-agent-worktree-{digest}.lock"
-    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    deadline = start + timeout
     handle = None
     locked = False
     try:
@@ -96,11 +97,16 @@ def _worktree_git_lock(source_repo: Path, timeout: float = 120.0):
                 locked = True
                 break
             except OSError:
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     raise RuntimeError(
                         "timed out waiting for git worktree lock on source repository"
                     )
-                time.sleep(0.05)
+                # Prefer a waiting checkout over another background sweep.
+                # After a bounded delay, give maintenance a normal chance to
+                # advance even under sustained arrivals. No change to exclusion.
+                interval = 0.05 if now - start >= 2 else (0.15 if maintenance else 0.012)
+                time.sleep(min(interval, deadline - now))
         yield
     finally:
         if locked:
@@ -701,6 +707,8 @@ class ConfiguredProcessExecutor:
             [self.git, "-C", str(repo_worktree), "status", "--porcelain"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False,
         )
+        if status_proc.returncode:
+            raise RuntimeError("Unable to verify Git workspace changes")
         changed_files = [line.strip() for line in status_proc.stdout.splitlines() if line.strip()][:200]
         diff_stat_proc = subprocess.run(
             [self.git, "-C", str(repo_worktree), "diff", "--stat"],
@@ -715,6 +723,18 @@ class ConfiguredProcessExecutor:
             "diff_stat": diff_stat_proc.stdout[-8000:],
             "diff_preview": diff_proc.stdout[:self.DIFF_PREVIEW_LIMIT],
         }
+
+    @staticmethod
+    def _inspection_report(task, report, meta):
+        # Never publish a temporary path for a clean, report-only inspection.
+        if (task.get("_temporary_tree") and task.get("_inspection") and meta.get("changed_files") == []
+                and not meta.get("conversation_id") and not meta.get("snapshot_id")
+                and not task.get("resume_required")):
+            for item in (report, meta):
+                item.pop("worktree", None)
+                item.pop("branch", None)
+                item["base_commit"] = task["base_commit"]
+            report["notice"] = "只读检查结果已保存在报告中，临时工作树可在检查后回收。"
 
     def _finalize_report(self, task, workspace: Path, repo_worktree: Path, branch: str,
                          returncode: int, stdout: str, stderr: str, git_changes: dict) -> dict:
@@ -745,8 +765,10 @@ class ConfiguredProcessExecutor:
         if returncode == 0:
             self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
                                          include_unchanged=True)
+            self._inspection_report(task, report, extra_meta)
         result = SimulatedExecutor._write_report(
             workspace, task, report,
+            "只读检查已完成，详见报告。" if "worktree" not in extra_meta else
             "外部执行器已结束，变更留在独立 Git Worktree 中等待人工审查。" if returncode == 0 else "外部执行器返回非零状态，等待分析。",
             extra_meta=extra_meta,
         )
@@ -754,29 +776,30 @@ class ConfiguredProcessExecutor:
         result["error"] = None if returncode == 0 else f"executor exit code {returncode}"
         return result
 
-    def _discard_worktree(self, source_repo: Path, repo_worktree: Path, branch: str) -> None:
-        """Best-effort cleanup of a worktree created during this attempt after a failed restore."""
+    def _discard_worktree(self, source_repo: Path, repo_worktree: Path, branch: str,
+                          base_commit: str = "") -> None:
+        """Roll back a failed preparation only while its new tree is still pristine."""
+        from .worktree_lifecycle import Preserve, check, git, registration, release_branches
         try:
             with _worktree_git_lock(source_repo):
-                subprocess.run(
-                    [self.git, "-C", str(source_repo), "worktree", "remove", "--force", str(repo_worktree)],
-                    capture_output=True, text=True, timeout=30, shell=False,
-                )
-        except Exception:
-            pass
-        try:
-            if branch:
-                subprocess.run(
-                    [self.git, "-C", str(source_repo), "branch", "-D", branch],
-                    capture_output=True, text=True, timeout=15, shell=False,
-                )
-        except Exception:
-            pass
-        try:
-            if repo_worktree.exists():
-                shutil.rmtree(repo_worktree, ignore_errors=True)
-        except Exception:
-            pass
+                tree = repo_worktree.absolute()
+                registration(source_repo, tree, branch, detached=base_commit)
+                if not branch:
+                    # A checkout collision leaves a detached tree without an index.
+                    # Only its administrative pointer may be present.
+                    check({p.name for p in tree.iterdir()} == {".git"}, "populated")
+                    git(source_repo, "worktree", "remove", "--force", str(tree))
+                    return
+                expected = base_commit or read_repo_head(source_repo, git_bin=self.git)
+                check(read_repo_head(tree, git_bin=self.git) == expected, "moved")
+                check(not git(tree, "status", "--porcelain", "--ignored", "--untracked-files=all",
+                              "--ignore-submodules=none"), "changed")
+                git(source_repo, "worktree", "remove", str(tree))
+                release_branches(source_repo, {branch: expected})
+        except (Preserve, WorkspaceBindingError, OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+            # A partial restore, locked tree or moved ref must be inspected, never
+            # recursively deleted as a fallback after Git rejects removal.
+            return
 
     def _prepare_worktree(self, task, workspace: Path) -> tuple[Path, str]:
         from ..infrastructure.execution_lease import current, require
@@ -833,7 +856,12 @@ class ConfiguredProcessExecutor:
         options = ["--no-checkout", "--detach"] if bound else ["-b", branch]
         created = False
         try:
+            metrics = getattr(session, "worker_metrics", None)
+            started = time.perf_counter()
             with _worktree_git_lock(source_repo):
+                if metrics:
+                    metrics.record("git_wait", started)
+                    started = time.perf_counter()
                 add = subprocess.run(
                     [self.git, "-C", str(source_repo), "worktree", "add", "--quiet", *options,
                      str(repo_worktree), base_commit],
@@ -849,11 +877,16 @@ class ConfiguredProcessExecutor:
                     )
                     if checkout.returncode:
                         raise RuntimeError(f"git worktree checkout failed: {checkout.stderr[-2000:]}")
+            if metrics:
+                metrics.record("git_create", started)
         except Exception:
             if created:
                 # A branch-name collision must never remove the existing ref.
-                self._discard_worktree(source_repo, repo_worktree, "")
+                self._discard_worktree(source_repo, repo_worktree, "", binding.base_commit if bound else "")
             raise
+        maintenance = getattr(session, "worktrees", None)
+        if bound and maintenance:
+            task["_temporary_tree"] = maintenance.register(task, binding, repo_worktree, branch)
         try:
             prev_wt = task.get("previous_worktree")
             prev_wt_path = Path(prev_wt) if prev_wt else None
@@ -897,7 +930,7 @@ class ConfiguredProcessExecutor:
             elif task.get("resume_required"):
                 raise RuntimeError("The selected task's worktree or snapshot is unavailable; no fresh implementation was started.")
         except Exception:
-            self._discard_worktree(source_repo, repo_worktree, branch)
+            self._discard_worktree(source_repo, repo_worktree, branch, binding.base_commit if bound else "")
             raise
         return repo_worktree, branch
 
@@ -1505,6 +1538,9 @@ class AgyCliExecutor(ConfiguredProcessExecutor):
         if succeeded:
             self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
                                          include_unchanged=True)
+            self._inspection_report(task, report, extra_meta)
+            if "worktree" not in extra_meta:
+                summary = "只读检查已完成，详见报告。"
         result = SimulatedExecutor._write_report(
             workspace,
             task,

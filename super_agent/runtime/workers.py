@@ -21,6 +21,7 @@ from .context.storage import InstructionLeaseLost
 from .executors import create_executor
 from .startup_timing import measure_worker, mark_timing
 from .worker_resources import IdleProbe, WorkerMetrics, capacity
+from .worktree_lifecycle import WorktreeMaintenance
 
 
 def execution_state(engine, task_id, assignment_id, *, worker=None):
@@ -56,6 +57,7 @@ class Workers:
         self.limits = None
         self.node = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
         self.instance = uuid.uuid4().hex
+        self.worktrees = None
         self.snapshot_dir = snapshot_dir
         self.context_store = context_store
         self.executor = executor or self.build_executor(engine.config)
@@ -107,6 +109,9 @@ class Workers:
         if getattr(self.engine.config, "runtime_role", "all") == "all":
             self.engine.recover()
         self.limits = capacity(cfg, self.engine.store.backend)
+        if cfg.worker_worktree_gc:
+            self.worktrees = WorktreeMaintenance(self.engine.store, cfg, self.directory, self.metrics)
+            self.worktrees.start()
         for i in range(self.limits["slots"]):
             thread = threading.Thread(target=self.loop, args=(i + 1,), name=self.identity(i + 1), daemon=False)
             thread.start()
@@ -114,6 +119,8 @@ class Workers:
 
     def snapshot(self):
         return {**(self.limits or {"configured": self.engine.config.workers, "slots": 0}),
+                "repo_limit": self.engine.config.worker_repo_limit,
+                "worktrees": self.worktrees.snapshot() if self.worktrees else {},
                 "live": sum(t.is_alive() for t in self.threads), **self.metrics.snapshot()}
 
     def close(self):
@@ -121,6 +128,8 @@ class Workers:
         self.engine.wake.set()
         for thread in self.threads:
             thread.join()
+        if self.worktrees:
+            self.worktrees.close()
 
     def _touch_worker_node(self, worker_id: str, *, status: str = "alive") -> None:
         if hasattr(self.engine.store, "upsert_worker_node"):
@@ -171,6 +180,8 @@ class Workers:
                 timeout = self.engine.config.heartbeat_timeout
                 session = execution_lease.Execution(self.engine.store, worker_id,
                                                      timeout if isinstance(timeout, (int, float)) else 20, self._pulse)
+                session.worktrees = self.worktrees
+                session.worker_metrics = self.metrics
                 with self.engine.execution_operation(), session.lifetime():
                     try:
                         start = time.perf_counter()
