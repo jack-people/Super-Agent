@@ -262,6 +262,7 @@ class Published(StrictModel):
     path: str
     opened: bool
     files: int
+    excluded_files: int = Field(default=0, ge=0)
 
 
 class Accepted(StrictModel):

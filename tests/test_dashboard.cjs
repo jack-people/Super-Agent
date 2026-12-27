@@ -273,7 +273,7 @@ function mountDashboard(initialAuthed, options = {}) {
         if (payload.action === 'list') return result({ files: [{ name: 'web.py', size: 12, kind: '本轮加入' }], baseline: '上一轮快照' });
         if (payload.action === 'file') return result({ text: '<script>untrusted file</script>' });
         if (payload.action === 'folder') return result({ opened: false, path: 'out/example' });
-        if (payload.action === 'restore') return result({ opened: false, path: 'out/restored' });
+        if (payload.action === 'restore') return result({ opened: false, path: 'out/restored', excluded_files: 2 });
         if (payload.action === 'accept') { tasks[0].status = 'accepted'; return result({ status: 'accepted' }); }
       }
       if (['/api/tasks/task-1/pause', '/api/tasks/task-1/resume'].includes(url)) {
@@ -725,6 +725,7 @@ async function scenario(test, run) {
     assert.ok(page.elements.get('action-feedback').textContent.includes('out/example'));
     await btn('恢复到新目录').click();
     assert.ok(page.elements.get('action-feedback').textContent.includes('out/restored'));
+    assert.match(page.elements.get('action-feedback').textContent, /按导出规则排除 2 个文件/);
     assert.equal(btn('恢复到新目录').disabled, false);
   });
   await scenario('amend_pause_resume', async () => {

@@ -225,6 +225,11 @@ class WorktreeMaintenance:
                     delay = 90
             except (UserError, OSError):
                 pass  # Never defer on an unknown disk reading.
+        # A single empty poll can be the gap between two jobs. Avoid starting
+        # a long, lock-held archive check during that gap. The original age
+        # deadline still wins under continuous load, even after a restart.
+        quiet_seconds = min(15, 3 * self.config.worker_worktree_grace_seconds)
+        recent = (stamp - timedelta(seconds=quiet_seconds)).isoformat(timespec="milliseconds")
         with self.store.tx(write=False) as db:
             rows = db.execute(
                 "SELECT w.* FROM worker_worktrees w JOIN assignments a ON a.id=w.assignment_id "
@@ -243,12 +248,13 @@ class WorktreeMaintenance:
                     "SELECT w.* FROM worker_worktrees w JOIN assignments a ON a.id=w.assignment_id "
                     "WHERE w.node=? AND w.project_id=? AND w.state='retained' AND a.ended_at<=? "
                     "AND (a.ended_at<=? OR NOT EXISTS (SELECT 1 FROM tasks WHERE project_id=? "
-                    "AND status IN ('queued','running','pausing'))) "
+                    "AND (status IN ('queued','running','pausing') OR updated_at>?))) "
                     "AND w.assignment_id NOT IN (SELECT r.assignment_id FROM worker_worktrees r "
                     "JOIN assignments b ON b.id=r.assignment_id WHERE r.project_id=? AND r.state='retained' "
                     "ORDER BY b.ended_at DESC,r.assignment_id DESC LIMIT ?) "
                     "ORDER BY w.updated_at,w.assignment_id LIMIT 4",
-                    (self.node, project, due, overdue, project, project, policy.get("keep_latest", 1))).fetchall())
+                    (self.node, project, due, overdue, project, recent, project,
+                     policy.get("keep_latest", 1))).fetchall())
         busy = set()
         deferred = []
         for raw in rows:

@@ -2481,7 +2481,10 @@ dialog[open]{display:flex;flex-direction:column}
           const restored = await deliveryRequest(ctx, 'restore');
           if (state.selectedId === ctx.id) {
             error('action-error', '');
-            $('action-feedback').textContent = '已恢复到 ' + restored.path;
+            const notice = restored.excluded_files > 0
+              ? '。按导出规则排除 ' + restored.excluded_files + ' 个文件，完整工作区仍保存在快照中。'
+              : '';
+            $('action-feedback').textContent = '已恢复到 ' + restored.path + notice;
           }
         } catch (err) { error('action-error', err.message); }
         finally { button.disabled = false; }

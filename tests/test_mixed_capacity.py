@@ -51,12 +51,37 @@ class Accounting(unittest.TestCase):
                         linked=1, branches=1, per_retained_bytes=30, tail_s=1),
                    dict(scenario="passed", tasks=1)]
         self.assertIn("kind-edit 1", "\n".join(table(records)))
+        self.assertIn("protected reclaimed", "\n".join(table(records)))
+        for marker in ("failed", "passed"):
+            with self.assertRaises(ValueError):
+                list(table(records[:-1] + [dict(scenario=marker), records[-1]]))
         archived = deepcopy(records)
         archived[1]["archive"] = True
         archived[5].update(counts={"retained": 1}, logical_bytes={"unique_files": 40, "snapshots": 12})
         archived.insert(-1, dict(scenario="recovery", restored=1, projects_with_edits=1,
                                  restore_ms={"p95": 5}, copy_bytes=100))
         self.assertIn("restored restore_p95_ms", "\n".join(table(archived)))
+        self.assertIn("retained reclaimed", "\n".join(table(archived)))
+        for fault in ("no-project", "extra-tree", "partial-series", "negative-usage", "wrong-size"):
+            with self.subTest(fault=fault):
+                broken = deepcopy(archived)
+                if fault == "no-project":
+                    broken[-2]["projects_with_edits"] = 0
+                    broken[5].update(linked=0, branches=0, counts={"reclaimed": 1})
+                elif fault == "extra-tree":
+                    broken[5]["counts"]["removing"] = 1
+                else:
+                    broken[1]["storage_sampling"] = True
+                    if fault != "partial-series":
+                        broken.insert(2, dict(scenario="checkpoint", second=1,
+                                              archive_bytes=-1 if fault == "negative-usage" else 53,
+                                              manifests=1))
+                with self.assertRaises(ValueError):
+                    list(table(broken))
+        sampled = deepcopy(archived)
+        sampled[1]["storage_sampling"] = True
+        sampled.insert(2, dict(scenario="checkpoint", second=1, archive_bytes=52, manifests=1))
+        self.assertIn("archive_samples", "\n".join(table(sampled)))
         archived[-2]["restored"] = 0
         with self.assertRaises(ValueError):
             list(table(archived))

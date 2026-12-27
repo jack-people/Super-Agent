@@ -14,7 +14,6 @@ from pathlib import Path
 import platform
 import secrets
 import subprocess
-from tempfile import TemporaryDirectory
 import threading
 import time
 from unittest.mock import patch
@@ -22,6 +21,7 @@ from uuid import uuid4
 
 from super_agent.infrastructure.traffic import percentiles
 from tests.pg_pair import Pair, wait
+from tests.p1_test_paths import git_temporary_directory
 
 
 TASKS = "/api/v1/tasks"
@@ -328,6 +328,22 @@ def verify(rows, receipts, tasks, expected=None):
     return result
 
 
+def failure_reason(message):
+    """Bounded diagnostic categories only. Never include raw errors or paths."""
+    text = (message or "").lower()
+    for label, fragment in (
+        ("git-lock", "timed out waiting for git worktree lock"),
+        ("git-checkout", "git worktree checkout failed"), ("git-create", "git worktree creation failed"),
+        ("sharing", "winerror 32"), ("permissions", "permissionerror"),
+        ("executor-timeout", "exceeded task_timeout"), ("git-timeout", "timeoutexpired"),
+        ("lease", "lease"), ("owner", "owner"), ("snapshot", "snapshot"),
+        ("deadline", "timed out"), ("process", "exit code"),
+    ):
+        if fragment in text:
+            return label
+    return "unknown"
+
+
 DETAIL = """
 SELECT m.receipt_id,m.event_id,m.status,m.created_at,m.completed_at,m.task_id,m.sequence,m.ordering_key,
        t.status AS state,t.created_at AS queued,a.started_at,a.ended_at,a.status AS assignment,
@@ -392,8 +408,8 @@ class Lab:
     def emit(self, scenario, **fields):
         if scenario == "passed" and self.worktree:
             self.check_worktrees()
-        print(json.dumps(dict(scenario=scenario, apis=len(self.ports), workers=self.workers,
-                              delay_ms=self.delay.value, **fields)), file=self.output, flush=True)
+        self.output(dict(scenario=scenario, apis=len(self.ports), workers=self.workers,
+                         delay_ms=self.delay.value, **fields))
 
     def add(self, role):
         name = role + str(len(self.channels))
@@ -442,6 +458,14 @@ class Lab:
         def check():
             nonlocal peak
             rows = self.rows(DETAIL, receipts)
+            if any(r["state"] in ("blocked", "failed", "cancelled") for r in rows):
+                errors = self.rows(
+                    "SELECT t.error AS task_error,a.error AS assignment_error FROM message_inbox m "
+                    "JOIN tasks t ON t.id=m.task_id LEFT JOIN assignments a ON a.ticket_id=t.id "
+                    "WHERE m.receipt_id=ANY(?) AND t.status IN ('blocked','failed','cancelled')", receipts)
+                reasons = Counter(failure_reason(e["assignment_error"] or e["task_error"]) for e in errors)
+                self.emit("failed", reasons=dict(reasons), requested=len(receipts))
+                raise AssertionError(f"execution failure: {dict(reasons)}")
             require(len(rows) == len(receipts), "receipt count or join mismatch")
             pending = 0
             for row in rows:
@@ -686,6 +710,25 @@ def postgres_env(env):
         os.environ.update(previous)
 
 
+@contextmanager
+def result_file(path):
+    """Stream measurements immediately, but commit success only after cleanup."""
+    with path.open("x", encoding="utf-8") as output:
+        final = None
+
+        def emit(record):
+            nonlocal final
+            require(final is None, "record after completion")
+            if record["scenario"] == "passed":
+                final = record
+            else:
+                print(json.dumps(record), file=output, flush=True)
+
+        yield emit
+        require(final is not None, "missing completion")
+        print(json.dumps(final), file=output, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="new JSONL file")
@@ -713,7 +756,7 @@ def main():
         parser.error("select whole arrivals for the requested steady window")
     if not args.steady_seconds and (args.rate, args.worker_processes, args.slots) != (1, 2, 1):
         parser.error("rate, process and slot overrides require --steady-seconds")
-    with args.output.open("x", encoding="utf-8") as output, TemporaryDirectory() as folder, ExitStack() as stack:
+    with result_file(args.output) as output, git_temporary_directory("sa-c-") as folder, ExitStack() as stack:
         root = Path(folder)
         pair = Pair(root)
         stack.callback(pair.close)

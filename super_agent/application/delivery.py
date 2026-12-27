@@ -325,7 +325,10 @@ class DeliveryReview:
                     opened = True
                 except OSError:
                     pass
-            return {"path": str(folder), "opened": opened, "files": len(files)}
+            published = {"path": str(folder), "opened": opened, "files": len(files)}
+            if restore:
+                published["excluded_files"] = len(manifest["files"]) - len(files)
+            return published
         if action == "run":
             return self.sandbox.start(self.engine.router.artifacts.executor(), files, path, owner)
         if action == "console":

@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from tests.capacity_drill import duration, postgres_env, summarize, verify
+from tests.capacity_drill import duration, failure_reason, postgres_env, summarize, verify
 from tests.capacity_report import table
 
 
@@ -18,6 +18,11 @@ def fixture(number):
 
 
 class Capacity(unittest.TestCase):
+    def test_execution_diagnostics_do_not_repeat_error_details(self):
+        self.assertEqual(failure_reason("git worktree checkout failed: /private/example"), "git-checkout")
+        self.assertEqual(failure_reason("some unexpected details"), "unknown")
+        self.assertEqual(failure_reason(None), "unknown")
+
     def test_only_test_postgres_environment_is_used_and_restored_on_error(self):
         env = {"PGSERVICE": "other", "EMPTY": ""}
         with patch("tests.capacity_drill.os.environ", env):

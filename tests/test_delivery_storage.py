@@ -253,6 +253,24 @@ class Retirement(unittest.TestCase):
             self.gc.sweep()
             self.assertEqual(self.row()["state"], "reclaimed")
 
+    def test_burst_gap_defers_only_recently_active_project_with_disk_margin(self):
+        from datetime import datetime, timedelta, timezone
+        self.allocate()
+        self.gc.config = replace(self.cfg, worker_worktree_grace_seconds=5)
+        earlier = (datetime.now(timezone.utc) - timedelta(seconds=8)).isoformat(timespec="milliseconds")
+        with self.store.tx() as db:
+            db.execute("UPDATE assignments SET ended_at=? WHERE id=?", (earlier, self.assignment))
+            db.execute("UPDATE tasks SET updated_at=? WHERE id=?", (earlier, self.task))
+        with patch("super_agent.runtime.worktree_lifecycle.available", return_value=2**40):
+            self.assertEqual(self.gc.sweep(), 0)
+            self.assertEqual(self.row()["state"], "retained")
+            # Once the project has been quiet, there is no extra fixed 90s delay.
+            with self.store.tx() as db:
+                db.execute("UPDATE tasks SET updated_at=? WHERE id=?",
+                           ("2000-01-01T00:00:00.000+00:00", self.task))
+            self.gc.sweep()
+            self.assertEqual(self.row()["state"], "reclaimed")
+
     def test_disk_pressure_does_not_defer_eligible_tree_for_busy_project(self):
         self.allocate()
         self.submit(self.a)
@@ -303,6 +321,8 @@ class Retirement(unittest.TestCase):
         status, data, _ = WebTests.request(self, server, url, body, auth)
         self.assertEqual(status, 200, data)
         self.assertTrue(Path(data["path"]).is_relative_to(self.app.outputs.root))
+        self.assertGreater(data["excluded_files"], 0)
+        self.assertNotIn(".hidden", str(data))
 
     def test_archived_changes_resume_in_new_checkout_after_retirement(self):
         self.allocate()

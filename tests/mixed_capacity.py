@@ -44,12 +44,12 @@ def instrument(meter, stack, executor):
     meter.watch(stack, ToolArtifacts, "entries", "filter_ms")
 
 
-def git(directory, *args):
+def git(directory, *args, stdin=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file",
                GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
     return subprocess.run(["git", "-C", str(directory), "-c", "core.longpaths=true", *args],
-                          env=env, capture_output=True, check=True, timeout=90).stdout
+                          env=env, input=stdin, capture_output=True, check=True, timeout=90).stdout
 
 
 def history(source):
@@ -153,6 +153,7 @@ class MixedLab(Lab):
         self.kinds = {}
         self.projects = {}
         self.emit("history", **source, projects=args.projects, slots=args.slots, archive=self.archive,
+                  storage_sampling=self.archive,
                   repo_limit=self.cfg.worker_repo_limit, spikes=args.spikes, seconds=args.steady_seconds,
                   rate=args.rate, project_limit=self.cfg.http_max_per_project,
                   global_limit=self.cfg.http_max_concurrent, base_bytes=sum(map(tree_bytes, self.repos.values())))
@@ -214,7 +215,12 @@ class MixedLab(Lab):
                 time.sleep(max(0, start + second - time.perf_counter()))
                 samples.append(self.depth())
                 if second % 30 == 0 or second == seconds:
-                    self.emit("checkpoint", second=second, depth=samples[-1], worktrees=self.worktree_counts(),
+                    usage = {}
+                    if self.archive:
+                        inventories = [inventory(vault(self.asset_root, pid), sampling=True) for pid in self.repos]
+                        usage = dict(archive_bytes=sum(sum(items.values()) for items in inventories),
+                                     manifests=sum(name.endswith(".json") for items in inventories for name in items))
+                    self.emit("checkpoint", second=second, depth=samples[-1], worktrees=self.worktree_counts(), **usage,
                               status=dict(Counter(f.result()[0] for f in futures if f.done())))
             results = [f.result() for f in futures]
         summary = summarize(results, 202)
@@ -317,6 +323,7 @@ class MixedLab(Lab):
         child_cpu = 0
         object_refs = defaultdict(set)
         restore_ms = []
+        restored_paths = set()
         restored_bytes = 0
         for row in rows:
             pid = row["project_id"]
@@ -360,8 +367,14 @@ class MixedLab(Lab):
                 copy = self.review.handle(row["id"], dict(action="restore", digest=row["digest"]))
                 restore_ms.append((time.monotonic()-began)*1000)
                 path = Path(copy["path"])
+                require(path.is_relative_to(self.root) and path.resolve() not in restored_paths,
+                        "reused restoration destination")
+                restored_paths.add(path.resolve())
+                record = json.loads((path / "manifest.json").read_bytes())
+                require(record["ticket"] == row["id"] and record["snapshot_sha256"] == row["digest"],
+                        "restored the wrong version")
                 restored_bytes += tree_bytes(path)
-                require(path.is_relative_to(self.root) and (path / "project" / job.TARGET).read_bytes() == job.CORRECTED
+                require((path / "project" / job.TARGET).read_bytes() == job.CORRECTED
                         and hashlib.sha256((path / "delivery.zip").read_bytes()).hexdigest() ==
                         meta["delivery_archive"]["sha256"], "invalid restored delivery")
                 if row["state"] == "reclaimed":

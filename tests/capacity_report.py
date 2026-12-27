@@ -50,6 +50,21 @@ def steady_table(item, env):
     yield " ".join(map(str, stats.values()))
 
 
+def storage_series(records, seconds, versions, final_bytes):
+    points = [r for r in records if r["scenario"] == "checkpoint"]
+    if [r["second"] for r in points] != [*range(30, seconds, 30), seconds]:
+        raise ValueError("incomplete archive sampling window")
+    count = size = 0
+    for point in points:
+        n, used = point.get("manifests"), point.get("archive_bytes")
+        if (type(n) is not int or type(used) is not int or not count <= n <= versions
+                or not size <= used <= final_bytes or n and not used):
+            raise ValueError("archive retention drift")
+        count, size = n, used
+    yield "archive_samples window_versions window_bytes final_versions final_bytes"
+    yield f"{len(points)} {count} {size} {versions} {final_bytes}"
+
+
 def mixed_table(records):
     def only(scenario):
         items = [row for row in records if row["scenario"] == scenario]
@@ -73,8 +88,14 @@ def mixed_table(records):
             raise ValueError("incomplete archive recovery")
         state = "retained"
         protected = recovery["projects_with_edits"]
-        if not 0 <= protected <= min(history["projects"], recovery["restored"]):
+        restored = recovery["restored"]
+        if (type(protected) is not int or type(restored) is not int
+                or not (1 if restored else 0) <= protected <= min(history["projects"], restored)):
             raise ValueError("invalid archive retention")
+        if history.get("storage_sampling"):
+            sizes = storage["logical_bytes"]
+            yield from storage_series(records, history["seconds"], recovery["restored"],
+                                      sizes.get("unique_files", 0) + sizes.get("snapshots", 0))
         yield "restored restore_p95_ms restored_copy_bytes"
         yield f"{recovery['restored']} {recovery['restore_ms'].get('p95', '-')} {recovery['copy_bytes']}"
     required = [(1, 1), (4, 1)] if history["spikes"] else []
@@ -88,6 +109,7 @@ def mixed_table(records):
             or [(r["clients"], r["projects_used"]) for r in spikes] != required
             or [r["same"] for r in reads] != [True, False]
             or any(r["recovered"] != 32 or r["retries"] < r["status"].get("429", 0) for r in spikes)
+            or any(n for key, n in storage["counts"].items() if key not in (state, "reclaimed"))
             or not (storage["linked"] == storage["branches"] == storage["counts"].get(state, 0) == protected)
             or storage["counts"].get("reclaimed", 0) != total - protected or records[-1]["tasks"] != total):
         raise ValueError("incomplete mixed workload or retention audit")
@@ -125,7 +147,7 @@ def mixed_table(records):
         yield " ".join(map(str, (name, row["status"].get("202") or row["status"]["200"],
                                  row["status"].get("429", 0), row["latency_ms"]["p95"], row.get("retries", 0),
                                  json.dumps(row["reasons"], sort_keys=True))))
-    yield "protected reclaimed retention_bytes checkout_and_admin_per_retained_bytes maintenance_tail_s busy_batches export_retries"
+    yield f"{state} reclaimed retention_bytes checkout_and_admin_per_retained_bytes maintenance_tail_s busy_batches export_retries"
     yield " ".join(map(str, (protected, total-protected, sum(storage["logical_bytes"].values()),
                              storage["per_retained_bytes"], storage["tail_s"], storage.get("deferred_batches", "-"),
                              storage.get("export_retries", "-"))))
@@ -133,7 +155,8 @@ def mixed_table(records):
 
 
 def table(records, *, workers=False):
-    if not records or records[0]["scenario"] != "environment" or records[-1]["scenario"] != "passed":
+    if (not records or records[0]["scenario"] != "environment" or records[-1]["scenario"] != "passed"
+            or any(row["scenario"] in ("failed", "passed") for row in records[:-1])):
         raise ValueError("incomplete run")
     if any(r["scenario"] in ("history", "mixed") for r in records):
         yield from mixed_table(records)
