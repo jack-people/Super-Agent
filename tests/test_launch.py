@@ -17,6 +17,75 @@ from super_agent.runtime.executors import SimulatedExecutor
 from super_agent.server import make_server
 
 
+class StartupBannerTests(unittest.TestCase):
+    def launch(self, mode, *, role="all", saved=None, **options):
+        from super_agent import __main__ as cli
+
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            config = state / "test.json"
+            config.write_text(json.dumps(dict(
+                executor_mode=mode, workspace_root=directory, executor_command=["example"],
+                executor_endpoint="https://example.invalid", executor_model="test-model",
+                local_dashboard_access=True, **options,
+            )), encoding="utf-8")
+            if saved:
+                (state / "executor-mode").write_text(saved, encoding="utf-8")
+            argv = ["super_agent", "--config", str(config), "--role", role, "--state-dir", directory,
+                    "--database-url=", "--web-backend", "legacy"]
+            # Let Application resolve the persisted mode. Stop before starting any background work.
+            signals = {}
+            with (patch.object(cli.sys, "argv", argv),
+                  patch.object(cli.signal, "signal", side_effect=signals.__setitem__),
+                  patch("super_agent.runtime.workers.create_executor", side_effect=SimulatedExecutor),
+                  patch("super_agent.infrastructure.dependency_probe.DependencyProbe.unhealthy", return_value=[]),
+                  patch.object(Application, "start", side_effect=lambda: signals[cli.signal.SIGTERM]()),
+                  patch.object(cli, "make_server") as server, patch("builtins.print") as output):
+                server.return_value.server_port = 8765
+                cli.main()
+            return "\n".join(call.args[0] for call in output.call_args_list)
+
+    def test_all_executor_banners_for_dashboard_and_worker(self):
+        cases = [
+            ("simulation", {}, "SIMULATION ONLY"),
+            ("local_process", {}, "LOCAL PROCESS (UNSANDBOXED)"),
+            ("agy_cli", {"executor_sandbox": True}, "AGY CLI (SANDBOXED)"),
+            ("agy_cli", {"executor_sandbox": False}, "AGY CLI (UNSANDBOXED)"),
+            ("opensandbox", {}, "OPENSANDBOX (deny_all)"),
+            ("opensandbox", {"opensandbox_network_policy": "unrestricted"}, "OPENSANDBOX (unrestricted)"),
+            ("direct_model", {}, "DIRECT MODEL (OpenSandbox tools, network=deny_all)"),
+            ("direct_model", {"executor_sandbox": False, "opensandbox_network_policy": "unrestricted"},
+             "DIRECT MODEL (OpenSandbox tools, network=unrestricted)"),
+        ]
+        for role in ("all", "worker"):
+            for mode, options, label in cases:
+                with self.subTest(role=role, mode=mode, options=options):
+                    text = self.launch(mode, role=role, **options)
+                    first = text.splitlines()[0]
+                    self.assertIn(label, first)
+                    self.assertIn(f" | mode={mode}", first)
+                    if role == "worker":
+                        self.assertIn("role=worker", first)
+                    if mode != "local_process":
+                        self.assertNotIn("local process", text.lower())
+
+    def test_model_only_network_request_does_not_claim_enforcement(self):
+        for mode in ("opensandbox", "direct_model"):
+            with self.subTest(mode=mode):
+                text = self.launch(mode, opensandbox_network_policy="allow_llm_only")
+                self.assertIn("allow_llm_only requested, SDK default=allow, no egress rules", text)
+
+    def test_dashboard_uses_saved_mode_and_worker_uses_its_own_config(self):
+        self.assertIn("SIMULATION ONLY | mode=simulation", self.launch("direct_model", saved="simulation"))
+        self.assertIn(" | mode=direct_model", self.launch("direct_model", role="worker", saved="simulation"))
+
+    def test_control_plane_reports_configuration_without_local_workers(self):
+        text = self.launch("direct_model", role="control-plane", workers=3)
+        self.assertIn("CONTROL PLANE | configured_mode=direct_model", text)
+        self.assertIn("Workers: 0", text)
+        self.assertNotIn("LOCAL PROCESS", text)
+
+
 class LaunchTests(unittest.TestCase):
     def test_direct_dashboard_access_disabled_on_wildcard_bind(self):
         from http.server import ThreadingHTTPServer

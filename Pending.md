@@ -1,5 +1,10 @@
 # Known limitations
 
+## Executor startup banners and sandbox networking (2026-12-27)
+
+- **Resolved.** The CLI previously described `direct_model` as a local process. The dashboard host and standalone worker now identify the effective startup mode and distinguish OpenSandbox tools from host commands. A control plane displays the configured mode and zero local workers. Verified with 16 isolated launches covering all five execution modes, saved selections, and control-plane startup.
+- **Open.** For `allow_llm_only`, the current OpenSandbox SDK adapter produces a default-allow policy with an empty egress list. The banner flags this limitation. Check the deployment's egress controls before relying on a model-only restriction. The next step is to define trusted destinations and verify both permitted and denied connections in an isolated environment.
+
 ## Cross-node takeover validation (2026-12-22)
 
 - Cross-node startup and per-assignment dependency checks now reject unusable PostgreSQL, missing or invalid shared directories, malformed budget ledgers, and non-Git baselines. Workers use the configured shared ledger and output location; missing shared ledgers are never recreated.

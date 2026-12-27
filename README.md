@@ -58,7 +58,11 @@ Choose one command. The single-host `all` role runs the dashboard, coordinator, 
 
 The Windows launcher loads `.env.local` and `.env` and defaults to PostgreSQL. The Python entry point reads the process environment and uses SQLite when `SUPER_AGENT_DATABASE_URL` is unset. Changing the connection does not migrate data.
 
-Use the printed login link. The dashboard defaults to `http://127.0.0.1:8765/`. Check `/health/ready` and confirm `mode`, `database_backend`, and `runtime_role` in the authenticated `/api/status` response. A saved execution mode can take precedence on a single host. The startup banner can mislabel `direct_model` as a local process. Use the `mode` field to verify the executor.
+Use the printed login link. The dashboard defaults to `http://127.0.0.1:8765/`. Check `/health/ready` and confirm `mode`, `database_backend`, and `runtime_role` in the authenticated `/api/status` response.
+
+**Reading the banner.** On a single host or standalone worker, `mode=` identifies the executor selected at startup. For example, `DIRECT MODEL (OpenSandbox tools, network=deny_all) | mode=direct_model` means the host calls the model and tools run in OpenSandbox. A single host honors a valid saved selection. Check the live status after switching modes. Standalone workers use their own configuration. A control plane shows `configured_mode=` and `Workers: 0` because it starts no local workers.
+
+**Sandbox networking.** With `allow_llm_only`, the current SDK adapter sends a default-allow policy with an empty egress list. Both sandbox modes flag this in the banner. Verify deployment-level controls before relying on restricted egress.
 
 **Shared dashboards use one operating identity.** With multiple allowed users, set `dashboard_actor` to an authorized user and `dashboard_source` to the intended channel, such as `manual`. A mismatch can cause a `404` for timelines, streams, and downloads. Timeline body access and export are separate, disabled permissions. Only enable `local_dashboard_access` on a trusted single-user machine. Other local processes can control tasks. Keep the port private.
 

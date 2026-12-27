@@ -18,6 +18,25 @@ from .domain.errors import DatabaseUnavailable
 from .server import make_server, web_backend
 
 
+def _executor_label(config: Config) -> str:
+    mode = config.executor_mode
+    if mode == "simulation":
+        return "SIMULATION ONLY"
+    if mode == "local_process":
+        return "LOCAL PROCESS (UNSANDBOXED)"
+    if mode == "agy_cli":
+        return "AGY CLI (SANDBOXED)" if config.executor_sandbox else "AGY CLI (UNSANDBOXED)"
+    if mode in ("opensandbox", "direct_model"):
+        policy = config.opensandbox_network_policy
+        # The default SDK adapter currently sends no model-only egress rules.
+        if policy == "allow_llm_only":
+            policy = "allow_llm_only requested, SDK default=allow, no egress rules"
+        if mode == "direct_model":
+            return f"DIRECT MODEL (OpenSandbox tools, network={policy})"
+        return f"OPENSANDBOX ({policy})"
+    raise UserError(f"unsupported executor mode: {mode}")
+
+
 def main():
     product = f"Super-Agent {__version__}"
     parser = argparse.ArgumentParser(description=f"{product} — local Agent runtime")
@@ -140,14 +159,6 @@ def main():
         config = app.engine.config
         for dependency in app.dependency_probe.unhealthy():
             print(f"Dependency warning: {dependency.name} is unhealthy ({dependency.detail}); affected recoveries will wait.", flush=True)
-        if config.executor_mode == "simulation":
-            mode_label = "SIMULATION ONLY"
-        elif config.executor_mode == "agy_cli":
-            mode_label = "AGY CLI (SANDBOXED)" if config.executor_sandbox else "AGY CLI (UNSANDBOXED)"
-        elif config.executor_mode == "opensandbox":
-            mode_label = f"OPENSANDBOX ({config.opensandbox_network_policy})"
-        else:
-            mode_label = "LOCAL PROCESS (UNSANDBOXED)"
 
         if role == "coordinator":
             if args.standby:
@@ -162,7 +173,7 @@ def main():
                 app.check_running()
         elif role == "worker":
             app.start()
-            print(f"{product} | WORKER ({mode_label}) | role=worker", flush=True)
+            print(f"{product} | WORKER ({_executor_label(config)}) | role=worker | mode={config.executor_mode}", flush=True)
             print(f"Repository: {config.repository} | Workers: {config.workers} | Backend: {app.store.backend}", flush=True)
             print(f"State directory: {app.state_dir}", flush=True)
             print(f"Output directory: {app.outputs.root}", flush=True)
@@ -193,8 +204,14 @@ def main():
                     env=environment, stdin=subprocess.DEVNULL,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
-            print(f"{product} | {mode_label} | http://127.0.0.1:{server.server_port}", flush=True)
-            print(f"Repository: {config.repository} | Role: {config.runtime_role} | Workers: {config.workers} | Channels: {', '.join(config.outbound_channels)} | Web: {backend}", flush=True)
+            if role == "control-plane":
+                banner = f"CONTROL PLANE | configured_mode={config.executor_mode}"
+                local_workers = 0
+            else:
+                banner = f"{_executor_label(config)} | mode={config.executor_mode}"
+                local_workers = config.workers
+            print(f"{product} | {banner} | http://127.0.0.1:{server.server_port}", flush=True)
+            print(f"Repository: {config.repository} | Role: {role} | Workers: {local_workers} | Channels: {', '.join(config.outbound_channels)} | Web: {backend}", flush=True)
             if config.github_polling_enabled:
                 print(f"GitHub Poller: ENABLED ({', '.join(config.github_poll_events)}, every {config.github_poll_interval}s)", flush=True)
             print(f"State directory: {app.state_dir}", flush=True)
@@ -204,7 +221,9 @@ def main():
             else:
                 print(f"Dashboard (auto-login): http://127.0.0.1:{server.server_port}/?token={token}", flush=True)
                 print(f"Local API token (API / fallback): {token}", flush=True)
-            print("Simulation is default. Local process execution is opt-in and is not a security sandbox. Ctrl+C to stop.", flush=True)
+            if role == "all" and config.executor_mode == "local_process":
+                print("Local process execution runs on the host without a security sandbox.", flush=True)
+            print("Ctrl+C to stop.", flush=True)
             while not stopping.is_set() and not (stop_event and stop_event.is_set()):
                 app.check_running()
                 if feishu_process is not None and feishu_process.poll() is not None:

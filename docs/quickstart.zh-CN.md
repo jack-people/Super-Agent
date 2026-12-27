@@ -35,7 +35,11 @@ python -m super_agent --config config/default.example.json --database-url= --sta
 
 Windows 启动器读取 `.env.local` 和 `.env`，默认使用 PostgreSQL，并检查所需的本机依赖。Python 入口直接读取进程环境，未设置 `SUPER_AGENT_DATABASE_URL` 时使用 SQLite。**切换数据库连接不会自动搬迁数据。**
 
-默认网页地址为 `http://127.0.0.1:8765/`。首次登录使用终端给出的链接。通过 `/health/ready` 检查就绪状态，通过控制台或已授权的 `/api/status` 核对 `mode`、`database_backend` 和 `runtime_role`。单机已有状态目录可能保留上次选择的执行模式。当前版本的启动横幅可能把 `direct_model` 误标为本机进程，请以 `mode` 为准。
+默认网页地址为 `http://127.0.0.1:8765/`。首次登录使用终端给出的链接。通过 `/health/ready` 检查就绪状态，在控制台或已授权的 `/api/status` 核对 `mode`、`database_backend` 和 `runtime_role`。
+
+**如何读启动横幅**　单机与独立 Worker 的 `mode=` 表示启动时选定的执行器。例如 `DIRECT MODEL (OpenSandbox tools, network=deny_all) | mode=direct_model` 表示宿主调用模型，工具在 OpenSandbox 中执行。单机优先沿用状态目录中有效的模式选择，运行中切换后请查看当前状态。独立 Worker 使用自身配置。仅运行控制面时，`configured_mode=` 表示配置值，`Workers: 0` 表示本进程不启动 Worker。
+
+**沙箱网络**　`allow_llm_only` 在当前 SDK 适配器中生成默认允许、出口规则为空的策略。两种沙箱模式都会在横幅中提示这一点。需要限制出口时，请先核实部署环境的实际网络控制。
 
 [安装与可选依赖](installation.md) · [配置模板](../config/README.md)
 
