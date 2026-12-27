@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import threading
 import unittest
 
@@ -19,6 +18,7 @@ from super_agent.runtime.executors import (
     create_executor,
     parse_agy_json_output,
 )
+from tests.p1_test_paths import git_temporary_directory
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -65,7 +65,7 @@ class AgyExecutorTests(unittest.TestCase):
         self.assertIsNone(parse_agy_json_output(""))
 
     def test_agy_cli_argv_construction(self):
-        with TemporaryDirectory(prefix="sa-agy-argv-") as tmp:
+        with git_temporary_directory(prefix="sa-agy-argv-") as tmp:
             repo = Path(tmp) / "repo"
             _init_git_repo(repo)
             cfg = Config(
@@ -96,7 +96,7 @@ class AgyExecutorTests(unittest.TestCase):
             self.assertEqual(argv[-2:], ["-p", "Fix bug"])
 
     def test_agy_cli_executes_in_isolated_worktree_and_parses_report(self):
-        with TemporaryDirectory(prefix="sa-agy-exec-") as tmp:
+        with git_temporary_directory(prefix="sa-agy-exec-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -182,7 +182,7 @@ class AgyExecutorTests(unittest.TestCase):
                 app.close()
 
     def test_agy_cli_marks_failed_when_cli_reports_error_status(self):
-        with TemporaryDirectory(prefix="sa-agy-fail-") as tmp:
+        with git_temporary_directory(prefix="sa-agy-fail-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -211,7 +211,7 @@ class AgyExecutorTests(unittest.TestCase):
             self.assertIn("ERROR", result["error"])
 
     def test_local_process_prompt_placeholder_and_env_passthrough(self):
-        with TemporaryDirectory(prefix="sa-local-ph-") as tmp:
+        with git_temporary_directory(prefix="sa-local-ph-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)

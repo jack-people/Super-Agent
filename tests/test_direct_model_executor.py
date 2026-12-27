@@ -26,6 +26,7 @@ from super_agent.runtime.model_worker import (
     OpenAICompatibleChatClient,
     run_tool_loop,
 )
+from tests.p1_test_paths import git_temporary_directory
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -347,7 +348,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             sandbox.close()
 
     def test_requirement_revision_survives_restart_and_cannot_enter_subscription(self):
-        with TemporaryDirectory() as tmp, patch("super_agent.application.requirements.analyze") as analyze:
+        with git_temporary_directory() as tmp, patch("super_agent.application.requirements.analyze") as analyze:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -382,7 +383,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                 app.close()
 
     def test_worker_window_is_discovered_once_for_multiple_tool_turns(self):
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.runtime.context.model_window._read_models",
             return_value={"data": [{"id": "active", "context_window": 128000}]}
         ) as probe:
@@ -410,7 +411,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         from io import BytesIO
         from unittest.mock import Mock
         from super_agent import model_management
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -478,7 +479,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                 sandbox.close()
 
     def test_approved_workflow_in_every_context_and_revision(self):
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             side_effect=[_verdict(_judgment("failed", "fix wording", "file:notes.md")), _verdict(_judgment(ref="file:notes.md"))]
         ) as gateway:
@@ -513,7 +514,7 @@ class DirectModelExecutorTests(unittest.TestCase):
 
     def test_worker_startup_precedes_independent_executable_functional_check(self):
         test = "import unittest, app\nclass Verify(unittest.TestCase):\n    def test_run(self): self.assertEqual(app.run(), 'v2')"
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             side_effect=[json.dumps(dict(code=test)), _verdict(_judgment(ref="case:AC01:1"))]
         ) as gateway:
@@ -539,7 +540,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertFalse((Path(report["worktree"]) / "_sa_independent_case.py").exists())
 
     def test_tool_loop_reads_edits_verifies_and_reports(self):
-        with TemporaryDirectory(prefix="sa-dm-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("list_files", {}), ("read_file", {"path": "app.py"})),
@@ -605,7 +606,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("[step 1] list_files", report["stdout"])
 
     def test_read_only_mandate_offers_only_read_tools_and_rejects_writes(self):
-        with TemporaryDirectory(prefix="sa-dm-ro-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-ro-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("list_files", {}), ("read_file", {"path": "app.py"})),
@@ -631,7 +632,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("return 'v1'", (root / "repo" / "app.py").read_text(encoding="utf-8"))
 
     def test_write_task_with_zero_changes_is_blocked(self):
-        with TemporaryDirectory(prefix="sa-dm-zero-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-zero-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([_reply_text("No code change is needed.")])
             app, sandbox, details, report = self._run(root, self._config(root / "repo"), chat)
@@ -644,7 +645,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         from io import BytesIO
         from super_agent.runtime.worker_budget import save_task_token_limit, task_token_usage
         for configured, override in ((0, None), (1, 0), (0, 1)):
-            with self.subTest(configured=configured, override=override), TemporaryDirectory() as tmp:
+            with self.subTest(configured=configured, override=override), git_temporary_directory() as tmp:
                 root = Path(tmp)
                 state = root / "state"
                 state.mkdir()
@@ -671,7 +672,7 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_budget_stop_preserves_partial_changes(self):
         from unittest.mock import patch
         from io import BytesIO
-        with TemporaryDirectory(prefix="sa-budget-") as tmp:
+        with git_temporary_directory(prefix="sa-budget-") as tmp:
             root = Path(tmp)
             cfg = self._config(root / "repo", executor_task_tokens=50000, executor_thinking=True)
             chat = OpenAICompatibleChatClient(endpoint="https://example.invalid", model="test",
@@ -694,7 +695,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("剩余 980", report["completion_error"])
 
     def test_live_repeated_reads_are_still_blocked_before_report_publication(self):
-        with TemporaryDirectory(prefix="sa-dm-repeat-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-repeat-") as tmp:
             root = Path(tmp)
             replies = []
             for turn in range(3):
@@ -708,7 +709,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(json.loads(details["task"]["result"])["block_reason"], "repeated_tools")
 
     def test_max_steps_exhausted_is_blocked(self):
-        with TemporaryDirectory(prefix="sa-dm-steps-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-steps-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("read_file", {"path": "app.py"})),
@@ -722,7 +723,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(result.get("block_reason"), "max_steps_exceeded")
 
     def test_model_endpoint_failure_marks_task_failed(self):
-        with TemporaryDirectory(prefix="sa-dm-fail-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-fail-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([ModelWorkerError("worker model HTTP 401: invalid api key")])
             app, sandbox, details, report = self._run(root, self._config(root / "repo"), chat)
@@ -740,7 +741,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         })
 
     def test_cut_off_reply_keeps_earlier_turns_and_the_task_continues(self):
-        with TemporaryDirectory(prefix="sa-dm-cut-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-cut-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("read_file", {"path": "app.py"})),
@@ -766,7 +767,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("cut off at the model output limit before any tool call", report["stdout"])
 
     def test_repeated_cut_off_replies_block_with_real_metrics(self):
-        with TemporaryDirectory(prefix="sa-dm-cut2-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-cut2-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("read_file", {"path": "app.py"})),
@@ -786,7 +787,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(len(chat.requests), 3)
 
     def test_endpoint_failure_after_tool_calls_keeps_real_metrics(self):
-        with TemporaryDirectory(prefix="sa-dm-fail2-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-fail2-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("list_files", {})),
@@ -826,7 +827,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         self.assertIn("output limit", delivered["error"])
 
     def test_write_file_rejects_escaping_and_git_paths(self):
-        with TemporaryDirectory(prefix="sa-dm-path-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-path-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(
@@ -847,7 +848,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertNotIn("../escape.txt", report["rejected_paths"])
 
     def test_e2e_search_read_edit_conflict_diff_flow(self):
-        with TemporaryDirectory(prefix="sa-dm-edit-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-edit-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -930,7 +931,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual((worktree / "settings.py").read_text(encoding="utf-8"), expected)
 
     def test_patch_and_controlled_check_report(self):
-        with TemporaryDirectory(prefix="sa-check-") as tmp:
+        with git_temporary_directory(prefix="sa-check-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("apply_patch", {"changes": [
@@ -952,7 +953,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertFalse((Path(report["worktree"]) / "__pycache__").exists())
 
     def test_old_config_loses_run_command_until_explicitly_granted(self):
-        with TemporaryDirectory(prefix="sa-dm-oldcfg-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-oldcfg-") as tmp:
             root = Path(tmp)
             chat = FakeChatClient([
                 _reply_tool(("write_file", {"path": "app.py", "content": "def run():\n    return 'v2'\n"})),
@@ -970,7 +971,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertIn("return 'v2'", (Path(report["worktree"]) / "app.py").read_text(encoding="utf-8"))
 
     def test_three_concurrent_workers_are_isolated(self):
-        with TemporaryDirectory(prefix="sa-dm-conc-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-conc-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -1054,7 +1055,7 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_concurrent_worktree_creation_is_serialized_per_repository(self):
         from super_agent.runtime.executors import _worktree_git_lock
 
-        with TemporaryDirectory(prefix="sa-dm-wtlock-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-wtlock-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -1095,7 +1096,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             "class Verify(unittest.TestCase):\n"
             "    def test_run(self): self.assertEqual(run(), 'v2')\n"
         )
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             side_effect=[json.dumps(dict(code=test_code)), _verdict(_judgment(ref="case:AC01:1"))],
         ):
@@ -1137,7 +1138,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                     return self._reply(("read_file", {"path": "app.py"}))
                 return reply
 
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             return_value=_verdict(_judgment(ref="file:app.py")),
         ):
@@ -1155,7 +1156,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertNotIn("call_5_1", str(chat.requests[-1]["messages"]))
 
     def test_worker_endpoint_isolates_evaluator_key_and_timeout(self):
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             _init_git_repo(Path(tmp))
             sandbox = LocalSandboxClient()
             self.addCleanup(sandbox.close)
@@ -1178,7 +1179,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             ('{"approved":"false","reason":"invalid"}', "blocked"),
             (TimeoutError(), "blocked"),
         ):
-            with self.subTest(response=response), TemporaryDirectory() as tmp, patch(
+            with self.subTest(response=response), git_temporary_directory() as tmp, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[response]
             ) as reviewer, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
@@ -1198,7 +1199,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                     self.assertTrue(report["completion_error"])
 
     def test_lost_context_lease_does_not_finish_old_assignment(self):
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.runtime.direct_model_executor.DirectModelExecutor.renew_context_lease",
             return_value=False,
         ):
@@ -1210,7 +1211,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertFalse(details["task"].get("result"))
 
     def test_unbounded_worker_deadline_and_explicit_cleanup(self):
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             cfg = self._config(root / "repo", task_timeout=None, opensandbox_timeout_seconds=None,
                                executor_llm_timeout=None, evaluator_timeout=3600,
@@ -1228,7 +1229,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                     self._config(root / "repo", **{key: value})
 
     def test_cancelled_unbounded_task_destroys_sandbox(self):
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -1245,7 +1246,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(sandbox.deleted_sandboxes, ["sb-1"])
 
     def test_upload_failure_releases_created_sandbox(self):
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -1284,7 +1285,7 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_split_roles_and_mandate_ceiling(self):
         from super_agent.application.tool_session import ToolSession
         from super_agent.domain.mandates import effective_permission_ceiling
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             _init_git_repo(root)
             cfg = self._config(root, router_permissions=["workspace.read"],
@@ -1300,7 +1301,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                 self._config(root, verifier_max_revisions=6)
 
     def test_independent_failure_repaired_in_same_worktree(self):
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             side_effect=[
                          '{"read":"added.py","offset":0}', _verdict(_judgment(ref="chunk:1"))]
@@ -1335,7 +1336,7 @@ class DirectModelExecutorTests(unittest.TestCase):
     def test_review_rejection_retries_once_but_invalid_verdict_blocks_immediately(self):
         for verdict, count in [(_verdict(_judgment("failed", "return v2")), 2), ("{}", 1),
                                ('{"read":"../secret"}', 1), (TimeoutError(), 1)]:
-            with self.subTest(verdict=verdict), TemporaryDirectory() as tmp, patch(
+            with self.subTest(verdict=verdict), git_temporary_directory() as tmp, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=[verdict] * count
             ) as reviewer, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
@@ -1355,7 +1356,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                     self.assertIn("return v2", chat.requests[-1]["messages"][1]["content"])
 
     def test_missing_changes_cannot_pass_on_verifier_approval(self):
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             side_effect=[_verdict(_judgment("failed", "missing", ""))] * 2,
         ), patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError):
@@ -1371,7 +1372,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         def batch(numbers, status):
             return _verdict(*[_judgment(status, f"issue-{n}", number=n) for n in numbers])
 
-        with TemporaryDirectory() as tmp, patch(
+        with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             side_effect=[batch([1, 2, 3], "failed"), batch([4], "failed"),
                          batch([1, 2, 3], "passed"), batch([4], "passed")],
@@ -1401,7 +1402,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8")), report["review_history"][n-1])
 
     def test_config_validation_and_factory(self):
-        with TemporaryDirectory(prefix="sa-dm-cfg-") as tmp:
+        with git_temporary_directory(prefix="sa-dm-cfg-") as tmp:
             repo = Path(tmp) / "repo"
             _init_git_repo(repo)
             base = dict(

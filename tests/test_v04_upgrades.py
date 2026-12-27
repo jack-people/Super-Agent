@@ -26,6 +26,7 @@ from super_agent.adapters.models import CallableModelGateway
 from super_agent.core import Application, Config
 from super_agent.runtime.executors import create_executor, parse_agy_stream_json_output
 from super_agent.server import make_server
+from tests.p1_test_paths import git_temporary_directory
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -124,7 +125,7 @@ class V04UpgradeTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_agy_cli_native_resume_and_read_only_plan_mode(self):
-        with TemporaryDirectory(prefix="sa-v04-resume-") as tmp:
+        with git_temporary_directory(prefix="sa-v04-resume-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -200,7 +201,7 @@ class V04UpgradeTests(unittest.TestCase):
                 app.close()
 
     def test_agy_cli_resume_automatic_fallback_on_failure(self):
-        with TemporaryDirectory(prefix="sa-v04-fb-") as tmp:
+        with git_temporary_directory(prefix="sa-v04-fb-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -251,7 +252,7 @@ class V04UpgradeTests(unittest.TestCase):
             self.assertEqual(rep["conversation_id"], "conv-fresh")
 
     def test_agy_cli_stream_json_live_bidirectional_followup_injection(self):
-        with TemporaryDirectory(prefix="sa-v04-stream-") as tmp:
+        with git_temporary_directory(prefix="sa-v04-stream-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -345,7 +346,7 @@ class V04UpgradeTests(unittest.TestCase):
         from super_agent.runtime.context.memory import ContextMemory
         from super_agent.runtime.memory_worker import MemoryExtractionWorker
 
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -434,7 +435,7 @@ class V04UpgradeTests(unittest.TestCase):
             service._lookup.assert_called_once()
 
     def test_project_memory_schema_v4_fts_recall_rolling_summary_and_api(self):
-        with TemporaryDirectory(prefix="sa-v04-mem-") as tmp:
+        with git_temporary_directory(prefix="sa-v04-mem-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -585,7 +586,7 @@ class V04UpgradeTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_pause_during_sandbox_command_preserves_files_and_pending_amendment(self):
-        with TemporaryDirectory(prefix="sa-paused-") as tmp:
+        with git_temporary_directory(prefix="sa-paused-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -624,7 +625,7 @@ class V04UpgradeTests(unittest.TestCase):
                 app.close()
 
     def test_opensandbox_executor_lifecycle_env_isolation_and_path_traversal_guard(self):
-        with TemporaryDirectory(prefix="sa-v04-osb-") as tmp:
+        with git_temporary_directory(prefix="sa-v04-osb-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -707,7 +708,7 @@ class V04UpgradeTests(unittest.TestCase):
                 return super().run_command(sandbox_id, argv, cwd, timeout)
 
         for writes_project in (False, True):
-            with self.subTest(writes_project=writes_project), TemporaryDirectory() as tmp:
+            with self.subTest(writes_project=writes_project), git_temporary_directory() as tmp:
                 root = Path(tmp)
                 repo = root / "repo"
                 _init_git_repo(repo)
@@ -734,7 +735,7 @@ class V04UpgradeTests(unittest.TestCase):
         from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
 
         for changed in (False, True):
-            with self.subTest(changed=changed), TemporaryDirectory() as tmp:
+            with self.subTest(changed=changed), git_temporary_directory() as tmp:
                 root = Path(tmp)
                 repo = root / "repo"
                 _init_git_repo(repo)
@@ -767,7 +768,7 @@ class V04UpgradeTests(unittest.TestCase):
     def test_aider_attaches_restored_files_without_counting_them_as_new_work(self):
         from super_agent.runtime.opensandbox_executor import OpenSandboxExecutor
 
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -796,7 +797,7 @@ class V04UpgradeTests(unittest.TestCase):
                 super().run_command(*args, **kwargs)
                 return {"exit_code": 1}
 
-        with TemporaryDirectory() as tmp:
+        with git_temporary_directory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
@@ -814,7 +815,7 @@ class V04UpgradeTests(unittest.TestCase):
             self.assertEqual(client.deleted_sandboxes, ["sb-1"])
 
     def test_opensandbox_read_only_mandate_rolls_back_and_blocks(self):
-        with TemporaryDirectory(prefix="sa-v04-osb-ro-") as tmp:
+        with git_temporary_directory(prefix="sa-v04-osb-ro-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)

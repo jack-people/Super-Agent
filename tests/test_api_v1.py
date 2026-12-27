@@ -22,6 +22,7 @@ from super_agent.infrastructure import service_accounts as accounts
 from super_agent.runtime.workers import execution_state
 from super_agent.server import make_server
 from super_agent.web_api.v1 import make_v1_server
+from tests.p1_test_paths import cleanup_temporary_directory
 
 ROOT = "/api/v1"
 POST = ROOT + "/tasks"
@@ -32,7 +33,7 @@ class Contract:
 
     def setUp(self):
         temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(cleanup_temporary_directory, temp)
         self.root = Path(temp.name)
         self.tag = uuid.uuid4().hex
         self.a, self.b = "app" + self.tag, "other" + self.tag

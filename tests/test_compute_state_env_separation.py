@@ -13,6 +13,7 @@ import unittest
 
 from super_agent.config import Config
 from super_agent.core import Application, UserError
+from tests.p1_test_paths import git_temporary_directory
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -87,7 +88,7 @@ class ComputeStateEnvSeparationTests(unittest.TestCase):
                 control.close()
 
     def test_portable_workspace_snapshot_restores_changes_when_previous_worktree_deleted(self):
-        with TemporaryDirectory(prefix="sa-sep-snap-") as tmp:
+        with git_temporary_directory(prefix="sa-sep-snap-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)
