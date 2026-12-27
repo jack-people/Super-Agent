@@ -91,7 +91,8 @@ class Access:
         if not self.loopback(peer) or not self.app.engine.config.local_dashboard_access:
             return False
         if path in ("/api/status", "/api/dependencies", "/api/route-traces", "/api/events", "/api/sidebar/delete",
-                    "/api/settings/tokens", "/api/settings/models", "/api/settings/model-library"):
+                    "/api/settings/tokens", "/api/settings/models", "/api/settings/model-library",
+                    "/api/settings/advanced"):
             return True
         if path == "/api/receipts" or path.startswith("/api/receipts/"):
             return True

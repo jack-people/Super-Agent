@@ -3,7 +3,11 @@ class UserError(ValueError):
     pass
 
 
-class ModelSettingsConflict(UserError):
+class SettingsConflict(UserError):
+    """A settings write was based on a stale revision or raced another writer."""
+
+
+class ModelSettingsConflict(SettingsConflict):
     """The submitted model settings are based on an obsolete snapshot."""
 
 

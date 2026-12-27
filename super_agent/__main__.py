@@ -55,6 +55,8 @@ def main():
     parser.add_argument("--database-url", default=os.environ.get("SUPER_AGENT_DATABASE_URL"), help="optional PostgreSQL DSN; defaults to local SQLite")
     parser.add_argument("--windows-startup-check", choices=("prepare", "recheck"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    # Do not forward the administrator credential to child processes or tools.
+    admin = os.environ.pop("SUPER_AGENT_ADMIN_TOKEN", "")
     app = server = external = feishu_process = stop_event = None
     stopping = threading.Event()
     try:
@@ -150,6 +152,10 @@ def main():
                 external.handle_request()
             return
         app = Application(args.state_dir, config, database_url=args.database_url, start_in_simulation=args.config is None)
+        if role in DASHBOARD:
+            from .web_api.advanced import AdvancedSettings
+            app.advanced = AdvancedSettings(config_path or local_config, values, args.role, args.api_v1_port,
+                                            admin=admin if admin != token else "")
         if role == "consumer":
             app.start()
             print(f"{product} | CONSUMER | role=consumer | Backend: {app.store.backend}", flush=True)

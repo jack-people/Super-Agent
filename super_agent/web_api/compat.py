@@ -29,6 +29,24 @@ def evaluate(request: Request, data: dict) -> dict:
     return operations.evaluate(request.app.state.runtime, data)
 
 
+def _advanced(request, response, data=None):
+    from .advanced import handle
+    response.status_code, result = handle(
+        request.app.state.runtime, request.state.loopback and request.state.authorized,
+        request.headers.getlist("x-super-agent-admin"), data)
+    return result
+
+
+@router.get("/settings/advanced")
+def advanced(request: Request, response: Response) -> dict:
+    return _advanced(request, response)
+
+
+@router.post("/settings/advanced")
+def save_advanced(request: Request, response: Response, data: dict) -> dict:
+    return _advanced(request, response, data)
+
+
 @router.get("/settings/models", response_model=schema.ModelSettings)
 def models(request: Request) -> dict:
     from ..model_management import settings

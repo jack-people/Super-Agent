@@ -7,6 +7,107 @@ Super-Agent is a self-hosted assistant for engineering tasks. Send a request in 
 
 [Quick start](#quick-start) · [Real execution](#real-execution) · [Context and memory](#context-and-memory) · [Delivery and recovery](#delivery-and-recovery) · [Deployment](#deployment) · [中文指南](docs/quickstart.zh-CN.md)
 
+## Dashboard tour
+
+[Watch the 75-second demo (MP4)](docs/media/workbench.mp4) · [Workspace](docs/media/workspace.png) · [Review a diff](docs/media/diff.png) · [Advanced settings](docs/media/advanced.png)
+
+[![Select a project, inspect deliverables and review a configuration change](docs/media/tour.gif)](docs/media/workbench.mp4)
+
+Choose a project in the sidebar. Press `Alt N` to start a chat or `Ctrl K` / `⌘ K` to find a previous task. Review files, diffs, previews and test results before accepting a delivery. The pulse icon opens the service overview.
+
+These 27 screenshots and the recording use a locally running, isolated dashboard with sample projects, tasks, model entries, a simulated folder picker and offline sandbox test records. The diff uses a temporary Git repository. Configuration writes affect only the demo instance.
+
+<details>
+<summary>Workspace and projects · 8</summary>
+
+| New chat | Light theme |
+| --- | --- |
+| [![New chat](docs/media/workspace.png)](docs/media/workspace.png) | [![Light theme](docs/media/light.png)](docs/media/light.png) |
+
+| Project menu | Open a local workspace |
+| --- | --- |
+| [![Project menu](docs/media/project-menu.png)](docs/media/project-menu.png) | [![Open a local workspace](docs/media/project.png)](docs/media/project.png) |
+
+| Active tasks | Needs attention |
+| --- | --- |
+| [![Active tasks](docs/media/running.png)](docs/media/running.png) | [![Needs attention](docs/media/waiting.png)](docs/media/waiting.png) |
+
+| Task ready for review | Progress query |
+| --- | --- |
+| [![Task ready for review](docs/media/conversation.png)](docs/media/conversation.png) | [![Progress query](docs/media/answer.png)](docs/media/answer.png) |
+
+</details>
+
+<details>
+<summary>Delivery and history · 7</summary>
+
+| Delivery files | Code changes |
+| --- | --- |
+| [![Delivery files](docs/media/files.png)](docs/media/files.png) | [![Code changes](docs/media/diff.png)](docs/media/diff.png) |
+
+| Isolated preview | Test history |
+| --- | --- |
+| [![Isolated preview](docs/media/preview.png)](docs/media/preview.png) | [![Test history](docs/media/checks.png)](docs/media/checks.png) |
+
+| Task timeline | Thread timeline |
+| --- | --- |
+| [![Task timeline](docs/media/timeline.png)](docs/media/timeline.png) | [![Thread timeline](docs/media/thread.png)](docs/media/thread.png) |
+
+
+**Router decisions**
+
+[![Router decisions](docs/media/routing.png)](docs/media/routing.png)
+
+</details>
+
+<details>
+<summary>System settings · 6</summary>
+
+| General | Appearance |
+| --- | --- |
+| [![General](docs/media/general.png)](docs/media/general.png) | [![Appearance](docs/media/appearance.png)](docs/media/appearance.png) |
+
+| Token usage | Models and roles |
+| --- | --- |
+| [![Token usage](docs/media/tokens.png)](docs/media/tokens.png) | [![Models and roles](docs/media/models.png)](docs/media/models.png) |
+
+| Add a model | Service overview |
+| --- | --- |
+| [![Add a model](docs/media/provider.png)](docs/media/provider.png) | [![Service overview](docs/media/activity.png)](docs/media/activity.png) |
+
+</details>
+
+<details>
+<summary>Advanced settings · 4</summary>
+
+| Administrator access | Configuration catalog |
+| --- | --- |
+| [![Administrator access](docs/media/access.png)](docs/media/access.png) | [![Configuration catalog](docs/media/advanced.png)](docs/media/advanced.png) |
+
+| Rate limits | Review changes |
+| --- | --- |
+| [![Rate limits](docs/media/limits.png)](docs/media/limits.png) | [![Review changes](docs/media/changes.png)](docs/media/changes.png) |
+
+</details>
+
+<details>
+<summary>Mobile layout · 2</summary>
+
+| Mobile chat | Mobile settings |
+| --- | --- |
+| [![Mobile chat](docs/media/mobile.png)](docs/media/mobile.png) | [![Mobile settings](docs/media/mobile-settings.png)](docs/media/mobile-settings.png) |
+
+</details>
+
+### Configure the service
+
+Open **系统设置 → 高级功能管理** from the bottom left. Search all 196 `Config` fields by name or key across 13 categories. Reset individual fields, undo edits and review the changes before saving.
+
+1. Advanced access is disabled by default. Set a separate random `SUPER_AGENT_ADMIN_TOKEN` in the service environment before startup. Use 24–256 ASCII letters, digits, hyphens or underscores. Keep it out of Git and separate from the dashboard token.
+2. Bind to `127.0.0.1` and use `config.local.json` or another `*.local.json` file. Enter the admin token in the authorized local dashboard. Locking or closing settings clears the token. Templates are protected. Without a configuration file the first save creates `config.local.json`.
+3. **17 settings apply immediately** in the current process, covering HTTP limits, inbox capacity, selected alert thresholds and model circuit breakers. The other 179 fields are editable online and load on restart. Restart other processes separately. CLI flags and saved executor, model and token overrides can take precedence.
+4. Database URLs, launch flags and secret values stay in the deployment environment. Commands, service endpoints, MCP definitions and registered projects are write-only replacements. Reload and review if the file revision has changed. Display preferences apply only to the current page.
+
 ## Quick start
 
 Use Python 3.10 or later. From the repository root, preferably in a virtual environment, run the following commands.

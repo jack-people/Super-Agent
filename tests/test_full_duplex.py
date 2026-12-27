@@ -17,6 +17,7 @@ from super_agent.config import Config
 from super_agent.adapters.models import CallableModelGateway
 from super_agent.core import Application
 from super_agent.server import make_server
+from tests.p1_test_paths import git_temporary_directory
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -216,7 +217,7 @@ class FullDuplexTests(unittest.TestCase):
                 app.close()
 
     def test_non_blocking_background_job_lifecycle_and_async_thread_callback(self):
-        with TemporaryDirectory(prefix="sa-fd-jobs-") as tmp:
+        with git_temporary_directory(prefix="sa-fd-jobs-") as tmp:
             root = Path(tmp)
             repo = root / "repo"
             _init_git_repo(repo)

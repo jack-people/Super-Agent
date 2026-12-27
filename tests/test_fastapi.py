@@ -64,6 +64,87 @@ class WebTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_admin_config_scope_and_revision_on_both_listeners(self):
+        from dataclasses import fields
+        from super_agent.web_api.advanced import AdvancedSettings
+
+        for kind in ("fastapi", "legacy"):
+            server, runtime = self.launch(kind, local=True)
+            path = runtime.state_dir / "config.local.json"
+            private = secrets.token_hex(20)
+            initial = {"executor_command": [private], "local_dashboard_access": True}
+            path.write_text(json.dumps(initial), encoding="utf-8-sig")
+            route = "/api/settings/advanced"
+            key = secrets.token_hex(24)
+            headers = {"X-Super-Agent-Admin": key}
+            self.assertEqual(self.request(server, route, headers=headers)[0], 403)
+            runtime.advanced = AdvancedSettings(path, initial, "all", admin=key)
+            for bad in ({}, self.auth, {**headers, "Forwarded": "for=127.0.0.1"}):
+                self.assertIn(self.request(server, route, headers=bad)[0], (401, 403))
+                self.assertIn(self.request(server, route, {}, bad)[0], (401, 403))
+            code, view, _ = self.request(server, route, headers=headers)
+            self.assertEqual(code, 200)
+            self.assertNotIn(private, json.dumps(view))
+            self.assertNotIn(key, json.dumps(view))
+            rows = {row["key"]: row for row in view["fields"]}
+            self.assertEqual(set(rows), {f.name for f in fields(Config)})
+            self.assertNotIn("其他", {row["group"] for row in rows.values()})
+            self.assertTrue(rows["runtime_role"]["override"])
+            self.assertTrue(rows["executor_command"]["private"])
+            self.assertTrue(rows["task_timeout"]["nullable"])
+            rev = view["revision"]
+            for change in ({"workers": True}, {"workers": 9}, {"unknown": 42}, {"memory_enabled": 1},
+                           {"http_max_streams": 0}, {"postgres_pool_min_size": 10}, {"executor_command": "cmd"}):
+                self.assertEqual(self.request(server, route, {"revision": rev, "changes": change}, headers)[0], 400)
+            self.assertEqual(json.loads(path.read_text("utf-8-sig")), initial)
+            changes = dict(workers=4, http_max_streams=37, monitor_latency_ms=999, inbox_max_pending=205,
+                           evaluator_thinking=None)
+            payload = {"revision": rev, "changes": changes}
+            code, saved, _ = self.request(server, route, payload, headers)
+            self.assertEqual(code, 200, saved.get("error"))
+            self.assertNotEqual(rev, saved["revision"])
+            self.assertEqual(runtime.traffic.config.http_max_streams, 37)
+            self.assertEqual(runtime.monitor.cfg.monitor_latency_ms, 999)
+            self.assertEqual(runtime.inbox.config.inbox_max_pending, 205)
+            self.assertEqual(runtime.engine.config.workers, 2)
+            self.assertTrue(next(f for f in saved["fields"] if f["key"] == "workers")["differs"])
+            self.assertEqual(self.request(server, route, payload, headers)[0], 409)
+            self.assertEqual(json.loads(path.read_text("utf-8")), initial | changes)
+            path.write_text("{}", encoding="utf-8")
+            payload["revision"] = saved["revision"]
+            self.assertEqual(self.request(server, route, payload, headers)[0], 409)
+            self.assertEqual(path.read_text("utf-8"), "{}")
+
+    def test_admin_atomic_failure_default_file_and_template_protection(self):
+        from super_agent.web_api.advanced import AdvancedSettings, handle
+        with TemporaryDirectory() as directory:
+            key = secrets.token_urlsafe(32)
+            path = Path(directory) / "config.local.json"
+            runtime = Application(Path(directory) / "state", Config())
+            try:
+                runtime.advanced = AdvancedSettings(path, {}, admin=key)
+                self.assertEqual(handle(runtime, True, [key, key])[0], 403)
+                _, snapshot = handle(runtime, True, [key])
+                self.assertFalse(path.exists())
+                changes = {"revision": snapshot["revision"], "changes": {"http_read_per_minute": 333}}
+                original = runtime.traffic.config
+                with patch("super_agent.web_api.advanced.Path.replace", side_effect=PermissionError):
+                    with self.assertRaises(UserError):
+                        handle(runtime, True, [key], changes)
+                self.assertFalse(path.exists())
+                self.assertIs(runtime.traffic.config, original)
+                self.assertEqual(handle(runtime, True, [key], changes)[0], 200)
+                self.assertEqual(json.loads(path.read_text(encoding="utf8")), changes["changes"])
+                self.assertEqual(runtime.traffic.config.http_read_per_minute, 333)
+                sample = Path(directory) / "default.example.json"
+                sample.write_text("{}", encoding="utf8")
+                runtime.advanced = AdvancedSettings(sample, {}, admin=key)
+                with self.assertRaises(UserError):
+                    handle(runtime, True, [key], changes)
+                self.assertEqual(sample.read_text(encoding="utf8"), "{}")
+            finally:
+                runtime.close()
+
     def test_openapi_inventory_and_auth(self):
         server, _ = self.launch(local=True)
         self.assertEqual(self.request(server, "/openapi.json")[0], 401)
@@ -73,7 +154,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 66)
+        self.assertEqual(len(expected), 68)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:

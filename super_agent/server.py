@@ -18,7 +18,7 @@ from .web_api.access import Access, SECURITY_HEADERS, body_length, boundary_erro
 from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
 from .core import Application, UserError
-from .domain.errors import DatabaseUnavailable, ModelSettingsConflict
+from .domain.errors import DatabaseUnavailable, SettingsConflict
 
 
 _PICKER_LOCK = threading.Lock()
@@ -198,6 +198,11 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         self.send(401, {"error": "authentication required"})
                         return
                     self.send(200, queries.traces(app))
+                elif path == "/api/settings/advanced":
+                    from .web_api.advanced import handle
+                    peer = direct_peer(self.headers, self.client_address[0])
+                    allowed = access.loopback(peer) and (self.local_dashboard(path) or self.is_authenticated())
+                    self.send(*handle(app, allowed, self.headers.get_all("X-Super-Agent-Admin", [])))
                 elif path == "/api/settings/models":
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})
@@ -349,6 +354,11 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 if path == "/api/auth/logout":
                     self.send(200, {"authenticated": False}, extra_headers=[("Set-Cookie", access.session_cookie_header(clear=True))])
                     return
+                if path == "/api/settings/advanced":
+                    from .web_api.advanced import handle
+                    peer = direct_peer(self.headers, self.client_address[0])
+                    self.send(*handle(app, access.loopback(peer), self.headers.get_all("X-Super-Agent-Admin", []), data))
+                    return
                 if path in ("/api/settings/model-library", "/api/settings/models",
                             "/api/settings/tokens", "/api/settings/executor-mode"):
                     self.send(200, operations.settings(app, path.rsplit("/", 1)[1], data))
@@ -457,7 +467,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         self.send(404, {"error": "not found"})
                 else:
                     self.send(404, {"error": "not found"})
-            except (ReceiptConflict, ModelSettingsConflict) as exc:
+            except (ReceiptConflict, SettingsConflict) as exc:
                 self.send(409, {"error": access.error_message(exc)})
             except ReceiptUnavailable:
                 self.send(404, {"error": "receipt not found"})

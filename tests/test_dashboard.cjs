@@ -232,6 +232,18 @@ function mountDashboard(initialAuthed, options = {}) {
 
   async function fetch(url, fetchOptions = {}) {
     if (options.requests) options.requests.push(url);
+    if (url === '/api/settings/advanced') {
+      if (fetchOptions.headers['X-Super-Agent-Admin'] !== options.admin) return result({error:'locked'},403);
+      if (fetchOptions.body) {
+        const payload = JSON.parse(fetchOptions.body);
+        posts.push({url,payload});
+        if (payload.revision !== 'one') return result({error:'stale'},409);
+      }
+      return result({revision:'one',file:'config.local.json',fields:[
+        {key:'workers', title:'并发', group:'服务', value:2, default:2, kind:'int', live:false},
+        {key:'http_read_per_minute', title:'读取', group:'限流', value:300, default:1200, kind:'int', live:true}
+      ]});
+    }
     if (fetchOptions.method === 'POST') {
       const payload = JSON.parse(fetchOptions.body);
       if (!status.authenticated) return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
@@ -1054,6 +1066,41 @@ async function scenario(test, run) {
     await first.click();
     assert.equal(get('settings').open, false);
     assert.ok(contains(get('detail-body'), '12,050 Token · 输入 12,000 · 输出 50 · 1 次请求未确认'));
+  });
+  await scenario('workspace_and_advanced_settings', async () => {
+    const admin = 'demo'.repeat(8);
+    const page = mountDashboard(true, {admin, projects:[{id:'atlas',display_name:'Atlas',status:'active'}]});
+    await page.settle();
+    const get = id => page.elements.get(id);
+    await get('project-list').children[0].click();
+    assert.equal(get('project-select').value,'atlas');
+    await get('nav-settings').click();
+    assert.equal(get('general-pane').hidden,false);
+    await get('tab-advanced').click();
+    assert.equal(get('advanced-pane').hidden,false);
+    get('admin-input').value = admin;
+    await get('admin-form').requestSubmit();
+    await page.settle();
+    assert.equal(get('admin-input').value,'');
+    const rows = () => get('config-results').querySelectorAll('.config-row');
+    assert.equal(rows().length,2);
+    const workers = rows()[0].querySelector('.field-controls').children[0];
+    workers.value = '2.5';
+    await workers.fire('input');
+    assert.equal(get('config-review').disabled,true);
+    workers.value = '4';
+    await workers.fire('input');
+    get('config-find').value = '读取';
+    await get('config-find').fire('input');
+    assert.equal(rows().length,1);
+    assert.equal(get('config-review').disabled,false);
+    await get('config-review').click();
+    assert.equal(get('confirm-changes').open,true);
+    await get('config-save').click();
+    assert.deepEqual(page.posts.at(-1).payload,{revision:'one',changes:{workers:4}});
+    await get('settings-close').click();
+    assert.equal(rows().length,0);
+    assert.equal(get('config-editor').hidden,true);
   });
   await scenario('legacy_settings', async () => {
     const page = mountDashboard(true, {oldServer:true});

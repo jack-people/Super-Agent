@@ -14,7 +14,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 from ..application.inbox import ReceiptConflict, ReceiptUnavailable
-from ..domain.errors import DatabaseUnavailable, ModelSettingsConflict, UserError
+from ..domain.errors import DatabaseUnavailable, SettingsConflict, UserError
 from ..domain.events import validate_event
 from . import compat, dashboard, work, stream, timeline
 from .access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
@@ -49,7 +49,7 @@ class Boundary:
             return error(403, refusal)
         if any(len(headers.getlist(key)) > 1 for key in (
                 "host", "origin", "sec-fetch-site", "content-length", "content-type",
-                "x-super-agent-token", "cookie", "x-hub-signature-256", "x-github-delivery", "x-github-event")):
+                "x-super-agent-token", "x-super-agent-admin", "cookie", "x-hub-signature-256", "x-github-delivery", "x-github-event")):
             return error(400, "ambiguous request headers")
         if b"%2f" in request.scope.get("raw_path", b"").lower():
             return error(404, "not found")
@@ -135,7 +135,7 @@ class Boundary:
             return
         except asyncio.TimeoutError:
             response = error(400, "incomplete request body")
-        except (ReceiptConflict, ModelSettingsConflict) as exc:
+        except (ReceiptConflict, SettingsConflict) as exc:
             response = error(409, self.access.error_message(exc))
         except ReceiptUnavailable:
             response = error(404, "receipt not found")

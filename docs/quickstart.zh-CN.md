@@ -6,6 +6,107 @@ Super-Agent 是一个可自托管的工程助手。你可以在网页或飞书�
 
 [快速开始](#快速开始) · [启动已配置的服务](#启动已配置的服务) · [真实执行](#真实执行) · [上下文与记忆](#上下文与记忆) · [交付与恢复](#交付与恢复) · [部署与运维](#部署与运维)
 
+## 工作台演示
+
+[观看 75 秒操作录屏（MP4）](media/workbench.mp4) · [新对话](media/workspace.png) · [代码变更](media/diff.png) · [高级功能管理](media/advanced.png)
+
+[![切换项目、核对交付文件和修改配置的操作预览](media/tour.gif)](media/workbench.mp4)
+
+从侧栏选择项目，用 `Alt N` 开始对话，用 `Ctrl K` 或 `⌘ K` 查找历史任务。待验收时可以逐文件核对变更、预览页面、查看测试记录，再决定验收或要求修改。点击右上角的脉冲图标查看运行概览。
+
+以下 27 张截图和录屏来自隔离运行的本地 Web 服务。项目、任务、模型条目、目录选择和沙箱测试记录使用演示数据。代码差异来自临时 Git 仓库，配置更改只写入演示实例。
+
+<details>
+<summary>工作台与项目 · 8</summary>
+
+| 新对话 | 浅色外观 |
+| --- | --- |
+| [![新对话](media/workspace.png)](media/workspace.png) | [![浅色外观](media/light.png)](media/light.png) |
+
+| 项目菜单 | 打开本地工作区 |
+| --- | --- |
+| [![项目菜单](media/project-menu.png)](media/project-menu.png) | [![打开本地工作区](media/project.png)](media/project.png) |
+
+| 执行中 | 待处理 |
+| --- | --- |
+| [![执行中](media/running.png)](media/running.png) | [![待处理](media/waiting.png)](media/waiting.png) |
+
+| 待验收任务 | 进度查询 |
+| --- | --- |
+| [![待验收任务](media/conversation.png)](media/conversation.png) | [![进度查询](media/answer.png)](media/answer.png) |
+
+</details>
+
+<details>
+<summary>交付与追踪 · 7</summary>
+
+| 交付文件 | 代码变更 |
+| --- | --- |
+| [![交付文件](media/files.png)](media/files.png) | [![代码变更](media/diff.png)](media/diff.png) |
+
+| 隔离预览 | 测试记录 |
+| --- | --- |
+| [![隔离预览](media/preview.png)](media/preview.png) | [![测试记录](media/checks.png)](media/checks.png) |
+
+| 本轮交互 | 整个话题 |
+| --- | --- |
+| [![本轮交互](media/timeline.png)](media/timeline.png) | [![整个话题](media/thread.png)](media/thread.png) |
+
+
+**路由追踪**
+
+[![路由追踪](media/routing.png)](media/routing.png)
+
+</details>
+
+<details>
+<summary>系统设置 · 6</summary>
+
+| 常规 | 外观 |
+| --- | --- |
+| [![常规](media/general.png)](media/general.png) | [![外观](media/appearance.png)](media/appearance.png) |
+
+| Token 与用量 | 模型管理 |
+| --- | --- |
+| [![Token 与用量](media/tokens.png)](media/tokens.png) | [![模型管理](media/models.png)](media/models.png) |
+
+| 添加模型 | 运行概览 |
+| --- | --- |
+| [![添加模型](media/provider.png)](media/provider.png) | [![运行概览](media/activity.png)](media/activity.png) |
+
+</details>
+
+<details>
+<summary>高级功能管理 · 4</summary>
+
+| 管理员解锁 | 配置目录 |
+| --- | --- |
+| [![管理员解锁](media/access.png)](media/access.png) | [![配置目录](media/advanced.png)](media/advanced.png) |
+
+| 限流设置 | 保存前核对 |
+| --- | --- |
+| [![限流设置](media/limits.png)](media/limits.png) | [![保存前核对](media/changes.png)](media/changes.png) |
+
+</details>
+
+<details>
+<summary>手机布局 · 2</summary>
+
+| 新对话 | 高级功能管理 |
+| --- | --- |
+| [![新对话](media/mobile.png)](media/mobile.png) | [![高级功能管理](media/mobile-settings.png)](media/mobile-settings.png) |
+
+</details>
+
+### 管理启动配置
+
+在左下角进入 **系统设置 → 高级功能管理**。可按中文名或配置键搜索全部 196 个 `Config` 字段，筛选 13 个分类，恢复默认值或撤销单项修改。保存前会列出新旧值和生效范围。
+
+1. 在服务进程环境中设置独立的 `SUPER_AGENT_ADMIN_TOKEN`，使用随机生成的 24 至 256 位字母、数字、短横线或下划线。请勿与控制台令牌共用，也不要写入仓库。默认关闭高级管理。
+2. 使用本机 `127.0.0.1` 监听和 `config.local.json` 或其他 `*.local.json` 配置启动。保留原有控制台授权，另在页面输入管理员令牌。关闭设置或锁定后页面清除令牌。示例模板受保护，无指定文件时首次保存会创建 `config.local.json`。
+3. **17 项支持即时生效**，包括本进程的 HTTP 限流、收件箱容量、部分告警阈值和模型熔断。其余 179 项可在线编辑，重启对应服务后读取。多进程部署须分别重启其他实例。命令行参数、已保存执行模式和模型、Token 专用设置可能覆盖启动值。
+4. 页面仅处理启动配置。数据库连接串、启动参数和环境密钥仍由部署环境管理。命令、外部服务地址、MCP 服务和注册项目仅支持整项替换，原值不会回显。文件版本冲突时请重新加载并核对。外观与显示偏好仅保留在当前页面。
+
 ## 快速开始
 
 准备 Python 3.10 或更高版本。在包含 `super_agent/` 的目录中，建议使用虚拟环境运行以下命令。
