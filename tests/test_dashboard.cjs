@@ -304,6 +304,10 @@ function mountDashboard(initialAuthed, options = {}) {
         return result({ status: task.status });
       }
       if (url === '/api/events') {
+        if (options.refuseOnce) {
+          options.refuseOnce = false;
+          return result({error:'测试请求被拒绝'}, 400);
+        }
         const existing = receiptsByExternal.get(payload.external_id);
         if (existing) return result(receiptView(existing, true), 202);
         const receipt = createReceipt(payload, fetchOptions.headers);
@@ -645,16 +649,17 @@ async function scenario(test, run) {
 
   await scenario('requirement_cards', async () => {
     const label = 'V3-0123456789';
-    function mountReport(questions) {
+    function mountReport(questions, options = {}) {
       const report = {title:'需求分析报告', label, goal:'导出数据', current:'已有数据', scope:'本地', delivery:'文件',
         questions, requirements:[{id:'REQ01',text:'选择格式'},{id:'REQ02',text:'包含摘要'}],
         criteria:[{id:'AC01',requirement:'REQ01',method:'test',verify:'点击导出',expected:'可以打开文件'}]};
       const text = '需求分析报告 ' + label + (questions.length ? '' : '\n通过请回复「确认需求 ' + label + '」。');
       const ev = {thread_id:'th-1',actor:'local-user',source:'manual',decision:'clarify',
         text:'导出',clarification_prompt:text,requirement_report:report};
-      return mountDashboard(true, {history:{state:{conversation:'task-1'},replaceState(s){ this.state=s; }},
+      return mountDashboard(true, {...options,history:{state:{conversation:'task-1'},replaceState(s){ this.state=s; }},
         initialThreads:[{id:'th-1', external_key:'web:card', title:'导出', status:'awaiting_clarification', has_tasks:true}],
-        initialTasks:[{id:'task-1',thread_id:'th-1',actor:'local-user',status:'ready_for_review',event_id:'ev-1'}],
+        initialTasks:[{id:'task-1',thread_id:'th-1',actor:'local-user',status:'ready_for_review',event_id:'ev-1',
+          project_id:options.projects?.[0].id}],
         initialEvents:[{seq:1,thread_id:'th-1',task_id:'task-1',decision:'accepted',text:'原任务'},
           {...ev,seq:2}, {...ev,seq:3}]});
     }
@@ -698,14 +703,14 @@ async function scenario(test, run) {
     await pages[2].click();
     visible(2);
     await choose(cards[2], 1);
-    visible(2);
+    assert.equal(page.posts.length, 0, 'a skipped question blocks sending');
     assert.ok(button.disabled);
-    await prev.click();
     visible(1);
     const custom = cards[1].querySelector('.report-input');
     custom.value = '月报';
     await custom.fire('input');
     visible(1);
+    assert.equal(page.posts.length, 0, 'free typing does not send');
     await next.click();
     visible(2);
     await prev.click();
@@ -713,13 +718,8 @@ async function scenario(test, run) {
     checks[1].checked = false;
     await checks[1].fire('change');
     assert.equal(button.disabled, false);
-    await button.click();
     assert.equal(page.posts.length, 0);
-    assert.match(field.value, /输出格式？　文本/);
-    assert.match(field.value, /月报/);
-    assert.match(field.value, /　仅保留选中列/);
-    assert.match(field.value, /REQ02 包含摘要/);
-    assert.ok(field.value.endsWith('已有草稿'));
+    assert.equal(field.value, '已有草稿');
     await pages[0].click();
     visible(0);
     await choose(cards[0], 2);
@@ -729,15 +729,21 @@ async function scenario(test, run) {
     other.value = '图片';
     await other.fire('input');
     visible(0);
+    assert.equal(page.posts.length, 0, 'custom input waits for completion');
     await button.click();
-    assert.equal(field.value.split(label).length, 2);
-    assert.match(field.value, /输出格式？　图片/);
-    assert.doesNotMatch(field.value, /输出格式？　文本/);
-    assert.equal(page.posts.length, 0);
-    field.value = '手动修改的回复';
     await button.click();
-    assert.equal(field.value, '手动修改的回复');
-    assert.equal(page.posts.length, 0);
+    await page.settle();
+    assert.equal(page.posts.length, 1);
+    const sent = page.posts[0].payload;
+    assert.equal(sent.kind, 'comment');
+    assert.equal(sent.thread_key, 'web:card');
+    assert.equal(sent.text.split(label).length, 2);
+    assert.match(sent.text, /输出格式？　图片/);
+    assert.match(sent.text, /月报/);
+    assert.match(sent.text, /　仅保留选中列/);
+    assert.match(sent.text, /REQ02 包含摘要/);
+    assert.doesNotMatch(sent.text, /已有草稿|输出格式？　文本/);
+    assert.equal(field.value, '已有草稿');
 
     const earlier = mountReport(['保留几天？建议保留七天。', '启用导出，还是关闭？ 如果启用，应用默认格式，还是选择格式？']);
     await earlier.settle();
@@ -748,15 +754,15 @@ async function scenario(test, run) {
     assert.ok(contains(prompts[2], '不适用'));
     await choose(prompts[0], 0);
     await choose(prompts[1], 1);
+    assert.equal(earlier.posts.length, 0);
     await choose(prompts[2], 2);
-    assert.equal(prompts[2].hidden, false);
+    await earlier.settle();
     assert.equal(earlier.elements.get('task-text').value, '');
-    assert.equal(earlier.posts.length, 0);
-    await form.querySelector('.report-submit').click();
-    const composed = earlier.elements.get('task-text').value;
+    assert.equal(earlier.posts.length, 1);
+    const composed = earlier.posts[0].payload.text;
     assert.match(composed, /采用建议（建议保留七天。）/);
+    assert.match(composed, /　关闭/);
     assert.match(composed, /　不适用/);
-    assert.equal(earlier.posts.length, 0);
 
     const single = mountReport(['是否导出？']);
     await single.settle();
@@ -764,8 +770,59 @@ async function scenario(test, run) {
     assert.equal(only.querySelector('.report-nav'), null);
     assert.equal(only.querySelector('.report-item').hidden, false);
     await choose(only.querySelector('.report-item'), 0);
-    assert.equal(only.querySelector('.report-item').hidden, false);
-    assert.equal(only.querySelector('.report-submit').disabled, false);
+    await single.settle();
+    assert.equal(single.posts.length, 1);
+    assert.match(single.posts[0].payload.text, /是否导出？　是/);
+
+    const retry = mountReport(['是否导出？'], {refuseOnce:true,
+      projects:[{id:'proj-a',display_name:'项目 A',status:'active'}]});
+    await retry.settle();
+    const retryCard = retry.elements.get('detail-body').querySelector('.report-item');
+    await choose(retryCard, 0);
+    await retry.settle();
+    assert.match(retry.elements.get('submit-error').textContent, /HTTP 400/);
+    assert.match(retry.elements.get('task-text').value, /是否导出？　是/);
+    assert.equal(retry.posts.length, 0);
+    await choose(retryCard, 1);
+    await retry.settle();
+    assert.equal(retry.posts.length, 1);
+    assert.equal(retry.posts[0].payload.project_id, 'proj-a');
+    assert.match(retry.posts[0].payload.text, /是否导出？　否/);
+    assert.equal(retry.elements.get('task-text').value, '');
+
+    const typed = mountReport(['是否导出？']);
+    await typed.settle();
+    const card = typed.elements.get('detail-body').querySelector('.report-item');
+    await choose(card, 2);
+    const input = card.querySelector('.report-input');
+    input.value = '导出一部分';
+    await input.fire('input');
+    const enter = overrides => input.events.keydown({key:'Enter',preventDefault(){},...overrides});
+    enter({isComposing:true});
+    enter({shiftKey:true});
+    assert.equal(typed.posts.length, 0);
+    enter();
+    await typed.settle();
+    assert.equal(typed.posts.length, 1);
+    assert.match(typed.posts[0].payload.text, /导出一部分/);
+
+    const limited = mountReport(['请输入标题。']);
+    await limited.settle();
+    const limitedForm = limited.elements.get('detail-body').querySelector('.report-panel');
+    const longAnswer = limitedForm.querySelector('.report-input');
+    longAnswer.value = '字'.repeat(12000);
+    await longAnswer.fire('input');
+    await limitedForm.querySelector('.report-submit').click();
+    assert.equal(limited.posts.length, 0);
+    assert.match(limitedForm.querySelector('.report-hint').textContent, /超过消息长度/);
+    longAnswer.value = '月报';
+    await longAnswer.fire('input');
+    for (const check of limitedForm.querySelectorAll('.report-check')) {
+      check.checked = false;
+      await check.fire('change');
+    }
+    longAnswer.events.keydown({key:'Enter', preventDefault(){}});
+    assert.equal(limited.posts.length, 0, 'empty scope must not send');
 
     const ready = mountReport([]);
     await ready.settle();

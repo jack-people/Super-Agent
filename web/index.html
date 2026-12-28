@@ -1684,7 +1684,7 @@ dialog::backdrop{background:#11131842}
         item.status = 'processing';
         schedulePendingPoll(0);
       } else {
-        await finishPending(item, { decision: 'error', error: err && err.message ? err.message : '发送失败' });
+        await finishPending(item, { decision: 'error', project_id: item.projectId, error: err.message || '发送失败' });
       }
     }
   }
@@ -3823,7 +3823,7 @@ dialog::backdrop{background:#11131842}
   }
 
   let questionSequence = 0;
-  function answerCard(question, index, update) {
+  function answerCard(question, index, update, finishAnswer) {
     const item = node('div', undefined, 'report-item');
     const title = node('h4', undefined, 'report-title');
     const group = 'report-question-' + (++questionSequence);
@@ -3868,7 +3868,7 @@ dialog::backdrop{background:#11131842}
           custom.hidden = option !== null;
           update();
           if (option === null) custom.focus();
-          else card.advance?.();
+          else finishAnswer(card);
         });
         label.append(radio, node('span', option ?? '自定义'));
         choices.append(label);
@@ -3876,6 +3876,11 @@ dialog::backdrop{background:#11131842}
       item.append(choices);
     }
     custom.addEventListener('input', update);
+    custom.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+      event.preventDefault();
+      if (!event.repeat && custom.value.trim()) finishAnswer(card);
+    });
     item.append(custom);
     return card;
   }
@@ -3900,7 +3905,7 @@ dialog::backdrop{background:#11131842}
       page.title = q.title;
       page.addEventListener('click', () => show(i));
       q.page = page;
-      q.advance = () => show(i + 1);
+      q.advance = () => show(i + 1 < questions.length ? i + 1 : questions.findIndex(other => !other.answer()));
       pages.append(page);
       stack.append(q.item);
     }
@@ -3965,11 +3970,11 @@ dialog::backdrop{background:#11131842}
 
     const answered = node('span');
     answered.setAttribute('aria-live','polite');
-    const questions = report.questions.flatMap(questionParts).map((question,i) => answerCard(question, i, update));
+    const questions = report.questions.flatMap(questionParts).map((question,i) => answerCard(question, i, update, finishAnswer));
     if (questions.length) {
       const prompts = node('div', undefined, 'report-prompts');
       const counter = node('div', undefined, 'report-counter');
-      counter.append(node('strong', '请逐项选择'), answered);
+      counter.append(node('strong', '请逐项选择，答完自动发送'), answered);
       prompts.append(counter);
       appendQuestionStack(prompts, questions);
       panel.append(prompts);
@@ -3992,6 +3997,11 @@ dialog::backdrop{background:#11131842}
     const removed = () => requirements.filter(r => !r.checkbox.checked);
     const canConfirm = () => !questions.length && !removed().length && approval === '确认需求 ' + report.label;
     let previous = '';
+    // Only an explicit answer can send. Rendering, typing and polling merely update progress.
+    function finishAnswer(card) {
+      if (submit.disabled) card.advance?.();
+      else submitReport();
+    }
     function update() {
       let n = 0;
       for (const [i,q] of questions.entries()) {
@@ -4008,15 +4018,17 @@ dialog::backdrop{background:#11131842}
       const kept = requirements.length - removed().length;
       count.textContent = '已选 ' + kept + ' / ' + requirements.length;
       const confirm = canConfirm();
-      submit.textContent = confirm ? '确认需求并开始执行' : '填入回复';
+      submit.textContent = confirm ? '确认需求并开始执行' : questions.length ? '完成回答' : '填入回复';
       submit.disabled = !kept || n < questions.length || (!confirm && !questions.length && !removed().length);
+      submit.hidden = questions.length > 0 && submit.disabled;
       hint.textContent = !kept ? '请至少保留一项需求。'
         : confirm ? '取消勾选可调整本轮需求。'
         : n < questions.length ? '还有 ' + (questions.length - n) + ' 项待回答。'
+        : questions.length ? '按回车或点击「完成回答」发送全部答案。'
         : '填入后可编辑，发送后将更新需求报告。';
     }
-    submit.addEventListener('click', () => {
-      if (submit.disabled || panel.isConnected === false || !isAuthed()) return;
+    function submitReport() {
+      if (submit.disabled || panel.isConnected === false || !isAuthed() || pendingForThread(state.detailBundle?.thread).length) return;
       const field = $('task-text');
       if (canConfirm()) {
         if (field.value.trim()) {
@@ -4036,6 +4048,32 @@ dialog::backdrop{background:#11131842}
         for (const {req} of removed()) lines.push(req.id + ' ' + req.text);
       }
       const reply = lines.join('\n');
+      if (questions.length) {
+        if (reply.length > 12000) {
+          hint.textContent = '答案超过消息长度限制，请精简后再完成回答。';
+          return;
+        }
+        // The normal form consumes its value synchronously. Never send unrelated draft text.
+        let draft = field.value;
+        try {
+          field.value = reply;
+          controls();
+          if ($('submit-task').disabled) {
+            hint.textContent = '当前无法发送，请检查连接和权限后重试。';
+            return;
+          }
+          $('new-task-form').requestSubmit();
+          // Don't restore a failed reply after it was successfully queued for retry.
+          if (!field.value && draft === previous) draft = '';
+          previous = reply;
+        } finally {
+          field.value = draft;
+          autoSizeComposer();
+          saveDraft();
+          controls();
+        }
+        return;
+      }
       if (previous && field.value.trim() && !field.value.startsWith(previous)) {
         hint.textContent = '回复已手动编辑，请核对或清空后再填入。';
         field.focus();
@@ -4053,7 +4091,8 @@ dialog::backdrop{background:#11131842}
       controls();
       field.focus();
       hint.textContent = '选择已填入，核对后点击发送。';
-    });
+    }
+    submit.addEventListener('click', submitReport);
     update();
     return panel;
   }
