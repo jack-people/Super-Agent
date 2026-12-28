@@ -5,10 +5,12 @@ from pathlib import Path
 import shutil
 import threading
 from time import monotonic
+import uuid
 
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..infrastructure import operational_metrics
+from ..infrastructure.interactions import record
 from ..runtime import delivery_storage as assets
 from ..infrastructure.dependency_probe import DOCKER, MODEL_SERVICE, OPENSANDBOX
 
@@ -37,13 +39,30 @@ class ServiceMonitor:
 
     def start(self):
         if not self.thread:
+            self._record_changes(["service.started"])
             self.thread = threading.Thread(target=self._loop, name="service-monitor", daemon=True)
             self.thread.start()
 
     def close(self):
+        if self.stop.is_set():
+            return
         self.stop.set()
         if self.thread:
             self.thread.join(timeout=2)
+            self._record_changes(["service.stopped"])
+
+    def _record_changes(self, kinds):
+        """Only journal transitions, never probe data, error text or credentials."""
+        if not kinds:
+            return
+        try:
+            with self.app.store.tx() as db:
+                for kind in kinds:
+                    record(db, source="service_monitor", key=uuid.uuid4().hex,
+                           kind=kind + "." + self.role, repository=self.cfg.repository)
+        except Exception:
+            # A database outage must not prevent the monitor from publishing its live state.
+            self.app.traffic.count("journal_write_failures")
 
     def _loop(self):
         while not self.stop.is_set():
@@ -117,6 +136,8 @@ class ServiceMonitor:
         for item in transitions:
             logger.warning("service_alert code=%s severity=%s state=%s",
                            item["code"], item["severity"], item["state"])
+        if self.thread and not issues.keys() & {"database_unavailable", "database_pressure", "schema_mismatch"}:
+            self._record_changes(["alert." + a["state"] + "." + a["code"] for a in transitions])
 
     def refresh(self):
         issues = {}

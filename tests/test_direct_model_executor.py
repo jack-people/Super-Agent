@@ -385,6 +385,21 @@ class DirectModelExecutorTests(unittest.TestCase):
                     self.assertIn("28 秒", blocked["clarification_prompt"])
                     self.assertIn("HTTP 402", blocked["clarification_prompt"])
                     self.assertNotIn(marker, str(blocked))
+                    from super_agent.application.log_center import read
+                    logs = read(app, {"category": ["model"], "problems": ["1"]}, sign=None)
+                    self.assertNotIn(marker, str(logs))
+                    self.assertNotIn(request["text"], str(logs))
+                    pause, denied = logs["items"]
+                    self.assertEqual(denied["code"], "HTTP 402")
+                    self.assertIn("余额", denied["advice"])
+                    self.assertEqual((pause["attempt"], pause["status"]), (0, "blocked"))
+                    self.assertIn("28 秒", pause["reason"])
+                    self.assertIn("此前收到 HTTP 402", pause["reason"])
+                    self.assertNotIn("code", pause)
+                    event_id = app.store.thread(first["thread_id"])["events"][-1]["id"]
+                    related = read(app, {"event_id": [event_id]}, sign=None)["items"]
+                    self.assertEqual([i for i in related if i["category"] == "model"], [pause])
+                    self.assertTrue(any(i["category"] == "route" and i["problem"] for i in related))
                     self.assertEqual(send.call_count, 1)
                     self.assertEqual(app.store.tasks(), [])
 

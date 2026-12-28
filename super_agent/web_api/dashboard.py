@@ -49,6 +49,14 @@ def dependencies(request: Request) -> dict:
     return request.app.state.runtime.dependency_probe.snapshot()
 
 
+@router.get("/api/logs")
+def logs(request: Request) -> dict:
+    from ..application.log_center import read
+    params = request.query_params
+    return read(request.app.state.runtime, {k: params.getlist(k) for k in params},
+                sign=request.app.state.access.cursor_tag)
+
+
 @router.get("/api/route-traces")
 def traces(request: Request) -> dict[str, list[dict]]:
     return queries.traces(request.app.state.runtime)

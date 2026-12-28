@@ -78,6 +78,32 @@ class ServerCase:
 
 
 class JournalContract(ServerCase):
+    def test_log_scope_filters_and_revocation(self):
+        self.project()
+        rid, _, task = self.submit(project_id=self.tag)
+        other, _, outsider = self.submit(actor="bob")
+        self.assertEqual(self.request("/api/logs?trace_id=" + other)["items"], [])
+        self.assertEqual(self.request("/api/logs?task_id=" + outsider)["items"], [])
+        path = "/api/logs?project_id=" + self.tag + "&days=1&limit=1"
+        first = self.request(path)
+        self.assertEqual(first["projects"], [{"id": self.tag, "name": "Test"}])
+        self.assertEqual(first["items"][0]["trace_id"], rid)
+        cursor = first["next_cursor"]
+        self.assertTrue(cursor)
+        second = self.request(path + "&cursor=" + cursor)
+        self.assertNotEqual(first["items"], second["items"])
+        self.request(path + "&category=route&cursor=" + cursor, code=400)
+        self.request(path + "&cursor=" + cursor[:-1] + ("1" if cursor[-1] == "0" else "0"), code=400)
+        trace = self.request("/api/logs?category=route&task_id=" + task)["items"]
+        self.assertEqual(len(trace), 1)
+        self.assertEqual(trace[0]["task_id"], task)
+        self.assertTrue(trace[0]["candidates"])
+        self.assertNotIn("Add protocol tests", str(trace))
+        self.revoke()
+        self.assertEqual(self.request(path + "&cursor=" + cursor)["items"], [])
+        self.assertEqual(self.request("/api/logs?trace_id=" + rid)["items"], [])
+        self.assertEqual(self.request("/api/logs?task_id=" + task)["projects"], [])
+
     def test_direct_answer_can_be_traced_without_a_task(self):
         rid, thread, task = self.submit(text="当前进度")
         self.assertIsNone(task)

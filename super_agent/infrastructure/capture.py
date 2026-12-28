@@ -264,9 +264,10 @@ def invoke(role, method, *args, members=None, operation=None, **kwargs):
             status = call.last_status
 
         def finish(db):
-            _, ref = scope.event(db, "model." + status, key,
-                                 {"role": role, "output": output, "error_type": type(error).__name__ if error else None},
-                                 parent=event)
+            details = {"role": role, "output": output, "error_type": type(error).__name__ if error else None}
+            if isinstance(error, Overloaded):
+                details.update(retry_after=error.retry_after, previous_http_status=error.model_http_status)
+            _, ref = scope.event(db, "model." + status, key, details, parent=event)
             db.execute("UPDATE model_calls SET status=?,output_ref=? WHERE call_id=?", (status, ref, key))
         journal.after(scope, finish)
 

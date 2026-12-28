@@ -336,10 +336,16 @@ function mountDashboard(initialAuthed, options = {}) {
       posts.push({ url, payload, headers: fetchOptions.headers });
       return result({ ok: true });
     }
-    if (url === '/api/route-traces') return result({ traces: [{
-      recorded_at: new Date().toISOString(), event_key: 'abcdef123456', intent: 'progress', decision: 'answered',
-      candidates: ['gate', 'interaction'], proposed: 'progress', decision_ms: 3
-    }] });
+    if (url.startsWith('/api/logs?')) {
+      const q = new URLSearchParams(url.split('?')[1]);
+      const route = {category:'route', at:'2026-01-02', status:'recorded', intent:'progress', decision:'answered',
+        trace_id:'a'.repeat(32), candidates:['gate', 'interaction'], proposed:'progress', decision_ms:3};
+      const failure = {category:'model', at:'2026-01-01', title:'需求分析与规划', status:'failed', problem:true,
+        code:'HTTP 402', reason:'模型账户余额不足或计费受限', advice:'检查账户余额。'};
+      return result({fresh:true, identity_bound:true, active:[{title:'模型调用暂停', advice:'等待冷却。'}],
+        projects:[{id:'proj-a', name:'项目 A'}], next_cursor:q.has('cursor') ? null : 'older',
+        items:[q.has('event_id') || q.has('cursor') || q.has('problems') || q.get('category') === 'model' ? failure : route]});
+    }
     if (url.startsWith('/api/timeline/row-1/body?')) return result({ content_state:'available', body:'<synthetic example>' });
     if (url.startsWith('/api/timeline?')) {
       const earlier = url.includes('cursor=');
@@ -615,7 +621,8 @@ async function scenario(test, run) {
   });
 
   await scenario('analysis_failure', async () => {
-    const page = mountDashboard(true, { analysisFailure: true });
+    const requests = [];
+    const page = mountDashboard(true, { analysisFailure: true, requests });
     const get = id => page.elements.get(id);
     await page.settle();
     await send(page, '实现导出功能');
@@ -627,6 +634,11 @@ async function scenario(test, run) {
     assert.match(get('submit-feedback').textContent, /分析受阻/);
     assert.match(get('task-text').placeholder, /重发/);
     assert.equal(get('waiting-count').textContent, '1');
+    await get('detail-body').querySelector('.log-link').click();
+    assert.ok(requests.some(url => url.startsWith('/api/logs?') && url.includes('event_id=ev-')));
+    assert.ok(contains(get('logs-list'), 'HTTP 402'));
+    assert.ok(contains(get('logs-list'), '建议 · 检查账户余额。'));
+    await get('logs-close').click();
     const reuse = get('detail-body').querySelectorAll('.chip-btn').find(b => b.textContent === '填入原消息');
     await reuse.click();
     assert.equal(get('task-text').value, '实现导出功能');
@@ -808,16 +820,49 @@ async function scenario(test, run) {
     locked.elements.get('new-task-form').fire('submit');
     await locked.settle();
     assert.equal(locked.posts.length, 0);
-    const settings = mountDashboard(true);
+    const requests = [];
+    const settings = mountDashboard(true, {requests});
     await settings.settle();
-    const panel = settings.elements.get('trace-panel');
-    await settings.elements.get('nav-trace').click();
+    const el = id => settings.elements.get(id);
+    const panel = el('logs-panel');
+    await el('nav-logs').click();
     assert.equal(panel.open, true);
-    const trace = settings.elements.get('trace-list').children[0];
-    assert.equal(trace.children[0].textContent, '进度查询 → 已回答');
-    assert.equal(trace.children[2].textContent, '权限检查 → 交互指令');
-    assert.equal(trace.children[3].textContent, '初判为进度查询');
-    await settings.elements.get('trace-close').click();
+    assert.ok(contains(el('logs-notes'), '模型调用暂停'));
+    assert.equal(el('logs-tabs').children.length, 7);
+    await el('logs-tabs').children.find(b => b.textContent === '路由追踪').click();
+    assert.match(requests.at(-1), /category=route/);
+    const trace = el('logs-list').children[0];
+    assert.ok(contains(trace, '进度查询 → 已回答'));
+    assert.ok(contains(trace, '权限检查 → 交互指令'));
+    assert.ok(contains(trace, '初判为进度查询'));
+    await trace.querySelector('.btn').click();
+    assert.match(requests.at(-1), /trace_id=a{32}/);
+    await el('logs-scope').querySelector('.btn').click();
+    assert.match(requests.at(-1), /category=route/);
+    await el('logs-next').click();
+    assert.match(requests.at(-1), /cursor=older/);
+    assert.ok(el('logs-next').disabled);
+    await el('logs-prev').click();
+    assert.doesNotMatch(requests.at(-1), /cursor=/);
+    el('logs-problems').checked = true;
+    el('logs-days').value = '1';
+    el('logs-project').value = 'proj-a';
+    el('logs-task').value = 'b'.repeat(32);
+    await el('logs-filters').fire('submit');
+    const filters = new URLSearchParams(requests.at(-1).split('?')[1]);
+    assert.equal(filters.get('task_id'), 'b'.repeat(32));
+    assert.equal(filters.get('project_id'), 'proj-a');
+    assert.equal(filters.get('days'), '1');
+    assert.equal(filters.get('problems'), '1');
+    assert.ok(!el('logs-type').hidden);
+    el('logs-type').value = 'failed';
+    await el('logs-type').fire('change');
+    assert.match(requests.at(-1), /status=failed/);
+    await el('logs-reset').click();
+    assert.ok(el('logs-type').hidden);
+    assert.doesNotMatch(requests.at(-1), /task_id|project_id|problems/);
+    await el('logs-close').click();
+    assert.equal(el('logs-list').children.length, 0);
     assert.equal(panel.open, false);
     for (const id of ['system-panel', 'auth-panel', 'executor-mode', 'save-token', 'clear-token', 'actor']) {
       assert.equal(settings.elements.has(id), false);

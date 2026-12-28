@@ -169,7 +169,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 self.capacity.close()
 
         def get_request(self, path):
-            if ((path.endswith("/stream") or path in ("/api/dependencies", "/api/settings/advanced"))
+            if ((path.endswith("/stream") or path in ("/api/dependencies", "/api/settings/advanced", "/api/logs"))
                     and not self.local_dashboard(path) and not self.is_authenticated()):
                 self.send(401, {"error": "authentication required"})
                 return
@@ -193,6 +193,10 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         self.send(302, b"", "text/plain; charset=utf-8", extra_headers=extra)
                         return
                     self.send(200, WEB_FILE.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/api/logs":
+                    from .application.log_center import read
+                    params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    self.send(200, read(app, params, sign=access.cursor_tag))
                 elif path == "/api/route-traces":
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})

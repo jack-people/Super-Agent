@@ -47,6 +47,16 @@
 - 用量按整个查询范围的角色和操作汇总，重复翻页不累加。未知用量单列。批处理的共享请求不会向单个用户暴露其他成员的交互。已记录的时间线与任务状态独立于会话恢复日志。
 - 没有任务编号的直接答复可以按回执或话题查看。来源记录会显示关联记忆及其当前状态。对仍有效的个人记忆，可在正文权限下读取摘要校验一致的用户上下文片段，最多 128 字符。遗忘后停止提供该引用片段，原交互日志仍遵循自己的保留策略。
 
+## 日志中心
+
+两个内部 Web 后端均支持 `GET /api/logs`。侧栏默认展示最近 7 天。选择 **仅看异常** 后可继续按异常类型筛选。聊天中的 **查看错误原因** 会定位到相关请求或任务，保留原有的 **交互记录** 入口。
+
+- 身份来自上文的控制台配置。每一页都会检查渠道、仓库、所有者与项目当前授权。身份不明确时只能看到服务信息。系统告警属于当前服务，按项目或任务筛选时页面隐藏全局告警。元数据访问留有审计记录。
+- `category` 支持 `all`、`alert`、`route`、`model`、`task`、`tool`、`service`。`days` 支持 1、7、30，省略或 0 表示不限时间。`problems=1` 只查异常。`status` 可细分为 `failed`、`blocked`、`unknown`、`rejected`、`fallback`、`open`、`needs_review`、`timed_out`、`dead`。
+- 可传 `project_id`、`task_id`、`trace_id` 或聊天事件的 `event_id`。按登记时间倒序，每页默认 25 条，最多 50 条。使用 `next_cursor` 翻页时保留原筛选条件和 `limit`。当前告警 `active` 与历史记录 `items` 分开返回。若历史库不可用，检查 `unavailable` 和监控新鲜度 `fresh`。
+- 日志只显示预定义的原因和处理建议，不返回消息正文、模型原始响应、工具参数或异常堆栈。HTTP 402 表示本次调用被服务方拒绝。发送前拦截单独标记，前一次状态和当时的等待秒数仅在有记录时显示。详情过期、超限或校验失败时仅提供一般性建议。
+- 新决策随评估保存路由路径，升级前的记录可能只包含决策结果。服务监控启停和告警变化从升级后开始记录，数据库不可写期间可能缺失。原 `/api/route-traces` 保留进程内最近 200 条的兼容接口。
+
 ## 逐路由对照
 
 | 方法 | 路径 | 认证 | 请求字段与头 | 原响应及兼容结果 | 调用者 |
@@ -56,7 +66,8 @@
 | POST | `/api/auth/logout` | 凭据 | 空对象 | 200 authenticated=false 并清 Cookie | 网页 |
 | GET | `/api/status` | 读 | 无 | 200 模式、存储、路由、模型、代理及 authenticated | 网页、启动探测 |
 | GET | `/api/dependencies` | 本机 | 无 | 200 healthy 与 dependencies | 运维 |
-| GET | `/api/route-traces` | 本机 | 无 | 200 traces 倒序，去掉 receipt_ms | 网页 |
+| GET | `/api/logs` | 本机 | category、days、problems、status、project_id、task_id、trace_id、event_id、limit、cursor | 200 当前告警、授权项目、日志摘要与下一页游标 | 网页 |
+| GET | `/api/route-traces` | 本机 | 无 | 200 traces 倒序，去掉 receipt_ms | 兼容旧客户端 |
 | GET | `/api/sidebar` | 读 | 无 | 200 tasks、threads | 网页 |
 | POST | `/api/sidebar/delete` | 本机 | kind、id | 200 删除结果，400 非法对象 | 网页 |
 | GET | `/api/projects` | 读 | actor、source、repository | 200 projects，未授权为空数组 | 网页 |

@@ -32,7 +32,7 @@ def operation(method, path):
     if method == "GET":
         if path.endswith("/stream"):
             return "sse"
-        if path in ("/api/metrics", "/api/alerts", "/api/dependencies"):
+        if path in ("/api/metrics", "/api/alerts", "/api/dependencies", "/api/logs"):
             return "diagnostic"
         return "query"
     if path.startswith(("/api/tasks/", "/api/jobs/")) and path.endswith(("/cancel", "/pause")):

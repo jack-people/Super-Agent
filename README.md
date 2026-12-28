@@ -15,6 +15,8 @@ Super-Agent is a self-hosted assistant for engineering tasks. Send a request in 
 
 Choose a project in the sidebar. Press `Alt N` to start a chat or `Ctrl K` / `⌘ K` to find a previous task. Review files, diffs, previews and test results before accepting a delivery. The pulse icon opens the service overview.
 
+To investigate a failed request, select **查看错误原因** beside the message. For issues across chats, open **日志中心** in the sidebar, enable **仅看异常**, and filter by time, project, task ID or failure type. **模型调用** distinguishes provider errors from requests blocked before sending. Choose **查看关联请求** to compare the routing decision, model attempts and tool results. The chat's **交互记录** button still opens the task or thread timeline.
+
 To remove an owned project, open **… → 删除项目** in its sidebar row and confirm the name. The dashboard uses its configured manual-channel owner. Removal retires the binding for all users and keeps local files, history and deliverables. Resolve pending messages, jobs and active or paused tasks first. Reopening the local folder creates a new project.
 
 These 29 screenshots and the recording use a locally running, isolated dashboard with sample projects, tasks, model entries, a simulated folder picker and offline sandbox test records. The diff uses a temporary Git repository. Configuration writes affect only the demo instance.
@@ -60,9 +62,9 @@ These 29 screenshots and the recording use a locally running, isolated dashboard
 | [![Task timeline](docs/media/timeline.png)](docs/media/timeline.png) | [![Thread timeline](docs/media/thread.png)](docs/media/thread.png) |
 
 
-**Router decisions**
+**Log Center and routing decisions**
 
-[![Router decisions](docs/media/routing.png)](docs/media/routing.png)
+[![Log Center and routing decisions](docs/media/routing.png)](docs/media/routing.png)
 
 </details>
 

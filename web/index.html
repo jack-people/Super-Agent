@@ -130,9 +130,54 @@ option{background:var(--surface);color:var(--text)}
 #sidebar-resize:after{content:"";height:30px;width:3px;border-radius:2px;background:transparent}
 #sidebar-resize:is(:hover,:focus-visible):after{background:var(--line-strong)}
 .sidebar.collapsed + #sidebar-resize,#scrim{display:none}
-#trace-list{overflow:auto;overflow-wrap:anywhere}
-#trace-list article{padding:14px 0;border-top:1px solid var(--line)}
-#trace-list article div{color:var(--muted);font-size:12px;margin-top:4px}
+#logs-panel{width:min(940px,96vw);height:min(850px,92dvh);max-height:94dvh;max-width:96vw}
+#logs-title{font-size:17px;margin-right:auto}
+#logs-tabs,.log-filters,.log-head,.log-info,.log-note{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#logs-tabs{padding:12px 18px 0;gap:4px}
+#logs-tabs .btn{background:none;border-color:transparent;color:var(--text-secondary);padding:6px 11px}
+#logs-tabs .btn[aria-pressed=true]{background:var(--selected);color:var(--text);font-weight:600}
+.log-filters{padding:12px 18px;font-size:13px;color:var(--text-secondary);border-bottom:1px solid var(--line)}
+.log-filters select,#logs-task{border:1px solid var(--line-strong);border-radius:8px;padding:7px 8px;background:var(--surface);min-width:0;color:var(--text);font:inherit}
+#logs-project{max-width:190px}
+#logs-task{flex:1;min-width:125px}
+.log-filters label{display:flex;align-items:center;gap:4px;cursor:pointer}
+.log-filters input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;margin:0}
+#logs-scope{background:var(--accent-soft);color:var(--accent);padding:8px 18px;font-size:13px;overflow-wrap:anywhere}
+#logs-body{overflow:auto;flex:1;min-height:0;padding:0 20px;overflow-wrap:anywhere;overscroll-behavior:contain}
+#logs-notes{font-size:13px;color:var(--text-secondary)}
+#logs-notes:not(:empty){padding:14px 0 4px}
+.log-note{border:1px solid var(--line);border-radius:10px;background:var(--surface-subtle);padding:10px 12px;margin:5px 0}
+.log-note strong{color:var(--warn)}
+.log-note.critical strong,.log-reason{color:var(--danger)}
+#logs-list article{padding:16px 0;line-height:1.6;font-size:14px}
+#logs-list article+article{border-top:1px solid var(--line)}
+#logs-list .log-head{margin-bottom:6px}
+.log-kind,.log-state{padding:2px 7px;border-radius:6px;font-size:12px;color:var(--text-secondary);background:var(--surface-muted)}
+.log-state.issue{color:var(--danger);background:var(--danger-soft)}
+.log-state.ok{color:var(--success);background:var(--success-soft)}
+.log-head time{margin-left:auto;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.log-path,.log-info,.log-empty{font-size:13px;color:var(--text-secondary)}
+.log-info{margin-top:7px;gap:6px 12px;font-size:12px;color:var(--muted)}
+.log-info button,#logs-scope button{padding:2px 0;border:0;background:none;color:var(--accent);font-size:13px;cursor:pointer}
+.log-info button:hover,#logs-scope button:hover{text-decoration:underline}
+.log-empty{text-align:center;padding:48px 10px}
+#logs-panel footer{border-top:1px solid var(--line);border-bottom:0}
+#logs-status{font-size:12px;color:var(--muted);margin-right:auto}
+@media(max-width:700px){
+  #logs-panel{width:100vw;height:100dvh;max-width:none;max-height:none;border:0;border-radius:0}
+  #logs-tabs{padding:8px 12px 0;gap:2px}
+  #logs-tabs .btn{white-space:nowrap;padding:5px 8px}
+  .log-filters{padding:10px 12px;gap:7px}
+  #logs-project{flex:1;max-width:none}
+  #logs-task{flex-basis:54%}
+  #logs-body{padding:0 14px}
+  #logs-panel .review-bar{padding:10px 12px}
+  .log-head time{width:100%;margin:0}
+}
+@media(max-height:540px){
+  #logs-panel[open]{display:block;overflow:auto}
+  #logs-body{overflow:visible}
+}
 #timeline-panel{width:min(620px,96vw)}
 #timeline-panel .dialog-body{overflow-wrap:anywhere}
 #timeline-summary{display:grid;gap:6px;margin-bottom:12px}
@@ -358,7 +403,7 @@ dialog{
 }
 dialog::backdrop{background:#10111844}
 dialog[open]{display:flex;flex-direction:column}
-#trace-panel,#preferences{width:min(440px,94vw)}
+#preferences{width:min(440px,94vw)}
 #settings{width:min(636px,94vw)}
 #task-provider{background:transparent;border:0;border-radius:6px;padding:4px 2px;color:var(--text-secondary);font-size:13px;max-width:170px;text-overflow:ellipsis}
 #task-provider option{background:var(--bg);color:var(--text)}
@@ -433,7 +478,7 @@ dialog[open]{display:flex;flex-direction:column}
 .token-sub.token-pending{color:var(--warn)}
 .task-tokens{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .msg-meta:has(.task-tokens){flex-wrap:wrap}
-#trace-panel{height:calc(100dvh - 28px);max-height:none;margin:14px 14px 14px auto}
+
 .dialog-body{padding:18px;overflow:auto}
 .dialog-body p{margin:0 0 14px;color:var(--muted);font-size:13px}
 .dialog-body .details{margin-top:18px}
@@ -616,9 +661,9 @@ kbd{font:11.5px/1.6 var(--mono);border:1px solid var(--line-strong);border-radiu
 .msg-bubble,.preview-quote p{font-size:var(--chat-size,14px);line-height:1.8}
 .assistant .msg-meta:before{background:var(--text)}
 .user .msg-bubble{background:var(--surface-muted);color:var(--text)}
-#trace-panel,#timeline-panel{height:100dvh;max-height:none;margin:0 0 0 auto;border-radius:0;border-width:0 0 0 1px;width:min(560px,100vw);max-width:none}
+#timeline-panel{height:100dvh;max-height:none;margin:0 0 0 auto;border-radius:0;border-width:0 0 0 1px;width:min(560px,100vw);max-width:none}
 dialog::backdrop{background:#11131842}
-#trace-panel article,#timeline-summary{padding:15px;margin-bottom:10px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--line)}
+#timeline-summary{padding:15px;margin-bottom:10px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--line)}
 #timeline-list{padding:12px}
 #timeline-list article:before{background:var(--accent);outline:4px solid var(--bg)}
 #review{width:min(1160px,96vw);height:min(850px,92dvh);border-radius:13px}
@@ -795,7 +840,7 @@ dialog::backdrop{background:#11131842}
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4" width="14" height="17" rx="3"/><rect x="9" y="2" width="6" height="4" rx="1.5" fill="var(--bg)"/><path d="m9 13 2 2 4-4"/></svg>
         <span id="waiting-count" class="rail-count" hidden></span>
       <span>待处理</span></button>
-          <button id="nav-trace" class="icon-btn" aria-label="路由追踪" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8v8M6 14c0-5 12 1 12-6"/><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/></svg><span>路由追踪</span></button>
+          <button id="nav-logs" class="icon-btn" aria-label="日志中心" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h4"/></svg><span>日志中心</span></button>
         </nav>
       </div>
       <div class="sidebar-list">
@@ -1108,15 +1153,40 @@ dialog::backdrop{background:#11131842}
   </div>
   </div>
 </dialog>
-<dialog id="trace-panel" aria-labelledby="trace-title">
-  <div class="review-bar">
-    <strong id="trace-title">路由追踪</strong>
-    <button class="btn" id="trace-close">关闭</button>
+<dialog id="logs-panel" aria-labelledby="logs-title">
+  <header class="review-bar">
+    <strong id="logs-title">日志中心</strong>
+    <button class="btn" id="logs-refresh">刷新</button>
+    <button class="btn" id="logs-close">关闭</button>
+  </header>
+  <div id="logs-tabs" role="group" aria-label="日志类别"></div>
+  <form id="logs-filters" class="log-filters">
+    <select id="logs-days" aria-label="时间范围">
+      <option value="1">最近 24 小时</option><option value="7" selected>最近 7 天</option>
+      <option value="30">最近 30 天</option><option value="0">全部时间</option>
+    </select>
+    <select id="logs-project" aria-label="筛选项目"><option value="">全部项目</option></select>
+    <label><input type="checkbox" id="logs-problems">仅看异常</label>
+    <select id="logs-type" aria-label="异常类型" hidden>
+      <option value="">全部异常</option><option value="failed">失败</option><option value="blocked">已拦截</option>
+      <option value="unknown">结果待核实</option><option value="rejected">已拒绝</option>
+      <option value="fallback">已回退</option><option value="open">触发告警</option>
+      <option value="needs_review">待核实</option><option value="timed_out">超时</option><option value="dead">投递失败</option>
+    </select>
+    <input type="search" id="logs-task" placeholder="按任务 ID 查询" aria-label="完整任务 ID" maxlength="32" autocomplete="off">
+    <button class="btn" type="submit">查询</button>
+    <button class="btn" type="button" id="logs-reset">重置</button>
+  </form>
+  <div id="logs-scope" hidden></div>
+  <div id="logs-body">
+    <div id="logs-notes"></div>
+    <div id="logs-list"></div>
   </div>
-  <div class="dialog-body">
-    <p>当前进程最近 200 条记录，耗时统计至决策入库。重启后清空。</p>
-    <div id="trace-list">读取中…</div>
-  </div>
+  <footer class="review-bar">
+    <span id="logs-status" role="status"></span>
+    <button class="btn" id="logs-prev" disabled>上一页</button>
+    <button class="btn" id="logs-next" disabled>下一页</button>
+  </footer>
 </dialog>
 <dialog id="timeline-panel" aria-labelledby="timeline-title">
   <div class="review-bar">
@@ -2460,7 +2530,7 @@ dialog::backdrop{background:#11131842}
   }
 
   const traceLabels = new Map(Object.entries({
-    gate:'权限检查', interaction:'交互指令', subscription:'订阅', rules:'规则', model:'模型', custom:'自定义', duplicate:'重复事件',
+    worker:'执行器', recovery:'恢复判断', control:'控制指令', gate:'权限检查', interaction:'交互指令', subscription:'订阅', rules:'规则', model:'模型', custom:'自定义', duplicate:'重复事件',
     work:'开发', fresh:'新任务', inspect:'检查', progress:'进度查询', mixed:'组合指令', update:'补充', question:'提问',
     pause:'暂停', release:'恢复', resume:'继续', restart:'重做', cancel:'取消', manage:'任务管理',
     answered:'已回答', accepted:'已受理', rejected:'已拒绝', ignored:'已忽略', clarify:'需澄清', continued:'已续接', reopened:'已重开',
@@ -2475,40 +2545,184 @@ dialog::backdrop{background:#11131842}
     }
     return traceLabels.get(code) || code || '未分类';
   };
-  let traceSequence = 0;
-  async function refreshTraces() {
-    const seq = ++traceSequence;
-    const list = $('trace-list');
-    if (!isAuthed() || !$('trace-panel').open) {
-      list.replaceChildren(node('div', isAuthed() ? '展开后读取' : '请先认证后查看'));
-      return;
+  const logDialog = $('logs-panel');
+  const logGroups = {all:'全部', alert:'系统告警', route:'路由追踪', model:'模型调用', task:'任务执行', tool:'工具调用', service:'服务运行'};
+  const logStates = {...labels, blocked:'已拦截', started:'已启动', succeeded:'成功', recorded:'已记录', unknown:'结果待核实',
+    open:'触发告警', resolved:'已解除', stopped:'已关闭', received:'已接收', completed:'已完成', fallback:'已回退',
+    rejected:'已拒绝', needs_review:'待核实', timed_out:'超时', dead:'投递失败', proposed:'已提议', deduplicated:'重复调用'};
+  let logRevision = 0, logQuery = {}, logPages = [], nextLogPage, previousLogQuery;
+  const logTabs = new Map();
+  for (const [key, name] of Object.entries(logGroups)) {
+    const button = reviewButton(name, () => filterLogs(key));
+    $('logs-tabs').append(button);
+    logTabs.set(key, button);
+  }
+
+  function logEntry(item, projects) {
+    const row = node('article');
+    const head = node('div', undefined, 'log-head');
+    let title = item.title;
+    if (item.category === 'route')
+      title = traceLabel(item.intent) + ' → ' + (item.status === 'blocked' ? '分析受阻' : traceLabel(item.decision));
+    if (item.tool) title = toolLabels.get(item.tool) || item.tool;
+    const tone = item.problem ? 'issue' : ['resolved','succeeded','completed'].includes(item.status) ? 'ok' : '';
+    head.append(node('span', logGroups[item.category], 'log-kind'), node('strong', title),
+      node('span', logStates[item.status] || '已记录', 'log-state ' + tone));
+    if (item.code) head.append(node('code', item.code));
+    head.append(node('time', date(item.at)));
+    row.append(head);
+    if (item.reason) row.append(node('div', item.reason, 'log-reason'));
+    if (item.advice) row.append(node('div', '建议 · ' + item.advice));
+    const facts = [];
+    if (item.category === 'route') {
+      if (item.candidates?.length) row.append(node('div', item.candidates.map(traceLabel).join(' → '), 'log-path'));
+      if (item.proposed && item.proposed !== item.decision) facts.push('初判为' + traceLabel(item.proposed));
+      if (item.matched_rule) facts.push('命中' + traceLabel(item.matched_rule));
+      if (item.fallback) facts.push(traceLabel(item.fallback));
+      if (item.subscription_count) facts.push('候选订阅 ' + item.subscription_count);
+      if (item.model_calls) facts.push('模型评估 ' + item.model_calls + ' 次（可合批）');
+      if (item.decision_ms != null) facts.push(item.decision_ms + ' ms');
     }
-    try {
-      const { traces } = await api('/api/route-traces');
-      if (seq !== traceSequence || !isAuthed()) return;
-      const rows = traces.map(t => {
-        const row = node('article');
-        const stamp = new Date(t.recorded_at).toLocaleTimeString('zh-CN', { hour12:false });
-        row.append(node('strong', traceLabel(t.intent) + ' → ' + traceLabel(t.decision)),
-                   node('div', stamp + ' · ' + t.decision_ms + ' ms · ' + t.event_key),
-                   node('div', t.candidates.map(traceLabel).join(' → ')));
-        if (t.proposed && t.proposed !== t.decision) row.append(node('div', '初判为' + traceLabel(t.proposed)));
-        if (t.subscription_count) row.append(node('div', '候选订阅 ' + t.subscription_count));
-        if (t.model_calls) row.append(node('div', '模型评估 ' + t.model_calls + ' 次（可合批）'));
-        if (t.fallback_reason) row.append(node('div', traceLabel(t.fallback_reason)));
-        return row;
-      });
-      list.replaceChildren(...(rows.length ? rows : [node('div', '暂无路由记录')]));
-    } catch (_) {
-      if (seq === traceSequence) list.replaceChildren(node('div', '读取失败，请检查认证与连接'));
+    if (item.category === 'model') {
+      if (item.model) facts.push(item.model);
+      if (item.attempt) facts.push('第 ' + item.attempt + ' 次尝试');
+      if (item.elapsed_ms != null) facts.push(item.elapsed_ms + ' ms');
+      if (item.inputs != null || item.outputs != null)
+        facts.push('Token 输入 ' + (item.inputs ?? '未知') + ' / 输出 ' + (item.outputs ?? '未知'));
+    }
+    if (item.role) facts.push(item.role);
+    if (item.project_id) facts.push(projects.get(item.project_id) || item.project_id);
+    const info = node('div', undefined, 'log-info');
+    for (const fact of facts) info.append(node('span', fact));
+    if (item.task_id) info.append(reviewButton('任务 ' + item.task_id.slice(0, 8), () => relatedLogs({task_id:item.task_id})));
+    if (item.trace_id && !logQuery.trace_id && !logQuery.event_id) {
+      info.append(node('span', '请求 ' + item.trace_id.slice(0, 8)),
+        reviewButton('查看关联请求', () => relatedLogs({trace_id:item.trace_id})));
+    }
+    row.append(info);
+    return row;
+  }
+
+  function logNotes(data) {
+    const notes = $('logs-notes');
+    if (!data.identity_bound) notes.append(node('div', '未绑定唯一的控制台身份，仅显示服务信息。请管理员检查控制台身份设置。'));
+    if (!data.fresh) notes.append(node('div', '运行监控尚未更新，当前告警可能有延迟。'));
+    if (!['all','alert'].includes(logQuery.category) || logQuery.project_id || logQuery.task_id ||
+        logQuery.event_id || logQuery.trace_id || logPages.length) return;
+    if (data.active.length) notes.append(node('strong', '当前系统告警 · ' + data.active.length));
+    for (const alert of data.active) {
+      const note = node('div', undefined, 'log-note' + (alert.critical ? ' critical' : ''));
+      note.append(node('strong', alert.title), node('span', alert.advice), node('small', date(alert.at)));
+      notes.append(note);
     }
   }
-  $('nav-trace').addEventListener('click', () => {
-    $('trace-panel').showModal();
-    return refreshTraces();
+
+  async function loadLogs() {
+    const revision = ++logRevision;
+    const list = $('logs-list'), scope = $('logs-scope'), status = $('logs-status');
+    $('logs-body').scrollTop = 0;
+    $('logs-notes').replaceChildren();
+    list.replaceChildren();
+    status.textContent = '正在读取日志…';
+    $('logs-next').disabled = true;
+    $('logs-prev').disabled = !logPages.length;
+    for (const [key, button] of logTabs) button.setAttribute('aria-pressed', String(key === logQuery.category));
+    scope.hidden = !logQuery.trace_id && !logQuery.event_id && !previousLogQuery;
+    scope.replaceChildren();
+    if (!scope.hidden) {
+      scope.append(node('span', (logQuery.task_id ? '关联任务 ' + logQuery.task_id : '当前请求的关联记录') + '　'),
+        reviewButton(previousLogQuery ? '返回原列表' : '查看全部日志', () => {
+          const saved = previousLogQuery;
+          previousLogQuery = null;
+          return showLogs(saved?.query, saved?.pages);
+        }));
+    }
+    if (!isAuthed()) {
+      status.textContent = '需要控制台访问权限。';
+      return;
+    }
+    const args = {...logQuery, cursor:logPages.at(-1)};
+    const query = Object.entries(args).filter(([, value]) => value).map(([key, value]) => key + '=' + encodeURIComponent(value)).join('&');
+    try {
+      const data = await api('/api/logs?' + query);
+      if (revision !== logRevision || !logDialog.open || !isAuthed()) return;
+      logNotes(data);
+      if (data.unavailable) {
+        status.textContent = '历史日志暂不可用，请检查数据库连接后刷新。';
+        return;
+      }
+      const projects = new Map(data.projects.map(p => [p.id, p.name]));
+      const select = $('logs-project');
+      select.replaceChildren();
+      if (logQuery.project_id && !projects.has(logQuery.project_id)) projects.set(logQuery.project_id, '项目不可用');
+      for (const [id, name] of [['', '全部项目'], ...projects]) {
+        const opt = node('option', name);
+        opt.value = id;
+        select.append(opt);
+      }
+      select.value = logQuery.project_id || '';
+      if (!data.items.length) list.append(node('div', '暂无符合条件的日志，可调整筛选条件或时间范围。', 'log-empty'));
+      if (logQuery.event_id || logQuery.trace_id) {
+        const priority = i => i.problem && ['model','tool'].includes(i.category) ? 0 : i.problem ? 1 : 2;
+        data.items.sort((a, b) => priority(a) - priority(b));
+      }
+      for (const item of data.items) list.append(logEntry(item, projects));
+      nextLogPage = data.next_cursor;
+      $('logs-next').disabled = !nextLogPage;
+      status.textContent = '第 ' + (logPages.length + 1) + ' 页 · 本页 ' + data.items.length + ' 条';
+    } catch (error) {
+      if (revision === logRevision) status.textContent = '读取失败，请检查连接和筛选条件后刷新。';
+    }
+  }
+  function showLogs(query = {}, pages = []) {
+    logQuery = {days:'7', category:'all', ...query};
+    logPages = pages;
+    $('logs-days').value = logQuery.days;
+    $('logs-project').value = logQuery.project_id || '';
+    $('logs-task').value = logQuery.task_id || '';
+    $('logs-problems').checked = logQuery.problems === '1';
+    $('logs-type').hidden = !$('logs-problems').checked;
+    $('logs-type').value = logQuery.status || '';
+    return loadLogs();
+  }
+  function filterLogs(category = logQuery.category) {
+    const task = $('logs-task').value.trim().toLowerCase();
+    if (task && !/^[0-9a-f]{32}$/.test(task)) {
+      $('logs-status').textContent = '请输入完整的 32 位任务 ID。';
+      return;
+    }
+    const scoped = task === (logQuery.task_id || '');
+    if (!scoped) previousLogQuery = null;
+    return showLogs({category, days:$('logs-days').value, project_id:$('logs-project').value,
+      problems:$('logs-problems').checked ? '1' : '', task_id:task,
+      status:$('logs-problems').checked ? $('logs-type').value : '',
+      trace_id:scoped && logQuery.trace_id, event_id:scoped && logQuery.event_id});
+  }
+  function relatedLogs(scope) {
+    if (!previousLogQuery) previousLogQuery = {query:logQuery, pages:logPages};
+    return showLogs({...scope, days:'0'});
+  }
+  function openLogs(scope) {
+    previousLogQuery = null;
+    if (!logDialog.open) logDialog.showModal();
+    return showLogs(scope ? {...scope, days:'0'} : {});
+  }
+  $('nav-logs').addEventListener('click', () => openLogs());
+  $('logs-reset').addEventListener('click', () => openLogs());
+  $('logs-filters').addEventListener('submit', e => { e.preventDefault(); return filterLogs(); });
+  for (const id of ['logs-days','logs-project','logs-problems','logs-type']) $(id).addEventListener('change', () => filterLogs());
+  $('logs-refresh').addEventListener('click', () => showLogs(logQuery));
+  $('logs-prev').addEventListener('click', () => { logPages.pop(); return loadLogs(); });
+  $('logs-next').addEventListener('click', () => { logPages.push(nextLogPage); return loadLogs(); });
+  $('logs-close').addEventListener('click', () => logDialog.close());
+  logDialog.addEventListener('close', () => {
+    ++logRevision;
+    previousLogQuery = nextLogPage = null;
+    logQuery = {};
+    logPages = [];
+    $('logs-task').value = '';
+    for (const id of ['logs-scope','logs-notes','logs-list','logs-project']) $(id).replaceChildren();
   });
-  $('trace-close').addEventListener('click', () => $('trace-panel').close());
-  $('trace-panel').addEventListener('close', refreshTraces);
 
   const timelineDialog = $('timeline-panel');
   const timelineScopes = {receipt_id:'消息回执', task_id:'本轮任务', thread_id:'整个话题', memory_id:'记忆来源'};
@@ -3503,6 +3717,9 @@ dialog::backdrop{background:#11131842}
           const meta = node('div', undefined, 'msg-meta');
           meta.append(node('span', 'Super-Agent'), badge(clarificationStatus(ev)));
           question.append(meta, node('div', ev.clarification_prompt || ev.reason, 'msg-bubble'));
+          if (ev.analysis_failed && (ev.id || ev.event_id) && isAuthed()) {
+            question.append(reviewButton('查看错误原因', () => openLogs({event_id:ev.id || ev.event_id}), 'log-link'));
+          }
           if (ev.analysis_failed && ev === threadEvents.at(-1) && ev.source === 'manual' &&
               ev.actor === currentActor() && ev.text && isAuthed()) {
             const reuse = node('button', '填入原消息', 'chip-btn');
@@ -3555,6 +3772,8 @@ dialog::backdrop{background:#11131842}
     const agentRow = node('div', undefined, 'msg-row assistant');
     const agentMeta = node('div', undefined, 'msg-meta');
     agentMeta.append(node('span', 'Super-Agent'), badge(task.status));
+    if (isAuthed() && ['blocked','failed'].includes(task.status))
+      agentMeta.append(reviewButton('查看错误原因', () => openLogs({task_id:task.id}), 'log-link'));
     if (task.execution_model) {
       const route = task.execution_model;
       agentMeta.append(node('span', (route.label || modelLabel(route.provider)) + (route.model ? ' · ' + route.model : ''), 'token-sub'));
@@ -3888,7 +4107,8 @@ dialog::backdrop{background:#11131842}
         if (row) { restoreProject(row); state.selectedId = row.id; ++state.sequence; }
         else rememberSelection(null);
       }
-      renderStatus(); renderTasks(); refreshTraces();
+      renderStatus(); renderTasks();
+      if (!isAuthed() && logDialog.open) logDialog.close();
       if (state.selectedId) { const id = state.selectedId; const sequence = state.sequence; await loadDetail(id, sequence); }
       restorePending();
       error('poll-error', '');

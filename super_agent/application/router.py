@@ -509,29 +509,30 @@ class Router:
                         paths.append("rules" if isinstance(self.evaluator, EvaluationPipeline) else "custom")
                 else:
                     evaluated = fast_decision
+            fallback = getattr(evaluated, "fallback_code", "")
+            if fallback in ("rules_fallback", "ambiguous"):
+                paths.append("rules")
+            matched_rule = paths[-1]
+            if session:
+                paths.extend("tool." + item["tool"] + ("" if item["ok"] else ".failed") for item in session.audit)
+            trace = dict(candidates=paths[:12], matched_rule=matched_rule,
+                         proposed=evaluated.decision if evaluated.decision in _DECISIONS else "",
+                         subscription_count=subscription_candidates, model_calls=model_calls,
+                         fallback_reason=fallback if fallback in (
+                             "rules_fallback", "ambiguous", "invalid_response", "unavailable") else "")
             result = self._admit(event, payload, event_id, evaluated, needs_context, revision,
-                                 intake=intake, target=target, intent=intent, recovery_decision=recovery_decision)
+                                 intake=intake, target=target, intent=intent, recovery_decision=recovery_decision,
+                                 trace=trace, started=started)
             if result is not None:
                 break
 
         # Never copy event text, evaluator reasoning or model-provided names.
-        duplicate = result["duplicate"]
-        if duplicate:
-            paths = ["duplicate"]
-        fallback = "" if duplicate else getattr(evaluated, "fallback_code", "")
-        if fallback in ("rules_fallback", "ambiguous"):
-            paths.append("rules")
-        matched_rule = paths[-1]
-        if session and not duplicate:
-            paths.extend("tool." + item["tool"] + ("" if item["ok"] else ".failed") for item in session.audit)
+        if result["duplicate"]:
+            trace = dict(candidates=["duplicate"], matched_rule="duplicate", model_calls=model_calls)
         self.traces.record(
             event_id=event["source"] + ":" + event["external_id"], intent=intent,
-            candidates=paths, matched_rule=matched_rule,
             decision=result["decision"] if result["decision"] in _DECISIONS else "other",
-            proposed="" if duplicate or evaluated.decision not in _DECISIONS else evaluated.decision,
-            subscription_count=0 if duplicate else subscription_candidates,
-            fallback_reason=fallback if fallback in ("rules_fallback", "ambiguous", "invalid_response", "unavailable") else "",
-            decision_ms=(perf_counter() - started) * 1000, model_calls=model_calls,
+            decision_ms=(perf_counter() - started) * 1000, **trace,
         )
         if on_admitted is not None:
             on_admitted(result)
@@ -542,7 +543,7 @@ class Router:
         return result
 
     def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *,
-               target=None, intent=None, recovery_decision=None, intake=None):
+               target=None, intent=None, recovery_decision=None, intake=None, trace=None, started=None):
         thread_key = event.get("thread_key")
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
@@ -950,6 +951,9 @@ class Router:
                         )
                         recovery_payload["candidates"] = persisted_choices
                 plan_obj["recovery"] = recovery_payload
+            if trace is not None:
+                # Commit the route with the decision. Replays never rewrite the original route.
+                plan_obj["route"] = dict(trace, decision_ms=round((perf_counter() - started) * 1000, 3))
             plan_json = json.dumps(plan_obj, ensure_ascii=False) if plan_obj else None
             db.execute(
                 "INSERT INTO evaluations(id,trigger_id,thread_id,decision,reason,model,confidence,plan_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
