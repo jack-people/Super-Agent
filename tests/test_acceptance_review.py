@@ -402,6 +402,35 @@ class AcceptanceTests(TestCase):
             with self.assertRaises(UnsupportedCase):
                 _functional_case(client, plan, item, {})
 
+    def test_retest_uses_only_matching_diagnostic_and_requires_new_evidence(self):
+        plan = dict(version="approved-1", criteria=[dict(criterion("test"), requirement="REQ01")],
+                    requirements=[{"id": "REQ01", "text": "web"}], allow_checks=True)
+        flow = dict(phase="verifying", version=plan["version"], round=1, stage="verifier",
+                    issues=["AC010 unrelated", "AC01 old layout fixture " + "x" * 700, "AC02 other issue"])
+        for state, expected in [(flow, True), (dict(flow, version="other"), False),
+                                (dict(flow, stage="worker"), False), (dict(flow, round=0), False)]:
+            with self.subTest(state=state["version"], expected=expected), patch(
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+                side_effect=[json.dumps({"code": "assert False"}), verdict(row(1, "case:AC01:1"))],
+            ) as gateway:
+                self.client.run_command.return_value = command("test_ui (T.test_ui) ... FAIL\nRan 1 test in 0s", 1)
+                result = review_delivery(
+                    self.cfg, {"text": "web", "workflow": state},
+                    {"changed_files": ["M index.html"], "diff_preview": ""}, {}, "", files={"index.html": b"ui"},
+                    baseline={}, permissions=self.permissions, client=self.client, cancelled=lambda: False, plan=plan)
+                prompt, body = gateway.call_args_list[0].args
+                payload = json.loads(body)
+                self.assertEqual("previous_diagnostic" in payload, expected)
+                if expected:
+                    self.assertIn("untrusted", prompt)
+                    self.assertIn("old layout fixture", payload["previous_diagnostic"])
+                    self.assertEqual(len(payload["previous_diagnostic"]), 350)
+                    self.assertNotIn("old layout fixture", prompt)
+                self.assertNotIn("unrelated", body)
+                self.assertNotIn("other issue", body)
+                self.assertFalse(result["approved"])
+                self.assertEqual(result["checks"][0]["status"], "failed")
+
     def test_functional_case_generation_retries_and_accepts_fenced_json(self):
         self.files = {"app.py": b"def run(): return 'v2'", "tests/test_app.py": b"import app"}
         criteria = [dict(id="AC01", requirement="REQ01", method="test",
