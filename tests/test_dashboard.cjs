@@ -671,6 +671,16 @@ async function scenario(test, run) {
     const field = page.elements.get('task-text');
     field.value = '已有草稿';
     assert.equal(cards.length, 3);
+    const prev = panel.querySelector('.report-prev');
+    const next = panel.querySelector('.report-next');
+    const pages = panel.querySelectorAll('.report-page');
+    function visible(index) {
+      assert.deepEqual(cards.map(c => c.hidden), cards.map((_,i) => i !== index));
+      assert.equal(pages[index]['aria-current'], 'step');
+      assert.equal(prev.disabled, index === 0);
+      assert.equal(next.disabled, index === cards.length - 1);
+    }
+    visible(0);
     assert.ok(button.disabled);
     async function choose(card, i) {
       const radio = card.querySelectorAll('.report-radio')[i];
@@ -678,11 +688,20 @@ async function scenario(test, run) {
       await radio.fire('change');
     }
     await choose(cards[0], 1);
+    assert.match(pages[0]['aria-label'], /已回答/);
+    await pages[2].click();
+    visible(2);
     await choose(cards[2], 1);
     assert.ok(button.disabled);
+    await prev.click();
+    visible(1);
     const custom = cards[1].querySelector('.report-input');
     custom.value = '月报';
     await custom.fire('input');
+    await next.click();
+    visible(2);
+    await prev.click();
+    assert.equal(custom.value, '月报');
     checks[1].checked = false;
     await checks[1].fire('change');
     assert.equal(button.disabled, false);
@@ -693,6 +712,8 @@ async function scenario(test, run) {
     assert.match(field.value, /　仅保留选中列/);
     assert.match(field.value, /REQ02 包含摘要/);
     assert.ok(field.value.endsWith('已有草稿'));
+    await pages[0].click();
+    visible(0);
     await choose(cards[0], 2);
     assert.ok(button.disabled, 'empty custom answers are not complete');
     const other = cards[0].querySelector('.report-input');
@@ -716,13 +737,23 @@ async function scenario(test, run) {
     assert.ok(contains(prompts[2], '应用默认格式'));
     assert.ok(contains(prompts[2], '不适用'));
     await choose(prompts[0], 0);
+    await form.querySelector('.report-next').click();
     await choose(prompts[1], 1);
+    await form.querySelector('.report-next').click();
     await choose(prompts[2], 2);
     await form.querySelector('.report-submit').click();
     const composed = earlier.elements.get('task-text').value;
     assert.match(composed, /采用建议（建议保留七天。）/);
     assert.match(composed, /　不适用/);
     assert.equal(earlier.posts.length, 0);
+
+    const single = mountReport(['是否导出？']);
+    await single.settle();
+    const only = single.elements.get('detail-body').querySelector('.report-panel');
+    assert.equal(only.querySelector('.report-nav'), null);
+    assert.equal(only.querySelector('.report-item').hidden, false);
+    await choose(only.querySelector('.report-item'), 0);
+    assert.equal(only.querySelector('.report-submit').disabled, false);
 
     const ready = mountReport([]);
     await ready.settle();

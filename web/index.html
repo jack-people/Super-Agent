@@ -298,8 +298,38 @@ option{background:var(--surface);color:var(--text)}
 .report-counter,.report-list>summary{font-weight:600}
 .report-counter span,.report-count{margin-left:auto;color:var(--muted);font-size:13px;font-weight:400}
 .report-counter span.complete{color:var(--success)}
-.report-prompts{display:grid;gap:10px}
-.report-item{border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}
+.report-prompts{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.report-stack{position:relative;isolation:isolate;margin-bottom:12px}
+.report-stack::before,.report-stack::after{
+  content:"";position:absolute;inset:14px 13px -7px;z-index:-1;pointer-events:none;
+  background:var(--surface-subtle);border:1px solid var(--line-strong);border-radius:13px;box-shadow:var(--shadow-sm)
+}
+.report-stack::before{inset:22px 27px -14px;z-index:-2;background:var(--surface-muted)}
+.report-stack:has(> :last-child:nth-child(2)){margin-bottom:5px}
+.report-stack:has(> :last-child:nth-child(2))::before{display:none}
+.report-item{border:1px solid var(--line-strong);border-radius:13px;padding:16px;min-width:0;background:var(--surface)}
+.report-stack .report-item{box-shadow:var(--shadow-md)}
+.report-nav{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px}
+.report-nav .btn{min-height:36px;gap:9px}
+.report-nav .btn:disabled{opacity:.42}
+.report-prev::before,.report-next::after{
+  content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(135deg)
+}
+.report-next::after{transform:rotate(-45deg)}
+.report-pages{display:flex;gap:5px;overflow-x:auto;padding:5px 4px;scrollbar-width:thin}
+.report-page{
+  flex:none;position:relative;border-radius:9px;min-width:32px;height:32px;line-height:1;
+  padding:0 5px;font-size:13px;font-weight:550;color:var(--text-secondary);font-variant-numeric:tabular-nums
+}
+.report-page:first-child{margin-left:auto}
+.report-page:last-child{margin-right:auto}
+.report-page:hover{background:var(--surface-muted)}
+.report-page.complete{background:var(--success-soft);color:var(--success)}
+.report-page[aria-current=step]{background:var(--accent);color:var(--bg)}
+.report-page.complete::after{
+  content:"";position:absolute;right:2px;top:3px;width:6px;height:3px;
+  border:solid currentColor;border-width:0 0 1.5px 1.5px;transform:rotate(-45deg)
+}
 .report-item.answered{border-color:var(--success-border)}
 .report-title{display:flex;align-items:flex-start;gap:10px;margin:0;font-size:1em;font-weight:550}
 .report-number{
@@ -341,6 +371,9 @@ option{background:var(--surface);color:var(--text)}
 @media(max-width:620px){
   .report-panel{gap:12px;padding:12px}
   .report-item{padding:12px}
+  .report-nav{gap:4px}
+  .report-nav .btn{padding:7px 9px;gap:5px}
+  .report-pages{gap:3px}
   .report-options,.report-note,.report-input{margin-left:0}
   .report-input,.report-actions .btn{width:100%}
   .report-option{min-height:42px;padding:8px 10px}
@@ -3830,6 +3863,54 @@ dialog::backdrop{background:#11131842}
     return {item, title:question.title, answer:() => custom.hidden ? selected : custom.value.trim()};
   }
 
+  function appendQuestionStack(prompts, questions) {
+    if (questions.length === 1) {
+      prompts.append(questions[0].item);
+      return;
+    }
+    const stack = node('div', undefined, 'report-stack');
+    const nav = node('div', undefined, 'report-nav');
+    nav.setAttribute('role', 'group');
+    nav.setAttribute('aria-label', '切换问题');
+    const prev = node('button', '上一题', 'btn report-prev');
+    const next = node('button', '下一题', 'btn report-next');
+    prev.type = next.type = 'button';
+    const pages = node('div', undefined, 'report-pages');
+    let current = 0;
+    for (const [i,q] of questions.entries()) {
+      const page = node('button', i + 1, 'report-page');
+      page.type = 'button';
+      page.title = q.title;
+      page.addEventListener('click', () => show(i));
+      q.page = page;
+      pages.append(page);
+      stack.append(q.item);
+    }
+    function show(index, focus = true) {
+      if (index < 0 || index >= questions.length) return;
+      current = index;
+      for (const [i,q] of questions.entries()) {
+        q.item.hidden = i !== current;
+        q.page.setAttribute('aria-current', i === current ? 'step' : 'false');
+      }
+      prev.disabled = current === 0;
+      next.disabled = current === questions.length - 1;
+      if (!focus) return;
+      const {item,page} = questions[current];
+      if (pages.scrollWidth > pages.clientWidth) {
+        page.scrollIntoView({block:'nearest',inline:'nearest'});
+      }
+      item.tabIndex = -1;
+      item.focus({preventScroll:true});
+      item.scrollIntoView({block:'nearest'});
+    }
+    prev.addEventListener('click', () => show(current - 1));
+    next.addEventListener('click', () => show(current + 1));
+    nav.append(prev, pages, next);
+    prompts.append(stack, nav);
+    show(0, false);
+  }
+
   function checklistItem(req, criteria, update) {
     const row = node('div', undefined, 'report-requirement');
     const label = node('label');
@@ -3871,7 +3952,8 @@ dialog::backdrop{background:#11131842}
       const prompts = node('div', undefined, 'report-prompts');
       const counter = node('div', undefined, 'report-counter');
       counter.append(node('strong', '请逐项选择'), answered);
-      prompts.append(counter, ...questions.map(q => q.item));
+      prompts.append(counter);
+      appendQuestionStack(prompts, questions);
       panel.append(prompts);
     }
 
@@ -3894,10 +3976,14 @@ dialog::backdrop{background:#11131842}
     let previous = '';
     function update() {
       let n = 0;
-      for (const q of questions) {
+      for (const [i,q] of questions.entries()) {
         const done = Boolean(q.answer());
         if (done) n++;
         q.item.className = done ? 'report-item answered' : 'report-item';
+        if (q.page) {
+          q.page.className = done ? 'report-page complete' : 'report-page';
+          q.page.setAttribute('aria-label', '第 ' + (i+1) + ' 题，' + (done ? '已回答' : '待回答') + '，' + q.title);
+        }
       }
       answered.textContent = '已回答 ' + n + ' / ' + questions.length;
       answered.className = n === questions.length ? 'complete' : '';
