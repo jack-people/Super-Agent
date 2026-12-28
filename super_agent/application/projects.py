@@ -202,6 +202,9 @@ def capture_local_baseline(source: Path, cache: Path) -> str:
                 run("config", "core.longpaths", "true")
             if _is_reparse_or_symlink(cache / ".git") or not (cache / ".git").is_dir():
                 raise UserError("本地基线目录异常")
+            # Linked worktrees are checked out by a different process. Keep the
+            # capture policy in our cache, including caches created before this fix.
+            run("config", "--local", "core.autocrlf", "false")
             with tempfile.TemporaryDirectory(dir=cache) as temp:
                 env.update(GIT_DIR=str(cache / ".git"), GIT_WORK_TREE=str(source),
                            GIT_INDEX_FILE=str(Path(temp) / "index"))

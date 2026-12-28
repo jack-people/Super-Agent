@@ -668,6 +668,37 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(details["task"]["status"], "ready_for_review")
             self.assertFalse((Path(report["worktree"]) / "_sa_independent_case.py").exists())
 
+    def test_requested_test_files_are_delivered_but_cannot_replace_independent_checks(self):
+        independent = ("import unittest, app\nclass Verify(unittest.TestCase):\n"
+                       "    def test_run(self): self.assertEqual(app.run(), 'v2')")
+        with git_temporary_directory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[json.dumps(dict(code=independent)), _verdict(_judgment(ref="case:AC01:1"))],
+        ):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, verifier_permissions=["workspace.read", "checks.run"],
+                               verifier_max_revisions=0,
+                               mandate_permissions=["workspace.read", "workspace.write", "checks.run", "commands.run"])
+            draft = dict(_draft(method="test"), delivery="Update app.py and deliver check_app.py with run instructions.")
+            script = "import app\nassert app.run() == 'v1'\n"
+            chat = FakeChatClient([
+                _reply_tool(("write_file", {"path": "check_app.py", "content": script})),
+                _reply_text("Run python check_app.py"),
+            ])
+            _, _, details, report = self._run(root, cfg, chat, draft=draft)
+            messages = chat.requests[0]["messages"]
+            system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+            prompt = "\n".join(m["content"] for m in messages if m["role"] == "user")
+            self.assertIn("explicitly requested test files", system)
+            self.assertIn("check_app.py", prompt)
+            self.assertNotIn("Functional tests belong exclusively", prompt)
+            self.assertNotIn("run_command", [t["function"]["name"] for t in chat.requests[0]["tools"]])
+            self.assertEqual((Path(report["worktree"]) / "check_app.py").read_text(), script)
+            self.assertEqual(report["evaluator_review"]["checks"][0]["status"], "failed")
+            self.assertFalse(report["evaluator_review"]["approved"])
+            self.assertNotEqual(details["task"]["status"], "ready_for_review")
+
     def test_tool_loop_reads_edits_verifies_and_reports(self):
         with git_temporary_directory(prefix="sa-dm-") as tmp:
             root = Path(tmp)

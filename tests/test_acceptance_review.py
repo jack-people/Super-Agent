@@ -278,6 +278,19 @@ class AcceptanceTests(TestCase):
         with self.assertRaises(ValueError):
             parse_model_json('{"code": "truncated')
 
+    def test_long_verifier_failure_keeps_first_assertion_and_summary(self):
+        output = ("test_web (T.test_web) ... AssertionError: unexpected state\n"
+                  + "script line\n" * 600 + "FAIL: test_web (T.test_web)\nRan 1 test in 2s\nFAILED (failures=1)")
+        result = self.review(["test"], [verdict(row(1, "python_unittest", status="failed"))],
+                             [command(""), command(output, code=1)])
+        check = next(c for c in result["checks"] if c["profile"] == "python_unittest")
+        self.assertEqual(check["status"], "failed")
+        self.assertIn("AssertionError: unexpected state", check["output"])
+        self.assertIn("FAILED (failures=1)", check["output"])
+        self.assertLessEqual(len(check["output"]), 4000)
+        self.assertEqual(check["test_count"], 1)
+        self.assertFalse(result["approved"])
+
     def test_functional_case_generation_retries_and_accepts_fenced_json(self):
         self.files = {"app.py": b"def run(): return 'v2'", "tests/test_app.py": b"import app"}
         criteria = [dict(id="AC01", requirement="REQ01", method="test",

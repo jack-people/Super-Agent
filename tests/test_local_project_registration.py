@@ -179,6 +179,31 @@ class LocalProjectApiTests(_ServerCase):
         self.assertEqual(_git(cache, "ls-tree", first).stdout, "")
         self.assertFalse((plain / ".git").exists())
 
+    def test_local_checkout_preserves_bytes_despite_global_autocrlf(self):
+        source = self.root / "plain"
+        source.mkdir()
+        cache = self.root / "cache"
+        samples = {"lf.txt": b"a\nb\n", "crlf.txt": b"a\r\nb\r\n"}
+        for name, content in samples.items():
+            (source / name).write_bytes(content)
+        global_config = self.root / "test.gitconfig"
+        global_config.write_bytes(b"[core]\n    autocrlf = true\n")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=str(global_config), GIT_CONFIG_NOSYSTEM="1")
+        for stage in ("new", "existing"):
+            with self.subTest(cache=stage):
+                if stage == "existing":
+                    _git(cache, "config", "--local", "core.autocrlf", "true")
+                base = capture_local_baseline(source, cache)
+                checkout = self.root / stage
+                subprocess.run(["git", "-C", str(cache), "worktree", "add", "--detach", str(checkout), base],
+                               env=env, check=True, capture_output=True)
+                for name, content in samples.items():
+                    self.assertEqual((checkout / name).read_bytes(), content)
+                    self.assertEqual((source / name).read_bytes(), content)
+        self.assertFalse((source / ".git").exists())
+        self.assertEqual(global_config.read_bytes(), b"[core]\n    autocrlf = true\n")
+
     def test_accepts_repository_subdirectory_and_rejects_missing_path(self):
         repo = self.root / "outer-repo"
         _init_repo(repo)

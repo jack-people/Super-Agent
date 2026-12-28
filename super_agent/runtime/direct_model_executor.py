@@ -708,7 +708,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                "For development tasks, write runnable files in the workspace. A requirements report "
                                "alone does not implement software. Respect documentation-only requests. "
                                "The host runs syntax and startup checks. "
-                               "Functional tests belong exclusively to the independent Verifier.\n"
+                               "If test scripts are approved deliverables, include the runnable scripts and "
+                               "instructions in the project. The independent Verifier runs functional checks "
+                               "in disposable copies and does not supply project files.\n"
                                + (json.dumps({k: plan[k] for k in ("goal", "current", "delivery")}, ensure_ascii=False)
                                   if tracked else json.dumps(plan, ensure_ascii=False)))
             else:
@@ -874,7 +876,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
             if self.config.executor_review_enabled and writable:
                 system_prompt = system_prompt.split("- Verify your change")[0] + (
                     "Only syntax and startup checks are allowed. The host performs these on submission. "
-                    "Do not run, write or modify functional tests to prove your implementation. "
+                    "Deliver explicitly requested test files as project code. Do not write tests as proof of "
+                    "your own work, run functional tests, or claim unobserved results. "
+                    "Only the independent Verifier can provide functional acceptance evidence. "
                     "Summarize changes and remaining limitations.")
             if jit_manager is not None:
                 system_prompt = system_prompt + "\n" + _CONTEXT_TOOL_RULES
