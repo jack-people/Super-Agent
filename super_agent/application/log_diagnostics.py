@@ -99,6 +99,9 @@ def _diagnose_model(item, details):
         item.update(reason="本地用量预算不足", advice="核对任务预算、当日限额及未确认用量。")
     elif kind in ("TimeoutError", "ConnectionError", "URLError", "ConnectionResetError"):
         item.update(reason="模型连接中断或超时", advice="检查网络和模型服务，先确认是否已产生用量。")
+    elif kind == "InvalidToolArguments":
+        item.update(reason="模型返回的工具参数格式错误，整组操作均未执行。",
+                    advice="查看后续步骤是否已恢复。如仍失败，请将大文件拆分为多次写入。")
     elif kind in ("OutputTruncated", "ModelOutputTruncated"):
         item.update(reason="模型输出达到长度限制", advice="缩小本次输出范围，或核对模型输出上限。")
     elif item["status"] == "blocked":
@@ -146,6 +149,7 @@ def route(item, row):
 
 
 TOOL_ERRORS = {
+    "NO_EXECUTION_BOOK": ("此任务未使用分步执行书", "按已确认的需求报告执行，分步计划读取仅适用于新版执行书。"),
     "PERMISSION_DENIED": ("工具缺少操作权限", "检查任务授权范围，请管理员核对权限。"),
     "PATH_NOT_ALLOWED": ("目标路径超出授权范围", "请在项目允许的目录内操作。"),
     "INVALID_ARGUMENTS": ("工具参数无效", "核对工具要求的参数和输入格式。"),
@@ -169,12 +173,20 @@ def tool(item, name, details):
             item.update(reason="工具未返回可确认的成功结果", advice="查看任务的交互记录，核对工具权限、输入和执行环境。")
 
 
-def task(item, kind):
+def task(item, kind, details):
     stage = kind.partition(".")[0]
     item["title"] = {"message": "消息处理", "verification": "任务验证", "watchdog": "运行状态检查",
                      "delivery": "通知投递", "batch": "批量模型请求"}.get(stage, "任务执行")
     if item["problem"]:
-        if stage == "message":
+        if stage == "execution" and details.get("block_reason") == "evaluator_review_failed":
+            item.update(code="evaluator_review_failed", reason="交付复核未通过",
+                        advice="在对话中查看逐项验收结果，核对交付物、失败用例和验证环境。")
+            changes = details.get("changed_files")
+            if isinstance(changes, list) and changes and all(
+                    isinstance(path, str) and path.rstrip('"').lower().endswith((".md", ".rst")) for path in changes):
+                item.update(reason="交付复核未通过，本轮只有文档变更",
+                            advice="如需可运行的程序，请核对需求范围与交付物，补齐实现、入口和运行文件后复验。")
+        elif stage == "message":
             item.update(reason="消息处理未正常完成", advice="先查看消息回执和关联记录，确认任务是否已创建。")
         elif stage == "delivery":
             item.update(reason="通知未成功送达", advice="检查通知渠道及连接状态，先在对话中核对任务结果。")

@@ -50,6 +50,23 @@ class TakeoverTests(unittest.TestCase):
                        (task_id,))
 
     # -- atomic epoch grant ----------------------------------------------
+    def test_settlement_releases_checkpoint_even_without_session_log(self):
+        from super_agent.infrastructure.execution_lease import release_context
+
+        manager = self._started(lease_seconds=7200, session_log=False)
+        self.assertTrue(manager.save_checkpoint(snapshot_sha256="abc", snapshot_ref="ref")["ok"])
+        checkpoint = self.store.get_checkpoint("T-S5")
+        self.assertEqual((checkpoint.assignment, checkpoint.epoch), ("worker-a", 1))
+        other = self._manager("worker-b")
+        with self.store.tx() as db:
+            release_context(db, "T-S5", "stale")
+        self.assertEqual(other.resume()["status"], "lease_held")
+        with self.store.tx() as db:
+            release_context(db, "T-S5", "worker-a")
+        self.assertEqual(other.resume()["status"], "resumed")
+        self.assertTrue(other.claim_execution(assignment="worker-b")["ok"])
+        self.assertFalse(manager.renew_lease(assignment="worker-a")["ok"])
+
     def test_claim_grants_monotonic_epoch_and_rejects_live_lease(self):
         manager = self._started(owner="worker-a", lease_seconds=5.0)
         self.assertEqual(self.store.get_state("T-S5").epoch, 1)  # start_task grants first epoch

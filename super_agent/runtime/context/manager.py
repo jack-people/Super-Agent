@@ -195,8 +195,11 @@ class JITContextManager:
 
     def _session_checkpoint_fields(self, *, history_ref: str = "",
                                    fresh_boundary: bool = False) -> dict[str, Any]:
+        # Settlement matches both the lease owner and dispatch id. Disabling
+        # session history must not leave a live checkpoint after task failure.
+        ownership = {"assignment": self.assignment, "epoch": self.epoch}
         if self.session_log is None or not self.task_id:
-            return {}
+            return ownership
         try:
             state = self.state
             workset_ref = self._workset_ref(state)
@@ -206,8 +209,7 @@ class JITContextManager:
             state_revision = 0
         return {
             "last_seq": self.session_log.last_seq(self.task_id),
-            "assignment": self.assignment,
-            "epoch": self.epoch,
+            **ownership,
             "tools_version": self._tools_version,
             "prompt_version": self._prompt_version,
             "project": self.project,

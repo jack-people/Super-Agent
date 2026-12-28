@@ -136,6 +136,20 @@ def _rows(db, where, args, postgres, filters, limit):
 
 def _failure_details(db, rows):
     # Restrict reads to the matching outcome of a failed call. Never serialize these bodies.
+    details = {}
+    executions = [r["interaction_id"] for r in rows if r["kind"] in ("execution.blocked", "execution.failed")]
+    if executions:
+        # Execution events carry their own outcome. Only read IDs from the authorized page.
+        for rec in db.execute("""
+            SELECT c.interaction_id,c.digest,b.body FROM interaction_contents c JOIN interaction_bodies b
+            ON b.content_ref=c.content_ref AND b.version=c.version
+            WHERE c.visibility='restricted' AND c.retention_class='interaction' AND c.expires_at>?
+            AND c.size_bytes<=65536 AND c.version=(SELECT MAX(version) FROM interaction_contents WHERE content_ref=c.content_ref)
+            AND c.interaction_id IN (""" + ",".join("?" for _ in executions) + ")", (now(), *executions)).fetchall():
+            if hashlib.sha256(rec["body"].encode()).hexdigest() == rec["digest"]:
+                result = diagnostics.parsed(rec["body"]).get("result")
+                if isinstance(result, dict):
+                    details[rec["interaction_id"]] = result
     refs = {}
     for row in rows:
         if row["status"] not in PROBLEMS:
@@ -147,7 +161,7 @@ def _failure_details(db, rows):
                     refs[row[ref]] = (row["interaction_id"], kind + "." + row["status"] + ":" + row[key])
                 break
     if not refs:
-        return {}
+        return details
     found = {}
     for record in db.execute("""
         SELECT c.content_ref,c.digest,b.body,x.source_key,e.interaction_id
@@ -166,7 +180,8 @@ def _failure_details(db, rows):
         if (refs[record["content_ref"]] == (record["interaction_id"], record["source_key"])
                 and hashlib.sha256(record["body"].encode()).hexdigest() == record["digest"]):
             found[record["interaction_id"], record["source_key"]] = diagnostics.parsed(record["body"])
-    return {ref: found[key] for ref, key in refs.items() if key in found}
+    details.update({ref: found[key] for ref, key in refs.items() if key in found})
+    return details
 
 
 def _item(row, details):
@@ -187,7 +202,7 @@ def _item(row, details):
     elif kind.startswith("service."):
         item.update(title="服务监控" + ("已启动" if status == "started" else "已关闭"))
     else:
-        diagnostics.task(item, kind)
+        diagnostics.task(item, kind, details.get(row["interaction_id"], {}))
     if group == "alert" or kind.startswith("service."):
         role = kind.split(".")[-1]
         item["role"] = {"all": "主服务", "worker": "Worker", "web": "控制台", "api": "接口服务"}.get(role, "后台服务")

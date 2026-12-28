@@ -16,6 +16,54 @@ finally:
         p.wait()
 """
 
+# Only run in a disposable, network-isolated web-checks sandbox. A DOM load
+# must actually finish. The generic 3-second server liveness test cannot tell
+# a hung page from a successful start.
+_DOM_START = r"""
+const { JSDOM, VirtualConsole, ResourceLoader } = require('/opt/web-checks/node_modules/jsdom');
+const { fileURLToPath } = require('node:url');
+const path = require('node:path');
+const fs = require('node:fs');
+class LocalFiles extends ResourceLoader {
+  fetch(url, options) {
+    if (url.startsWith('data:')) return super.fetch(url, options);
+    if (!url.startsWith('file:')) return Promise.reject(new Error('external resource'));
+    const file = fileURLToPath(url);
+    const relative = path.relative(process.cwd(), file);
+    if (relative.startsWith('../') || path.isAbsolute(relative))
+      return Promise.reject(new Error('non-project resource'));
+    return fs.promises.readFile(file);
+  }
+}
+const events = new VirtualConsole();
+let failed = false;
+events.on('jsdomError', error => {
+  failed = true;
+  console.error('DOM startup error:', error.type);
+});
+const timeout = setTimeout(() => process.exit(124), 15000);
+JSDOM.fromFile('index.html', {
+  runScripts: 'dangerously', resources: new LocalFiles(), virtualConsole: events,
+  pretendToBeVisual: true
+}).then(({window}) => {
+  function loaded() {
+    setImmediate(() => {
+      clearTimeout(timeout);
+      const modules = window.document.querySelector('script[type="module"]');
+      window.close();
+      if (modules) console.error('DOM probe does not support module scripts');
+      process.exitCode = modules ? 126 : failed ? 1 : 0;
+    });
+  }
+  if (window.document.readyState === 'complete') loaded();
+  else window.addEventListener('load', loaded, {once: true});
+}).catch(() => {
+  clearTimeout(timeout);
+  console.error('Unable to load index.html');
+  process.exitCode = 1;
+});
+"""
+
 
 def basic_checks(config, client, files, baseline, permissions, cancelled):
     changed = sorted(p for p in files if files[p] != baseline.get(p))
@@ -37,7 +85,10 @@ def basic_checks(config, client, files, baseline, permissions, cancelled):
                                   "import importlib,sys; importlib.import_module(sys.argv[1])", name]))
     for path in js:
         steps.append(("node_syntax", ["node", "--check", "./" + path]))
-    if js:
+    web = "index.html" in files and config.opensandbox_image.startswith("super-agent-web-checks:")
+    if web and (js or "index.html" in changed or any(p.endswith(".css") for p in changed)):
+        steps.append(("browser_start", ["node", "-e", _DOM_START]))
+    elif js:
         entry = next((p for p in ("server.js", "index.js", "main.js") if p in files), None)
         if entry and "index.html" not in files:
             steps.append(("node_start", ["node", "./" + entry]))
@@ -59,7 +110,7 @@ def basic_checks(config, client, files, baseline, permissions, cancelled):
             if not argv:
                 records.append(dict(profile=profile, status="unsupported", output="缺少可用的启动检查"))
                 continue
-            if profile.endswith("_start"):
+            if profile in ("python_start", "node_start"):
                 argv = ["python", "-I", "-c", _START, *argv]
             records.append(_run(client, sid, profile, argv))
     except Exception as exc:

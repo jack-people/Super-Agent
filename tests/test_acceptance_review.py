@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from super_agent.config import Config
 from super_agent.application.requirements import approved, label, report
 from super_agent.runtime.delivery_review import review_delivery
+from super_agent.runtime.worker_checks import basic_checks
 
 
 def criterion(method, n=1):
@@ -51,6 +52,55 @@ class AcceptanceTests(TestCase):
         self.assertIs(approved(state), plan)
         plan["criteria"][0]["method"] = "inspect"
         self.assertIsNone(approved(state))
+
+    def test_temporary_analysis_limits_conflict_with_functional_delivery(self):
+        data = dict(goal="交付网页", current="空项目", scope="本阶段仅分析需求。", delivery="本阶段交付中文需求分析报告。",
+                    questions=[], requirements=[dict(text="功能", criteria=[criterion("test")])])
+        plan = report(data, 1, "source")
+        self.assertTrue(plan["questions"])
+        self.assertIsNone(approved(dict(plan=plan, reply="确认需求 " + label(plan), status="approved")))
+        # A document-only request with inspection criteria remains valid.
+        data["requirements"][0]["criteria"] = [criterion("inspect")]
+        plan = report(dict(data, goal="提供报告"), 2, "source")
+        self.assertFalse(plan["questions"])
+        self.assertIs(approved(dict(plan=plan, reply="确认需求 " + label(plan), status="approved")), plan)
+
+    def test_missing_software_is_actionable_but_unsupported_verifier_is_not(self):
+        plan = report(dict(goal="交付网页", current="空项目", scope="浏览器", delivery="可运行网页", questions=[],
+                           requirements=[dict(text="功能", criteria=[criterion("test")])]), 1, "source")
+        for path, expected in (("analysis.md", "rejected"), ("app.js", "unavailable")):
+            replies = [verdict(row(1, "file:" + path, status="failed"))]
+            if path == "app.js":
+                replies.insert(0, '{"unsupported":"runtime missing"}')
+            with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=replies):
+                result = review_delivery(
+                    self.cfg, {"text": "web"}, {"changed_files": [path], "diff_preview": ""}, {}, "",
+                    files={path: b"delivery"}, baseline={}, permissions=self.permissions, client=self.client,
+                    cancelled=lambda: False, plan=plan)
+            self.assertEqual(result["status"], expected, result["reason"])
+            self.assertEqual(result["checks"][0]["status"], "failed" if path == "analysis.md" else "unsupported")
+        self.client.create_sandbox.assert_not_called()
+
+    def test_web_startup_requires_completed_page_load_in_web_image(self):
+        cfg = Config(opensandbox_image="super-agent-web-checks:1")
+        files = {"index.html": b'<script src="app.js"></script>', "app.js": b'void 0'}
+        self.client.run_command.side_effect = [command(""), command("script error", 1), command("")]
+        checks = basic_checks(cfg, self.client, files, {}, self.permissions, lambda: False)
+        self.assertEqual([(r["profile"], r["status"]) for r in checks],
+                         [("node_syntax", "passed"), ("browser_start", "failed")])
+        self.assertEqual(self.client.create_sandbox.call_args.kwargs["network_policy"], "deny_all")
+        argv = self.client.run_command.call_args.args[1]
+        self.assertEqual(argv[:2], ["node", "-e"])
+        self.assertIn("JSDOM.fromFile", argv[2])
+        self.client.delete_sandbox.assert_called_once_with("sb0")
+        css = basic_checks(cfg, self.client, {**files, "style.css": b"body{}"}, files,
+                           self.permissions, lambda: False)
+        self.assertEqual([(r["profile"], r["status"]) for r in css], [("browser_start", "passed")])
+        denied = basic_checks(cfg, self.client, files, {}, [], lambda: False)
+        self.assertEqual(denied[0]["status"], "denied")
+        self.client.run_command.side_effect = [command("")]
+        old = basic_checks(self.cfg, self.client, files, {}, self.permissions, lambda: False)
+        self.assertEqual(old[-1]["status"], "unsupported")
 
     def test_all_checks_and_batches_complete_after_failures(self):
         result = self.review(["compile", "test", "inspect", "inspect"],

@@ -68,7 +68,18 @@ def _run(client, sid, profile, argv):
     return record
 
 
-def _functional_case(gateway, plan, criterion, previews):
+def missing_implementation(plan, files):
+    """A report alone cannot satisfy a v1 plan requiring runnable software."""
+    return (bool(files) and not plan.get("cases") and bool(plan.get("requirements"))
+            and any(ac["method"] in ("test", "compile") for ac in plan["criteria"])
+            and all(path.lower().endswith((".md", ".rst")) for path in files))
+
+
+class UnsupportedCase(ValueError):
+    """The verifier cannot run this scenario in its current environment."""
+
+
+def _functional_case(gateway, plan, criterion, previews, *, web_checks=False):
     prompt = (
         "You are the independent Verifier. Implement executable Python unittest tests for ONE approved "
         "criterion, including relevant boundaries. Use the supplied report as fixed scope. "
@@ -76,6 +87,14 @@ def _functional_case(gateway, plan, criterion, previews):
         "mock the subject. No network, installs or editing delivered files. Use unittest.TestCase with "
         "assertions, no main guard. Return JSON only: {\"code\":\"...\"} or {\"unsupported\":\"reason\"}."
     )
+    if web_checks:
+        prompt += (
+            " This offline image includes Node.js and jsdom. For web behavior use Python unittest calling "
+            "subprocess.run(['node','-e',script], check=True, timeout=25) from the project root. "
+            "Use require('jsdom').JSDOM.fromFile with resources:'usable', runScripts:'dangerously', "
+            "wait for load, exercise real events and assert state or DOM changes. Close the window. "
+            "For engine tests require the real module. jsdom does not implement browser layout."
+        )
     payload = dict(report=plan, target=criterion["id"], files=previews)
     last_error = None
     for _ in range(2):
@@ -86,7 +105,7 @@ def _functional_case(gateway, plan, criterion, previews):
             last_error = exc
             continue
         if isinstance(data, dict) and data.get("unsupported"):
-            raise ValueError("unsupported by verifier")
+            raise UnsupportedCase("unsupported by verifier")
         if not isinstance(data, dict):
             last_error = ValueError("no executable case")
             continue
@@ -138,6 +157,10 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
             if required[profile] in methods:
                 records.append({"profile": profile, "status": "denied", "output": "当前授权或需求禁止运行检查"})
             continue
+        if profile in generated and missing_implementation(plan, files):
+            records.append({"profile": profile, "status": "failed",
+                            "output": "只有文档，缺少可运行的实现。请补齐运行文件后重新提交。"})
+            continue
         if not argv:
             missing = profile == "python_unittest" and (bool(python_files) or removed_tests)
             records.append({"profile": profile, "status": "missing_tests" if missing else "unsupported",
@@ -149,7 +172,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
         try:
             bundle = files
             if profile in generated:
-                code = _functional_case(gateway, plan, generated[profile], previews)
+                code = _functional_case(gateway, plan, generated[profile], previews,
+                                        web_checks=config.opensandbox_image.startswith("super-agent-web-checks:"))
                 if "_sa_independent_case.py" in files:
                     raise ValueError("test name collision")
                 bundle = dict(files, **{"_sa_independent_case.py": code.encode()})
@@ -163,6 +187,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
                     f"case:{generated[profile]['id']}:{n}": case
                     for n, case in enumerate(record["cases"].values(), 1)
                 })
+        except UnsupportedCase:
+            record = {"profile": profile, "status": "unsupported", "output": "验证器无法为当前交付物生成可运行的检查"}
         except Exception as exc:
             record = {"profile": profile, "status": "error", "output": f"检查未完成 ({type(exc).__name__})"}
             if sid is not None:

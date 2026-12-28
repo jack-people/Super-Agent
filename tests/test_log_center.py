@@ -95,6 +95,15 @@ class LogCenter(unittest.TestCase):
         with self.assertRaises(UserError):
             self.logs(actor="local-user")
 
+    def test_delivery_failure_shows_diagnosis_without_file_names_or_raw_errors(self):
+        with journal.bind(self.scope):
+            journal.note("execution.blocked", {"result": {"block_reason": "evaluator_review_failed",
+                         "changed_files": ['?? "hidden-file.md"']}, "error": "hidden-output"})
+        data = self.logs(category="task")
+        self.assertIn("只有文档", data["items"][0]["reason"])
+        self.assertEqual(data["items"][0]["code"], "evaluator_review_failed")
+        self.assertNotIn("hidden", str(data))
+
     def test_ambiguous_identity_sees_only_system_events(self):
         with journal.bind(self.scope):
             journal.note("execution.failed", {})

@@ -257,9 +257,14 @@ class ExecutionBookContextTests(unittest.TestCase):
 
     # V08 ---------------------------------------------------------------
     def test_v08_plan_read_sections_pagination_and_cross_task_denial(self):
+        from super_agent.runtime.context.tools import register_context_tools
+        from super_agent.tools.registry import create_tool_registry
         manager, _store, _approval = make_v2_context(self)
         tool = PlanReadTool()
         context = make_tool_context(manager)
+        registry = create_tool_registry()
+        register_context_tools(registry, manager=manager, context=context)
+        self.assertIsInstance(registry.get_tool("plan_read"), PlanReadTool)
         overview = tool.execute(context, {"section": "overview"})
         self.assertTrue(overview.ok, overview.message)
         self.assertEqual(overview.data["version"], manager.state.workflow["plan"]["version"])
@@ -311,6 +316,10 @@ class ExecutionBookContextTests(unittest.TestCase):
         missing = tool.execute(legacy_ctx, {"section": "overview"})
         self.assertFalse(missing.ok)
         self.assertEqual(missing.code, "NO_EXECUTION_BOOK")
+        registry = create_tool_registry()
+        register_context_tools(registry, manager=legacy, context=legacy_ctx)
+        self.assertIsNone(registry.get_tool("plan_read"))
+        self.assertIsNotNone(registry.get_tool("step_complete"))
 
     def test_v08_forced_small_budget_blocks_instead_of_truncating(self):
         settings = ContextSettings(target_tokens=200, soft_limit_tokens=100, reserve_tokens=50)

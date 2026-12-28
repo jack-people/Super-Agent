@@ -38,6 +38,14 @@ class ModelWorkerError(RuntimeError):
     """The worker model endpoint failed or returned an unusable response."""
 
 
+class InvalidToolArguments(ModelWorkerError):
+    """A completed response had malformed tool JSON. No call was dispatched."""
+
+    def __init__(self, usage):
+        super().__init__("模型返回的工具参数不是有效的 JSON 对象，整组操作均未执行。")
+        self.result = dict(usage)
+
+
 class ModelOutputTruncated(ModelWorkerError):
     """The provider stopped at max_tokens before the model finished its turn.
 
@@ -453,8 +461,9 @@ def run_tool_loop(
             mark_timing("model_request")
             reply = capture.invoke('executor', client.complete, request_messages, request_tools, **({"budget": budget} if budget else {}))
             mark_timing("model_response")
-        except ModelOutputTruncated as exc:
-            mark_timing("model_truncated")
+        except (ModelOutputTruncated, InvalidToolArguments) as exc:
+            malformed = isinstance(exc, InvalidToolArguments)
+            mark_timing("model_arguments_invalid" if malformed else "model_truncated")
             # Keep the finished turns and the tool protocol intact: the cut-off reply never
             # enters the conversation, so no partial content or reasoning is passed back.
             partial = exc.result
@@ -463,15 +472,19 @@ def run_tool_loop(
             completion_tokens += int(partial.get("completion_tokens") or 0)
             truncated += 1
             if log is not None:
-                log(f"[step {steps}] reply cut off at the model output limit before any tool call "
-                    f"({truncated}/{_MAX_TRUNCATED_REPLIES})")
-            if truncated >= _MAX_TRUNCATED_REPLIES:
-                status, error = "blocked", "output_truncated"
+                reason = "invalid JSON tool arguments" if malformed else "reply cut off at the model output limit"
+                log(f"[step {steps}] {reason} before any tool call ({truncated}/{_MAX_TRUNCATED_REPLIES})")
+            if truncated >= _MAX_TRUNCATED_REPLIES or (malformed and not partial):
+                status, error = "blocked", "invalid_tool_arguments" if malformed else "output_truncated"
                 break
-            messages.append({"role": "user", "content": _TRUNCATED_REPLY_NOTICE})
+            notice = ("The previous tool group was discarded because its arguments were invalid JSON. "
+                      "No call ran. Return one smaller tool call. JSON-encode its arguments object, "
+                      "including quotes, backslashes and newlines in file contents." if malformed
+                      else _TRUNCATED_REPLY_NOTICE)
+            messages.append({"role": "user", "content": notice})
             if context_manager is not None:
                 try:
-                    context_manager.record_notice("user", _TRUNCATED_REPLY_NOTICE)
+                    context_manager.record_notice("user", notice)
                 except Exception:
                     pass
             if heartbeat is not None:

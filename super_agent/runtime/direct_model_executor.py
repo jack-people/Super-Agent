@@ -689,9 +689,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     "version": plan["version"], "event_id": task["requirements"]["event_id"],
                     "actor": task["actor"], "task_id": task["id"],
                 }, ensure_ascii=False), encoding="utf-8")
-                user_prompt = ("Implement only this user-approved report. The host runs syntax and startup checks. "
+                user_prompt = ("The user has approved the requirements. Implement the approved deliverables now. "
+                               "For development tasks, write runnable files in the workspace. A requirements report "
+                               "alone does not implement software. Respect documentation-only requests. "
+                               "The host runs syntax and startup checks. "
                                "Functional tests belong exclusively to the independent Verifier.\n"
-                               + (json.dumps({"current": plan["current"]}, ensure_ascii=False)
+                               + (json.dumps({k: plan[k] for k in ("goal", "current", "delivery")}, ensure_ascii=False)
                                   if tracked else json.dumps(plan, ensure_ascii=False)))
             else:
                 user_prompt += ("\n[Acceptance criteria - do not expand user scope or permissions]\n"
@@ -1612,7 +1615,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         basic = basic_checks(self.config, self.client, files, state_for_review["baseline"],
                                              self._effective_permissions(task), cancelled)
                     checked.update(snapshot=current_snapshot, records=basic)
-                    if basic:
+                    from .delivery_review import missing_implementation
+                    if writable and missing_implementation(plan, files):
+                        records = [{"profile": "implementation", "status": "failed",
+                                    "output": "功能验收要求可运行的实现，目前只有文档。请补齐运行文件后重新提交。",
+                                    "snapshot_sha256": current_snapshot}]
+                        checked["records"] = records
+                    elif basic:
                         records = basic
                     elif files != state_for_review["baseline"]:
                         records = [{"profile": "changed_snapshot", "status": "passed",
@@ -1651,7 +1660,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 elif records and statuses == {"passed"}:
                     status, reason = "passed", ""
                 elif "failed" in statuses:
-                    status, reason = "failed", "a program check failed"
+                    status = "failed"
+                    reason = next((r["output"] for r in records
+                                   if r.get("profile") == "implementation" and r.get("output")),
+                                  "a program check failed")
                 elif records:
                     status, reason = "not_verified", "program check did not pass"
                 else:

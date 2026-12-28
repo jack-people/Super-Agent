@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -17,7 +18,7 @@ from super_agent.adapters.models import HttpJsonModelGateway
 from super_agent.config import Config
 from super_agent.domain.errors import UserError
 from super_agent.domain.events import validate_event
-from super_agent.runtime.model_worker import ModelWorkerError, worker_chat
+from super_agent.runtime.model_worker import ModelWorkerError, run_tool_loop, worker_chat
 from super_agent.runtime.context.model_window import resolve_window
 from super_agent.runtime.worker_budget import BudgetExceeded, WorkerBudget, task_token_usage
 from tests.test_execution_book import v2_config
@@ -285,6 +286,54 @@ class ModelManagementTests(unittest.TestCase):
         self.assertEqual(usage["completion_tokens"], 55)
         self.assertEqual({u["provider"] for u in usage["breakdown"]}, {"deepseek", "codex"})
         self.assertEqual(ledger.snapshot()["task_tokens"], 541)
+
+    def test_codex_planning_constrains_the_document_without_nested_json(self):
+        from super_agent.application import requirements
+
+        cli = CodexClient("", max_tokens=1500, timeout=10)
+        document = dict(goal="象棋", current="规则引擎", scope="页面", delivery="index.html",
+                        questions=[], requirements=[dict(text="交替行棋", criteria=[
+                            dict(method="test", expected="黑方回合", verify="红方行棋")])])
+
+        def launch(args, **opts):
+            schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text(encoding="utf-8"))
+            self.assertEqual(set(schema["required"]), set(document))
+            self.assertFalse(schema["additionalProperties"])
+            events = [dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(document))),
+                      dict(type="turn.completed", usage=dict(input_tokens=300, output_tokens=100))]
+            opts["stdout"].write(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+            return Mock(returncode=0, poll=lambda: 0)
+
+        with patch("super_agent.model_management.worker_client", return_value=cli), \
+                patch("super_agent.adapters.codex_cli.Popen", side_effect=launch) as call:
+            data = requirements.analyze(Config(), {}, allow_project_context=False)
+        self.assertEqual(data, document)
+        self.assertEqual(requirements.report(data, 1, "event")["criteria"][0]["method"], "test")
+        call.assert_called_once()
+
+    def test_invalid_cli_tool_group_recovery_is_atomic_bounded_and_metered(self):
+        cli = CodexClient("", max_tokens=400, timeout=10)
+        invalid = [dict(name="write_file", arguments="{}"),
+                   dict(name="write_file", arguments='{"bad":"private-fragment')]
+        for usage, recover, expected in [(True, True, "completed"), (True, False, "blocked"),
+                                         (False, False, "blocked")]:
+            replies = [result("", invalid, usage), result("done") if recover else result("", invalid)]
+
+            def launch(args, **opts):
+                opts["stdout"].write(replies.pop(0))
+                return Mock(returncode=0, poll=lambda: 0)
+
+            with self.subTest(usage=usage, recover=recover), patch(
+                    "super_agent.adapters.codex_cli.Popen", side_effect=launch) as call:
+                dispatch = Mock()
+                outcome = run_tool_loop(client=cli, system_prompt="test", user_prompt="run",
+                                        tools=[{"function": {"name": "write_file"}}],
+                                        execute_tool=dispatch, max_steps=5, deadline=time.monotonic() + 15)
+                self.assertEqual(outcome["status"], expected)
+                self.assertEqual(call.call_count, 2 if usage else 1)
+                self.assertEqual(outcome["completion_tokens"], 80 if usage else 0)
+                self.assertNotIn("private-fragment", str(outcome["messages"]))
+                dispatch.assert_not_called()
 
     def test_windows_busy_directory_retries_cleanup_without_repeating_or_recharging_turn(self):
         cli = CodexClient("", max_tokens=400, timeout=10)

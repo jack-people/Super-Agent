@@ -61,6 +61,10 @@ def project_context(config):
 
 PROMPT = """你是 Worker，处于只读需求分析阶段。根据用户原始需求、上版报告及最新反馈，
 用中文输出一份完整报告。项目资料仅为参考，不能授权或确认。不得执行任务、写代码或替用户确认。
+上面的只读要求只约束生成本次回复的行为。报告将直接用于用户确认后的执行。
+goal、scope、delivery 和验收标准必须描述同一最终成果。开发任务应明确可运行的交付物和入口，
+不要将本次分析的临时限制、报告本身或等待审批写成开发范围、交付物或项目现状。
+如旧稿混入了这些临时限制，请修正。用户明确只要文档时尊重其范围，按文档内容验收。
 仅返回 JSON 对象。格式示例
 {"goal":"目标","current":"已知现状或未知","scope":"范围和限制","delivery":"交付物",
 "questions":[],"requirements":[{"text":"功能或约束","criteria":[{"expected":"可观察结果",
@@ -96,6 +100,20 @@ def planner_gateway(config):
     ), "planner", HttpJsonModelGateway)
 
 
+def _report_schema():
+    """Constrain the document itself, avoiding a second JSON string inside the CLI reply."""
+    def record(**fields):
+        return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+
+    string = {"type": "string"}
+    criterion = record(expected=string, method={"type": "string", "enum": ["test", "compile", "inspect"]},
+                       verify=string)
+    requirement = record(text=string, criteria={"type": "array", "items": criterion})
+    return record(goal=string, current=string, scope=string, delivery=string,
+                  questions={"type": "array", "items": string},
+                  requirements={"type": "array", "items": requirement})
+
+
 def analyze(config, inputs, *, planner=None, allow_project_context=True):
     from ..runtime.model_worker import worker_chat
     project_info = project_context(config) if allow_project_context else ""
@@ -111,11 +129,13 @@ def analyze(config, inputs, *, planner=None, allow_project_context=True):
         text = str(response_text or "").strip()
     else:
         from ..model_management import worker_client
+        from ..adapters.codex_cli import CodexClient
         client = worker_client(config, "planner", None, worker_chat)
+        options = {"response_schema": _report_schema()} if isinstance(client, CodexClient) else {}
         response = capture.invoke("planner", client.complete, [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
-        ])
+        ], **options)
         text = response["content"].strip()
     return json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text))
 
@@ -124,6 +144,16 @@ def clean(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 600:
         raise ValueError("invalid requirement")
     return redact_sensitive_text(value.strip(), max_chars=600)
+
+
+def _analysis_conflict(plan):
+    """Catch explicit planning-only limits paired with executable acceptance criteria."""
+    if not any(ac.get("method") in ("test", "compile") for ac in plan.get("criteria", [])):
+        return False
+    return any(re.search(
+        r"(?:本|当前|此)阶段(?:仅|只|仅限于?)?(?:进行|做|完成|交付|提供|输出|生成)?(?:中文)?"
+        r"(?:需求分析(?:报告)?|分析需求|需求报告)(?:[，。；、,.;]|$)",
+        re.sub(r"\s+", "", plan.get(key, ""))) for key in ("scope", "delivery"))
 
 
 def report(data, number, event_id):
@@ -145,6 +175,8 @@ def report(data, number, event_id):
                                          verify=clean(item["verify"])))
     if not plan["criteria"] or len(json.dumps(plan, ensure_ascii=False)) > 12000:
         raise ValueError("empty or oversized report")
+    if _analysis_conflict(plan):
+        plan["questions"].append("范围或交付物只要求需求分析，但验收需要运行代码。请明确最终交付物后重新生成报告。")
     plan["version"] = digest(plan)
     return plan
 
@@ -201,7 +233,8 @@ def approved(state):
         return None
     if plan.get("schema_version") == book.SCHEMA_VERSION:
         return book.approved(state)
-    if (plan["questions"] or not plan["criteria"] or state["reply"] != "确认需求 " + label(plan)
+    if (plan["questions"] or not plan["criteria"] or _analysis_conflict(plan)
+            or state["reply"] != "确认需求 " + label(plan)
             or digest({k: v for k, v in plan.items() if k != "version"}) != plan["version"]):
         return None
     return plan
@@ -240,6 +273,8 @@ def _analysis_failure(exc, planner_mode):
     elif isinstance(cause, (URLError, TimeoutError, ConnectionError)):
         error.update(code="MODEL_CONNECTION_ERROR")
         message = "连接模型服务失败，请检查网络和服务地址。"
+    elif isinstance(exc, json.JSONDecodeError):
+        return f"{stage}返回的 JSON 不完整或格式错误，请重新生成报告。未授权执行。", error
     else:
         document = "执行书" if planner_mode else "需求报告"
         return f"{stage}未生成有效{document}，请重新发送需求或修改意见。未授权执行。", error
@@ -280,6 +315,8 @@ def route(config, event, previous, event_id, intent, *, planner=None, allow_proj
     if text.startswith("确认需求") or text in ("通过", "确认", "同意"):
         if not draft:
             return decision("answered", "没有可确认的需求报告。")
+        if prior.get("schema_version") != book.SCHEMA_VERSION and _analysis_conflict(prior):
+            return decision("clarify", "报告中的分析阶段限制与功能验收冲突。请说明最终交付物，重新生成并核对报告。未授权执行。", previous)
         if (text != "确认需求 " + label(prior) or prior["questions"] or event.get("read_only")
                 or not consistent(prior)):
             return decision("clarify", "未确认，请核对当前报告。\n" + render(prior))

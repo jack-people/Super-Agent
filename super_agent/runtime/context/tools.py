@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...application import execution_book as book
 from ...tools.base import ToolBase
 from ...tools.context import ToolContext
 from ...tools.result import PERMISSION_DENIED, ToolResult
@@ -315,6 +316,8 @@ ALL_CONTEXT_TOOLS = (
 def register_context_tools(registry: Any, *, manager: JITContextManager, context: ToolContext) -> None:
     """Register the controlled tools into an existing task-level registry."""
     for tool in ALL_CONTEXT_TOOLS:
+        if isinstance(tool, PlanReadTool) and (manager.state.workflow or {}).get("schema_version") != book.SCHEMA_VERSION:
+            continue
         if registry.get_tool(tool.name) is None:
             registry.register(tool)
     context.extras["jit_manager"] = manager
