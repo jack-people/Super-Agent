@@ -1364,12 +1364,14 @@ dialog::backdrop{background:#11131842}
     controls();
   }
   function rerenderCurrent() {
+    const following = nearLatest();
     if (state.selectedId && state.detailBundle) {
       renderDetail(state.detail, (state.detailBundle && state.detailBundle.logs) || [], state.detailBundle);
     } else if (!state.selectedId) {
       if (draftPending().length) renderPendingView();
       else renderWelcome();
     }
+    if (following) jumpToLatest();
   }
   function restoreComposer(item) {
     if (!$('task-text').value.trim()) {
@@ -1487,7 +1489,12 @@ dialog::backdrop{background:#11131842}
         renderProjectBar();
         renderPendingView();
         updatePendingFeedback();
+        jumpToLatest();
       }
+    } else if (pendingForThread(state.detailBundle?.thread).length) {
+      rerenderCurrent();
+      updatePendingFeedback();
+      jumpToLatest();
     }
     schedulePendingPoll(0);
   }
@@ -3688,8 +3695,17 @@ dialog::backdrop{background:#11131842}
 
     const fragment = document.createDocumentFragment();
 
-    const threadEvents = bundle && Array.isArray(bundle.thread_events) ? bundle.thread_events : null;
-    if (threadEvents && threadEvents.length > 0) {
+    const threadEvents = Array.isArray(bundle.thread_events) ? bundle.thread_events : [];
+    const agentRow = task ? node('div', undefined, 'msg-row assistant task-card') : null;
+    if (threadEvents.length) {
+      // A task card belongs to the event that started the round. Later instructions
+      // can share the task ID and live progress can change its update time.
+      const trigger = task && (
+        (task.event_id && threadEvents.find(ev => (ev.event_id || ev.id) === task.event_id)) ||
+        threadEvents.find(ev => ev.task_id === task.id)
+      );
+      // A partial history may contain only follow-ups to an earlier task.
+      if (agentRow && !trigger) fragment.append(agentRow);
       for (const ev of threadEvents) {
         if (ev.kind === 'ci') {
           const ciRow = node('div', undefined, 'msg-row assistant');
@@ -3750,6 +3766,7 @@ dialog::backdrop{background:#11131842}
           answer.append(node('div', 'Super-Agent', 'msg-meta'), node('div', ev.final_answer, 'msg-bubble reply-text' + code));
           fragment.append(answer);
         }
+        if (ev === trigger) fragment.append(agentRow);
       }
     } else if (task) {
       const userRow = node('div', undefined, 'msg-row user');
@@ -3757,7 +3774,7 @@ dialog::backdrop{background:#11131842}
       userMeta.append(node('span', task.actor || 'user'), node('span', date(task.created_at), 'msg-time'));
       const userBubble = node('div', task.text || task.title || '', 'msg-bubble');
       userRow.append(userMeta, userBubble);
-      fragment.append(userRow);
+      fragment.append(userRow, agentRow);
     }
 
     const pendingItems = pendingForThread(thread);
@@ -3769,7 +3786,6 @@ dialog::backdrop{background:#11131842}
       return;
     }
 
-    const agentRow = node('div', undefined, 'msg-row assistant');
     const agentMeta = node('div', undefined, 'msg-meta');
     agentMeta.append(node('span', 'Super-Agent'), badge(task.status));
     if (isAuthed() && ['blocked','failed'].includes(task.status))
@@ -3822,7 +3838,7 @@ dialog::backdrop{background:#11131842}
           const button = node('button', '第 ' + (history.length - i) + ' 轮 · ' + (labels[r.status] || r.status), 'chip-btn');
           button.type = 'button'; button.disabled = r.id === task.id;
           button.title = r.title + ' · ' + date(r.updated_at);
-          button.addEventListener('click', () => selectConversation(r.id));
+          button.addEventListener('click', () => selectConversation(r.id, 'round'));
           rounds.append(button);
         });
         report.append(rounds);
@@ -3903,7 +3919,6 @@ dialog::backdrop{background:#11131842}
     agentBubble.append(execDetails);
 
     agentRow.append(agentMeta, agentBubble);
-    fragment.append(agentRow);
     body.replaceChildren(fragment);
     logContainer.scrollTop = atBottom ? logContainer.scrollHeight : previousScroll;
     controls();
@@ -4021,7 +4036,7 @@ dialog::backdrop{background:#11131842}
     } else if (!data.task || !Array.isArray(data.logs)) {
       throw new Error('任务详情响应格式不正确。');
     }
-    const following = state.detailBundle && nearLatest();
+    const following = focus === 'latest' || (state.detailBundle && nearLatest());
     state.detail = data.task || null;
     state.detailBundle = data;
     renderDetail(state.detail, data.logs || [], data);
@@ -4029,7 +4044,9 @@ dialog::backdrop{background:#11131842}
       const last = data.thread_events?.at(-1);
       focus = last?.final_answer ? {id:last.event_id || last.id} : null;
     }
-    if (focus?.id) {
+    if (focus === 'round') {
+      $('detail-body').querySelector('.task-card')?.scrollIntoView({block:'start'});
+    } else if (focus?.id) {
       const answers = (data.thread_events || []).filter(ev => ev.final_answer);
       const index = answers.findIndex(ev => (ev.event_id || ev.id) === focus.id);
       if (index >= 0) $('detail-body').querySelectorAll('.reply-text')[index]?.scrollIntoView({block:'start'});
@@ -4101,15 +4118,16 @@ dialog::backdrop{background:#11131842}
       if (status.project_selection_enabled) await loadProjects();
       else state.projects = [];
       state.tasks = list.tasks.concat(awaiting).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+      let restoredFocus = null;
       if (!state.sequence && typeof history !== 'undefined' && history.state?.conversation) {
         const saved = history.state.conversation;
         const row = state.tasks.find(r => r.id === saved || 'thread:' + r.thread_id === saved);
-        if (row) { restoreProject(row); state.selectedId = row.id; ++state.sequence; }
+        if (row) { restoreProject(row); state.selectedId = row.id; ++state.sequence; restoredFocus = 'latest'; }
         else rememberSelection(null);
       }
       renderStatus(); renderTasks();
       if (!isAuthed() && logDialog.open) logDialog.close();
-      if (state.selectedId) { const id = state.selectedId; const sequence = state.sequence; await loadDetail(id, sequence); }
+      if (state.selectedId) await loadDetail(state.selectedId, state.sequence, restoredFocus);
       restorePending();
       error('poll-error', '');
       $('connection').textContent = '已连接';
@@ -4139,7 +4157,7 @@ dialog::backdrop{background:#11131842}
     }
   });
   $('search').addEventListener('input', renderTasks);
-  $('round-picker').addEventListener('change', () => selectConversation($('round-picker').value));
+  $('round-picker').addEventListener('change', () => selectConversation($('round-picker').value, 'round'));
   $('filter').addEventListener('change', renderTasks);
 
   $('new-task-form').addEventListener('submit', event => {

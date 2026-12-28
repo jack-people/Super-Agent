@@ -99,7 +99,7 @@ function mountDashboard(initialAuthed, options = {}) {
   let tasks = (options.initialTasks || []).map(t => ({ ...t }));
   let threads = (options.initialThreads || []).map(t => ({ ...t }));
   const posts = [];
-  const processed = [];
+  const processed = (options.initialEvents || []).map(e => ({ ...e }));
   const receipts = options.receipts || new Map();
   const receiptsByExternal = new Map([...receipts.values()].map(r => [r.payload.external_id, r]));
   let receiptSeq = 0;
@@ -587,12 +587,52 @@ async function scenario(test, run) {
   });
 
   // 3. Follow-up in an active conversation uses the same thread and shows answers.
+  await scenario('task_card_stays_with_trigger', async () => {
+    const history = { state:{conversation:'task-1'}, replaceState(state) { this.state = state; } };
+    const options = { history, receipts:new Map(), holdReceipts:true,
+      initialThreads:[{id:'th-1', external_key:'web:task-1', title:'原对话', status:'active', has_tasks:true}],
+      initialTasks:[{id:'task-1', event_id:'ev-2', thread_id:'th-1', title:'原任务', status:'ready_for_review'}],
+      initialEvents:[
+        {seq:1, thread_id:'th-1', text:'原要求', decision:'clarify', clarification_prompt:'原需求报告'},
+        {seq:2, thread_id:'th-1', text:'确认原要求', decision:'accepted', task_id:'task-1'}
+      ]
+    };
+    const page = mountDashboard(true, options);
+    await page.settle();
+    const body = page.elements.get('detail-body');
+    const order = (detail = body) => detail.children.map(row => row.querySelector('.exec-details')
+      ? '任务卡' : row.querySelector('.msg-bubble').textContent);
+    const initial = ['原要求', '原需求报告', '确认原要求', '任务卡'];
+    assert.deepEqual(order(), initial);
+    await send(page, '追加要求');
+    assert.deepEqual(order(), [...initial, '追加要求', '已收到，正在处理…']);
+    const restored = mountDashboard(true, { ...options, history:{ ...history } });
+    const transcript = restored.elements.get('transcript');
+    transcript.scrollHeight = 1200;
+    await restored.settle();
+    assert.deepEqual(order(restored.elements.get('detail-body')),
+      [...initial, '正在核对此前发送的消息…', '已收到，正在处理…']);
+    assert.equal(transcript.scrollTop, transcript.scrollHeight);
+    assert.equal(restored.posts.length, 0);
+    await send(page, '查询进度');
+    await complete(page);
+    assert.deepEqual(order(), [...initial, '追加要求', '已收到，正在处理…', '查询进度', '已收到，正在处理…']);
+    page.release();
+    await complete(page);
+    assert.deepEqual(order(), [...initial, '追加要求', '查询进度', '当前进度：已完成 2/3。']);
+    const clarified = mountDashboard(true, { ...options, initialEvents:[...options.initialEvents,
+      {seq:3, thread_id:'th-1', text:'新要求', decision:'clarify', clarification_prompt:'新报告'}] });
+    await clarified.settle();
+    assert.deepEqual(order(clarified.elements.get('detail-body')), [...initial, '新要求', '新报告']);
+  });
+
   await scenario('active_followup', async () => {
     const page = mountDashboard(true, { initialTasks: [{ id: 'task-1', thread_id: 'th-1', thread_title: '默认任务', title: '默认任务', actor: 'local-user', status: 'ready_for_review' }], initialThreads: [{ id: 'th-1', external_key: 'web:task-1', title: '默认任务', status: 'active', has_tasks: true }] });
     await page.settle();
     await page.elements.get('task-list').querySelector('.conv-item').click();
     await page.settle();
     await send(page, '查询当前进度');
+    assert.ok(contains(page.elements.get('detail-body').children.at(-1), '已收到，正在处理…'));
     assert.ok(contains(page.elements.get('detail-body'), '已收到，正在处理…'));
     await complete(page, 2500);
     assert.equal(page.posts.length, 1);
@@ -600,6 +640,7 @@ async function scenario(test, run) {
     assert.equal(page.posts[0].payload.thread_key, 'web:task-1');
     assert.match(page.elements.get('submit-feedback').textContent, /已答复/);
     assert.ok(contains(page.elements.get('detail-body'), '当前进度：已完成 2/3。'));
+    assert.ok(contains(page.elements.get('detail-body').children.at(-1), '当前进度：已完成 2/3。'));
   });
 
   // 4. Clarification flow: clarify, answer, task created, history preserved.
@@ -740,6 +781,11 @@ async function scenario(test, run) {
     assert.equal(restored.elements.get('chat-title').textContent, 'Original');
     picker.value = 'task-1';
     await picker.fire('change');
+    await page.settle();
+    const rows = page.elements.get('detail-body').children;
+    assert.ok(contains(rows[0], 'Original'));
+    assert.ok(rows[1].querySelector('.exec-details'));
+    assert.ok(contains(rows.at(-1), 'Second goal'));
     await send(page, 'Third goal');
     await complete(page, 2500);
     assert.equal(page.posts[2].payload.thread_key, page.posts[1].payload.thread_key);
