@@ -28,7 +28,9 @@ from ..application.requirements import approved, render
 from ..domain.clock import now
 from ..domain.mandates import verify_mandate
 from ..tools.builtin.artifacts import close_artifacts
+from ..tools.permissions import revalidate_permissions
 from ..tools.cli.testing import snapshot, decode_files
+from . import test_records
 from ..tools.mcp.adapter import register_mcp
 from ..tools import (
     check_tool_access,
@@ -711,8 +713,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                "alone does not implement software. Respect documentation-only requests. "
                                "The host runs syntax and startup checks. "
                                "If test scripts are approved deliverables, include the runnable scripts and "
-                               "instructions in the project. If run records are required, provide a reproducible "
-                               "runner that records each actual result, output and exit code. Never pre-fill passes. "
+                               "instructions in the project. Never pre-fill passes. "
                                "The independent Verifier runs functional checks "
                                "in disposable copies and does not supply project files.\n"
                                + (json.dumps({k: plan[k] for k in ("goal", "current", "delivery")}, ensure_ascii=False)
@@ -760,6 +761,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
                            and snapshot(upload_bundle) == reviews[-1].get("snapshot_sha256"))
         if self.config.executor_review_enabled:
             state_for_review.setdefault("baseline", upload_bundle)
+        record_tests = (tracked and writable and "checks.run" in perms
+                        and test_records.requested(self.config, plan, state_for_review["baseline"]))
+        if tracked and not record_tests:
+            user_prompt += "\nIf run records are required, provide a reproducible runner recording outputs and exit codes."
         image = getattr(self.config, "opensandbox_image", "python:3.12-slim")
         net_policy = getattr(self.config, "opensandbox_network_policy", "deny_all")
         sb_timeout = self.config.opensandbox_timeout_seconds
@@ -889,6 +894,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     "Summarize changes and remaining limitations.")
             if jit_manager is not None:
                 system_prompt = system_prompt + "\n" + _CONTEXT_TOOL_RULES
+            if record_tests:
+                system_prompt += test_records.INSTRUCTIONS + "\n"
             if reserve_repair_summary:
                 system_prompt += (
                     "This repair reserves the last call for a text answer without tools. "
@@ -1522,7 +1529,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return {"verifiable": False, "applied": False}
 
             def progress_workspace():
-                from ..tools.permissions import revalidate_permissions
                 files = upload_bundle
                 if controller.started:
                     error, files = _read_current_files("progress_checkpoint")
@@ -1597,6 +1603,25 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     pending=[], budget_ref=jit_manager.state.budget_ref,
                 )
 
+            def record_project_tests(files: dict[str, bytes]) -> None:
+                def authorized():
+                    grants, reason = revalidate_permissions(context)
+                    return (not reason and {"workspace.write", "workspace.read", "checks.run"} <= grants
+                            and not context.is_cancelled() and context.remaining_seconds() > 0
+                            and not jit_manager.state.readonly and not jit_manager.state.suspended)
+
+                path = test_records.RESULTS
+                if path in files and files[path] != state_for_review.get("test_record"):
+                    raise ValueError("test result path already occupied")
+                with self._command_heartbeat(heartbeat):
+                    text = test_records.collect(self.config, self.client, files, authorized=authorized)
+                if not authorized():
+                    raise PermissionError("test recording stopped")
+                saved = registry.execute("write_file", {"path": path, "content": text}, context)
+                if not saved.ok:
+                    raise RuntimeError("could not save test records")
+                files[path] = state_for_review["test_record"] = text.encode("utf-8")
+
             def verify_step(request: dict[str, Any]) -> dict[str, Any]:
                 error, files = _read_current_files("verify_step")
                 if error:
@@ -1613,6 +1638,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         "source": "trusted_check_runner",
                         "reason": "sandbox unreadable; verification not performed",
                     }
+                recording_error = ""
+                if record_tests and test_records.ENTRIES in files:
+                    try:
+                        record_project_tests(files)
+                    except Exception as exc:
+                        recording_error = (f"测试记录生成失败（{type(exc).__name__}）。请核对 test-entries.json "
+                                           "中的名称和脚本路径，并将 test-results.json 留给程序生成。")
                 current_snapshot = snapshot(files)
                 state = jit_manager.state
                 records: list[dict[str, Any]] = []
@@ -1634,6 +1666,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 missing = [str(ref) for ref in (request.get("artifact_refs") or [])
                            if str(ref) not in files and not any(path.endswith("/" + str(ref)) for path in files)]
                 scope_hashes: dict[str, str] = {}
+                if record_tests and test_records.ENTRIES in files and not recording_error:
+                    for path in (test_records.ENTRIES, test_records.RESULTS):
+                        scope_hashes[path] = hashlib.sha256(files[path]).hexdigest()
                 for ref in request.get("artifact_refs") or []:
                     text = str(ref)
                     if text in files:
@@ -1652,6 +1687,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     with self._command_heartbeat(heartbeat):
                         basic = basic_checks(self.config, self.client, files, state_for_review["baseline"],
                                              self._effective_permissions(task), cancelled)
+                    if recording_error:
+                        basic.append(dict(profile="project_test_records", status="failed",
+                                          output=recording_error, snapshot_sha256=current_snapshot))
                     checked.update(snapshot=current_snapshot, records=basic)
                     from .delivery_review import missing_implementation
                     if writable and missing_implementation(plan, files):
@@ -1700,7 +1738,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 elif "failed" in statuses:
                     status = "failed"
                     reason = next((r["output"] for r in records
-                                   if r.get("profile") == "implementation" and r.get("output")),
+                                   if r.get("profile") in ("implementation", "project_test_records") and r.get("output")),
                                   "a program check failed")
                 elif records:
                     status, reason = "not_verified", "program check did not pass"
@@ -1752,6 +1790,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                                         revision=state.revision, artifact_refs=[], pending_checks=[])
                     if request.get("ok"):
                         evidence = verify_step(jit_manager.pending_completion)
+                        if record_tests:
+                            # A host-produced run log belongs to the checked and delivered snapshot.
+                            error, files = _read_current_files("recorded_tests")
+                            if error or snapshot(files) != evidence["snapshot_sha256"]:
+                                return {"ok": False, "reason_code": "EVIDENCE_STALE",
+                                        "status": "blocked", "reason": "test log snapshot changed"}
+                            current_snapshot = evidence["snapshot_sha256"]
                         ref = prepare_step_commit(evidence) if evidence["status"] == "passed" else ""
                         result = jit_manager.finalize_step(verification=evidence, snapshot_sha256=current_snapshot,
                                                            snapshot_ref=ref)
@@ -1874,7 +1919,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 files = decode_files(changes)
                 removed = context.extras.get("deleted_paths", set()).difference(files)
                 if removed:
-                    from ..tools.permissions import revalidate_permissions
                     if "workspace.delete" not in revalidate_permissions(context)[0]:
                         raise PermissionError("Deletion grant expired")
                     changes["deleted"] = sorted(removed.intersection(upload_bundle))

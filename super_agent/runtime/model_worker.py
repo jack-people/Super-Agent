@@ -323,6 +323,9 @@ def run_tool_loop(
             {"role": "user", "content": user_prompt},
         ]
     steps = 0
+    # Resume the call budget and request projection together. Report only new calls.
+    prior_calls = context_manager.calls_used if context_manager is not None and initial_messages else 0
+    max_steps -= prior_calls
     tool_calls_total = 0
     prompt_tokens = 0
     completion_tokens = 0
@@ -424,12 +427,13 @@ def run_tool_loop(
                     if available is not None:
                         limits["task_byte_limit"] = available
                         limits["request_size"] = lambda candidate: len(client.request_body(candidate, request_tools))
-                assembly = context_manager.before_request(messages, request_tools, steps + 1, review=review_context,
+                assembly = context_manager.before_request(messages, request_tools, prior_calls + steps + 1, review=review_context,
                                                           **limits)
                 # A quota projection is for this send only. Keep the canonical history
                 # for later turns, session rebuild and tool-result pairing.
                 messages = assembly.history_messages or assembly.messages
                 assembly.metrics["review_calls"] = steps - prior
+                context_manager.calls_used = prior_calls + steps + 1
                 if steps != prior and (time.monotonic() > deadline or (cancelled and cancelled())):
                     status = "timed_out" if time.monotonic() > deadline else "cancelled"
                     break
@@ -455,7 +459,7 @@ def run_tool_loop(
                 context_manager.shadow_compare(
                     request_messages, request_tools,
                     request_id=str(assembly.metrics.get("request_id") or ""),
-                    turn=steps + 1,
+                    turn=prior_calls + prior + 1,
                 )
             except Exception:
                 pass

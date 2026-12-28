@@ -308,6 +308,43 @@ class AcceptanceTests(TestCase):
                 self.assertEqual("same realm" in prompt, web)
                 self.assertEqual("distinguishing input" in prompt, web)
 
+    def test_test_records_require_requested_results_and_safe_new_paths(self):
+        from dataclasses import replace
+        from super_agent.runtime import test_records
+
+        cfg = replace(self.cfg, opensandbox_image="super-agent-web-checks:1")
+        plan = dict(allow_checks=True, criteria=[criterion("test")], delivery="Node.js 交互测试及运行结果")
+        self.assertTrue(test_records.requested(cfg, plan, {}))
+        self.assertFalse(test_records.requested(cfg, dict(plan, allow_checks=False), {}))
+        self.assertFalse(test_records.requested(cfg, dict(plan, delivery="交付网页"), {}))
+        self.assertFalse(test_records.requested(cfg, plan, {"TEST-RESULTS.json": b"mine"}))
+        self.assertFalse(test_records.requested(self.cfg, plan, {}))
+        for path in ["../test.js", "--eval", "/test.js", "test.js;ls", "no.py", "dir/./test.js"]:
+            files = {test_records.ENTRIES: json.dumps({"bad": path}).encode(), path: b""}
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                test_records.collect(cfg, self.client, files, authorized=lambda: True)
+        self.client.create_sandbox.assert_not_called()
+
+    def test_test_records_isolate_each_script_keep_failures_and_recheck_grants(self):
+        from super_agent.runtime import test_records
+
+        files = {test_records.ENTRIES: b'{"one":"tests/a.js","two":"b.test.cjs"}',
+                 "tests/a.js": b"", "b.test.cjs": b"", test_records.RESULTS: b"old"}
+        self.client.run_command.side_effect = [command("one"), command("two", 1)]
+        result = json.loads(test_records.collect(self.cfg, self.client, files, authorized=lambda: True))
+        self.assertEqual([r["exit_code"] for r in result["results"]], [0, 1])
+        self.assertEqual([r["status"] for r in result["results"]], ["passed", "failed"])
+        self.assertEqual([c.args[0] for c in self.client.delete_sandbox.call_args_list], ["sb0", "sb1"])
+        for call in self.client.create_sandbox.call_args_list:
+            self.assertEqual(call.kwargs["network_policy"], "deny_all")
+            self.assertEqual(call.kwargs["env"], {})
+        for call in self.client.upload_files.call_args_list:
+            self.assertNotIn(test_records.RESULTS, call.args[1])
+        with self.assertRaises(PermissionError):
+            test_records.collect(self.cfg, self.client, files, authorized=MagicMock(side_effect=[True, False]))
+        self.client.delete_sandbox.assert_called_with("sb2")
+        self.assertEqual(self.client.run_command.call_count, 2)
+
     def test_browser_comparison_uses_isolated_static_baseline_only_on_opt_in_image(self):
         from dataclasses import replace
         from super_agent.runtime.delivery_review import _checks

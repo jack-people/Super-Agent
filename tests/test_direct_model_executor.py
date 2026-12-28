@@ -641,6 +641,37 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(final["round"], 2)
             self.assertFalse(final["issues"])
 
+    def test_requested_test_log_sealed_before_independent_review(self):
+        draft = dict(_draft(method="test"), delivery="交付网页、Node.js 测试和实际运行结果")
+        chat = FakeChatClient([
+            _reply_tool(("write_file", {"path": "test-entries.json", "content": '{"ui":"test-ui.js"}'}),
+                        ("write_file", {"path": "test-ui.js", "content": "console.log('ok')"}),
+                        ("write_file", {"path": "index.html", "content": "<p>test</p>"})),
+            _reply_text("submit"),
+        ])
+        code = ("import unittest, json, pathlib\nclass TestUI(unittest.TestCase):\n"
+                "    def test_record(self):\n"
+                "        r=json.loads(pathlib.Path('test-results.json').read_text())['results'][0]\n"
+                "        self.assertEqual((r['entry'],r['exit_code'],r['output'].strip()),('test-ui.js',0,'ok'))")
+        with git_temporary_directory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[json.dumps(dict(code=code)), _verdict(_judgment(ref="case:AC01:1"))],
+        ) as verifier, patch("super_agent.runtime.direct_model_executor.basic_checks", return_value=[]), patch(
+            "super_agent.runtime.test_records._run", return_value=dict(exit_code=0, output="ok", status="passed"),
+        ) as run:
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, opensandbox_image="super-agent-web-checks:1",
+                               mandate_permissions=("workspace.read", "workspace.write", "checks.run"),
+                               verifier_permissions=("workspace.read", "checks.run"), verifier_max_revisions=0)
+            _, _, details, report = self._run(root, cfg, chat, draft=draft)
+            self.assertEqual(details["task"]["status"], "ready_for_review", details["task"].get("error"))
+            self.assertEqual(run.call_args.args[-1], ["node", "./test-ui.js"])
+            self.assertIn("test-entries.json", chat.requests[0]["messages"][0]["content"])
+            self.assertIn("test-results.json", report["verification"]["steps"][-1]["scope_hashes"])
+            self.assertEqual(report["final_gate"]["snapshot_sha256"], report["review_history"][0]["snapshot_sha256"])
+            self.assertEqual(verifier.call_count, 2)
+
     def test_last_repair_turn_submits_changed_snapshot_for_fresh_review(self):
         class RepairChat(StepFlowChatClient):
             def complete(self, messages, tools=None):

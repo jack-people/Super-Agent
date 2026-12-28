@@ -268,7 +268,8 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
                if p in files and _shareable(p) and b"\0" not in files[p][:8192]}
     previews = {}
     remaining = 12000
-    for path in sorted(preview_scope):
+    # Keep requested test records visible even if larger source files exhaust the preview.
+    for path in sorted(preview_scope, key=lambda p: (p != "test-results.json", p)):
         if path not in visible:
             continue
         if remaining <= 0 or len(previews) >= 30:
@@ -308,6 +309,14 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         # the alphabetically earlier scripts can exhaust the review preview.
         case_previews = dict(previews)
         case_previews["index.html"] = excerpt(visible["index.html"][:12000].decode("utf-8", "replace"), 12000)
+        # Keep the actual event handlers and control flow available to the test generator.
+        remaining = 16000
+        for path in sorted(visible):
+            if remaining <= 0 or not path.endswith((".js", ".mjs", ".cjs")):
+                continue
+            source = excerpt(visible[path][:16000].decode("utf-8", "replace"), remaining)
+            case_previews[path] = source
+            remaining -= len(source)
     checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, case_previews,
                      baseline=baseline)
     if plan.get("cases"):

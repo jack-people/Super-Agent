@@ -110,6 +110,7 @@ class JITContextManager:
         self.assignment = owner
         self.epoch = 0
         self.round = 0
+        self.calls_used = 0
         self._last_request_correlation = ""
         self._tools_version = ""
         self._prompt_version = ""
@@ -766,6 +767,7 @@ class JITContextManager:
     def _pressure_snapshot(self) -> dict[str, Any]:
         hook = self.builder.pressure
         return {
+            "calls_used": self.calls_used,
             "observed": {key: [value[0], value[1]] for key, value in hook.observed.items()},
             "notes": dict(hook.notes),
             "choices": {key: list(value) for key, value in hook.choices.items()},
@@ -1999,6 +2001,8 @@ class JITContextManager:
 
     def seed_pressure(self, snapshot: dict[str, Any]) -> None:
         """Seed the pressure hook from a persisted snapshot (replay only; no model calls)."""
+        calls = snapshot.get("calls_used")
+        self.calls_used = calls if type(calls) is int and calls > 0 else 0
         hook = self.builder.pressure
         hook.task = self.task_id
         observed: dict[str, Any] = {}
@@ -2183,7 +2187,7 @@ class JITContextManager:
         try:
             assembly = replay.builder.assemble(
                 messages=input_messages, tools=tool_specs, state=state,
-                turn=turn or int(self.round or 0) + 1, step_id=step_id,
+                turn=turn or (replay.calls_used or int(self.round or 0)) + 1, step_id=step_id,
                 review=REPLAY_REVIEW, read_only=True,
             )
             if snapshot.get("task_quota_checkpoint"):
