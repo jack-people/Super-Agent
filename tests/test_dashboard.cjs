@@ -658,7 +658,7 @@ async function scenario(test, run) {
         initialEvents:[{seq:1,thread_id:'th-1',task_id:'task-1',decision:'accepted',text:'原任务'},
           {...ev,seq:2}, {...ev,seq:3}]});
     }
-    const page = mountReport(['输出格式？【可选：表格｜文本】','输入标题。','保留全部列，还是仅保留选中列？']);
+    const page = mountReport(['输出格式？【可选：表格｜文本｜自定义】','输入标题。','保留全部列，还是仅保留选中列？']);
     await page.settle();
     const body = page.elements.get('detail-body');
     assert.equal(body.querySelectorAll('.report-panel').length, 1);
@@ -681,23 +681,31 @@ async function scenario(test, run) {
       assert.equal(next.disabled, index === cards.length - 1);
     }
     visible(0);
+    assert.equal(cards[0].querySelectorAll('.report-radio').length, 3);
     assert.ok(button.disabled);
     async function choose(card, i) {
+      assert.equal(card.hidden, false);
       const radio = card.querySelectorAll('.report-radio')[i];
       radio.checked = true;
-      await radio.fire('change');
+      await radio.click();
     }
     await choose(cards[0], 1);
+    visible(1);
+    await prev.click();
+    await choose(cards[0], 1);
+    visible(1);
     assert.match(pages[0]['aria-label'], /已回答/);
     await pages[2].click();
     visible(2);
     await choose(cards[2], 1);
+    visible(2);
     assert.ok(button.disabled);
     await prev.click();
     visible(1);
     const custom = cards[1].querySelector('.report-input');
     custom.value = '月报';
     await custom.fire('input');
+    visible(1);
     await next.click();
     visible(2);
     await prev.click();
@@ -715,10 +723,12 @@ async function scenario(test, run) {
     await pages[0].click();
     visible(0);
     await choose(cards[0], 2);
+    visible(0);
     assert.ok(button.disabled, 'empty custom answers are not complete');
     const other = cards[0].querySelector('.report-input');
     other.value = '图片';
     await other.fire('input');
+    visible(0);
     await button.click();
     assert.equal(field.value.split(label).length, 2);
     assert.match(field.value, /输出格式？　图片/);
@@ -737,10 +747,11 @@ async function scenario(test, run) {
     assert.ok(contains(prompts[2], '应用默认格式'));
     assert.ok(contains(prompts[2], '不适用'));
     await choose(prompts[0], 0);
-    await form.querySelector('.report-next').click();
     await choose(prompts[1], 1);
-    await form.querySelector('.report-next').click();
     await choose(prompts[2], 2);
+    assert.equal(prompts[2].hidden, false);
+    assert.equal(earlier.elements.get('task-text').value, '');
+    assert.equal(earlier.posts.length, 0);
     await form.querySelector('.report-submit').click();
     const composed = earlier.elements.get('task-text').value;
     assert.match(composed, /采用建议（建议保留七天。）/);
@@ -753,6 +764,7 @@ async function scenario(test, run) {
     assert.equal(only.querySelector('.report-nav'), null);
     assert.equal(only.querySelector('.report-item').hidden, false);
     await choose(only.querySelector('.report-item'), 0);
+    assert.equal(only.querySelector('.report-item').hidden, false);
     assert.equal(only.querySelector('.report-submit').disabled, false);
 
     const ready = mountReport([]);

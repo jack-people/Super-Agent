@@ -3839,19 +3839,36 @@ dialog::backdrop{background:#11131842}
     custom.setAttribute('aria-label', question.title + ' 自定义回答');
     custom.hidden = Boolean(question.options.length);
     let selected = '';
+    const card = {item, title:question.title, answer:() => custom.hidden ? selected : custom.value.trim()};
     if (question.options.length) {
       const choices = node('div', undefined, 'report-options');
-      for (const option of [...question.options, null]) {
+      // Native radio arrows would select and advance before later options can be reached.
+      choices.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          event.target.click();
+          return;
+        }
+        const step = {ArrowLeft:-1, ArrowUp:-1, ArrowRight:1, ArrowDown:1}[event.key];
+        if (!step) return;
+        event.preventDefault();
+        const radios = [...choices.querySelectorAll('.report-radio')];
+        const index = radios.indexOf(event.target);
+        radios[(index + step + radios.length) % radios.length].focus();
+      });
+      for (const option of [...question.options.filter(s => s !== '自定义'), null]) {
         const label = node('label', undefined, 'report-option');
         const radio = node('input', undefined, 'report-radio');
         radio.type = 'radio';
         radio.name = group;
-        radio.addEventListener('change', () => {
+        // Clicking an already selected answer after going back should also advance.
+        radio.addEventListener('click', () => {
           if (!radio.checked) return;
           selected = option === '采用建议' && question.note ? '采用建议（' + question.note + '）' : option || '';
           custom.hidden = option !== null;
-          if (!custom.hidden) custom.focus();
           update();
+          if (option === null) custom.focus();
+          else card.advance?.();
         });
         label.append(radio, node('span', option ?? '自定义'));
         choices.append(label);
@@ -3860,7 +3877,7 @@ dialog::backdrop{background:#11131842}
     }
     custom.addEventListener('input', update);
     item.append(custom);
-    return {item, title:question.title, answer:() => custom.hidden ? selected : custom.value.trim()};
+    return card;
   }
 
   function appendQuestionStack(prompts, questions) {
@@ -3883,6 +3900,7 @@ dialog::backdrop{background:#11131842}
       page.title = q.title;
       page.addEventListener('click', () => show(i));
       q.page = page;
+      q.advance = () => show(i + 1);
       pages.append(page);
       stack.append(q.item);
     }
