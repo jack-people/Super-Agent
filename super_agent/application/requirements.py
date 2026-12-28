@@ -33,16 +33,21 @@ def latest(db, thread, event):
     if not thread:
         return None
     rows = db.execute(
-        "SELECT v.plan_json,e.payload FROM thread_events te JOIN events e ON e.id=te.event_id "
+        "SELECT v.plan_json,e.payload,e.source FROM thread_events te JOIN events e ON e.id=te.event_id "
         "JOIN evaluations v ON v.trigger_id=e.id WHERE te.thread_id=? AND e.repository=? "
-        "AND e.source=? AND v.model IN (?,?) ORDER BY te.seq DESC",
-        (thread["id"], event["repository"], event["source"], MODEL_NAME, PLANNER_NAME),
+        "AND (e.source=? OR (e.source='feishu' AND ?='manual')) AND v.model IN (?,?) ORDER BY te.seq DESC",
+        (thread["id"], event["repository"], event["source"], event["source"], MODEL_NAME, PLANNER_NAME),
     ).fetchall()
     for row in rows:
-        if json.loads(row["payload"])["actor"] == event["actor"]:
-            state = json.loads(row["plan_json"]).get("requirements")
-            if state:
-                return state
+        evaluation = json.loads(row["plan_json"])
+        owner = evaluation.get("report_owner")
+        if owner:
+            if event["source"] != "manual" or owner != event["actor"]:
+                continue
+        elif row["source"] != event["source"] or json.loads(row["payload"])["actor"] != event["actor"]:
+            continue
+        if evaluation.get("requirements"):
+            return evaluation["requirements"]
     return None
 
 

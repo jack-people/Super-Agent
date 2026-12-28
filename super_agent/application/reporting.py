@@ -68,7 +68,7 @@ class RestrainedReportingPolicy:
                 reason="router requires human clarification before starting execution",
             )
 
-        if topic == "thread.answered":
+        if topic in ("thread.answered", "report.reply_hint"):
             return ReportingDecision(
                 should_notify=True, milestone="answered", severity="info",
                 dedupe_scope=f"thread:{thread_id}:answered:{outbox_id}",
@@ -303,6 +303,17 @@ class ReportFormatter:
         elif decision.milestone == "inspection_completed":
             compact = "只读检查已完成，请在网页查看检查报告。"
         card_title = badge if decision.milestone in ("answered", "clarify") else f"{badge} {title[:56]}"
+        if decision.milestone == "clarify" and payload.get("report_label"):
+            version = payload["report_label"]
+            project = redact_sensitive_text(payload.get("report_project") or "", max_chars=48)
+            if payload.get("report_questions"):
+                card_title = f"[待补充] {project} · {version}"
+                compact = (f"请 @ 应用机器人并发送「回复 {version} 你的答案」。"
+                           "只有一份待答报告时，可直接按 1、2、的顺序作答。\n\n" + compact)
+            else:
+                card_title = f"[待确认] {project} · {version}"
+                compact = compact.removesuffix(f"如需修改，请直接回复意见。通过请回复「确认需求 {version}」。")
+                compact += "请在控制台的原项目中核对并确认执行。"
         feishu_card = {
             "config": {"wide_screen_mode": True},
             "header": {

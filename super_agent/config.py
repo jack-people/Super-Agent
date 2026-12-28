@@ -115,6 +115,8 @@ class Config:
     feishu_enabled: bool = False
     feishu_allowed_chats: tuple[str, ...] = ()
     feishu_bot_open_id: str = ""
+    # A webhook targets one group. Entries grant reply-to-report access only.
+    feishu_report_replies: dict[str, str] = field(default_factory=dict)
     # V0.3 Semantic & progress Watchdog
     progress_timeout: float = 0.0
     loop_repeat_threshold: int = 8
@@ -351,6 +353,12 @@ class Config:
         if not isinstance(self.allowed_actors, (list, tuple)) or not self.allowed_actors or any(not isinstance(a, str) or not a.strip() or len(a) > 200 for a in self.allowed_actors):
             raise UserError("allowed_actors must be a list of non-empty names (at most 200 characters)")
         object.__setattr__(self, "allowed_actors", tuple(self.allowed_actors))
+        if (not isinstance(self.feishu_report_replies, dict)
+                or any(not isinstance(actor, str) or not actor.startswith("feishu:ou_")
+                       or actor not in self.allowed_actors or chat not in self.feishu_allowed_chats
+                       for actor, chat in self.feishu_report_replies.items())
+                or len(set(self.feishu_report_replies.values())) > 1):
+            raise UserError("feishu_report_replies must map allowed Feishu users to the webhook's one allowed chat")
         if self.api_v1_port is not None and (
                 type(self.api_v1_port) is not int or not 0 <= self.api_v1_port <= 65535
                 or self.workspace_mode != "isolated"):

@@ -117,6 +117,7 @@ GROUPS = {
         "github_request_timeout": "GitHub 请求超时（秒）",
         "feishu_enabled": "接入飞书",
         "feishu_allowed_chats": "允许的飞书会话",
+        "feishu_report_replies": "飞书报告答复账号与通知群映射",
         "feishu_bot_open_id": "飞书机器人 Open ID",
     },
     "记忆与召回": {

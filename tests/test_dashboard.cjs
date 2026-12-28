@@ -654,7 +654,7 @@ async function scenario(test, run) {
         questions, requirements:[{id:'REQ01',text:'选择格式'},{id:'REQ02',text:'包含摘要'}],
         criteria:[{id:'AC01',requirement:'REQ01',method:'test',verify:'点击导出',expected:'可以打开文件'}]};
       const text = '需求分析报告 ' + label + (questions.length ? '' : '\n通过请回复「确认需求 ' + label + '」。');
-      const ev = {thread_id:'th-1',actor:'local-user',source:'manual',decision:'clarify',
+      const ev = {thread_id:'th-1',actor:'local-user',source:'manual',decision:'clarify', ...options.origin,
         text:'导出',clarification_prompt:text,requirement_report:report};
       return mountDashboard(true, {...options,history:{state:{conversation:'task-1'},replaceState(s){ this.state=s; }},
         initialThreads:[{id:'th-1', external_key:'web:card', title:'导出', status:'awaiting_clarification', has_tasks:true}],
@@ -824,7 +824,7 @@ async function scenario(test, run) {
     longAnswer.events.keydown({key:'Enter', preventDefault(){}});
     assert.equal(limited.posts.length, 0, 'empty scope must not send');
 
-    const ready = mountReport([]);
+    const ready = mountReport([], {origin:{actor:'feishu:ou_owner',source:'feishu',report_owner:'local-user'}});
     await ready.settle();
     const review = ready.elements.get('detail-body').querySelector('.report-panel');
     const confirm = review.querySelector('.report-submit');
@@ -841,6 +841,8 @@ async function scenario(test, run) {
     await confirm.click();
     await ready.settle();
     assert.equal(ready.posts[0].payload.text, '确认需求 ' + label);
+    assert.equal(ready.posts[0].payload.actor, 'local-user');
+    assert.equal(ready.posts[0].payload.source, 'manual');
   });
 
   // 4. Clarification flow: clarify, answer, task created, history preserved.

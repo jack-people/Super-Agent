@@ -15,6 +15,12 @@ Start from one executor template. Copy it to `config.local.json` at the project 
 
 Merge only the channel fields you need into your existing configuration. Both integration examples use simulation. Override the file explicitly with `python -m super_agent --config config/default.example.json` for an isolated configuration choice.
 
+## Answer dashboard reports in Feishu
+
+For isolated projects with direct model review, a group webhook (`feishu`) can deliver a dashboard report and an application bot can receive answers. Set `dashboard_actor` to the dashboard owner, keep `dashboard_source` as `manual`, and enable Feishu intake. To opt in, add `"feishu_report_replies": {"feishu:ou_example": "oc_example"}` to local settings and restart. Replace both placeholders with an allowed sender and the allowed group that receives the webhook. All entries must name the same group.
+
+The report determines the project and conversation. Mention the application bot and quote the report card. If the bot cannot [read the quoted message](https://open.feishu.cn/document/server-docs/im-v1/message/get), include the version printed on the card, as in `回复 V2-0123456789 my answer`. A numbered answer starting with `1、` also works when exactly one delivered report awaits answers. Start a new task with a description before any numbered list. Only the original dashboard owner can confirm the revised report for execution.
+
 ## Direct model execution
 
 Set an absolute workspace_root in a local copy of the template. Start with an explicit configuration file to select real execution. The host calls the model. The sandbox runs the tools. Keep executor_env_passthrough empty for model credentials.

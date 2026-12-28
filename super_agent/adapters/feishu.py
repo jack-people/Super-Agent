@@ -42,7 +42,7 @@ def normalize_message(data, config):
     if message.get("message_type") != "text":
         return None
     mid = message.get("message_id")
-    root = message.get("root_id") or mid
+    root = message.get("root_id") or message.get("parent_id") or mid
     if not all(isinstance(value, str) and _ID.fullmatch(value) for value in (mid, root)):
         return None
     if not mid.startswith("om_") or not root.startswith("om_"):
@@ -108,7 +108,7 @@ class FeishuAppClient:
             raise RuntimeError(f"Feishu API code {code}")
         return data
 
-    def reply(self, message_id, card, dedupe_key):
+    def _access_token(self):
         with self.lock:
             if time.monotonic() >= self.expires:
                 if not self.app_id or not self.secret:
@@ -118,16 +118,44 @@ class FeishuAppClient:
                 })
                 self.token = result["tenant_access_token"]
                 self.expires = time.monotonic() + max(0, int(result["expire"]) - 120)
-            try:
-                return self._post(f"im/v1/messages/{message_id}/reply", {
-                    "msg_type": "interactive",
-                    "content": json.dumps(card, ensure_ascii=False),
-                    "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, dedupe_key)),
-                    "reply_in_thread": True,
-                }, self.token)
-            except RuntimeError:
-                self.expires = 0
-                raise
+            return self.token
+
+    def reply(self, message_id, card, dedupe_key):
+        token = self._access_token()
+        try:
+            return self._post(f"im/v1/messages/{message_id}/reply", {
+                "msg_type": "interactive",
+                "content": json.dumps(card, ensure_ascii=False),
+                "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, dedupe_key)),
+                "reply_in_thread": True,
+            }, token)
+        except RuntimeError:
+            self.expires = 0
+            raise
+
+    def quoted_report(self, chat_id, message_id):
+        """Read only the referenced bot card. No history enumeration or content persistence."""
+        if not re.fullmatch(r"om_[A-Za-z0-9_-]{1,157}", message_id):
+            return None
+        try:
+            req = urllib.request.Request(
+                f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}",
+                headers={"Authorization": "Bearer " + self._access_token()},
+            )
+            with urllib.request.urlopen(req, timeout=5) as response:
+                data = json.load(response)
+            if data.get("code") != 0:
+                return None
+            for item in data["data"]["items"]:
+                if (item.get("message_id") == message_id and item.get("chat_id") == chat_id
+                        and item.get("msg_type") == "interactive" and not item.get("deleted")
+                        and item.get("sender", {}).get("sender_type") == "app"):
+                    labels = set(re.findall(r"(?:需求分析报告|任务执行书)\s+(V\d+-[0-9a-f]{10})\b",
+                                            item["body"]["content"]))
+                    return labels.pop() if len(labels) == 1 else None
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError, AttributeError):
+            return None
+        return None
 
 
 class FeishuAppChannel:

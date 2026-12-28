@@ -4187,7 +4187,8 @@ dialog::backdrop{background:#11131842}
             ? node('span', '历史版本', 'badge') : badge(clarificationStatus(ev)));
           if (report) {
             const key = [ev.event_id || ev.id, report.label].join(':');
-            if (latest && isAuthed() && (!ev.actor || ev.actor === currentActor())) {
+            const reportOwner = ev.report_owner || ev.actor;
+            if (latest && isAuthed() && (!reportOwner || reportOwner === currentActor())) {
               let saved = reportDrafts.get(reportSlot);
               if (saved?.key !== key) {
                 question.append(meta, reportPanel(ev, approval?.[1]));

@@ -216,13 +216,16 @@ class StoreQueries:
             plan = entry.pop("clarification_plan")
             if entry["decision"] == "clarify":
                 entry["clarification_prompt"] = clarification_from_plan(plan, entry["reason"])
-                draft = json.loads(plan or "{}").get("requirements") or {}
+                evaluation = json.loads(plan or "{}")
+                draft = evaluation.get("requirements") or {}
                 if draft.get("status") == "invalid":
                     entry["analysis_failed"] = True
                 elif display_reports:
                     report = _display_report(draft, entry["clarification_prompt"])
                     if report:
                         entry["requirement_report"] = report
+                        if evaluation.get("report_owner"):
+                            entry["report_owner"] = evaluation["report_owner"]
                 if draft.get("execution_model"):
                     entry["execution_model"] = draft["execution_model"]
             if plan or entry["decision"] == "answered":

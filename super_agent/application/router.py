@@ -14,7 +14,7 @@ from ..ports.repositories import Repository
 from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
 from ..infrastructure.work_items import attach
-from . import directives, work_items, requirements
+from . import directives, feishu_reports, work_items, requirements
 from .. import model_management as models
 from .projects import bind_thread, verify_project_binding
 from .decision import decide, resolve_dispatch
@@ -339,6 +339,12 @@ class Router:
         extra_text = extract_resume_extra(event["text"], argument) if intent == "resume" and argument else ""
         session = None
         gated = requirements.enabled(self.config)
+        reference = (feishu_reports.resolve(self.store, self.config, event)
+                     if gated and event["source"] == "feishu" and not intake else None)
+        report_target = reference if isinstance(reference, feishu_reports.Target) else None
+        report_hint = reference if isinstance(reference, str) else ""
+        if reference:
+            intent, argument = "work", None
         while True:
             recovery_decision = None
             revise_previous = None
@@ -356,6 +362,9 @@ class Router:
                 fast_path = getattr(self.evaluator, "fast_path", None) or FastPathEvaluator()
                 fast_decision = fast_path.evaluate(event, self.config)
                 needs_context = fast_decision is None or fast_decision.decision == "defer"
+                if report_target and not feishu_reports.current(db, self.config, event, report_target):
+                    report_target, report_hint = None, feishu_reports.STALE
+                thread_key = report_target.thread_key if report_target else event.get("thread_key")
                 proj = self._authorized_project(db, event) if needs_context else None
                 project_denied = proj is False
                 thread = None if project_denied else (self._find_thread(db, thread_key, event=event) if needs_context else None)
@@ -395,7 +404,8 @@ class Router:
                 )
                 if amendment and (target is None or target[2] != controls[0]["task_id"]):
                     target, subscription_candidates, intent = None, 0, "control"
-                previous = (requirements.latest(db, thread, event)
+                draft_actor = (dict(event, source="manual", actor=report_target.owner) if report_target else event)
+                previous = (requirements.latest(db, thread, draft_actor)
                             if gated and needs_context and target is None else None)
                 has_draft = bool(previous and previous.get("status") == "draft")
                 explicit_id_resume = intent == "resume" and bool(argument and re.fullmatch(r"[0-9a-f]{32}", argument, re.I))
@@ -443,7 +453,11 @@ class Router:
             else:
                 if needs_context and subscription_intent:
                     paths.append("subscription")
-                if controls and target is None:
+                if report_hint and needs_context:
+                    evaluated = EventDecision("answered", "report reference required", model="feishu-report",
+                                              final_answer=report_hint)
+                    paths.append("interaction")
+                elif controls and target is None:
                     paths.append("interaction")
                     answer = directives.response(controls)
                     hold = controls[0]["kind"] == "hold"
@@ -457,8 +471,12 @@ class Router:
                         ambiguity = f"; {subscription_candidates} active subscriptions, {mode}"
                     evaluated = EventDecision("continued", "confirmed follow-up routed through active subscription" + ambiguity, model="subscription-fast-path")
                 elif transfer:
-                    allow_project_context = event.get("source") != "manual"
+                    allow_project_context = event.get("source") != "manual" and not report_target
                     eff_prev = revise_previous if revise_previous is not None else previous
+                    if report_target:
+                        # Treat even command-shaped text as draft feedback, never as approval.
+                        revise_event = dict(event, text="请根据以下补充更新需求报告 " + report_target.label
+                                            + "。\n" + event["text"])
                     evaluated = requirements.route(self.config, revise_event, eff_prev, event_id, intent,
                                                    planner=self.planner, allow_project_context=allow_project_context)
                     state = getattr(evaluated, "requirements", None)
@@ -522,7 +540,7 @@ class Router:
                              "rules_fallback", "ambiguous", "invalid_response", "unavailable") else "")
             result = self._admit(event, payload, event_id, evaluated, needs_context, revision,
                                  intake=intake, target=target, intent=intent, recovery_decision=recovery_decision,
-                                 trace=trace, started=started)
+                                 trace=trace, started=started, report_target=report_target)
             if result is not None:
                 break
 
@@ -543,8 +561,11 @@ class Router:
         return result
 
     def _admit(self, event, payload, event_id, evaluated, needs_context, revision, *,
-               target=None, intent=None, recovery_decision=None, intake=None, trace=None, started=None):
-        thread_key = event.get("thread_key")
+               target=None, intent=None, recovery_decision=None, intake=None, trace=None, started=None,
+               report_target=None):
+        thread_key = report_target.thread_key if report_target else event.get("thread_key")
+        draft_owner = report_target.owner if report_target else event["actor"]
+        draft_source = "manual" if report_target else event["source"]
         with self.store.tx() as db:
             self.store.lock_event_key(db, event["source"], event["external_id"])
             if intake:
@@ -560,7 +581,7 @@ class Router:
                 # Serialize cross-thread resumes and explicit merges for this owner.
                 # v1 has a fresh server-issued topic per request and is forbidden
                 # to resume, merge, or dispatch to an existing thread below.
-                self.store.lock_thread_key(db, "owner:" + event["repository"] + ":" + event["actor"])
+                self.store.lock_thread_key(db, "owner:" + event["repository"] + ":" + draft_owner)
             observation = bool(target and event["source"] == "github" and event["kind"] == "ci")
             recipients = []
             if target is not None:
@@ -586,6 +607,12 @@ class Router:
                 if observation and self._subscription_route(db, thread, event, all_targets=True) != recipients:
                     return None
 
+            if report_target:
+                if not feishu_reports.current(db, self.config, event, report_target):
+                    return None
+                if (not thread or thread["id"] != report_target.thread_id or evaluated.decision != "clarify"
+                        or (evaluated.requirements or {}).get("status") not in ("draft", "invalid")):
+                    raise UserError("Feishu report replies may only revise the referenced draft")
             if requirements.enabled(self.config) and evaluated.decision == "inspect":
                 intent = "inspect"
             # The explicit read_only flag normally creates an inspection.
@@ -685,7 +712,9 @@ class Router:
 
             creates_ticket = decision in ("accepted", "reopened", "inspect")
 
-            if (creates_ticket or decision in ("clarify", "answered")) and thread is None and getattr(evaluated, "model", "") != "scope-gate":
+            hint_only = getattr(evaluated, "model", "") == "feishu-report"
+            if ((creates_ticket or decision in ("clarify", "answered")) and thread is None
+                    and not hint_only and getattr(evaluated, "model", "") != "scope-gate"):
                 thread_id = uuid.uuid4().hex
                 title = event["text"].splitlines()[0][:120]
                 initial_thread_status = "awaiting_clarification" if decision == "clarify" else ("answered" if decision == "answered" else "active")
@@ -863,6 +892,9 @@ class Router:
                             "actor": event["actor"],
                             "question": question,
                             "reason": reason,
+                            **(feishu_reports.notification(db, self.config, effective_project_id,
+                                                            draft_owner, event_id, evaluated.requirements)
+                               if draft_source == "manual" else {}),
                         }, ensure_ascii=False),
                         "pending",
                         stamp,
@@ -874,7 +906,7 @@ class Router:
                 outbound_ids.append(uuid.uuid4().hex)
                 db.execute(
                     "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",
-                    (outbound_ids[-1], "thread.answered", thread_id, json.dumps({
+                    (outbound_ids[-1], "report.reply_hint" if hint_only else "thread.answered", thread_id or event_id, json.dumps({
                         "thread_id": thread_id, "thread_key": thread_key,
                         "repository": event["repository"], "title": event["text"].splitlines()[0][:120],
                         "final_answer": final_answer, "progress_query": evaluated.decision == "progress",
@@ -901,13 +933,15 @@ class Router:
                     req_state = evaluated.requirements
                     req_plan = req_state.get("plan") if isinstance(req_state.get("plan"), dict) else {}
                     draft_rev = int(req_plan.get("number") or 1)
-                    draft_id = f"{thread_id}:{event['source']}:{event['actor']}"
+                    if report_target:
+                        plan_obj["report_owner"] = draft_owner
+                    draft_id = f"{thread_id}:{draft_source}:{draft_owner}"
                     db.execute(
                         "INSERT INTO draft_index(draft_id,thread_id,project_id,actor,source,work_id,latest_event_id,revision,status,updated_at) "
                         "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(draft_id) DO UPDATE SET "
                         "project_id=excluded.project_id, work_id=excluded.work_id, latest_event_id=excluded.latest_event_id, "
                         "revision=excluded.revision, status=excluded.status, updated_at=excluded.updated_at",
-                        (draft_id, thread_id, effective_project_id, event["actor"], event["source"],
+                        (draft_id, thread_id, effective_project_id, draft_owner, draft_source,
                          work_id, event_id, draft_rev, req_state.get("status", "draft"), stamp),
                     )
             if getattr(evaluated, "planning_errors", ()):
