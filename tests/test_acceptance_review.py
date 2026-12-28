@@ -291,6 +291,23 @@ class AcceptanceTests(TestCase):
         self.assertEqual(check["test_count"], 1)
         self.assertFalse(result["approved"])
 
+    def test_web_case_prompt_avoids_cross_realm_and_ambiguous_fixture_failures(self):
+        from super_agent.runtime.delivery_review import _functional_case
+
+        gateway = MagicMock()
+        code = "import unittest, app\nclass T(unittest.TestCase):\n    def test_value(self): self.assertEqual(app.run(), 'v2')"
+        gateway.complete_text.return_value = json.dumps({"code": code})
+        plan = {"criteria": [criterion("test")]}
+        for web in (True, False):
+            with self.subTest(web=web):
+                result = _functional_case(gateway, plan, plan["criteria"][0], {}, web_checks=web)
+                prompt, payload = gateway.complete_text.call_args.args
+                self.assertEqual(result, code)
+                self.assertEqual(json.loads(payload)["report"], plan)
+                self.assertIn("legality of each intended action", prompt)
+                self.assertEqual("same realm" in prompt, web)
+                self.assertEqual("distinguishing input" in prompt, web)
+
     def test_functional_case_generation_retries_and_accepts_fenced_json(self):
         self.files = {"app.py": b"def run(): return 'v2'", "tests/test_app.py": b"import app"}
         criteria = [dict(id="AC01", requirement="REQ01", method="test",

@@ -101,6 +101,10 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False):
             "subprocess.run(['node','-e',script], check=True, timeout=25) from the project root. "
             "Use require('jsdom').JSDOM.fromFile with resources:'usable', runScripts:'dangerously', "
             "wait for load, exercise real events and assert state or DOM changes. Close the window. "
+            "Convert structured values from Node and the page into the same realm before deep strict "
+            "comparison, preserving every relevant field. For different settings use a distinguishing input "
+            "or observe the actual decision process. Different settings can yield identical results on "
+            "one input. Check each intended legal action against the current state and applicable rules. "
             "For engine tests require the real module. jsdom does not implement browser layout."
         )
     payload = dict(report=plan, target=criterion["id"], files=previews)
