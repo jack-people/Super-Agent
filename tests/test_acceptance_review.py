@@ -341,6 +341,30 @@ class AcceptanceTests(TestCase):
         self.assertEqual(records[0]["status"], "error")
         self.assertEqual(self.client.upload_files.call_count, 2)
 
+    def test_codex_case_code_uses_native_schema_and_preserves_escaped_source(self):
+        from super_agent.adapters.codex_cli import CodexClient
+        from super_agent.runtime.delivery_review import UnsupportedCase, _functional_case
+        from super_agent.runtime.step_verifier import _case_code
+
+        client = CodexClient("example", max_tokens=3000, timeout=15)
+        code = "import re\nassert re.match(r'\\s+', ' ')\nselector = 'a[data-id=\"item\"]'\n"
+        plan = dict(goal="test", scope="local", delivery="page", version="v1")
+        item = criterion("test")
+        with patch.object(client, "complete", return_value={
+            "content": json.dumps({"code": code, "unsupported": ""}),
+        }) as complete:
+            self.assertEqual(_functional_case(client, plan, item, {}), code)
+            self.assertEqual(_case_code(client, plan, {"id": "C1"}, item, {}), code)
+            self.assertEqual(complete.call_count, 2)
+            for call in complete.call_args_list:
+                schema = call.kwargs["response_schema"]
+                self.assertFalse(schema["additionalProperties"])
+                self.assertEqual(set(schema["required"]), {"code", "unsupported"})
+                self.assertNotIn("tools", call.kwargs)
+            complete.return_value = {"content": json.dumps({"code": "", "unsupported": "not available"})}
+            with self.assertRaises(UnsupportedCase):
+                _functional_case(client, plan, item, {})
+
     def test_functional_case_generation_retries_and_accepts_fenced_json(self):
         self.files = {"app.py": b"def run(): return 'v2'", "tests/test_app.py": b"import app"}
         criteria = [dict(id="AC01", requirement="REQ01", method="test",

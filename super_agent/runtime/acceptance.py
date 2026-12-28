@@ -25,6 +25,29 @@ def parse_model_json(raw):
         raise ValueError("model output is not valid JSON") from None
 
 
+def generate_test_case(role, gateway, prompt, payload):
+    """Ask for executable source without embedding a second JSON object in Codex's content string."""
+    from ..adapters.codex_cli import CodexClient
+
+    body = json.dumps(payload, ensure_ascii=False)
+    if isinstance(gateway, CodexClient):
+        schema = {
+            "type": "object", "additionalProperties": False,
+            "properties": {"code": {"type": "string"}, "unsupported": {"type": "string"}},
+            "required": ["code", "unsupported"],
+        }
+        response = capture.invoke(role, gateway.complete, [
+            {"role": "system", "content": prompt + " Return source in code, or a reason in unsupported. "
+             "Set the unused field to the empty string."},
+            {"role": "user", "content": body},
+        ], operation="generate_test_case", response_schema=schema, max_tokens=3000)
+        return json.loads(response["content"])
+    prompt += ' Return JSON only: {"code":"..."} or {"unsupported":"reason"}.'
+    raw = capture.invoke(role, gateway.complete_text, prompt, body,
+                         operation="generate_test_case", max_tokens=3000)
+    return parse_model_json(raw)
+
+
 def excerpt(value, limit):
     return redact_sensitive_text(str(value or ""), max_chars=limit)
 
