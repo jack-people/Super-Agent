@@ -308,6 +308,39 @@ class AcceptanceTests(TestCase):
                 self.assertEqual("same realm" in prompt, web)
                 self.assertEqual("distinguishing input" in prompt, web)
 
+    def test_browser_comparison_uses_isolated_static_baseline_only_on_opt_in_image(self):
+        from dataclasses import replace
+        from super_agent.runtime.delivery_review import _checks
+        plan = dict(criteria=[dict(criterion("test"), requirement="REQ01")], requirements=[{}],
+                    allow_checks=True)
+        files = {"index.html": b"new", "checks/web.cjs": b""}
+        baseline = {"index.html": b"old", "src/ui.js": b"old js", "private.py": b"x",
+                    ".env.js": b"x", ".hidden/ui.js": b"x", "../bad.js": b"x"}
+        for image, browser in (("super-agent-web-checks:1", False), ("super-agent-web-checks:browser-1", True)):
+            with self.subTest(image=image):
+                gateway = MagicMock()
+                gateway.complete_text.return_value = json.dumps({"code": "assert open('index.html').read() == 'new'"})
+                self.client.run_command.return_value = command("test_ui (T.test_ui) ... ok\nRan 1 test in 0s\nOK")
+                cfg = replace(self.cfg, opensandbox_image=image)
+                records = _checks(self.client, cfg, files, list(files), [], lambda: False, plan,
+                                  self.permissions, gateway, {}, baseline=baseline)
+                self.assertEqual(records[0]["status"], "passed")
+                self.assertEqual(records[0]["sandbox"]["network_policy"], "deny_all")
+                prompt, data = gateway.complete_text.call_args.args
+                self.assertEqual("chromium.launch" in prompt, browser)
+                self.assertEqual("_sa_web_baseline/" in prompt, browser)
+                self.assertIn("checks/web.cjs", json.loads(data)["project_paths"])
+                uploaded = self.client.upload_files.call_args.args[1]
+                originals = {k: v for k, v in uploaded.items() if k.startswith("_sa_web_baseline/")}
+                self.assertEqual(originals, {"_sa_web_baseline/index.html": b"old",
+                                             "_sa_web_baseline/src/ui.js": b"old js"} if browser else {})
+                self.assertEqual(files, {"index.html": b"new", "checks/web.cjs": b""})
+        files["_sa_web_baseline/index.html"] = b"other"
+        records = _checks(self.client, cfg, files, list(files), [], lambda: False, plan,
+                          self.permissions, gateway, {}, baseline=baseline)
+        self.assertEqual(records[0]["status"], "error")
+        self.assertEqual(self.client.upload_files.call_count, 2)
+
     def test_functional_case_generation_retries_and_accepts_fenced_json(self):
         self.files = {"app.py": b"def run(): return 'v2'", "tests/test_app.py": b"import app"}
         criteria = [dict(id="AC01", requirement="REQ01", method="test",

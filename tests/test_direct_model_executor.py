@@ -641,6 +641,38 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(final["round"], 2)
             self.assertFalse(final["issues"])
 
+    def test_repair_checks_changed_files_even_if_worker_omits_previous_artifact(self):
+        class RepairChat(StepFlowChatClient):
+            def complete(self, messages, tools=None):
+                state = json.loads(next(m["content"] for m in messages
+                                        if m["content"].startswith("WORKING STATE")).split("\n", 1)[1])
+                self.turn += 1
+                if self.turn in (1, 4):
+                    version = "initial" if self.turn == 1 else "repaired"
+                    return self._reply(("write_file", {"path": "index.html", "content": version}),
+                                       ("write_file", {"path": "notes.md", "content": version}))
+                if self.turn in (2, 5):
+                    refs = ["index.html", "notes.md"] if self.turn == 2 else ["notes.md"]
+                    return self._reply(("step_complete", {
+                        "step": state["current_step"]["id"], "revision": state["revision"],
+                        "artifact_refs": refs, "pending_checks": []}))
+                return _reply_text("submit")
+
+        with git_temporary_directory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[_verdict(_judgment("failed", "update both", "file:index.html")),
+                         _verdict(_judgment(ref="file:index.html"))],
+        ):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, verifier_max_revisions=1)
+            _, _, details, report = self._run(root, cfg, RepairChat())
+            self.assertEqual(details["task"]["status"], "ready_for_review", details["task"].get("error"))
+            self.assertEqual([r["status"] for r in report["review_history"]], ["rejected", "approved"])
+            steps = report["verification"]["steps"]
+            self.assertEqual(steps[-1]["artifact_refs"], ["notes.md"])
+            self.assertEqual(steps[-1]["scope_hashes"]["index.html"], hashlib.sha256(b"repaired").hexdigest())
+
     def test_worker_startup_precedes_independent_executable_functional_check(self):
         test = "import unittest, app\nclass Verify(unittest.TestCase):\n    def test_run(self): self.assertEqual(app.run(), 'v2')"
         with git_temporary_directory() as tmp, patch(

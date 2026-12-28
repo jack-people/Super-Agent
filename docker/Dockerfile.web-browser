@@ -1,0 +1,13 @@
+# Optional extension of the local JS/DOM verifier image. Build the base first.
+# docker build -f docker/Dockerfile.web-browser -t super-agent-web-checks:browser-1 docker
+# Set opensandbox_image to super-agent-web-checks:browser-1 on a host with this image.
+# Test execution still uses a fresh sandbox with the network disabled.
+FROM super-agent-web-checks:1
+USER root
+RUN apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=25 update \
+    && apt-get install -y --no-install-recommends chromium-headless-shell fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+RUN python -m pip install --no-cache-dir --target /opt/web-browser playwright==1.56.0
+ENV PYTHONPATH=/opt/web-browser
+USER aideruser
+RUN python -c "from playwright.sync_api import sync_playwright" && chromium-headless-shell --version

@@ -709,7 +709,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                "alone does not implement software. Respect documentation-only requests. "
                                "The host runs syntax and startup checks. "
                                "If test scripts are approved deliverables, include the runnable scripts and "
-                               "instructions in the project. The independent Verifier runs functional checks "
+                               "instructions in the project. If run records are required, provide a reproducible "
+                               "runner that records each actual result, output and exit code. Never pre-fill passes. "
+                               "The independent Verifier runs functional checks "
                                "in disposable copies and does not supply project files.\n"
                                + (json.dumps({k: plan[k] for k in ("goal", "current", "delivery")}, ensure_ascii=False)
                                   if tracked else json.dumps(plan, ensure_ascii=False)))
@@ -752,6 +754,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             return digest, "workspace_snapshot:" + item["snapshot_id"]
 
         mark_timing("upload_bundle_ready", bundle=upload_bundle)
+        repair_snapshot = (tracked and bool(reviews) and jit_manager.state.workflow.get("phase") == "revising"
+                           and snapshot(upload_bundle) == reviews[-1].get("snapshot_sha256"))
         if self.config.executor_review_enabled:
             state_for_review.setdefault("baseline", upload_bundle)
         image = getattr(self.config, "opensandbox_image", "python:3.12-slim")
@@ -1630,6 +1634,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         if matched:
                             scope_hashes[matched] = hashlib.sha256(files[matched]).hexdigest()
                 if tracked:
+                    # The checks below cover the submitted snapshot. A repair can
+                    # change a previous artifact even if the model omits its path.
+                    if repair_snapshot:
+                        for path, content in files.items():
+                            if upload_bundle.get(path) != content:
+                                scope_hashes[path] = hashlib.sha256(content).hexdigest()
                     with self._command_heartbeat(heartbeat):
                         basic = basic_checks(self.config, self.client, files, state_for_review["baseline"],
                                              self._effective_permissions(task), cancelled)

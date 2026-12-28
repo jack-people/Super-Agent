@@ -9,6 +9,7 @@ import re
 from ..adapters.models import HttpJsonModelGateway
 from .. import model_management as models
 from ..tools.cli.testing import snapshot
+from .workspace_snapshot import safe_relative_posix_path
 from .acceptance import (assess, excerpt, finish_review, follow_up, judge_batch,
                          judgement_problem, parse_model_json)
 
@@ -84,7 +85,8 @@ class UnsupportedCase(ValueError):
     """The verifier cannot run this scenario in its current environment."""
 
 
-def _functional_case(gateway, plan, criterion, previews, *, web_checks=False):
+def _functional_case(gateway, plan, criterion, previews, *, web_checks=False, browser_checks=False,
+                     web_baseline=False, web_paths=()):
     prompt = (
         "You are the independent Verifier. Implement executable Python unittest tests for ONE approved "
         "criterion, including relevant boundaries. Use the supplied report as fixed scope. "
@@ -107,7 +109,20 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False):
             "one input. Check each intended legal action against the current state and applicable rules. "
             "For engine tests require the real module. jsdom does not implement browser layout."
         )
+    if browser_checks:
+        prompt += (
+            " For visual layout, viewport or touch criteria use Python playwright.sync_api.sync_playwright "
+            "with chromium.launch(executable_path='/usr/bin/chromium-headless-shell', headless=True). "
+            "Open Path('index.html').resolve().as_uri(), test actual geometry, visibility, hit targets and "
+            "interactions at matching desktop and touch viewport sizes with has_touch=True for touch. "
+            "Use jsdom for requested DOM tests. When testing delivered scripts, actually run each requested "
+            "entry separately, record its name, return code and output, and independently check its behavior."
+        )
+        if web_baseline:
+            prompt += " Original static files are under _sa_web_baseline/ for comparisons. Treat them as read-only."
     payload = dict(report=plan, target=criterion["id"], files=previews)
+    if web_checks and web_paths:
+        payload["project_paths"] = web_paths
     last_error = None
     for _ in range(2):
         try:
@@ -134,7 +149,7 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False):
     raise ValueError(f"no executable case ({type(last_error).__name__})") from last_error
 
 
-def _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews):
+def _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews, *, baseline=None):
     methods = {item["method"] for item in plan["criteria"]}
     profiles = []
     python_files = [p for p in changed if p.endswith(".py")]
@@ -152,6 +167,18 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
     required = {"python_compile": "compile", "python_unittest": "test"}
     records = []
     generated = {}
+    web = config.opensandbox_image.startswith("super-agent-web-checks:")
+    browser = config.opensandbox_image == "super-agent-web-checks:browser-1" and "index.html" in files
+    web_paths = sorted(p for p in files if _shareable(p))[:100] if web else ()
+    original_web = {}
+    if browser and baseline and "index.html" in baseline:
+        static = {".html", ".htm", ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".woff2"}
+        original_web = {
+            "_sa_web_baseline/" + path: data for path, data in baseline.items()
+            if _shareable(path) and PurePosixPath(path).suffix.lower() in static
+            and (safe := safe_relative_posix_path(path)) is not None and safe.as_posix() == path
+            and not any(p.startswith(".") for p in PurePosixPath(path).parts)
+        }
     # v2 cases are verified one-by-one by step_verifier below.  Keep the
     # legacy criterion-level generator only for v1 plans.
     if independent and not plan.get("cases"):
@@ -184,11 +211,14 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
         try:
             bundle = files
             if profile in generated:
+                if original_web and any(p.split("/")[0] == "_sa_web_baseline" for p in files):
+                    raise ValueError("web baseline directory collision")
                 code = _functional_case(gateway, plan, generated[profile], previews,
-                                        web_checks=config.opensandbox_image.startswith("super-agent-web-checks:"))
+                                        web_checks=web, browser_checks=browser, web_baseline=bool(original_web),
+                                        web_paths=web_paths)
                 if "_sa_independent_case.py" in files:
                     raise ValueError("test name collision")
-                bundle = dict(files, **{"_sa_independent_case.py": code.encode()})
+                bundle = {**files, **original_web, "_sa_independent_case.py": code.encode()}
             sid = client.create_sandbox(image=config.opensandbox_image, timeout_seconds=config.opensandbox_timeout_seconds,
                                         network_policy="deny_all", env={})
             client.upload_files(sid, bundle)
@@ -274,7 +304,14 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
     gateway = models.gateway(review_config, "verifier", HttpJsonModelGateway)
     result["model"] = getattr(gateway, "model_name", model)
     generator = models.gateway(review_config, "test_generator", HttpJsonModelGateway)
-    checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, previews)
+    case_previews = previews
+    if "index.html" in visible and config.opensandbox_image.startswith("super-agent-web-checks:"):
+        # Selectors and setup controls often occur after long inline SVGs and
+        # the alphabetically earlier scripts can exhaust the review preview.
+        case_previews = dict(previews)
+        case_previews["index.html"] = excerpt(visible["index.html"][:12000].decode("utf-8", "replace"), 12000)
+    checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, case_previews,
+                     baseline=baseline)
     if plan.get("cases"):
         from .step_verifier import verify_step_cases
         verifier = case_verifier or verify_step_cases
