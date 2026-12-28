@@ -1,12 +1,10 @@
-"""Local administrator editing of the startup file. Never accept a path over HTTP."""
+"""Local dashboard editing of the startup file. Never accept a path over HTTP."""
 from contextlib import nullcontext
 from dataclasses import asdict, fields, replace
 import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 from typing import get_args, get_origin, get_type_hints
 
@@ -86,12 +84,11 @@ def _write(path, payload):
 
 
 class AdvancedSettings:
-    def __init__(self, path, startup, role=None, port=None, *, admin=""):
+    def __init__(self, path, startup, role=None, port=None):
         self.path = Path(path).absolute()
         self.existed = self.path.exists()
         self.startup = startup.copy()
         self.overrides = {k: v for k, v in (("runtime_role", role), ("api_v1_port", port)) if v is not None}
-        self.admin = admin
 
     def _read(self):
         if self.path.is_symlink() or not self.path.name.lower().endswith(".local.json"):
@@ -139,7 +136,7 @@ class AdvancedSettings:
         try:
             lock = StateLock(self.path.parent, "." + self.path.name + ".lock")
         except UserError as exc:
-            raise SettingsConflict("另一位管理员正在保存，请重新加载。") from exc
+            raise SettingsConflict("其他用户正在保存，请重新加载。") from exc
         try:
             values, revision = self._read()
             if data["revision"] != revision:
@@ -172,14 +169,12 @@ class AdvancedSettings:
             lock.close()
 
 
-def handle(app, authorized, tokens, data=None):
+def handle(app, authorized, data=None):
     editor = getattr(app, "advanced", None)
     if not authorized:
         return 403, {"error": "仅已授权的本机控制台可用。"}
-    if not editor or not re.fullmatch(r"[a-zA-Z0-9_-]{24,256}", editor.admin):
-        return 403, {"error": "请在启动服务前设置独立的 SUPER_AGENT_ADMIN_TOKEN（24 至 256 位字母、数字、短横线或下划线）。"}
-    if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), editor.admin.encode()):
-        return 403, {"error": "请核对管理员令牌。"}
+    if not editor:
+        return 403, {"error": "当前服务未启用本机启动配置编辑。"}
     try:
         return 200, editor.edit(app, data)
     except UserError:

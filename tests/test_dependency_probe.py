@@ -1,6 +1,7 @@
 import json
 import subprocess
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -77,6 +78,16 @@ class DependencyProbeTests(unittest.TestCase):
             docker_runner=docker or (lambda timeout: "27.1.1"),
             postgres_connect=pg or (lambda dsn, timeout: (_ for _ in ()).throw(AssertionError("pg not expected"))),
         )
+
+    def test_docker_probe_requires_a_server_version_within_budget(self):
+        with patch("super_agent.infrastructure.dependency_probe.shutil.which", return_value="docker"), \
+             patch("super_agent.infrastructure.dependency_probe.subprocess.run") as run:
+            for code, stdout, expected in ((0, "27.1.1\n", "27.1.1"), (1, "client", ""),
+                                           (0, "<no value>", ""), (0, "", "")):
+                run.return_value = subprocess.CompletedProcess([], code, stdout=stdout)
+                self.assertEqual(DependencyProbe._run_docker(2.5), expected)
+                self.assertEqual(run.call_args.args[0], ["docker", "version", "--format", "{{.Server.Version}}"])
+                self.assertEqual(run.call_args.kwargs["timeout"], 2.5)
 
     def test_all_healthy_when_every_service_answers(self):
         statuses = _by_name(self._probe().statuses(force=True))

@@ -98,7 +98,7 @@ class Access:
             return True
         if path == "/api/timeline" or path.startswith("/api/timeline/") or path.endswith("/stream"):
             return True
-        if path in ("/api/projects", "/api/projects/register", "/api/fs/dirs", "/api/fs/pick") or path.startswith("/api/recovery/"):
+        if path in ("/api/projects", "/api/projects/register", "/api/projects/delete", "/api/fs/dirs", "/api/fs/pick") or path.startswith("/api/recovery/"):
             return True
         parts = path.split("/")
         return (len(parts) == 5 and parts[1:3] == ["api", "tasks"]

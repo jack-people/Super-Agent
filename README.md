@@ -9,16 +9,18 @@ Super-Agent is a self-hosted assistant for engineering tasks. Send a request in 
 
 ## Dashboard tour
 
-[Watch the 75-second demo (MP4)](docs/media/workbench.mp4) · [Workspace](docs/media/workspace.png) · [Review a diff](docs/media/diff.png) · [Advanced settings](docs/media/advanced.png)
+[Watch the demo (MP4)](docs/media/workbench.mp4) · [Workspace](docs/media/workspace.png) · [Review a diff](docs/media/diff.png) · [Feature management](docs/media/advanced.png)
 
 [![Select a project, inspect deliverables and review a configuration change](docs/media/tour.gif)](docs/media/workbench.mp4)
 
 Choose a project in the sidebar. Press `Alt N` to start a chat or `Ctrl K` / `⌘ K` to find a previous task. Review files, diffs, previews and test results before accepting a delivery. The pulse icon opens the service overview.
 
-These 27 screenshots and the recording use a locally running, isolated dashboard with sample projects, tasks, model entries, a simulated folder picker and offline sandbox test records. The diff uses a temporary Git repository. Configuration writes affect only the demo instance.
+To remove an owned project, open **… → 删除项目** in its sidebar row and confirm the name. The dashboard uses its configured manual-channel owner. Removal retires the binding for all users and keeps local files, history and deliverables. Resolve pending messages, jobs and active or paused tasks first. Reopening the local folder creates a new project.
+
+These 29 screenshots and the recording use a locally running, isolated dashboard with sample projects, tasks, model entries, a simulated folder picker and offline sandbox test records. The diff uses a temporary Git repository. Configuration writes affect only the demo instance.
 
 <details>
-<summary>Workspace and projects · 8</summary>
+<summary>Workspace and projects · 10</summary>
 
 | New chat | Light theme |
 | --- | --- |
@@ -27,6 +29,10 @@ These 27 screenshots and the recording use a locally running, isolated dashboard
 | Project menu | Open a local workspace |
 | --- | --- |
 | [![Project menu](docs/media/project-menu.png)](docs/media/project-menu.png) | [![Open a local workspace](docs/media/project.png)](docs/media/project.png) |
+
+| Project options | Confirm project removal |
+| --- | --- |
+| [![Project options](docs/media/project-options.png)](docs/media/project-options.png) | [![Confirm project removal](docs/media/delete-project.png)](docs/media/delete-project.png) |
 
 | Active tasks | Needs attention |
 | --- | --- |
@@ -78,11 +84,11 @@ These 27 screenshots and the recording use a locally running, isolated dashboard
 </details>
 
 <details>
-<summary>Advanced settings · 4</summary>
+<summary>Feature management · 4</summary>
 
-| Administrator access | Configuration catalog |
+| Identity and permissions | Configuration catalog |
 | --- | --- |
-| [![Administrator access](docs/media/access.png)](docs/media/access.png) | [![Configuration catalog](docs/media/advanced.png)](docs/media/advanced.png) |
+| [![Identity and permissions](docs/media/access.png)](docs/media/access.png) | [![Configuration catalog](docs/media/advanced.png)](docs/media/advanced.png) |
 
 | Rate limits | Review changes |
 | --- | --- |
@@ -101,10 +107,10 @@ These 27 screenshots and the recording use a locally running, isolated dashboard
 
 ### Configure the service
 
-Open **系统设置 → 高级功能管理** from the bottom left. Search all 196 `Config` fields by name or key across 13 categories. Reset individual fields, undo edits and review the changes before saving.
+Open **系统设置 → 功能管理** from the bottom left. Search all 196 `Config` fields by name or key across 13 categories. Reset individual fields, undo edits and review the changes before saving.
 
-1. Advanced access is disabled by default. Set a separate random `SUPER_AGENT_ADMIN_TOKEN` in the service environment before startup. Use 24–256 ASCII letters, digits, hyphens or underscores. Keep it out of Git and separate from the dashboard token.
-2. Bind to `127.0.0.1` and use `config.local.json` or another `*.local.json` file. Enter the admin token in the authorized local dashboard. Locking or closing settings clears the token. Templates are protected. Without a configuration file the first save creates `config.local.json`.
+1. Any regular user with direct access to the local dashboard can edit these settings. No additional token is required. With `local_dashboard_access` enabled, anyone who can connect directly on this machine can change startup settings, including permissions, commands and network policies.
+2. Bind to `127.0.0.1` and use `config.local.json` or another `*.local.json` file. Templates are protected. Without a configuration file the first save creates `config.local.json`.
 3. **17 settings apply immediately** in the current process, covering HTTP limits, inbox capacity, selected alert thresholds and model circuit breakers. The other 179 fields are editable online and load on restart. Restart other processes separately. CLI flags and saved executor, model and token overrides can take precedence.
 4. Database URLs, launch flags and secret values stay in the deployment environment. Commands, service endpoints, MCP definitions and registered projects are write-only replacements. Reload and review if the file revision has changed. Display preferences apply only to the current page.
 

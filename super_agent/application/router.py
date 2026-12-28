@@ -733,10 +733,8 @@ class Router:
                 if effective_project_id:
                     from ..runtime.workspace_binding import read_repo_head, verify_base_commit
                     from .projects import capture_local_baseline, local_baseline_root, validate_registered_root
-                    project = db.execute(
-                        "SELECT root_ref, binding_version, kind FROM projects WHERE id=? AND status='active'",
-                        (effective_project_id,),
-                    ).fetchone()
+                    from ..infrastructure.projects import active_for_admission
+                    project = active_for_admission(db, self.store.backend, effective_project_id)
                     if project is None:
                         raise UserError("Project is unavailable at task approval")
                     source_root = validate_registered_root(project["root_ref"])

@@ -222,12 +222,15 @@ class DependencyProbe:
         docker = shutil.which("docker")
         if not docker:
             return ""
+        # Ask the daemon for its version without collecting the full system
+        # inventory. A working client alone does not establish daemon health.
         result = subprocess.run(
-            [docker, "info", "--format", "{{.ServerVersion}}"],
+            [docker, "version", "--format", "{{.Server.Version}}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, shell=False,
         )
-        return result.stdout.strip()[:40] if result.returncode == 0 else ""
+        version = result.stdout.strip()
+        return version[:40] if result.returncode == 0 and version not in ("<nil>", "<no value>") else ""
 
     @staticmethod
     def _connect_postgres(dsn: str, timeout: float):

@@ -19,6 +19,8 @@ def scope_actor(app, query: dict) -> str | None:
 
 
 def list_projects(app, query: dict) -> list[dict]:
+    from ..application.timeline import Viewer
+    viewer = Viewer.from_config(app.engine.config)
     actor = scope_actor(app, query)
     if actor is None:
         return []
@@ -32,7 +34,10 @@ def list_projects(app, query: dict) -> list[dict]:
         return []
     fields = ("id", "repository", "owner", "kind", "display_name",
               "binding_version", "status", "created_at", "updated_at")
-    return [{key: row[key] for key in fields if key in row} for row in projects]
+    return [dict({key: row[key] for key in fields if key in row},
+                 can_delete=source == viewer.channel == "manual" and row["owner"] == actor == viewer.actor
+                 and row["repository"] == viewer.repository and row["status"] in ("active", "blocked")
+                 and row["access_role"] == "owner") for row in projects]
 
 
 def recovery_candidates(app, query: dict) -> list[dict]:

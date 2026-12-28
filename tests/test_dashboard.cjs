@@ -42,6 +42,9 @@ class Element {
   async fire(name) { if (this.events[name]) await this.events[name]({ currentTarget: this, preventDefault() {}, key: '' }); }
   click() { return this.fire('click'); }
   requestSubmit() { return this.fire('submit'); }
+  getBoundingClientRect() { return { right: 280, bottom: 120 }; }
+  showPopover() { this.open = true; }
+  hidePopover() { this.open = false; }
   showModal() { this.open = true; }
   close() { this.open = false; return this.fire('close'); }
 }
@@ -233,7 +236,6 @@ function mountDashboard(initialAuthed, options = {}) {
   async function fetch(url, fetchOptions = {}) {
     if (options.requests) options.requests.push(url);
     if (url === '/api/settings/advanced') {
-      if (fetchOptions.headers['X-Super-Agent-Admin'] !== options.admin) return result({error:'locked'},403);
       if (fetchOptions.body) {
         const payload = JSON.parse(fetchOptions.body);
         posts.push({url,payload});
@@ -310,6 +312,13 @@ function mountDashboard(initialAuthed, options = {}) {
         const created = { id: 'proj-local', display_name: payload.display_name || 'repo-local', kind: 'local', status: 'active', repository: payload.repository };
         projects.push(created);
         return result(created, 201);
+      }
+      if (url === '/api/projects/delete') {
+        posts.push({ url, payload });
+        const index = projects.findIndex(p => p.id === payload.id);
+        if (index === -1 || options.busy) return result({error:'项目仍有任务'},409);
+        projects.splice(index, 1);
+        return result({id:payload.id, status:'archived'});
       }
       if (url.startsWith('/api/projects?')) {
         posts.push({ url, payload });
@@ -1067,9 +1076,39 @@ async function scenario(test, run) {
     assert.equal(get('settings').open, false);
     assert.ok(contains(get('detail-body'), '12,050 Token · 输入 12,000 · 输出 50 · 1 次请求未确认'));
   });
-  await scenario('workspace_and_advanced_settings', async () => {
-    const admin = 'demo'.repeat(8);
-    const page = mountDashboard(true, {admin, projects:[{id:'atlas',display_name:'Atlas',status:'active'}]});
+  await scenario('project_delete', async () => {
+    const options = {busy:true, projects:[
+      {id:'mine',binding_version:3,display_name:'Atlas',status:'active',can_delete:true},
+      {id:'shared',binding_version:1,display_name:'Shared',status:'active',can_delete:false}
+    ]};
+    const page = mountDashboard(true, options);
+    await page.settle();
+    const get = id => page.elements.get(id);
+    const list = get('project-list');
+    assert.equal(list.querySelectorAll('.project-more').length,1);
+    await list.querySelector('.project-link').click();
+    await list.querySelector('.project-more').click();
+    await get('project-delete').click();
+    assert.match(get('delete-project-heading').textContent,/Atlas/);
+    await get('delete-project-cancel').click();
+    assert.equal(page.posts.length,0);
+    await list.querySelector('.project-more').click();
+    await get('project-delete').click();
+    await get('delete-project-confirm').click();
+    assert.equal(get('delete-project-dialog').open,true);
+    assert.match(get('delete-project-error').textContent,/项目仍有任务/);
+    assert.equal(get('project-select').value,'mine');
+    options.busy = false;
+    await get('delete-project-confirm').click();
+    assert.deepEqual(page.posts.at(-1).payload,{id:'mine',binding_version:3});
+    assert.equal(get('delete-project-dialog').open,false);
+    assert.equal(get('project-select').value,'');
+    assert.equal(list.children.length,1);
+    assert.equal(list.children[0].textContent,'Shared');
+  });
+
+  await scenario('workspace_and_feature_settings', async () => {
+    const page = mountDashboard(true, {projects:[{id:'atlas',display_name:'Atlas',status:'active'}]});
     await page.settle();
     const get = id => page.elements.get(id);
     await get('project-list').children[0].click();
@@ -1078,10 +1117,9 @@ async function scenario(test, run) {
     assert.equal(get('general-pane').hidden,false);
     await get('tab-advanced').click();
     assert.equal(get('advanced-pane').hidden,false);
-    get('admin-input').value = admin;
-    await get('admin-form').requestSubmit();
     await page.settle();
-    assert.equal(get('admin-input').value,'');
+    assert.equal(get('admin-input'),undefined);
+    assert.equal(get('config-editor').hidden,false);
     const rows = () => get('config-results').querySelectorAll('.config-row');
     assert.equal(rows().length,2);
     const workers = rows()[0].querySelector('.field-controls').children[0];

@@ -9,6 +9,16 @@ from ..domain.clock import now
 _SHA_RE = re.compile(r"[0-9a-f]{40,64}")
 
 
+def active_for_admission(db, backend, project_id):
+    """Hold the active binding through commit. Concurrent admissions can share it."""
+    # SQLite write transactions already use BEGIN IMMEDIATE.
+    lock = " FOR SHARE" if backend == "postgresql" else ""
+    return db.execute(
+        "SELECT root_ref,binding_version,kind FROM projects WHERE id=? AND status='active'" + lock,
+        (project_id,),
+    ).fetchone()
+
+
 def _existing_columns(db, table: str, backend: str) -> set[str]:
     if backend == "postgres":
         rows = db.execute(

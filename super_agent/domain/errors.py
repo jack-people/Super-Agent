@@ -3,6 +3,10 @@ class UserError(ValueError):
     pass
 
 
+class ProjectConflict(UserError):
+    """A project changed or still has work in progress."""
+
+
 class SettingsConflict(UserError):
     """A settings write was based on a stale revision or raced another writer."""
 

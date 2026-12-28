@@ -124,6 +124,10 @@ class TicketManager:
                 raise UserError("maximum attempts reached")
             if row["repository"] != self.config.repository or row["actor"] not in self.config.allowed_actors:
                 raise UserError("task authorization no longer holds")
+            if row["project_id"]:
+                from ..infrastructure.projects import active_for_admission
+                if not active_for_admission(db, self.store.backend, row["project_id"]):
+                    raise UserError("项目已删除，无法重试。")
             if row["actor"].startswith("v1:") and not verify_project_binding(db, dict(row))[0]:
                 raise UserError("service authorization no longer holds")
             db.execute("DELETE FROM task_pauses WHERE ticket_id=?", (task_id,))

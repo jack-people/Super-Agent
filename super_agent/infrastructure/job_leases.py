@@ -8,6 +8,7 @@ from uuid import uuid4
 from ..domain.clock import now
 from ..domain.errors import UserError
 from .traffic import Overloaded
+from .projects import active_for_admission
 
 
 COLUMNS = {
@@ -89,6 +90,8 @@ class JobLeases:
     def create(self, job, total_limit, thread_limit):
         with self._change() as (db, emit):
             self.store.lock_event_key(db, "capacity", "background_jobs")
+            if job.get("project_id") and not active_for_admission(db, self.store.backend, job["project_id"]):
+                raise UserError("Background job project is not active")
             # Cleanup takes the same short admission lock before retiring a
             # checkout. A caller may have resolved cwd just before that commit.
             for directory in (Path(job["cwd"]), *Path(job["cwd"]).parents):

@@ -11,7 +11,7 @@ import threading
 import uuid
 
 from ..domain.clock import now
-from ..domain.errors import UserError
+from ..domain.errors import ProjectConflict, UserError
 
 _FORBIDDEN_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".git"}
 _REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -396,14 +396,21 @@ class ProjectService:
         root_ref: str,
         local: bool = False,
     ) -> dict:
-        with self.store.tx(write=False) as db:
-            existing_roots = tuple(
-                r["root_ref"] for r in db.execute("SELECT root_ref FROM projects WHERE id<>?", (project_id,)).fetchall()
-            )
         try:
             candidate_resolved = Path(root_ref).expanduser().resolve(strict=True)
         except OSError:
             candidate_resolved = None
+        with self.store.tx(write=False) as db:
+            # Reopening an archived local folder creates a fresh binding. Never
+            # reactivate the old project's threads or service grants implicitly.
+            roots = db.execute("SELECT root_ref,kind,status,owner,repository FROM projects WHERE id<>?",
+                               (project_id,)).fetchall()
+            existing_roots = tuple(
+                r["root_ref"] for r in roots
+                if not (local and source == "manual" and r["kind"] == "local" and r["status"] == "archived"
+                        and r["owner"] == owner and r["repository"] == repository
+                        and Path(r["root_ref"]) == candidate_resolved)
+            )
         if candidate_resolved is not None:
             for existing in existing_roots:
                 if not existing:
@@ -469,9 +476,37 @@ class ProjectService:
             local=True,
         )
 
+    def archive_project(self, project_id: str, owner: str, repository: str, version: int) -> dict:
+        """Retire the binding only. Retain files, history and all audit references."""
+        with self.store.tx() as db:
+            lock = " FOR UPDATE" if self.store.backend == "postgresql" else ""
+            row = db.execute(
+                "SELECT p.status,p.binding_version FROM projects p JOIN project_access a ON a.project_id=p.id "
+                "WHERE p.id=? AND p.repository=? AND p.owner=? AND a.principal=p.owner "
+                "AND a.source='manual' AND a.role='owner'" + lock, (project_id, repository, owner),
+            ).fetchone()
+            if not row:
+                raise UserError("找不到项目或没有删除权限。")
+            if row["status"] == "archived" and row["binding_version"] == version + 1:
+                return {"id": project_id, "status": "archived"}
+            if row["status"] not in ("active", "blocked") or row["binding_version"] != version:
+                raise ProjectConflict("项目状态已变更，请刷新后重试。")
+            if db.execute(
+                "SELECT 1 FROM tasks WHERE project_id=? AND status IN ('queued','running','pausing','paused') "
+                "UNION ALL SELECT 1 FROM message_inbox WHERE project_id=? AND status IN ('queued','processing','needs_review') "
+                "UNION ALL SELECT 1 FROM background_jobs WHERE project_id=? AND "
+                "(status IN ('running','pending','starting','needs_review') OR callback_state='pending') LIMIT 1",
+                (project_id,) * 3,
+            ).fetchone():
+                raise ProjectConflict("项目仍有待处理消息、未结束任务或后台作业，请先处理完毕再删除。")
+            db.execute("UPDATE projects SET status='archived',binding_version=binding_version+1,updated_at=? WHERE id=?",
+                       (now(), project_id))
+            return {"id": project_id, "status": "archived"}
+
     def list_projects(self, principal: str, *, source: str | None = None, repository: str | None = None) -> list[dict]:
         sql = (
-            "SELECT p.id, p.repository, p.owner, p.kind, p.display_name, p.binding_version, p.status, p.created_at, p.updated_at "
+            "SELECT p.id,p.repository,p.owner,p.kind,p.display_name,p.binding_version,p.status,p.created_at,p.updated_at,"
+            "a.role AS access_role "
             "FROM projects p JOIN project_access a ON a.project_id=p.id "
             "WHERE a.principal=? AND p.status<>'archived'"
         )

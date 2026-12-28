@@ -18,7 +18,7 @@ from .web_api.access import Access, SECURITY_HEADERS, body_length, boundary_erro
 from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
 from .core import Application, UserError
-from .domain.errors import DatabaseUnavailable, SettingsConflict
+from .domain.errors import DatabaseUnavailable, ProjectConflict, SettingsConflict
 
 
 _PICKER_LOCK = threading.Lock()
@@ -169,7 +169,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 self.capacity.close()
 
         def get_request(self, path):
-            if ((path.endswith("/stream") or path == "/api/dependencies")
+            if ((path.endswith("/stream") or path in ("/api/dependencies", "/api/settings/advanced"))
                     and not self.local_dashboard(path) and not self.is_authenticated()):
                 self.send(401, {"error": "authentication required"})
                 return
@@ -202,7 +202,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     from .web_api.advanced import handle
                     peer = direct_peer(self.headers, self.client_address[0])
                     allowed = access.loopback(peer) and (self.local_dashboard(path) or self.is_authenticated())
-                    self.send(*handle(app, allowed, self.headers.get_all("X-Super-Agent-Admin", [])))
+                    self.send(*handle(app, allowed))
                 elif path == "/api/settings/models":
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})
@@ -357,7 +357,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 if path == "/api/settings/advanced":
                     from .web_api.advanced import handle
                     peer = direct_peer(self.headers, self.client_address[0])
-                    self.send(*handle(app, access.loopback(peer), self.headers.get_all("X-Super-Agent-Admin", []), data))
+                    self.send(*handle(app, access.loopback(peer), data))
                     return
                 if path in ("/api/settings/model-library", "/api/settings/models",
                             "/api/settings/tokens", "/api/settings/executor-mode"):
@@ -371,6 +371,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         raise UserError("请选择可信用户")
                     else:
                         self.send(200, pick_local_folder())
+                elif path == "/api/projects/delete":
+                    self.send(200, operations.delete_project(app, data))
                 elif path == "/api/projects/register":
                     self.send(201, operations.project(app, data, parse_qs(urlsplit(self.path).query), local=True))
                 elif path == "/api/events":
@@ -467,7 +469,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         self.send(404, {"error": "not found"})
                 else:
                     self.send(404, {"error": "not found"})
-            except (ReceiptConflict, SettingsConflict) as exc:
+            except (ReceiptConflict, ProjectConflict, SettingsConflict) as exc:
                 self.send(409, {"error": access.error_message(exc)})
             except ReceiptUnavailable:
                 self.send(404, {"error": "receipt not found"})

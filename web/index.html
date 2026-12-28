@@ -346,11 +346,11 @@ option{background:var(--surface);color:var(--text)}
 .key-hint{margin-left:auto}
 .welcome .key-hint,.welcome .composer-foot:not(:has(.feedback:not(:empty))){display:none}
 #amend-task{margin-bottom:8px}
-#project-menu{
+#project-menu,#project-options{
   margin:0;padding:5px;border-radius:12px;background:var(--bg);color:var(--text);border:1px solid var(--line);
   box-shadow:var(--shadow-md);min-width:180px;
 }
-#project-menu button{display:flex;width:100%;align-items:center;gap:9px;padding:9px;border-radius:8px;font-size:13px}
+#project-menu button,#project-options button{display:flex;width:100%;align-items:center;gap:9px;padding:9px;border-radius:8px;font-size:13px}
 #project-menu button:hover{background:var(--surface-muted)}
 dialog{
   color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:16px;
@@ -535,7 +535,7 @@ dialog[open]{display:flex;flex-direction:column}
 }
 
 /* The workspace uses one resizable column and a quiet, centered editor. */
-.wordmark,.context-row,.admin-row,.config-tools,.shortcuts div,#settings-close,#config-actions{
+.wordmark,.context-row,.config-tools,.shortcuts div,#settings-close,#config-actions{
   display:flex;align-items:center;gap:10px
 }
 .wordmark{font-size:16px;font-weight:650;letter-spacing:-.5px;margin-right:auto;color:var(--text)}
@@ -563,6 +563,19 @@ kbd{font:11.5px/1.6 var(--mono);border:1px solid var(--line-strong);border-radiu
 #nav-chats{display:flex;gap:7px;border-radius:4px}
 #add-project{width:25px;height:25px}
 #project-list{max-height:24dvh;overflow:auto}
+.project-row{position:relative}
+.project-row .project-link{padding-right:38px}
+.project-more{position:absolute;right:5px;top:4px;width:30px;height:30px;opacity:0;border-radius:6px;
+  font-size:17px;color:var(--muted);background:transparent;line-height:1;padding:0 0 7px}
+.project-link[aria-current=true]+.project-more,.project-row:is(:hover,:focus-within) .project-more,.project-more[aria-expanded=true]{opacity:1}
+.project-more:hover{color:var(--text);background:var(--surface-muted)}
+@media (hover:none),(pointer:coarse){.project-more{opacity:1}}
+#project-options{min-width:142px;color:var(--danger)}
+#project-options button:hover{background:var(--danger-soft)}
+#delete-project-dialog{width:min(416px,94vw);padding:22px}
+#delete-project-dialog h2{font-size:17px;margin:0;overflow-wrap:anywhere}
+#delete-project-dialog p{font-size:13px;color:var(--text-secondary);line-height:1.7;margin:12px 0 18px}
+#delete-project-dialog footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .project-link{display:block;text-overflow:ellipsis;line-height:34px}
 .project-link:before{content:"";display:inline-block;width:14px;height:10px;border:1.4px solid currentColor;
   border-radius:3px;margin:0 10px 0 1px;box-shadow:-3px -4px 0 -2.6px var(--muted);opacity:.8}
@@ -671,13 +684,13 @@ dialog::backdrop{background:#11131842}
 .switch:before{content:"";display:block;width:16px;height:16px;border-radius:50%;margin:2px;background:white;box-shadow:0 1px 3px #0002;transition:transform .15s}
 #settings .switch:checked,.model-switch[aria-checked=true]{background:#1473d7}
 .switch:checked:before{transform:translateX(15px)}
-#token-form,#profile-editor #profile-fields,.preview-quote,#admin-form .pref-group{padding:18px}
+#token-form,#profile-editor #profile-fields,.preview-quote{padding:18px}
 #token-form h3{margin:0 0 6px;font-weight:600}
 #token-history:empty{display:none}
 .model-entry{background:none;padding-inline:0}
 .model-row:last-child{border-bottom:none}
 #model-actions,#config-actions{padding:13px max(4%,(100% - 890px)/2);flex-wrap:wrap;border-top:1px solid var(--line);font-size:13px}
-#model-apply,#config-reload,#config-save,#config-lock{margin-left:auto}
+#model-apply,#config-reload,#config-save{margin-left:auto}
 #config-actions:has(#config-review[hidden]):has(#config-message:empty){display:none}
 .theme-grid,#activity-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
 .theme-grid button{font-size:13px;display:grid;gap:9px;text-align:left}
@@ -691,9 +704,7 @@ dialog::backdrop{background:#11131842}
 #settings .preview-quote p{font-size:var(--chat-size,14px);color:var(--text-secondary);margin:7px 0 0}
 #activity-summary>div{font-size:13px;color:var(--muted);padding:16px}
 #activity-summary strong{display:block;margin-top:4px;font-size:25px;color:var(--text);font-variant-numeric:tabular-nums}
-#settings .admin-row p{margin:0}
-#admin-form label{display:block;font-weight:600;margin-bottom:8px}
-#admin-input,#config-find{flex:1}
+#config-find{flex:1}
 .config-tools{position:sticky;top:-1px;background:var(--bg);padding:10px 0;z-index:1}
 #settings #config-filter{max-width:145px}
 .config-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,44%);align-items:center;gap:16px;padding:13px 0}
@@ -911,6 +922,15 @@ dialog::backdrop{background:#11131842}
   </main>
 </div>
 
+<div id="project-options" popover>
+  <button id="project-delete"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg>删除项目</button>
+</div>
+<dialog id="delete-project-dialog" aria-labelledby="delete-project-heading" aria-describedby="delete-project-notice">
+  <h2 id="delete-project-heading"></h2>
+  <p id="delete-project-notice">将从所有使用者的项目列表中移除，原有对话不能再向该项目提交任务。本地文件夹、历史记录和交付物都会保留。</p>
+  <div id="delete-project-error" class="error" role="alert" hidden></div>
+  <footer><button class="btn" id="delete-project-cancel" autofocus>取消</button><button class="btn danger" id="delete-project-confirm">删除项目</button></footer>
+</dialog>
 <div id="project-menu" popover>
   <button id="project-new"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建空白项目</button>
   <button id="project-local"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>打开本地文件夹</button>
@@ -926,7 +946,7 @@ dialog::backdrop{background:#11131842}
       <button id="tab-tokens" aria-pressed="false" aria-controls="token-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 10h18M7 15h3"/></svg>Token 与用量</button>
       <button id="tab-models" aria-pressed="false" aria-controls="model-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>模型管理</button>
       <button id="tab-activity" aria-pressed="false" aria-controls="activity-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行概览</button>
-      <button id="tab-advanced" aria-pressed="false" aria-controls="advanced-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h10m4 0h2M9 5h4v4H9zM14 15h4v4h-4z"/></svg>高级功能管理</button>
+      <button id="tab-advanced" aria-pressed="false" aria-controls="advanced-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h10m4 0h2M9 5h4v4H9zM14 15h4v4h-4z"/></svg>功能管理</button>
       <span id="settings-no-match" hidden>没有匹配的页面</span>
     </nav>
     <div class="settings-signature">Super-Agent</div>
@@ -978,17 +998,9 @@ dialog::backdrop{background:#11131842}
     <h3>接入与后台任务</h3><div id="channel-details" class="pref-group"></div>
   </div>
   <div id="advanced-pane" class="dialog-body" hidden>
-    <h2>高级功能管理</h2>
-    <form id="admin-form" autocomplete="off">
-      <p>管理本机启动配置。普通控制台身份不能读取或修改这些设置。</p>
-      <div class="pref-group">
-        <label for="admin-input">管理员令牌</label>
-        <p>启动前通过 SUPER_AGENT_ADMIN_TOKEN 设置独立令牌。仅使用直连本机的控制台，关闭设置即清除本页令牌。</p>
-        <div class="admin-row"><input type="password" id="admin-input" required autocomplete="off" maxlength="256" placeholder="输入令牌以解锁"><button class="btn primary">解锁设置</button></div>
-      </div>
-    </form>
+    <h2>功能管理</h2>
     <div id="config-editor" hidden>
-      <div class="admin-row"><p id="config-source"></p><button class="btn" id="config-lock">锁定</button></div>
+      <p id="config-source"></p>
       <p>即时项只更新本进程。其他项在相关服务重启后读取，启动参数和已保存的执行模式、模型、Token 设置优先。</p>
       <div class="config-tools">
         <input type="search" id="config-find" placeholder="搜索中文名称或配置键" aria-label="查找配置项">
@@ -1530,6 +1542,7 @@ dialog::backdrop{background:#11131842}
   window.addEventListener('resize', () => {
     if (!compact.matches) sizeSidebar(parseInt($('sidebar').style.width, 10));
     $('project-menu').hidePopover();
+    $('project-options').hidePopover();
   });
   $('toggle-sidebar').addEventListener('click', closeSidebar);
   $('scrim').addEventListener('click', closeSidebar);
@@ -1815,7 +1828,7 @@ dialog::backdrop{background:#11131842}
     $('model-feedback').className = invalid ? 'invalid' : '';
   }
   const panes = {general:'常规 身份 快捷键',appearance:'外观 主题 字号 深色 浅色',token:'Token 与用量 额度 预算',
-    model:'模型管理 模型库 角色',activity:'运行概览 服务 渠道 状态',advanced:'高级功能管理 配置 权限 数据库 记忆 Agent'};
+    model:'模型管理 模型库 角色',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};
   const tabFor = key => $('tab-' + (['token','model'].includes(key) ? key + 's' : key));
   function filterSettings() {
     const term = $('settings-search').value.toLowerCase().trim();
@@ -1839,6 +1852,7 @@ dialog::backdrop{background:#11131842}
     }
     $('model-actions').hidden = key !== 'model';
     $('config-actions').hidden = key !== 'advanced';
+    if (key === 'advanced' && !catalog && !$('config-reload').disabled) loadConfig();
     if (key === 'model') renderModelSettings();
     if (key === 'activity') renderActivity();
     $(key + '-pane').scrollTop = 0;
@@ -1868,8 +1882,7 @@ dialog::backdrop{background:#11131842}
       ['后台记忆',info.memory_background?.running ? '运行中' : '未运行']]);
   }
 
-  // The admin credential and uncommitted edits live only while settings is open.
-  let adminKey = '', catalog = null, generation = 0, savingConfig = false;
+  let catalog = null, generation = 0, savingConfig = false;
   const edits = new Map();
   const invalid = new Set();
   const configRoute = '/api/settings/advanced';
@@ -1878,16 +1891,15 @@ dialog::backdrop{background:#11131842}
     $('config-message').className = failed ? 'err' : '';
   }
   function dirtyConfig() {
-    return !savingConfig && (!edits.size || window.confirm('放弃尚未保存的高级配置更改？'));
+    return !savingConfig && (!edits.size || window.confirm('放弃尚未保存的配置更改？'));
   }
-  function lockSettings() {
+  function resetConfig() {
     generation++;
-    adminKey = '';
     catalog = null;
     edits.clear(); invalid.clear();
-    $('admin-input').value = $('config-find').value = $('config-filter').value = '';
-    $('admin-form').hidden = false;
-    $('config-editor').hidden = $('config-review').hidden = $('config-reload').hidden = true;
+    $('config-group').value = $('config-find').value = $('config-filter').value = '';
+    $('config-reload').disabled = false;
+    $('config-editor').hidden = $('config-review').hidden = true;
     $('config-results').replaceChildren();
     $('config-changes').replaceChildren();
     $('config-source').textContent = $('config-error').textContent = '';
@@ -1901,8 +1913,7 @@ dialog::backdrop{background:#11131842}
   function setCatalog(data) {
     const selected = $('config-group').value;
     catalog = data; edits.clear(); invalid.clear();
-    $('admin-form').hidden = true;
-    $('config-editor').hidden = $('config-review').hidden = $('config-reload').hidden = false;
+    $('config-editor').hidden = $('config-review').hidden = false;
     $('config-source').textContent = data.file + ' · ' + data.fields.length + ' 项配置 · ' +
       data.fields.filter(f => f.live).length + ' 项可即时生效';
     const groups = [...new Set(data.fields.map(f => f.group))];
@@ -1913,18 +1924,24 @@ dialog::backdrop{background:#11131842}
     renderConfig();
     updateReview();
   }
-  async function loadConfig(key) {
+  async function loadConfig() {
     if (!dirtyConfig()) return;
     const seq = ++generation;
     configMessage('正在读取配置…');
-    $('admin-input').value = '';
+    $('config-reload').disabled = true;
+    $('config-editor').inert = true;
+    $('config-review').disabled = true;
     try {
-      const data = await api(configRoute, undefined, {headers:{'X-Super-Agent-Admin':key}});
+      const data = await api(configRoute);
       if (seq !== generation) return;
-      adminKey = key;
       setCatalog(data);
     } catch (e) {
-      if (seq === generation) configMessage(e.message.includes('404') ? '当前服务不支持高级设置，请升级并重启。' : e.message, true);
+      if (seq === generation) configMessage(e.message.includes('404') ? '当前服务不支持功能管理，请升级并重启。' : e.message, true);
+    } finally {
+      if (seq === generation) {
+        $('config-reload').disabled = $('config-editor').inert = false;
+        $('config-review').disabled = !edits.size || invalid.size > 0;
+      }
     }
   }
   function showValue(field, value) {
@@ -2033,9 +2050,7 @@ dialog::backdrop{background:#11131842}
     $('config-results').replaceChildren(content);
     $('advanced-pane').scrollTop = 0;
   }
-  $('admin-form').addEventListener('submit', event => {event.preventDefault(); loadConfig($('admin-input').value.trim());});
-  $('config-reload').addEventListener('click', () => loadConfig(adminKey));
-  $('config-lock').addEventListener('click', () => {if (dirtyConfig()) lockSettings();});
+  $('config-reload').addEventListener('click', loadConfig);
   for (const id of ['config-find','config-group','config-filter']) $(id).addEventListener('input', renderConfig);
   $('config-review').addEventListener('click', () => {
     if (!catalog || !edits.size || invalid.size) return;
@@ -2060,7 +2075,7 @@ dialog::backdrop{background:#11131842}
     const restart = edits.size - live;
     savingConfig = $('config-save').disabled = $('config-cancel').disabled = true;
     try {
-      const data = await api(configRoute,{revision:catalog.revision,changes},{headers:{'X-Super-Agent-Admin':adminKey}});
+      const data = await api(configRoute,{revision:catalog.revision,changes});
       $('confirm-changes').close();
       savingConfig = false;
       setCatalog(data);
@@ -2069,9 +2084,9 @@ dialog::backdrop{background:#11131842}
     finally { savingConfig = $('config-save').disabled = $('config-cancel').disabled = false; }
   });
   $('settings').addEventListener('cancel', event => { if (!dirtyConfig()) event.preventDefault(); });
-  $('settings').addEventListener('close', lockSettings);
+  $('settings').addEventListener('close', resetConfig);
   window.addEventListener('beforeunload', e => { if (edits.size) {e.preventDefault(); e.returnValue = '';} });
-  lockSettings();
+  resetConfig();
   async function loadModels() {
     if (!isAuthed() || !state.status?.model_management) { modelSettings = null; return; }
     try {
@@ -2606,11 +2621,74 @@ dialog::backdrop{background:#11131842}
   $('timeline-back').addEventListener('click', () => { timelineStack.pop(); return loadTimeline(); });
   timelineDialog.addEventListener('close', () => { clearTimeline(); timelineStack.length = 0; });
 
+  let projectLoad = 0, projectTarget = null, projectTrigger = null;
+  const projectOptions = $('project-options');
+  const projectDialog = $('delete-project-dialog');
+  const projectConfirm = $('delete-project-confirm');
+  function projectRow(project, link) {
+    const wrapper = node('div', undefined, 'project-row');
+    const more = node('button', '…', 'project-more');
+    more.title = '项目选项';
+    more.setAttribute('aria-label', link.title + ' 的项目选项');
+    more.setAttribute('aria-controls', 'project-options');
+    more.setAttribute('aria-expanded', 'false');
+    more.addEventListener('click', () => {
+      projectTarget = project;
+      projectTrigger = more;
+      const rect = more.getBoundingClientRect();
+      projectOptions.style.left = Math.max(8, Math.min(rect.right - 142, window.innerWidth - 158)) + 'px';
+      projectOptions.style.top = Math.min(rect.bottom + 4, window.innerHeight - 68) + 'px';
+      projectOptions.showPopover();
+      more.setAttribute('aria-expanded', 'true');
+      $('project-delete').focus();
+    });
+    wrapper.append(link, more);
+    return wrapper;
+  }
+  projectOptions.addEventListener('beforetoggle', e => {
+    if (e.newState === 'closed') projectTrigger?.setAttribute('aria-expanded','false');
+  });
+  $('project-delete').addEventListener('click', () => {
+    projectOptions.hidePopover();
+    if (!projectTarget || !isAuthed()) return;
+    $('delete-project-heading').textContent = '删除「' + (projectTarget.display_name || projectTarget.id) + '」？';
+    error('delete-project-error', '');
+    projectDialog.showModal();
+  });
+  $('delete-project-cancel').addEventListener('click', () => projectDialog.close());
+  projectDialog.addEventListener('cancel', event => { if (projectConfirm.disabled) event.preventDefault(); });
+  projectDialog.addEventListener('close', () => {
+    if (projectTrigger?.isConnected) projectTrigger.focus();
+    else $('add-project').focus();
+    projectTarget = projectTrigger = null;
+  });
+  projectConfirm.addEventListener('click', async () => {
+    if (!isAuthed() || projectConfirm.disabled || !projectTarget) return;
+    const {id, binding_version} = projectTarget;
+    projectConfirm.disabled = $('delete-project-cancel').disabled = true;
+    error('delete-project-error', '');
+    try {
+      await api('/api/projects/delete', {id, binding_version});
+      ++projectLoad;
+      state.projects = state.projects.filter(p => p.id !== id);
+      if (state.projectId === id) setProject('');
+      else renderProjectBar();
+      projectDialog.close();
+      $('project-feedback').textContent = '已删除项目，文件和历史记录已保留。';
+    } catch (err) {
+      error('delete-project-error', err.message);
+    } finally {
+      projectConfirm.disabled = $('delete-project-cancel').disabled = false;
+    }
+  });
   async function loadProjects() {
+    const seq = ++projectLoad;
     try {
       const { projects } = await api('/api/projects?' + projectQuery(), undefined, { timeoutMs: 10000 });
+      if (seq !== projectLoad) return;
       state.projects = Array.isArray(projects) ? projects : [];
     } catch (_) {
+      if (seq !== projectLoad) return;
       state.projects = [];
     }
     if (state.projectId && !state.projects.some(p => p.id === state.projectId && p.status !== 'blocked')) {
@@ -2627,7 +2705,7 @@ dialog::backdrop{background:#11131842}
     if (!bar || !select) return;
     if (!state.status?.project_selection_enabled || !isAuthed()) { bar.hidden = true; return; }
     bar.hidden = false;
-    const choices = JSON.stringify(state.projects.map(p => [p.id,p.display_name,p.kind,p.status]));
+    const choices = JSON.stringify(state.projects.map(p => [p.id,p.display_name,p.kind,p.status,p.binding_version,p.can_delete]));
     const key = JSON.stringify([state.projectId,choices]);
     if (key !== projectListKey) {
       projectListKey = key;
@@ -2637,7 +2715,7 @@ dialog::backdrop{background:#11131842}
         row.setAttribute('aria-current', String(state.projectId === project.id));
         row.title = row.textContent;
         row.addEventListener('click', () => { setProject(project.id); closeOverlay(); });
-        return row;
+        return project.can_delete ? projectRow(project, row) : row;
       });
       if (!rows.length) {
         const add = node('button', '打开本地工作区', 'project-link');

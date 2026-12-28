@@ -13,6 +13,7 @@ from ..domain.errors import UserError
 from ..domain.events import validate_event
 from ..infrastructure import inbox_store as receipts
 from ..infrastructure import service_accounts
+from ..infrastructure.projects import active_for_admission
 from . import directives
 from .channel_scope import apply_channel_project
 from .evaluation import FastPathEvaluator
@@ -194,6 +195,8 @@ class ServiceIntake:
                 raise ReceiptUnavailable()
         admit = None
         if not existing:
+            if event.get("project_id") and not active_for_admission(db, self.store.backend, event["project_id"]):
+                raise ReceiptUnavailable()
             if self.store.backend == "postgresql":
                 admit = self._capacity
             else:

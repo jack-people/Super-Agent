@@ -55,6 +55,31 @@ class RepositoryContractMixin:
             "addressed": True,
         }
 
+    def test_project_delete_blocks_active_work_and_retires_retry(self):
+        from super_agent.application.projects import ProjectService
+        from super_agent.domain.errors import ProjectConflict, UserError
+
+        with tempfile.TemporaryDirectory() as root:
+            registry = ProjectService(self.store2, self.config, root)
+            project = registry.create_managed_project(
+                owner="local-user", source="manual", repository=self.config.repository, display_name="Sample",
+            )
+            args = (project["id"], "local-user", self.config.repository, project["binding_version"])
+            event = dict(self.event("project-delete"), project_id=project["id"], thread_key="web:project-delete")
+            task_id = self.engine.receive(event)["task_id"]
+            with self.assertRaises(ProjectConflict):
+                registry.archive_project(*args)
+            claim = self.engine.claim("sample-worker")
+            with self.assertRaises(ProjectConflict):
+                registry.archive_project(*args)
+            self.engine.finish(task_id, "failed", error="example", assignment_id=claim["assignment_id"])
+            registry.archive_project(*args)
+            with self.assertRaises(UserError):
+                self.engine.retry(task_id)
+            self.assertEqual(self.store1.task(task_id)["task"]["status"], "failed")
+            self.assertTrue(Path(project["root_ref"]).is_dir())
+            self.assertFalse(any(row["id"] == project["id"] for row in registry.list_projects("local-user")))
+
     def test_sidebar_delete_preserves_history_and_protects_active_work(self):
         from super_agent.domain.errors import UserError
         one = self.engine.receive(dict(self.event("first"), thread_key="web:sidebar"))

@@ -76,6 +76,11 @@ def create_project(request: Request, data: dict) -> dict:
     return operations.project(request.app.state.runtime, data, query(request))
 
 
+@router.post("/api/projects/delete")
+def delete_project(request: Request, data: dict) -> dict:
+    return operations.delete_project(request.app.state.runtime, data)
+
+
 @router.post("/api/projects/register", status_code=201)
 def register_project(request: Request, data: dict) -> dict:
     return operations.project(request.app.state.runtime, data, query(request), local=True)

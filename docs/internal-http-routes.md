@@ -62,6 +62,7 @@
 | GET | `/api/projects` | 读 | actor、source、repository | 200 projects，未授权为空数组 | 网页 |
 | POST | `/api/projects` | 本机 | 查询 actor，正文 repository、display_name、request_id | 201 项目摘要，400 非法项目或作用域 | 网页 |
 | POST | `/api/projects/register` | 本机 | 查询 actor，正文 root_ref、repository、display_name | 201 已注册项目，400 路径或授权错误 | 网页 |
+| POST | `/api/projects/delete` | 控制台绑定的 manual 所有者 | id、binding_version | 200 归档项目登记并保留文件，400 无权限，409 版本变更或仍有在途工作 | 项目侧栏 |
 | GET | `/api/fs/dirs` | 本机 | path | 200 目录信息，400 非法路径 | 网页 |
 | POST | `/api/fs/pick` | 本机 | 查询 actor，空对象 | 200 path 或 unavailable，400 无可信用户 | 网页 |
 | GET | `/api/recovery/candidates` | 读 | actor、project_id、source、repository | 200 candidates，最多 5 项 | 网页 |
@@ -93,7 +94,7 @@
 | POST | `/api/github/webhook` | 签名 | GitHub 原始事件及签名头 | 200 路由结果或 ignored，401 验签失败，404 禁用 | GitHub |
 | POST | `/api/github/poll` | 凭据 | 空对象 | 200 轮询结果 | 本机客户端 |
 | POST | `/api/evaluator/test` | 凭据 | 事件样本，可省略字段 | 200 dry_run 与评估详情 | 本机客户端 |
-| GET | `/api/settings/advanced` | 本机控制台及独立管理员令牌 | X-Super-Agent-Admin | 200 配置目录、版本与生效范围，403 未授权 | 系统设置 |
+| GET | `/api/settings/advanced` | 已获访问权限且直连本机的普通控制台用户 | 无 | 200 功能管理配置目录、版本与生效范围，401 未登录，403 不可用 | 系统设置 |
 | POST | `/api/settings/advanced` | 同上 | revision、changes | 200 保存后目录，400 无效配置，409 并发冲突 | 系统设置 |
 | GET | `/api/settings/models` | 本机 | 无 | 200 [角色、覆盖及版本](model-roles.md)，含兼容的 11 项 roles | 网页 |
 | POST | `/api/settings/models` | 本机 | groups 与 revision，兼容 roles | 200 配置，400 非法设置，409 版本冲突 | 网页 |

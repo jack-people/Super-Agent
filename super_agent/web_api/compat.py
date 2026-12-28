@@ -32,8 +32,7 @@ def evaluate(request: Request, data: dict) -> dict:
 def _advanced(request, response, data=None):
     from .advanced import handle
     response.status_code, result = handle(
-        request.app.state.runtime, request.state.loopback and request.state.authorized,
-        request.headers.getlist("x-super-agent-admin"), data)
+        request.app.state.runtime, request.state.loopback and request.state.authorized, data)
     return result
 
 

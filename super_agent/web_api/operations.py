@@ -1,7 +1,7 @@
 """HTTP operations shared by FastAPI and the rollback adapter."""
 import re
 
-from ..application.timeline import check_task
+from ..application.timeline import Viewer, check_task
 from ..runtime.workspace_snapshot import safe_relative_posix_path
 from ..domain.errors import UserError
 from ..adapters.github import github_event
@@ -33,6 +33,17 @@ def project(app, data, query, *, local=False):
     if local:
         fields.append("kind")
     return {key: created.get(key) for key in fields}
+
+
+def delete_project(app, data):
+    config = app.engine.config
+    viewer = Viewer.from_config(config)
+    if config.workspace_mode != "isolated" or viewer.channel != "manual" or not viewer.actor:
+        raise UserError("请先绑定手动渠道的控制台所有者。")
+    if (data.keys() != {"id", "binding_version"} or not isinstance(data["id"], str)
+            or not 0 < len(data["id"]) <= 200 or type(data["binding_version"]) is not int):
+        raise UserError("请指定项目和绑定版本。")
+    return app.projects.archive_project(data["id"], viewer.actor, viewer.repository, data["binding_version"])
 
 
 def submit(app, data, headers):

@@ -64,7 +64,7 @@ class WebTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_admin_config_scope_and_revision_on_both_listeners(self):
+    def test_dashboard_config_scope_and_revision_on_both_listeners(self):
         from dataclasses import fields
         from super_agent.web_api.advanced import AdvancedSettings
 
@@ -75,17 +75,15 @@ class WebTests(unittest.TestCase):
             initial = {"executor_command": [private], "local_dashboard_access": True}
             path.write_text(json.dumps(initial), encoding="utf-8-sig")
             route = "/api/settings/advanced"
-            key = secrets.token_hex(24)
-            headers = {"X-Super-Agent-Admin": key}
-            self.assertEqual(self.request(server, route, headers=headers)[0], 403)
-            runtime.advanced = AdvancedSettings(path, initial, "all", admin=key)
-            for bad in ({}, self.auth, {**headers, "Forwarded": "for=127.0.0.1"}):
+            headers = {}
+            self.assertEqual(self.request(server, route)[0], 403)
+            runtime.advanced = AdvancedSettings(path, initial, "all")
+            for bad in ({"Forwarded": "for=127.0.0.1"}, {**self.auth, "X-Forwarded-For": "127.0.0.1"}):
                 self.assertIn(self.request(server, route, headers=bad)[0], (401, 403))
                 self.assertIn(self.request(server, route, {}, bad)[0], (401, 403))
             code, view, _ = self.request(server, route, headers=headers)
             self.assertEqual(code, 200)
             self.assertNotIn(private, json.dumps(view))
-            self.assertNotIn(key, json.dumps(view))
             rows = {row["key"]: row for row in view["fields"]}
             self.assertEqual(set(rows), {f.name for f in fields(Config)})
             self.assertNotIn("其他", {row["group"] for row in rows.values()})
@@ -115,35 +113,92 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.request(server, route, payload, headers)[0], 409)
             self.assertEqual(path.read_text("utf-8"), "{}")
 
-    def test_admin_atomic_failure_default_file_and_template_protection(self):
+    def test_dashboard_atomic_failure_default_file_and_template_protection(self):
         from super_agent.web_api.advanced import AdvancedSettings, handle
         with TemporaryDirectory() as directory:
-            key = secrets.token_urlsafe(32)
             path = Path(directory) / "config.local.json"
             runtime = Application(Path(directory) / "state", Config())
             try:
-                runtime.advanced = AdvancedSettings(path, {}, admin=key)
-                self.assertEqual(handle(runtime, True, [key, key])[0], 403)
-                _, snapshot = handle(runtime, True, [key])
+                runtime.advanced = AdvancedSettings(path, {})
+                self.assertEqual(handle(runtime, False)[0], 403)
+                _, snapshot = handle(runtime, True)
                 self.assertFalse(path.exists())
                 changes = {"revision": snapshot["revision"], "changes": {"http_read_per_minute": 333}}
                 original = runtime.traffic.config
                 with patch("super_agent.web_api.advanced.Path.replace", side_effect=PermissionError):
                     with self.assertRaises(UserError):
-                        handle(runtime, True, [key], changes)
+                        handle(runtime, True, changes)
                 self.assertFalse(path.exists())
                 self.assertIs(runtime.traffic.config, original)
-                self.assertEqual(handle(runtime, True, [key], changes)[0], 200)
+                self.assertEqual(handle(runtime, True, changes)[0], 200)
                 self.assertEqual(json.loads(path.read_text(encoding="utf8")), changes["changes"])
                 self.assertEqual(runtime.traffic.config.http_read_per_minute, 333)
                 sample = Path(directory) / "default.example.json"
                 sample.write_text("{}", encoding="utf8")
-                runtime.advanced = AdvancedSettings(sample, {}, admin=key)
+                runtime.advanced = AdvancedSettings(sample, {})
                 with self.assertRaises(UserError):
-                    handle(runtime, True, [key], changes)
+                    handle(runtime, True, changes)
                 self.assertEqual(sample.read_text(encoding="utf8"), "{}")
             finally:
                 runtime.close()
+
+    def test_config_uses_normal_dashboard_access(self):
+        from super_agent.web_api.advanced import AdvancedSettings
+        for kind in ("fastapi", "legacy"):
+            server, runtime = self.launch(kind)
+            runtime.advanced = AdvancedSettings(runtime.state_dir / "config.local.json", {})
+            route = "/api/settings/advanced"
+            self.assertEqual(self.request(server, route)[0], 401)
+            self.assertEqual(self.request(server, route, {})[0], 401)
+            self.assertEqual(self.request(server, "/api/projects/delete", {})[0], 401)
+            code, view, _ = self.request(server, route, headers=self.auth)
+            self.assertEqual(code, 200)
+            change = {"revision": view["revision"], "changes": {"workers": 3}}
+            self.assertEqual(self.request(server, route, change, self.auth)[0], 200)
+
+    def test_delete_local_project_preserves_files_and_allows_fresh_binding(self):
+        route = "/api/projects/delete"
+        listing = "/api/projects?source=manual&actor=local-user"
+        for kind in ("fastapi", "legacy"):
+            server, runtime = self.launch(kind, local=True)
+            with TemporaryDirectory() as directory:
+                file = Path(directory) / "note.md"
+                file.write_text("retain me", encoding="utf8")
+                register = {"root_ref": directory, "repository": EVENT["repository"]}
+                code, project, _ = self.request(server, "/api/projects/register", register)
+                self.assertEqual(code, 201, project)
+                self.assertTrue(self.request(server, listing)[1]["projects"][0]["can_delete"])
+                payload = {"id": project["id"], "binding_version": project["binding_version"]}
+                self.assertEqual(self.request(server, route, dict(payload, binding_version=True))[0], 400)
+                self.assertEqual(self.request(server, route, dict(payload, binding_version=7))[0], 409)
+                self.assertEqual(self.request(server, route, dict(payload, actor="other"))[0], 400)
+                for _ in range(2):
+                    code, body, _ = self.request(server, route, payload)
+                    self.assertEqual((code, body), (200, {"id": project["id"], "status": "archived"}))
+                self.assertEqual(self.request(server, listing)[1]["projects"], [])
+                self.assertEqual(file.read_text("utf8"), "retain me")
+                archived = runtime.projects.get_project(project["id"], "local-user")
+                self.assertEqual(archived["binding_version"], payload["binding_version"] + 1)
+                code, fresh, _ = self.request(server, "/api/projects/register", register)
+                self.assertEqual(code, 201, fresh)
+                self.assertNotEqual(fresh["id"], project["id"])
+                self.assertEqual(self.request(server, route, payload)[0], 200)
+                self.assertEqual(self.request(server, listing)[1]["projects"][0]["id"], fresh["id"])
+
+    def test_project_delete_checks_scope_and_pending_work(self):
+        server, runtime = self.launch(local=True)
+        route = "/api/projects/delete"
+        args = dict(owner="local-user", source="manual", repository=EVENT["repository"], display_name="Demo")
+        for override in ({"owner": "other"}, {"source": "github"}, {"repository": "example/other"}):
+            project = runtime.projects.create_managed_project(**(args | override))
+            payload = {"id": project["id"], "binding_version": 1}
+            self.assertEqual(self.request(server, route + "?actor=other", payload)[0], 400)
+        project = runtime.projects.create_managed_project(**args)
+        payload = {"id": project["id"], "binding_version": 1}
+        runtime.inbox.accept(dict(EVENT, project_id=project["id"]))
+        self.assertEqual(self.request(server, route, payload)[0], 409)
+        self.assertEqual(runtime.projects.get_project(project["id"], "local-user")["status"], "active")
+        self.assertTrue(Path(project["root_ref"]).is_dir())
 
     def test_openapi_inventory_and_auth(self):
         server, _ = self.launch(local=True)
@@ -154,7 +209,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 68)
+        self.assertEqual(len(expected), 69)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:
