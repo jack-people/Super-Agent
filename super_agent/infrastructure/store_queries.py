@@ -9,6 +9,34 @@ from ..domain.events import clarification_from_plan
 from . import consumer_leases, execution_lease, journal, memory_versions
 
 
+def _display_report(draft, prompt):
+    """Project only the displayed draft fields. Never return the planning ledger or workflow."""
+    plan = draft.get("plan")
+    if draft.get("status") != "draft" or not isinstance(plan, dict) or not isinstance(prompt, str):
+        return None
+    try:
+        label = f"V{plan['number']}-{plan['version'][:10]}"
+        header = re.search(r"^(需求分析报告|# 任务执行书) (V\d+-[a-f0-9]{10})$", prompt, re.M)
+        if not header or header[2] != label:
+            return None
+
+        def fields(item, *keys):
+            if not all(isinstance(item[key], str) for key in keys):
+                raise ValueError("invalid display field")
+            return {key: item[key] for key in keys}
+
+        questions = plan["questions"]
+        if not isinstance(questions, list) or not all(isinstance(q, str) for q in questions):
+            return None
+        return dict(fields(plan, "goal", "current", "scope", "delivery"), label=label,
+                    title=header[1].removeprefix("# "), questions=questions,
+                    requirements=[fields(r, "id", "text") for r in plan["requirements"]],
+                    criteria=[fields(c, "id", "requirement", "method", "verify", "expected")
+                              for c in plan["criteria"]])
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
 class StoreQueries:
     @property
     def _for_update(self):
@@ -106,7 +134,7 @@ class StoreQueries:
             ).fetchone()
             thread_events = []
             if thread:
-                for entry in self.thread_events(db, thread["id"]):
+                for entry in self.thread_events(db, thread["id"], display_reports=True):
                     entry["event_id"] = entry.pop("id")
                     for key in ("external_id", "repository", "payload"):
                         entry.pop(key)
@@ -165,14 +193,14 @@ class StoreQueries:
             row = db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
             if row is None:
                 raise KeyError(thread_id)
-            events = self.thread_events(db, thread_id)
+            events = self.thread_events(db, thread_id, display_reports=True)
             tickets = [dict(r) for r in db.execute(
                 "SELECT tk.*,t.status AS execution_status,t.title,t.text,t.repository,t.actor,t.attempt "
                 "FROM tickets tk JOIN tasks t ON t.id=tk.id WHERE tk.thread_id=? ORDER BY tk.created_at", (thread_id,)
             )]
             return {"thread": dict(row), "events": events, "tickets": tickets}
 
-    def thread_events(self, db, thread_id):
+    def thread_events(self, db, thread_id, *, display_reports=False):
         rows = db.execute(
             "SELECT te.seq,te.kind,te.received_at,e.id,e.source,e.external_id,e.repository,e.payload,e.decision,e.reason,e.task_id, "
             "(SELECT CASE WHEN d.applied_at IS NULL THEN 'delivered' ELSE 'applied' END FROM task_directives d "
@@ -191,6 +219,10 @@ class StoreQueries:
                 draft = json.loads(plan or "{}").get("requirements") or {}
                 if draft.get("status") == "invalid":
                     entry["analysis_failed"] = True
+                elif display_reports:
+                    report = _display_report(draft, entry["clarification_prompt"])
+                    if report:
+                        entry["requirement_report"] = report
                 if draft.get("execution_model"):
                     entry["execution_model"] = draft["execution_model"]
             if plan or entry["decision"] == "answered":

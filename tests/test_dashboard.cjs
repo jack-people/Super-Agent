@@ -643,6 +643,106 @@ async function scenario(test, run) {
     assert.ok(contains(page.elements.get('detail-body').children.at(-1), '当前进度：已完成 2/3。'));
   });
 
+  await scenario('requirement_cards', async () => {
+    const label = 'V3-0123456789';
+    function mountReport(questions) {
+      const report = {title:'需求分析报告', label, goal:'导出数据', current:'已有数据', scope:'本地', delivery:'文件',
+        questions, requirements:[{id:'REQ01',text:'选择格式'},{id:'REQ02',text:'包含摘要'}],
+        criteria:[{id:'AC01',requirement:'REQ01',method:'test',verify:'点击导出',expected:'可以打开文件'}]};
+      const text = '需求分析报告 ' + label + (questions.length ? '' : '\n通过请回复「确认需求 ' + label + '」。');
+      const ev = {thread_id:'th-1',actor:'local-user',source:'manual',decision:'clarify',
+        text:'导出',clarification_prompt:text,requirement_report:report};
+      return mountDashboard(true, {history:{state:{conversation:'task-1'},replaceState(s){ this.state=s; }},
+        initialThreads:[{id:'th-1', external_key:'web:card', title:'导出', status:'awaiting_clarification', has_tasks:true}],
+        initialTasks:[{id:'task-1',thread_id:'th-1',actor:'local-user',status:'ready_for_review',event_id:'ev-1'}],
+        initialEvents:[{seq:1,thread_id:'th-1',task_id:'task-1',decision:'accepted',text:'原任务'},
+          {...ev,seq:2}, {...ev,seq:3}]});
+    }
+    const page = mountReport(['输出格式？【可选：表格｜文本】','输入标题。','保留全部列，还是仅保留选中列？']);
+    await page.settle();
+    const body = page.elements.get('detail-body');
+    assert.equal(body.querySelectorAll('.report-panel').length, 1);
+    assert.equal(body.querySelectorAll('.report-history').length, 1);
+    const panel = body.querySelector('.report-panel');
+    assert.ok(contains(panel, '可以打开文件'));
+    const button = panel.querySelector('.report-submit');
+    const cards = panel.querySelectorAll('.report-item');
+    const checks = panel.querySelectorAll('.report-check');
+    const field = page.elements.get('task-text');
+    field.value = '已有草稿';
+    assert.equal(cards.length, 3);
+    assert.ok(button.disabled);
+    async function choose(card, i) {
+      const radio = card.querySelectorAll('.report-radio')[i];
+      radio.checked = true;
+      await radio.fire('change');
+    }
+    await choose(cards[0], 1);
+    await choose(cards[2], 1);
+    assert.ok(button.disabled);
+    const custom = cards[1].querySelector('.report-input');
+    custom.value = '月报';
+    await custom.fire('input');
+    checks[1].checked = false;
+    await checks[1].fire('change');
+    assert.equal(button.disabled, false);
+    await button.click();
+    assert.equal(page.posts.length, 0);
+    assert.match(field.value, /输出格式？　文本/);
+    assert.match(field.value, /月报/);
+    assert.match(field.value, /　仅保留选中列/);
+    assert.match(field.value, /REQ02 包含摘要/);
+    assert.ok(field.value.endsWith('已有草稿'));
+    await choose(cards[0], 2);
+    assert.ok(button.disabled, 'empty custom answers are not complete');
+    const other = cards[0].querySelector('.report-input');
+    other.value = '图片';
+    await other.fire('input');
+    await button.click();
+    assert.equal(field.value.split(label).length, 2);
+    assert.match(field.value, /输出格式？　图片/);
+    assert.doesNotMatch(field.value, /输出格式？　文本/);
+    assert.equal(page.posts.length, 0);
+    field.value = '手动修改的回复';
+    await button.click();
+    assert.equal(field.value, '手动修改的回复');
+    assert.equal(page.posts.length, 0);
+
+    const earlier = mountReport(['保留几天？建议保留七天。', '启用导出，还是关闭？ 如果启用，应用默认格式，还是选择格式？']);
+    await earlier.settle();
+    const form = earlier.elements.get('detail-body').querySelector('.report-panel');
+    const prompts = form.querySelectorAll('.report-item');
+    assert.equal(prompts.length, 3);
+    assert.ok(contains(prompts[2], '应用默认格式'));
+    assert.ok(contains(prompts[2], '不适用'));
+    await choose(prompts[0], 0);
+    await choose(prompts[1], 1);
+    await choose(prompts[2], 2);
+    await form.querySelector('.report-submit').click();
+    const composed = earlier.elements.get('task-text').value;
+    assert.match(composed, /采用建议（建议保留七天。）/);
+    assert.match(composed, /　不适用/);
+    assert.equal(earlier.posts.length, 0);
+
+    const ready = mountReport([]);
+    await ready.settle();
+    const review = ready.elements.get('detail-body').querySelector('.report-panel');
+    const confirm = review.querySelector('.report-submit');
+    const include = review.querySelector('.report-check');
+    include.checked = false;
+    await include.fire('change');
+    await confirm.click();
+    assert.equal(ready.posts.length, 0, 'a changed scope requires a new report');
+    include.checked = true;
+    await include.fire('change');
+    await confirm.click();
+    assert.equal(ready.posts.length, 0, 'confirmation never overwrites a draft');
+    ready.elements.get('task-text').value = '';
+    await confirm.click();
+    await ready.settle();
+    assert.equal(ready.posts[0].payload.text, '确认需求 ' + label);
+  });
+
   // 4. Clarification flow: clarify, answer, task created, history preserved.
   await scenario('clarification', async () => {
     const page = mountDashboard(true, { clarifyFirst: true });

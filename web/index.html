@@ -270,6 +270,83 @@ option{background:var(--surface);color:var(--text)}
 }
 .msg-bubble.reply-text{white-space:pre-wrap}
 .msg-bubble.reply-text.with-code{font-family:Consolas,monospace}
+.msg-bubble.clarification-text,.report-source{white-space:pre-wrap;overflow-wrap:anywhere}
+.report-panel{
+  width:100%;min-width:0;overflow-wrap:anywhere;line-height:1.65;
+  border-radius:16px;border:1px solid var(--line-strong);background:var(--surface);box-shadow:var(--shadow-sm);
+  padding:clamp(14px,2vw,22px);display:grid;grid-template-columns:minmax(0,1fr);gap:15px;
+  font-size:var(--chat-size,14px)
+}
+.report-heading,.report-actions,.report-counter,.report-brief summary,.report-list>summary{
+  display:flex;gap:10px;align-items:center;flex-wrap:wrap
+}
+.report-heading h3{font-size:1.15em;margin:0;letter-spacing:.02em}
+.report-version{font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.report-goal{margin:6px 0 0;color:var(--text-secondary);white-space:pre-wrap}
+.report-brief summary,.report-original summary,.report-history summary,.report-tests summary{
+  font-size:.92em;color:var(--text-secondary);cursor:pointer
+}
+.report-brief summary,.report-list>summary{list-style:none;gap:8px}
+.report-brief summary::before,.report-list>summary::before{
+  content:"";width:6px;height:6px;transform:rotate(-45deg);margin:0 3px 0 1px;
+  border:solid var(--muted);border-width:0 1.5px 1.5px 0
+}
+.report-brief[open] summary::before,.report-list[open]>summary::before{transform:rotate(45deg) translate(-1px,-1px)}
+.report-facts{margin:10px 0 0;display:grid;gap:8px 16px;grid-template-columns:auto minmax(0,1fr)}
+.report-facts dt{color:var(--muted)}
+.report-facts dd{margin:0;white-space:pre-wrap}
+.report-counter,.report-list>summary{font-weight:600}
+.report-counter span,.report-count{margin-left:auto;color:var(--muted);font-size:13px;font-weight:400}
+.report-counter span.complete{color:var(--success)}
+.report-prompts{display:grid;gap:10px}
+.report-item{border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}
+.report-item.answered{border-color:var(--success-border)}
+.report-title{display:flex;align-items:flex-start;gap:10px;margin:0;font-size:1em;font-weight:550}
+.report-number{
+  min-width:22px;height:22px;display:grid;place-items:center;flex:none;border-radius:7px;
+  font:600 12px/1 system-ui;color:var(--text-secondary);background:var(--surface-muted)
+}
+.answered .report-number{background:var(--success-soft);color:var(--success)}
+.report-options{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 0 32px}
+.report-option{
+  display:flex;gap:8px;align-items:center;line-height:1.5;min-height:36px;padding:7px 12px;
+  cursor:pointer;border-radius:9px;border:1px solid var(--line-strong);color:var(--text-secondary)
+}
+.report-option:hover{background:var(--surface-subtle)}
+.report-option:has(input:checked){border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.report-option input,.report-requirement input{margin:0;flex:none;width:16px;height:16px;accent-color:var(--accent);cursor:pointer}
+.report-option span,.report-requirement span{min-width:0}
+.report-note{font-size:.93em;color:var(--text-secondary);margin:5px 0 0 32px}
+.report-input{
+  background:var(--surface-subtle);border:1px solid var(--line-strong);border-radius:9px;
+  padding:9px 11px;resize:vertical;width:calc(100% - 32px);min-height:66px;display:block;
+  margin:10px 0 0 32px;line-height:1.55
+}
+.report-list,.report-actions{border-top:1px solid var(--line);padding-top:14px}
+.report-requirement{padding:12px 0;border-bottom:1px solid var(--line)}
+.report-requirement:last-child{border-bottom:0;padding-bottom:0}
+.report-requirement label{display:flex;align-items:flex-start;gap:10px;cursor:pointer}
+.report-requirement input{margin-top:.27em}
+.report-requirement label:has(input:not(:checked)) span{color:var(--muted);text-decoration:line-through}
+.report-tests{margin:5px 0 0 26px}
+.report-tests summary{color:var(--accent)}
+.report-case{background:var(--surface-subtle);border-radius:9px;padding:10px 13px;margin-top:8px;font-size:.95em}
+.report-case strong{color:var(--text-secondary);font-size:.9em}
+.report-actions{justify-content:space-between}
+.report-hint{flex:1 1 180px;color:var(--muted);font-size:13px}
+.report-actions .btn{min-height:38px;padding:8px 16px}
+.report-history{width:100%;padding:11px 14px;border-radius:12px;background:var(--surface-subtle)}
+.report-history summary{font-size:1em;font-weight:550}
+.report-source{font:inherit;line-height:1.75;color:var(--text-secondary);margin:10px 0 0}
+@media(max-width:620px){
+  .report-panel{gap:12px;padding:12px}
+  .report-item{padding:12px}
+  .report-options,.report-note,.report-input{margin-left:0}
+  .report-input,.report-actions .btn{width:100%}
+  .report-option{min-height:42px;padding:8px 10px}
+  .report-facts{grid-template-columns:1fr;gap:4px}
+  .report-facts dd+dt{margin-top:6px}
+}
 .result-block{
   background:var(--surface);
   border:1px solid var(--line);
@@ -359,6 +436,7 @@ option{background:var(--surface);color:var(--text)}
   background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--shadow-md);border-radius:50%;
 }
 #jump-latest:hover{color:var(--accent)}
+#transcript:has(.report-panel) + .chat-composer #jump-latest{left:auto;right:12px;transform:none}
 .composer-box{
   border:1px solid var(--line-strong);border-radius:20px;padding:16px;
   background:var(--surface);box-shadow:var(--shadow-md);
@@ -3662,6 +3740,221 @@ dialog::backdrop{background:#11131842}
     });
   }
 
+  // Structured drafts can have either explicit choices or older free-text questions.
+  // Keep the original wording available, and never choose an answer for the user.
+  function questionParts(raw) {
+    const text = raw.trim();
+    const explicit = text.match(/^([\s\S]+?)【可选[：:]([^】]+)】[。？]?$/);
+    if (explicit) {
+      const options = [...new Set(explicit[2].split(/[｜|]/).map(s => s.trim()).filter(Boolean))];
+      if (options.length >= 2) return [{title:explicit[1].trim(), options}];
+    }
+    const parts = text.split(/(?<=[？?])\s*(?=如果|若|当)/);
+    return parts.map(part => {
+      const suggestion = part.match(/^(.+?[？?])\s*((?:建议|推荐).+)$/);
+      const title = suggestion ? suggestion[1] : part;
+      const stem = title.replace(/[？?。]$/, '');
+      const options = [];
+      if (suggestion) options.push('采用建议');
+      else if (stem.includes('还是')) {
+        const halves = stem.split(/[，,]?\s*还是/);
+        const left = halves.shift().split(/[，,：:]/).at(-1);
+        const choices = [...left.split('、'), ...halves].map(s => s.trim());
+        if (choices.every(s => s && s.length <= 60)) options.push(...new Set(choices));
+      } else if (/是否|需要.+吗$/.test(stem)) {
+        options.push('是', '否');
+      }
+      if (parts.length > 1 && /^(如果|若)/.test(title)) options.push('不适用');
+      return {title, options, note:suggestion?.[2]};
+    });
+  }
+
+  function reportFacts(pairs) {
+    const dl = node('dl', undefined, 'report-facts');
+    for (const [label,value] of pairs) dl.append(node('dt', label), node('dd', value));
+    return dl;
+  }
+
+  function reportDisclosure(title, cls) {
+    const details = node('details', undefined, cls);
+    details.append(node('summary', title));
+    return details;
+  }
+
+  function originalReport(ev, history) {
+    const report = ev.requirement_report;
+    const details = reportDisclosure(history ? report.title + ' · ' + report.label.split('-')[0] : '查看完整原文',
+      history ? 'report-history' : 'report-original');
+    details.append(node('div', ev.clarification_prompt, 'report-source'));
+    return details;
+  }
+
+  let questionSequence = 0;
+  function answerCard(question, index, update) {
+    const item = node('div', undefined, 'report-item');
+    const title = node('h4', undefined, 'report-title');
+    const group = 'report-question-' + (++questionSequence);
+    title.id = group;
+    title.append(node('span', index + 1, 'report-number'), node('span', question.title));
+    item.setAttribute('role', 'group');
+    item.setAttribute('aria-labelledby', group);
+    item.append(title);
+    if (question.note) item.append(node('div', question.note, 'report-note'));
+    const custom = node('textarea', undefined, 'report-input');
+    custom.rows = 2;
+    custom.placeholder = '填写你的要求…';
+    custom.setAttribute('aria-label', question.title + ' 自定义回答');
+    custom.hidden = Boolean(question.options.length);
+    let selected = '';
+    if (question.options.length) {
+      const choices = node('div', undefined, 'report-options');
+      for (const option of [...question.options, null]) {
+        const label = node('label', undefined, 'report-option');
+        const radio = node('input', undefined, 'report-radio');
+        radio.type = 'radio';
+        radio.name = group;
+        radio.addEventListener('change', () => {
+          if (!radio.checked) return;
+          selected = option === '采用建议' && question.note ? '采用建议（' + question.note + '）' : option || '';
+          custom.hidden = option !== null;
+          if (!custom.hidden) custom.focus();
+          update();
+        });
+        label.append(radio, node('span', option ?? '自定义'));
+        choices.append(label);
+      }
+      item.append(choices);
+    }
+    custom.addEventListener('input', update);
+    item.append(custom);
+    return {item, title:question.title, answer:() => custom.hidden ? selected : custom.value.trim()};
+  }
+
+  function checklistItem(req, criteria, update) {
+    const row = node('div', undefined, 'report-requirement');
+    const label = node('label');
+    const checkbox = node('input', undefined, 'report-check');
+    checkbox.type = 'checkbox';
+    checkbox.checked = true;
+    checkbox.addEventListener('change', update);
+    label.append(checkbox, node('span', req.text));
+    row.append(label);
+    const tests = reportDisclosure(criteria.length + ' 项验收标准', 'report-tests');
+    const methods = {test:'功能测试', compile:'编译检查', inspect:'内容核对'};
+    for (const ac of criteria) {
+      const detail = node('div', undefined, 'report-case');
+      detail.append(node('strong', ac.id + ' · ' + (methods[ac.method] || ac.method)),
+        reportFacts([['预期结果', ac.expected], ['验证方式', ac.verify]]));
+      tests.append(detail);
+    }
+    if (criteria.length) row.append(tests);
+    return {row, checkbox, req};
+  }
+
+  // Only the current version can compose feedback or request explicit approval.
+  function reportPanel(ev, approval) {
+    const report = ev.requirement_report;
+    const panel = node('section', undefined, 'report-panel');
+    panel.setAttribute('aria-label', report.title);
+    const head = node('div');
+    const heading = node('div', undefined, 'report-heading');
+    heading.append(node('h3', report.title), node('span', report.label, 'report-version'));
+    head.append(heading, node('p', report.goal, 'report-goal'));
+    const brief = reportDisclosure('现状、范围与交付物', 'report-brief');
+    brief.append(reportFacts([['现状',report.current], ['范围与限制',report.scope], ['交付物',report.delivery]]));
+    panel.append(head, brief);
+
+    const answered = node('span');
+    answered.setAttribute('aria-live','polite');
+    const questions = report.questions.flatMap(questionParts).map((question,i) => answerCard(question, i, update));
+    if (questions.length) {
+      const prompts = node('div', undefined, 'report-prompts');
+      const counter = node('div', undefined, 'report-counter');
+      counter.append(node('strong', '请逐项选择'), answered);
+      prompts.append(counter, ...questions.map(q => q.item));
+      panel.append(prompts);
+    }
+
+    const list = reportDisclosure('', 'report-list');
+    list.open = !questions.length;
+    const count = node('span', undefined, 'report-count');
+    list.children[0].append(node('span', '选择本轮需求'), count);
+    const requirements = report.requirements.map(req =>
+      checklistItem(req, report.criteria.filter(ac => ac.requirement === req.id), update));
+    list.append(...requirements.map(r => r.row));
+    const actions = node('div', undefined, 'report-actions');
+    const hint = node('span', undefined, 'report-hint');
+    hint.setAttribute('role', 'status');
+    const submit = node('button', undefined, 'btn primary report-submit');
+    submit.type = 'button';
+    actions.append(hint, submit);
+    panel.append(list, originalReport(ev, false), actions);
+    const removed = () => requirements.filter(r => !r.checkbox.checked);
+    const canConfirm = () => !questions.length && !removed().length && approval === '确认需求 ' + report.label;
+    let previous = '';
+    function update() {
+      let n = 0;
+      for (const q of questions) {
+        const done = Boolean(q.answer());
+        if (done) n++;
+        q.item.className = done ? 'report-item answered' : 'report-item';
+      }
+      answered.textContent = '已回答 ' + n + ' / ' + questions.length;
+      answered.className = n === questions.length ? 'complete' : '';
+      const kept = requirements.length - removed().length;
+      count.textContent = '已选 ' + kept + ' / ' + requirements.length;
+      const confirm = canConfirm();
+      submit.textContent = confirm ? '确认需求并开始执行' : '填入回复';
+      submit.disabled = !kept || n < questions.length || (!confirm && !questions.length && !removed().length);
+      hint.textContent = !kept ? '请至少保留一项需求。'
+        : confirm ? '取消勾选可调整本轮需求。'
+        : n < questions.length ? '还有 ' + (questions.length - n) + ' 项待回答。'
+        : '填入后可编辑，发送后将更新需求报告。';
+    }
+    submit.addEventListener('click', () => {
+      if (submit.disabled || panel.isConnected === false || !isAuthed()) return;
+      const field = $('task-text');
+      if (canConfirm()) {
+        if (field.value.trim()) {
+          hint.textContent = '输入框中有草稿，请先发送或清空。';
+          field.focus();
+          return;
+        }
+        field.value = approval;
+        controls();
+        $('new-task-form').requestSubmit();
+        return;
+      }
+      const lines = ['请根据以下选择更新需求报告 ' + report.label + '。'];
+      for (const [i,q] of questions.entries()) lines.push((i+1) + '. ' + q.title + '　' + q.answer());
+      if (removed().length) {
+        lines.push('本轮暂不包含以下需求，其余需求保留。');
+        for (const {req} of removed()) lines.push(req.id + ' ' + req.text);
+      }
+      const reply = lines.join('\n');
+      if (previous && field.value.trim() && !field.value.startsWith(previous)) {
+        hint.textContent = '回复已手动编辑，请核对或清空后再填入。';
+        field.focus();
+        return;
+      }
+      const draft = previous ? field.value.slice(previous.length).replace(/^\n\n/, '') : field.value;
+      const value = reply + (draft.trim() ? '\n\n' + draft : '');
+      if (value.length > 12000) {
+        hint.textContent = '合并后超过消息长度限制，请精简回答或草稿。';
+        return;
+      }
+      previous = reply;
+      field.value = value;
+      autoSizeComposer();
+      controls();
+      field.focus();
+      hint.textContent = '选择已填入，核对后点击发送。';
+    });
+    update();
+    return panel;
+  }
+
+  const reportDrafts = new Map();
   function renderDetail(task, logs, bundle) {
     $('open-timeline').hidden = !isAuthed() || !(task?.id || bundle?.thread?.id);
     const body = $('detail-body');
@@ -3696,6 +3989,19 @@ dialog::backdrop{background:#11131842}
     const fragment = document.createDocumentFragment();
 
     const threadEvents = Array.isArray(bundle.thread_events) ? bundle.thread_events : [];
+    const pendingItems = pendingForThread(thread);
+    const reportSlot = JSON.stringify([currentActor(), draftSlot()]);
+    if (!threadEvents.at(-1)?.requirement_report) reportDrafts.delete(reportSlot);
+    const openReports = new Set(Array.from(body.querySelectorAll('.report-history'))
+      .filter(d => d.open).map(d => d.reportKey));
+    let retained = null;
+    // Keep the live form mounted during polling, including focus and IME composition.
+    function commitRows() {
+      if (!retained) return body.replaceChildren(fragment);
+      const old = Array.from(body.children);
+      body.insertBefore(fragment, old[0]);
+      for (const row of old) if (row !== retained) row.remove();
+    }
     const agentRow = task ? node('div', undefined, 'msg-row assistant task-card') : null;
     if (threadEvents.length) {
       // A task card belongs to the event that started the round. Later instructions
@@ -3731,34 +4037,57 @@ dialog::backdrop{background:#11131842}
         if (ev.decision === 'clarify' && (ev.clarification_prompt || ev.reason)) {
           const question = node('div', undefined, 'msg-row assistant');
           const meta = node('div', undefined, 'msg-meta');
-          meta.append(node('span', 'Super-Agent'), badge(clarificationStatus(ev)));
-          question.append(meta, node('div', ev.clarification_prompt || ev.reason, 'msg-bubble'));
-          if (ev.analysis_failed && (ev.id || ev.event_id) && isAuthed()) {
-            question.append(reviewButton('查看错误原因', () => openLogs({event_id:ev.id || ev.event_id}), 'log-link'));
-          }
-          if (ev.analysis_failed && ev === threadEvents.at(-1) && ev.source === 'manual' &&
-              ev.actor === currentActor() && ev.text && isAuthed()) {
-            const reuse = node('button', '填入原消息', 'chip-btn');
-            reuse.type = 'button';
-            reuse.addEventListener('click', () => {
-              restoreComposer(ev);
-              $('task-text').focus();
-            });
-            question.append(reuse);
-          }
           const approval = ev.clarification_prompt?.match(/通过请回复「(确认需求 V\d+-[a-f0-9]{10})」。$/);
-          if (!ev.analysis_failed && approval && ev === threadEvents[threadEvents.length - 1]) {
-            const confirm = node('button', '确认需求并开始执行', 'btn');
-            confirm.type = 'button';
-            confirm.addEventListener('click', () => {
-              if ($('task-text').value.trim()) return;
-              $('task-text').value = approval[1];
-              controls();
-              $('new-task-form').requestSubmit();
-            });
-            question.append(confirm);
+          const latest = ev === threadEvents.at(-1) && !pendingItems.length;
+          const report = !ev.analysis_failed && ev.requirement_report;
+          meta.append(node('span', 'Super-Agent'), report && !latest
+            ? node('span', '历史版本', 'badge') : badge(clarificationStatus(ev)));
+          if (report) {
+            const key = [ev.event_id || ev.id, report.label].join(':');
+            if (latest && isAuthed() && (!ev.actor || ev.actor === currentActor())) {
+              let saved = reportDrafts.get(reportSlot);
+              if (saved?.key !== key) {
+                question.append(meta, reportPanel(ev, approval?.[1]));
+                saved = { key, row:question };
+                reportDrafts.set(reportSlot, saved);
+              }
+              if (body.lastElementChild === saved.row) retained = saved.row;
+              else fragment.append(saved.row);
+            } else {
+              const history = originalReport(ev, true);
+              history.reportKey = key;
+              history.open = openReports.has(key);
+              question.append(meta, history);
+              fragment.append(question);
+            }
+          } else {
+            question.append(meta, node('div', ev.clarification_prompt || ev.reason, 'msg-bubble clarification-text'));
+            if (ev.analysis_failed && (ev.id || ev.event_id) && isAuthed()) {
+              question.append(reviewButton('查看错误原因', () => openLogs({event_id:ev.id || ev.event_id}), 'log-link'));
+            }
+            if (ev.analysis_failed && latest && ev.source === 'manual' &&
+                ev.actor === currentActor() && ev.text && isAuthed()) {
+              const reuse = node('button', '填入原消息', 'chip-btn');
+              reuse.type = 'button';
+              reuse.addEventListener('click', () => {
+                restoreComposer(ev);
+                $('task-text').focus();
+              });
+              question.append(reuse);
+            }
+            if (!ev.analysis_failed && approval && latest) {
+              const confirm = node('button', '确认需求并开始执行', 'btn');
+              confirm.type = 'button';
+              confirm.addEventListener('click', () => {
+                if ($('task-text').value.trim()) return;
+                $('task-text').value = approval[1];
+                controls();
+                $('new-task-form').requestSubmit();
+              });
+              question.append(confirm);
+            }
+            fragment.append(question);
           }
-          fragment.append(question);
         }
         if (ev.final_answer) {
           const answer = node('div', undefined, 'msg-row assistant');
@@ -3777,11 +4106,10 @@ dialog::backdrop{background:#11131842}
       fragment.append(userRow, agentRow);
     }
 
-    const pendingItems = pendingForThread(thread);
     if (pendingItems.length) pendingRows(fragment, pendingItems, task?.actor);
 
     if (!task) {
-      body.replaceChildren(fragment);
+      commitRows();
       controls();
       return;
     }
@@ -3919,7 +4247,7 @@ dialog::backdrop{background:#11131842}
     agentBubble.append(execDetails);
 
     agentRow.append(agentMeta, agentBubble);
-    body.replaceChildren(fragment);
+    commitRows();
     logContainer.scrollTop = atBottom ? logContainer.scrollHeight : previousScroll;
     controls();
   }
@@ -4037,6 +4365,7 @@ dialog::backdrop{background:#11131842}
       throw new Error('任务详情响应格式不正确。');
     }
     const following = focus === 'latest' || (state.detailBundle && nearLatest());
+    const priorReport = $('detail-body').querySelector('.report-panel');
     state.detail = data.task || null;
     state.detailBundle = data;
     renderDetail(state.detail, data.logs || [], data);
@@ -4050,8 +4379,11 @@ dialog::backdrop{background:#11131842}
       const answers = (data.thread_events || []).filter(ev => ev.final_answer);
       const index = answers.findIndex(ev => (ev.event_id || ev.id) === focus.id);
       if (index >= 0) $('detail-body').querySelectorAll('.reply-text')[index]?.scrollIntoView({block:'start'});
+      else if (focus.requirement_report) $('detail-body').querySelector('.report-panel')?.scrollIntoView({block:'start'});
     } else if (following) {
-      jumpToLatest();
+      const panel = $('detail-body').querySelector('.report-panel');
+      if (panel && panel !== priorReport) panel.scrollIntoView({block:'start'});
+      else jumpToLatest();
     }
     if (data.thread && data.thread.id) connectStream(data.thread.id);
   }
@@ -4112,6 +4444,7 @@ dialog::backdrop{background:#11131842}
         (status.executor_task_tokens === undefined) !== (state.status.executor_task_tokens === undefined);
       const refreshModels = settingsReady || !modelSettings || status.mode !== state.status?.mode;
       state.status = status;
+      if (!isAuthed()) reportDrafts.clear();
       if (!isAuthed()) { closeStream(); state.liveJobs = []; }
       if (refreshModels && status.model_management && isAuthed()) await loadModels();
       if (settingsReady && $('settings').open) loadTokenSettings();

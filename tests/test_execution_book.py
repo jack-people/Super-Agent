@@ -346,6 +346,38 @@ class RouterPriorityTests(unittest.TestCase):
         self.assertEqual(claimed["id"], approved["task_id"])
         return approved, claimed
 
+    def test_display_report_matches_thread_and_task_without_internal_planning_data(self):
+        approved, task = self.confirm_and_claim()
+        thread_id = approved["thread_id"]
+        events = self.store.thread(thread_id)["events"]
+        report = events[0]["requirement_report"]
+        self.assertEqual(report["title"], "任务执行书")
+        self.assertEqual(report["goal"], proposal()["goal"])
+        self.assertEqual(set(report), {"title", "label", "goal", "current", "scope", "delivery",
+                                       "requirements", "criteria", "questions"})
+        self.assertEqual(set(report["criteria"][0]), {"id", "requirement", "method", "verify", "expected"})
+        self.assertEqual(report["criteria"][0]["requirement"], report["requirements"][0]["id"])
+        self.assertIn("确认需求 " + report["label"], events[0]["clarification_prompt"])
+        self.assertNotIn("requirement_report", events[-1])
+        self.assertEqual(self.store.task(task["id"])["thread_events"][0]["requirement_report"], report)
+        with self.store.tx(write=False) as db:
+            self.assertNotIn("requirement_report", self.store.thread_events(db, thread_id)[0])
+
+    def test_display_report_v1_questions_require_matching_draft(self):
+        from super_agent.infrastructure.store_queries import _display_report
+
+        questions = ["选择输出格式？【可选：表格｜文本】", "请输入标题。"]
+        plan = requirements.report(dict(goal="导出", current="已有数据", scope="本地", delivery="文件",
+            questions=questions, requirements=[dict(text="导出", criteria=[
+                dict(method="test", verify="点击导出", expected="文件可读")])]), 1, "draft")
+        draft = dict(status="draft", plan=plan)
+        prompt = requirements.render(plan)
+        self.assertEqual(_display_report(draft, prompt)["questions"], questions)
+        self.assertIsNone(_display_report(draft, "报告异常"))
+        self.assertIsNone(_display_report(draft, prompt.replace("V1-", "V2-")))
+        self.assertIsNone(_display_report(dict(draft, status="invalid"), prompt))
+        self.assertIsNone(_display_report(dict(draft, plan=dict(plan, criteria=[None])), prompt))
+
     def test_active_subscription_supplement_skips_planner_and_router_model(self):
         approved, claimed = self.confirm_and_claim()
         calls_after_planning = len(self.planner.calls)
