@@ -338,6 +338,9 @@ class WorkingSetBuilder:
             if projection.get("next_action"):
                 compact_view["next_action"] = projection["next_action"]
             projection = compact_view
+        if self.settings.executor_max_steps:
+            # Optional context reviews can also consume calls within this limit.
+            projection["max_calls_left_including_this"] = max(0, self.settings.executor_max_steps - turn + 1)
         fixed_messages: list[dict[str, Any]] = [
             dict(messages[0]) if messages else {"role": "system", "content": ""},
             {"role": "system", "content": "WORKING STATE (program-owned, authoritative):\n"

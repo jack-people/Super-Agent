@@ -292,6 +292,7 @@ def run_tool_loop(
     execute_tool: Callable[[str, dict[str, Any]], str],
     max_steps: int,
     deadline: float,
+    reserve_repair_summary: bool = False,
     heartbeat: Callable[..., None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     log: Callable[[str], None] | None = None,
@@ -337,7 +338,8 @@ def run_tool_loop(
         nonlocal steps
         # Leave one turn for the task. No tools, no side effects and no private
         # thinking transcript in the compaction request or its persisted result.
-        if steps + 1 >= max_steps or time.monotonic() > deadline or (cancelled and cancelled()):
+        reserved = 2 if reserve_repair_summary else 1
+        if steps + reserved >= max_steps or time.monotonic() > deadline or (cancelled and cancelled()):
             return None
         future = Future()
 
@@ -408,7 +410,9 @@ def run_tool_loop(
             break
         # Keep the full schema for later revisions. The final turn, including
         # quota checks, replay and transport, has no tools to call.
-        summary_only = context_manager is not None and context_manager.state.finished
+        summary_only = context_manager is not None and (
+            context_manager.state.finished or (reserve_repair_summary and steps + 1 == max_steps)
+        )
         request_tools = [] if summary_only else tools
         if context_manager is not None:
             try:

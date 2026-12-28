@@ -1792,7 +1792,7 @@ class JITContextManager:
         return {"ok": False, "status": "blocked", "reason_code": "VERSION_CONFLICT",
                 "reason": "final gate commit conflicted repeatedly"}
 
-    def verification_report(self) -> dict[str, Any]:
+    def verification_report(self, *, delivery_gate: dict[str, Any] | None = None) -> dict[str, Any]:
         """Authoritative per-step evidence plus delivery summary for reports and Router."""
         state = self.state
         steps = []
@@ -1823,7 +1823,10 @@ class JITContextManager:
             status = "failed"
         else:
             status = "not_verified"
-        gate = dict(state.final_gate or {})
+        gate = dict(state.final_gate or {}) if delivery_gate is None else delivery_gate
+        # Earlier steps can all have passed while the current repair remains unsubmitted.
+        if status in ("passed", "exempt") and (not state.finished or not gate.get("ok")):
+            status = "not_verified"
         cases: dict[str, str] = {}
         flow = state.workflow or {}
         plan = flow.get("plan") if flow.get("schema_version") == book.SCHEMA_VERSION else None

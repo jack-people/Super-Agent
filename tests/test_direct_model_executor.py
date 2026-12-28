@@ -641,6 +641,76 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(final["round"], 2)
             self.assertFalse(final["issues"])
 
+    def test_last_repair_turn_submits_changed_snapshot_for_fresh_review(self):
+        class RepairChat(StepFlowChatClient):
+            def complete(self, messages, tools=None):
+                self.requests.append((json.loads(messages[1]["content"].split("\n", 1)[1]), bool(tools)))
+                self.turn += 1
+                if self.turn in (1, 3):
+                    return self._reply(("write_file", {"path": "index.html", "content":
+                                                       "initial" if self.turn == 1 else "repaired"}))
+                if self.turn == 4 and tools:
+                    return self._reply(("read_file", {"path": "index.html"}))
+                return _reply_text("submit")
+
+        with git_temporary_directory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[_verdict(_judgment("failed", "update", "file:index.html")),
+                         _verdict(_judgment(ref="file:index.html"))],
+        ) as verifier:
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, executor_max_steps=2, verifier_max_revisions=1)
+            chat = RepairChat()
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review", details["task"].get("error"))
+            self.assertEqual([tools for _, tools in chat.requests], [True, True, True, False])
+            self.assertEqual([state["max_calls_left_including_this"] for state, _ in chat.requests], [2, 1, 2, 1])
+            self.assertEqual(verifier.call_count, 2)
+            first, last = report["review_history"]
+            self.assertNotEqual(first["snapshot_sha256"], last["snapshot_sha256"])
+            self.assertEqual(last["snapshot_sha256"], report["verification"]["steps"][-1]["snapshot_sha256"])
+            self.assertTrue(report["final_gate"]["ok"])
+
+    def test_managed_turn_limit_retains_gate_and_explains_missing_submission(self):
+        with git_temporary_directory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, executor_max_steps=2)
+            chat = FakeChatClient([_reply_tool(("read_file", {"path": "app.py"})),
+                                   _reply_tool(("list_files", {}))])
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "blocked")
+            self.assertEqual(report["final_gate"]["reason_code"], "NOT_FINISHED")
+            self.assertIn("最大步数上限（2 步）", report["completion_error"])
+            self.assertEqual(json.loads(details["task"]["result"])["block_reason"], "max_steps_exceeded")
+            self.assertEqual(len(chat.requests), 2)
+            self.assertFalse(report["review_history"])
+
+    def test_repair_summary_rejects_tools_and_does_not_reuse_previous_pass(self):
+        with git_temporary_directory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            return_value=_verdict(_judgment("failed", "update", "file:index.html")),
+        ) as verifier:
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, executor_max_steps=2, verifier_max_revisions=1)
+            chat = FakeChatClient([
+                _reply_tool(("write_file", {"path": "index.html", "content": "first"})), _reply_text("submit"),
+                _reply_tool(("write_file", {"path": "index.html", "content": "fix"})),
+                _reply_tool(("write_file", {"path": "unexpected.txt", "content": "discard"})),
+            ])
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "blocked")
+            self.assertEqual(len(chat.requests), 4)
+            self.assertEqual(chat.requests[-1]["tools"], [])
+            self.assertEqual(report["tool_calls"], 2)
+            self.assertEqual(verifier.call_count, 1)
+            self.assertEqual(report["verification"]["steps"][0]["status"], "passed")
+            self.assertEqual(report["verification"]["status"], "not_verified")
+            self.assertEqual(report["verification"]["final_gate"]["reason_code"], "NOT_FINISHED")
+            self.assertEqual(report["stop_reason"], "max_steps_exceeded")
+
     def test_repair_checks_changed_files_even_if_worker_omits_previous_artifact(self):
         class RepairChat(StepFlowChatClient):
             def complete(self, messages, tools=None):

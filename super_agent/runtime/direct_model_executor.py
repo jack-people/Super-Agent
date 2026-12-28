@@ -147,7 +147,9 @@ _PROMPT_WRITABLE_RULES = (
 )
 
 _CONTEXT_TOOL_RULES = (
-    "Context step tools://n"
+    "Context step tools:\n"
+    "- max_calls_left_including_this is an upper bound. Leave time for step_complete and a final "
+    "text answer. Avoid rereading unchanged files. Report any unfinished work honestly.\n"
     "- WORKING STATE is authoritative; use its revision for update_task_state/step_complete and re-read it after VERSION_CONFLICT.\n"
     "- step_complete(step, revision, artifact_refs, pending_checks): artifact_refs must list existing workspace-relative file paths changed by this step (for example app.py), never tool_output-... context IDs. pending_checks must list check profile IDs returned by run_check (for example python_compile) or be empty; do not put acceptance prose there. The program runs checks on the current snapshot and returns VERIFICATION_RESULT; fix the reported cause and resubmit when it is not verified.\n"
 )
@@ -762,6 +764,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         net_policy = getattr(self.config, "opensandbox_network_policy", "deny_all")
         sb_timeout = self.config.opensandbox_timeout_seconds
         max_steps = int(getattr(self.config, "executor_max_steps", 24))
+        reserve_repair_summary = bool(repair_snapshot and max_steps > 1)
         model_name = getattr(chat, "model", "") or self.config.executor_model or self.config.evaluator_model
 
         policy = state_for_review.get("sandbox_start_policy") or normalize_sandbox_start_policy(
@@ -886,6 +889,12 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     "Summarize changes and remaining limitations.")
             if jit_manager is not None:
                 system_prompt = system_prompt + "\n" + _CONTEXT_TOOL_RULES
+            if reserve_repair_summary:
+                system_prompt += (
+                    "This repair reserves the last call for a text answer without tools. "
+                    "Use it to submit the current work for fresh checks and report any remaining issues. "
+                    "Do not claim independent approval.\n"
+                )
 
             def current_handle() -> SandboxHandle:
                 nonlocal handle, sandbox_id
@@ -1806,6 +1815,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         tools=tools,
                         execute_tool=execute_tool,
                         max_steps=max_steps,
+                        reserve_repair_summary=reserve_repair_summary,
                         budget=budget,
                         repeat_limit=self.config.executor_repeat_limit,
                         stall_limit=self.config.executor_stall_limit,
@@ -1911,7 +1921,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             delivery_gate = jit_manager.final_gate(
                 snapshot_sha256=final_snapshot, file_hashes=final_hashes,
             )
-            report_verification = jit_manager.verification_report()
+            report_verification = jit_manager.verification_report(delivery_gate=delivery_gate)
             final_ref = shared_checkpoint(worktree_files)[1] if shared else f"worktree:{branch}"
             saved = jit_manager.save_checkpoint(
                 snapshot_sha256=final_snapshot, snapshot_ref=final_ref,
@@ -1943,7 +1953,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if delivery_gate is not None and not delivery_gate.get("ok") and not stop_reason:
             code = str(delivery_gate.get("reason_code") or "")
             detail = delivery_gate.get("reason") or delivery_gate.get("status")
-            stop_reason = f"final_gate[{code}]: {detail}" if code else f"final_gate: {detail}"
+            if code == "NOT_FINISHED" and (loop_result or {}).get("status") == "max_steps":
+                stop_reason = "max_steps_exceeded"
+            else:
+                stop_reason = f"final_gate[{code}]: {detail}" if code else f"final_gate: {detail}"
         if loop_error:
             returncode = 1
             completion_error = None
@@ -1956,6 +1969,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
             completion_error = None
             if stop_reason:
                 reason = _STOP_REASONS.get(stop_reason, stop_reason)
+                if stop_reason == "max_steps_exceeded":
+                    reason = f"达到最大步数上限（{max_steps} 步），仍有执行步骤未提交或未通过检查"
                 if stop_reason == "task_tokens" and reservation_failure:
                     reason += (f"（剩余 {reservation_failure['remaining']:,}，"
                                f"按请求字节数和最大输出需预留 {reservation_failure['required']:,}）")

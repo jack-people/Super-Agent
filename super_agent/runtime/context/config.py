@@ -30,6 +30,7 @@ class ContextSettings:
     restore_enabled: bool = False
     session_retention_seconds: float = 86400.0
     window_source: str = ""
+    executor_max_steps: int = 0
 
     def effective_target(self, usage_ratio: float = 1.0) -> int:
         """Reserve output before applying any explicit input cap and usage calibration."""
@@ -66,6 +67,7 @@ def settings_from_config(config: Any, *, client=None) -> ContextSettings:
     output = getattr(client, "max_tokens", None) or flag("executor_max_tokens", 4096)
     return ContextSettings(
         enabled=bool(flag("context_management_enabled", False)),
+        executor_max_steps=int(flag("executor_max_steps", 0)),
         target_tokens=int(flag("context_target_tokens", 0)),
         soft_limit_tokens=int(flag("context_soft_limit_tokens", 12000)),
         reserve_tokens=max(int(flag("context_reserve_tokens", 4096)), int(output)),
