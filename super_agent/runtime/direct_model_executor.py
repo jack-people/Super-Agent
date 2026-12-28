@@ -2199,6 +2199,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 else ("max_steps_exceeded" if completion_error else None)
             ),
         }
+        if review and review.get("items"):
+            from .acceptance import review_summary
+            extra_meta["review_summary"] = review_summary(review)
         if returncode == 0:
             self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
                                          include_unchanged=True)

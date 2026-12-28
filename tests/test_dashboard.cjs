@@ -291,6 +291,12 @@ function mountDashboard(initialAuthed, options = {}) {
       if (url === '/api/tasks/reviewed/delivery') {
         posts.push({ url, payload, headers: fetchOptions.headers });
         assert.equal(payload.digest, 'snapshot-digest');
+        if (payload.action === 'recheck') {
+          const data = JSON.parse(tasks[0].result);
+          data.rechecks = [{id:'second', digest:payload.digest, status:'running', heartbeat:new Date().toISOString()}];
+          tasks[0].result = JSON.stringify(data);
+          return result({status:'rechecking', run_id:'second'});
+        }
         if (payload.action === 'list') return result({ files: [{ name: 'web.py', size: 12, kind: '本轮加入' }], baseline: '上一轮快照' });
         if (payload.action === 'file') return result({ text: '<script>untrusted file</script>' });
         if (payload.action === 'folder') return result({ opened: false, path: 'out/example' });
@@ -1008,6 +1014,34 @@ async function scenario(test, run) {
   });
 
   // 8. Review/delivery controls and pause/resume.
+  await scenario('snapshot_recheck', async () => {
+    const page = mountDashboard(true, {initialTasks:[{
+      id:'reviewed', actor:'local-user', project_id:'demo', thread_id:'one', title:'Review', status:'blocked',
+      result:JSON.stringify({snapshot_id:'snap-v2-example', snapshot_sha256:'snapshot-digest', mode:'direct_model',
+        block_reason:'evaluator_review_failed', rechecks:[{id:'first', digest:'snapshot-digest', status:'unavailable'}],
+        review_summary:{failures:[{id:'AC01', failure_kind:'test_script', actual:'bad fixture', fix:'replace fixture'}]}})
+    }]});
+    await page.settle();
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    await page.settle();
+    const body = page.elements.get('detail-body');
+    assert.ok(contains(body, 'AC01 · 验收脚本缺陷'));
+    assert.ok(!contains(body, '验收通过'));
+    const button = () => body.querySelector('.delivery-actions').children[0];
+    assert.equal(button().textContent, '重新验收');
+    page.confirm(false);
+    await button().click();
+    assert.equal(page.posts.length, 0);
+    page.confirm(true);
+    await button().click();
+    await page.settle();
+    assert.equal(page.posts.length, 1);
+    assert.equal(page.posts[0].url, '/api/tasks/reviewed/delivery');
+    assert.equal(page.posts[0].payload.action, 'recheck');
+    assert.equal(page.posts[0].payload.previous, 'first');
+    assert.equal(button().disabled, true);
+    assert.equal(button().textContent, '复验进行中…');
+  });
   await scenario('review_delivery', async () => {
     const page = mountDashboard(true, { actors: ['other-user', 'local-user'], initialTasks: [{
       id: 'reviewed', actor: 'local-user', thread_id: 'one', title: 'Review', status: 'ready_for_review',

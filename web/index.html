@@ -606,6 +606,9 @@ dialog[open]{display:flex;flex-direction:column}
 .delivery-actions,.review-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .delivery-actions{margin:14px 0 6px;padding-top:14px;border-top:1px solid var(--line)}
 .delivery-actions .approve{color:var(--success);border-color:var(--success-border);background:var(--success-soft)}
+.recheck-details{margin:8px 0;padding:10px 12px;border:1px solid var(--line);border-radius:10px;overflow-wrap:anywhere}
+.recheck-details summary{cursor:pointer;font-weight:600}
+.recheck-details p{margin:8px 0 0}
 #review{width:min(1120px,96vw);height:min(820px,92dvh);max-width:96vw;max-height:94dvh}
 .review-bar{padding:12px 18px;border-bottom:1px solid var(--line)}
 .review-bar strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -3424,6 +3427,66 @@ dialog::backdrop{background:#11131842}
       {...data, action, digest:ctx.digest}, {timeoutMs:210000, zip:action === 'zip'});
   }
 
+  function recheckActions(container, task, result) {
+    const runs = result?.rechecks || [];
+    const last = runs.at(-1);
+    const eligible = task.status === 'blocked' && result?.block_reason === 'evaluator_review_failed' &&
+      result.mode === 'direct_model' && result.snapshot_id?.startsWith('snap-v2-') && task.project_id && result.snapshot_sha256;
+    const failures = result?.review_summary?.failures || [];
+    if (!last && !eligible && !failures.length) return;
+    const active = last?.status === 'running' && Date.now() - Date.parse(last.heartbeat) < 600000;
+    const labels = {product:'产品缺陷', test_script:'验收脚本缺陷', environment:'验收环境异常', uncertain:'证据不足'};
+    const states = {approved:'通过', rejected:'未通过', unavailable:'未完成', interrupted:'已中断', running:'进行中'};
+    const section = node('section', undefined, 'result-block');
+    const open = new Set(Array.from($('detail-body').querySelectorAll('.recheck-details'))
+      .filter(d => d.open).map(d => d.reviewKey));
+    function disclosure(key) {
+      const detail = node('details', undefined, 'recheck-details');
+      detail.reviewKey = task.id + '/' + key;
+      detail.open = open.has(detail.reviewKey);
+      return detail;
+    }
+    const outcome = active ? '进行中' : last?.status === 'running' ? '连接中断' : states[last?.status];
+    section.append(node('h4', last ? '独立复验 · ' + outcome +
+      (last.passed == null ? '' : ' · ' + last.passed + '/' + last.total + ' 项通过') : '验收未通过'));
+    if (last?.repaired?.length) section.append(node('p',
+      '已修正验收脚本并重跑 ' + [...new Set(last.repaired)].join('、') + '，交付文件保持不变。', 'review-note'));
+    if (!active) for (const item of failures) {
+      const detail = disclosure(item.id);
+      detail.append(node('summary', item.id + ' · ' + (labels[item.failure_kind] || '证据不足')),
+        node('p', item.actual), node('p', item.fix, 'review-note'));
+      section.append(detail);
+    }
+    if (runs.length) {
+      const history = disclosure('history');
+      history.append(node('summary', '复验记录（' + runs.length + '）'));
+      for (const run of runs.slice().reverse()) history.append(node('p', date(run.started_at) + ' · ' +
+        (run === last ? outcome : states[run.status]) + (run.passed == null ? '' : ' · ' + run.passed + '/' + run.total) +
+        ' · 快照 ' + run.digest.slice(0, 12), 'review-note'));
+      section.append(history);
+    }
+    if (eligible) {
+      const bar = node('div', undefined, 'delivery-actions');
+      const button = reviewButton(active ? '复验进行中…' : '重新验收', async () => {
+        if (button.disabled || state.selectedId !== task.id || !confirm(
+          '对本轮封存快照重新验收？会消耗验收模型额度，保留原文件和历史记录。通过后仍由你确认验收。')) return;
+        button.disabled = true;
+        try {
+          await deliveryRequest({id:task.id, digest:result.snapshot_sha256}, 'recheck', {previous:last?.id || ''});
+          if (state.selectedId === task.id) error('action-error', '');
+          await refresh();
+        } catch (err) {
+          button.disabled = false;
+          if (state.selectedId === task.id) error('action-error', err.message);
+        }
+      }, 'primary');
+      button.disabled = active || !isAuthed();
+      bar.append(button, node('span', '只检查原快照，消耗验收额度。不会启动开发或自动验收。', 'review-note'));
+      section.append(bar);
+    }
+    container.append(section);
+  }
+
   function deliveryActions(container, task) {
     let result = task.result;
     if (typeof result === 'string') { try { result = JSON.parse(result); } catch (_) { return; } }
@@ -4335,6 +4398,7 @@ dialog::backdrop{background:#11131842}
     if (task.result != null && task.result !== '') {
       let result = task.result;
       if (typeof result === 'string') { try { result = JSON.parse(result); } catch (_) {} }
+      recheckActions(agentBubble, task, result);
       const resultBlock = node('div', undefined, 'result-block');
       const isSim = result && typeof result === 'object' && result.mode === 'simulation';
       if (!progress && ['ready_for_review','accepted'].includes(task.status)) deliveryActions(resultBlock, task);
@@ -4344,6 +4408,7 @@ dialog::backdrop{background:#11131842}
         const names = { snapshot_id:'快照编号', snapshot_sha256:'快照校验值', summary:'摘要', artifact:'本地产物', sha256:'SHA-256', mode:'执行模式', branch:'隔离分支', worktree:'Worktree', conversation_id:'会话 ID', changed_files:'变更文件' };
         const entries = Object.entries(result).sort(([a],[b]) => Number(b === 'summary') - Number(a === 'summary'));
         for (const [key, value] of entries) {
+          if (key === 'review_summary' || key === 'rechecks') continue;
           const display = Array.isArray(value) ? (value.length ? value.join(', ') : '无') : value;
           resultDetails.append(node('dt', names[key] || key), node('dd', display));
         }

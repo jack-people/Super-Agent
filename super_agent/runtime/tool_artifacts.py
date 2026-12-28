@@ -43,15 +43,16 @@ class ToolArtifacts:
     def load(self, ticket, snapshot_id, digest):
         return self.entries(self.manifest(ticket, snapshot_id, digest))
 
-    def entries(self, data):
+    def entries(self, data, *, test_records=False):
         files = {}
         project = (data.get("owner") or {}).get("project_id") if data.get("format") == 2 else None
         for name, encoded in data["files"].items():
             rel = safe_relative_posix_path(name)
             if (not rel or rel.as_posix() != name or ":" in name or any(p.startswith(".") for p in rel.parts)
                     or any(ord(c) < 32 for c in name) or any(p.endswith((" ", ".")) for p in rel.parts)
-                    or rel.suffix.lower() not in {".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".txt", ".html",
+                    or (rel.suffix.lower() not in {".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".txt", ".html",
                                                    ".css", ".java", ".go", ".rs", ".cpp", ".c", ".sql"}
+                        and not (test_records and name in {"test-entries.json", "test-results.json"}))
                     or re.search(r"secret|credential|password|private.key|config.local|token", name, re.I)):
                 continue
             raw = base64.b64decode(encoded, validate=True)

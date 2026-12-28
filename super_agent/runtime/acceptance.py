@@ -77,7 +77,13 @@ def judge_batch(gateway, evidence, criteria, visible, reads, cancelled):
         "Do not rely on Worker claims for implementation. If needed request a readable chunk with "
         '{"read":"path","offset":0}. Otherwise return JSON only, one item per ID: '
         '{"items":[{"id":"AC01","status":"passed|failed|unverified","actual":"specific observation",'
-        '"evidence":["evidence ID"],"fix":"specific correction and reproduction for every non-pass, else empty"}]}. '
+        '"evidence":["evidence ID"],"fix":"specific correction and reproduction for every non-pass, else empty",'
+        '"failure_kind":"product|test_script|environment|uncertain|none"}]}. '
+        "Classify a real violation of the approved behavior as product. A broken independent probe, "
+        "invalid setup or extra assumption is test_script. Unavailable tools or infrastructure are "
+        "environment. Use uncertain for insufficient evidence, none for passes. A failing user-delivered "
+        "test required by the plan is a product issue. Never pass an invalid probe. If a probe was "
+        "corrected, check that the new code still exercises every required behavior and boundary. "
         "Write concise Chinese, include filenames and actual vs expected. Do not invent evidence."
     )
     while not cancelled():
@@ -155,7 +161,7 @@ def valid_judgement(row, evidence):
 
 def assess(criterion, row, evidence, checks):
     item = dict(criterion, status="unverified", actual="未收到完整有效的判定", evidence=[],
-                fix="重新验证", blocked=True)
+                fix="重新验证", blocked=True, failure_kind="uncertain")
     if not valid_judgement(row, evidence):
         return item
     refs = row["evidence"]
@@ -165,6 +171,7 @@ def assess(criterion, row, evidence, checks):
     profile = {"test": "python_unittest", "compile": "python_compile"}.get(criterion["method"])
     if profile == "python_unittest" and "requirement" in criterion:
         profile = "functional_" + criterion["id"]
+    record = None
     if profile:
         record = next((c for c in checks if c["profile"] == profile), None)
         # A functional criterion may be evidenced by its generated case or by a
@@ -196,9 +203,37 @@ def assess(criterion, row, evidence, checks):
         for ref in refs
     ):
         item.update(status="unverified", fix="缺少可核对的证据引用，请复核。", blocked=True)
+    kind = row.get("failure_kind")
+    if item["status"] == "passed":
+        kind = "none"
+    elif record and record["status"] in ("error", "denied", "unsupported"):
+        kind = "environment"
+    elif record and record.get("test_code") and record["status"] in ("zero_tests", "all_skipped"):
+        kind = "test_script"
+    elif item["blocked"] or item["status"] != "failed":
+        if kind not in ("test_script", "environment"):
+            kind = "uncertain"
+    elif kind not in ("test_script", "product", "environment", "uncertain"):
+        # Legacy judges lack attribution. An independent generated assertion
+        # alone cannot establish that the implementation needs editing.
+        kind = "uncertain" if record and record.get("test_code") else "product"
+    item["failure_kind"] = kind
+    if item["status"] != "passed" and kind != "product":
+        item["blocked"] = True
     if item["status"] != "passed" and not item["fix"].strip():
         item["fix"] = "请对照预期修复并按验收方式重测。"
     return item
+
+
+FAILURE_LABELS = {"product": "产品缺陷", "test_script": "验收脚本缺陷",
+                  "environment": "验收环境异常", "uncertain": "证据不足"}
+
+
+def review_summary(review):
+    return {"counts": review.get("counts", {}), "failures": [
+        {key: item[key] for key in ("id", "failure_kind", "actual", "fix")}
+        for item in review.get("items", []) if item["status"] != "passed"
+    ]}
 
 
 def finish_review(result):
@@ -210,14 +245,15 @@ def finish_review(result):
         c["status"] in ("error", "denied", "unsupported") for c in errors)
     approved = bool(items) and not pending and not errors
     actionable = any(item["status"] == "failed" and not item["blocked"] for item in pending)
-    status = "approved" if approved else ("unavailable" if blocked and not actionable else "rejected")
+    status = "approved" if approved else ("rejected" if actionable and not blocked else "unavailable")
     result["counts"] = {status: sum(item["status"] == status for item in items)
                         for status in ("passed", "failed", "unverified")}
     lines = [f"验收汇总：{len(items)-len(pending)}/{len(items)} 项通过，{len(errors)} 项检查未通过。"]
     for item in items:
         lines.append(f"{item['id']} [{item['status']}] 预期 {item['expected']}。实际 {item['actual']}。"
                      f"证据 {', '.join(item['evidence']) or '无'}。"
-                     + (f"整改 {item['fix']}。复验 {item['verify']}" if item in pending else ""))
+                     + (f"{FAILURE_LABELS[item['failure_kind']]}。整改 {item['fix']}。复验 {item['verify']}"
+                        if item in pending else ""))
     for check in errors:
         lines.extend(check.get("failures", []))
         lines.append(f"{check['profile']} [{check['status']}] {check['output']}")

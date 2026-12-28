@@ -198,11 +198,15 @@ def settings(app, name, data):
 def delivery(app, task_id, data):
     action = data.get("action")
     fields = {
+        "recheck": {"previous"},
         "file": {"path"}, "diff": {"path"}, "run": {"path"}, "console": {"path", "stdin"},
         "request": {"session", "method", "path", "body"}, "stop": {"session"},
         "list": set(), "accept": set(), "tests": set(), "zip": set(), "export": set(), "folder": set(), "restore": set(),
     }
     digest = data.get("digest")
+    if action == "recheck" and (not isinstance(data.get("previous"), str)
+                                or not re.fullmatch(r"(?:[0-9a-f]{32})?", data["previous"])):
+        raise UserError("缺少复验记录版本，请刷新后重试。")
     if (not isinstance(action, str) or action not in fields or set(data) - fields[action] - {"action", "digest"}
             or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
         raise UserError("交付操作或快照标识无效。")

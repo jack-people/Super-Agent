@@ -214,7 +214,8 @@ class ExecutorMode(Setting):
 
 class DeliveryRequest(Setting):
     action: Literal["list", "file", "diff", "accept", "zip", "export", "folder", "restore", "run",
-                    "request", "console", "tests", "stop"]
+                    "request", "console", "tests", "stop", "recheck"]
+    previous: str = Field(default="", pattern="^(?:[0-9a-f]{32})?$")
     digest: str = Field(pattern="^[0-9a-f]{64}$")
     path: str = Field(default="", max_length=4096)
     session: str = ""
@@ -270,4 +271,9 @@ class Accepted(StrictModel):
     status: Literal["accepted"]
 
 
-DeliveryResult = Manifest | FileText | Preview | PreviewReply | Published | TestResult | Accepted | Confirmation
+class Rechecking(StrictModel):
+    status: Literal["rechecking"]
+    run_id: str
+
+
+DeliveryResult = Manifest | FileText | Preview | PreviewReply | Published | TestResult | Accepted | Confirmation | Rechecking

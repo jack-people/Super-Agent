@@ -110,14 +110,15 @@ class DeliveryReview:
         return self.outputs.publish(work["goal"], work["id"], number, task["id"], digest, files,
                                     guard=commit_export, **options)
 
-    def _ticket(self, db, ticket, digest, *, restore=False):
+    def _ticket(self, db, ticket, digest, *, restore=False, recheck=False):
         row = db.execute(
             "SELECT t.*,k.thread_id FROM tasks t JOIN tickets k ON t.id=k.id WHERE t.id=?", (ticket,)
         ).fetchone()
         if not row:
             raise KeyError(ticket)
         config = self.engine.config
-        if (row["repository"] != config.repository or row["status"] not in ("ready_for_review", "accepted")
+        allowed = ("blocked",) if recheck else ("ready_for_review", "accepted")
+        if (row["repository"] != config.repository or row["status"] not in allowed
                 or row["cancel_requested"]):
             raise UserError("只能查看当前仓库待验收或已验收的交付物。")
         mandate = db.execute("SELECT * FROM mandates WHERE ticket_id=? ORDER BY created_at DESC LIMIT 1",
@@ -133,17 +134,21 @@ class DeliveryReview:
         compact = assets.VERSION.fullmatch(str(result.get("snapshot_id", "")))
         if restore and not (compact or re.fullmatch(r"snap-v2-[0-9a-f]{64}", str(result.get("snapshot_id", "")))):
             raise UserError("历史恢复需要可核验的完整版本。")
-        if ((compact or restore) and (not row["project_id"] or not verify_project_binding(db, dict(row))[0])
+        verified = bool(result.get("rechecks") and result["rechecks"][-1].get("status") == "approved")
+        if ((compact or restore or recheck or verified) and
+                (not row["project_id"] or not verify_project_binding(db, dict(row))[0])
                 or compact and compact[1] != row["project_id"]):
             raise UserError("当前项目授权或绑定已变化。")
-        if (compact or restore or config.cross_node_enabled) and str(result.get("snapshot_id", "")).startswith("snap-v2-"):
+        if recheck or verified or ((compact or restore or config.cross_node_enabled)
+                                  and str(result.get("snapshot_id", "")).startswith("snap-v2-")):
             owner = db.execute(
                 "SELECT a.id FROM assignments a JOIN artifacts s ON s.assignment_id=a.id AND s.ticket_id=a.ticket_id "
                 "JOIN artifacts r ON r.assignment_id=a.id AND r.ticket_id=a.ticket_id "
-                "WHERE a.ticket_id=? AND a.status='succeeded' AND s.kind='workspace-snapshot' AND s.uri=? "
+                "WHERE a.ticket_id=? AND a.status=? AND s.kind='workspace-snapshot' AND s.uri=? "
                 "AND s.sha256=? AND r.kind='execution-report' AND r.uri=? AND r.sha256=?",
-                (ticket, result.get("snapshot_uri"), digest, result.get("artifact"), result.get("sha256"))).fetchone()
-            if restore and owner and not compact and not config.cross_node_enabled:
+                (ticket, "blocked" if recheck or verified else "succeeded", result.get("snapshot_uri"),
+                 digest, result.get("artifact"), result.get("sha256"))).fetchone()
+            if (restore or recheck) and owner and not compact and not config.cross_node_enabled:
                 # Old local v2 results carried the request only in the manifest.
                 result.setdefault("snapshot_request_id", f"{ticket}:{owner['id']}")
             if not owner or result.get("snapshot_request_id") != f"{ticket}:{owner['id']}":
@@ -160,6 +165,8 @@ class DeliveryReview:
                 if (manifest["scope"] != "full" or manifest["request_id"] != result.get("snapshot_request_id")
                         or result.get("snapshot_uri") != store.uri(result["snapshot_id"])):
                     raise ValueError
+            if result.get("rechecks") and not result.get("delivery_archive"):
+                return manifest, artifacts.entries(manifest, test_records=True)
             return manifest, artifacts.entries(manifest)
         except (KeyError, ValueError, OSError, TypeError, AttributeError):
             raise UserError("无法读取交付快照或完整性校验失败。") from None
@@ -256,6 +263,9 @@ class DeliveryReview:
         return {"status": "accepted"}
 
     def handle(self, ticket, data):
+        if data.get("action") == "recheck":
+            from .recheck import SnapshotRecheck
+            return SnapshotRecheck(self, ticket, data["digest"]).start(data["previous"])
         if data.get("action") != "restore":
             return self._handle(ticket, data)
         # A lost acknowledgement after a successful rename must not create

@@ -150,11 +150,22 @@ def report(db, task_id):
         label, next_action = "取消中", "等待执行器停止。"
     if not evidence and state in ("running", "pausing"):
         evidence.append("已领取任务，尚无可核验的交付记录。")
+    last = (result.get("rechecks") or [{}])[-1]
+    if state == "blocked" and result.get("block_reason") == "evaluator_review_failed":
+        if last.get("status") == "running":
+            label, next_action = "独立复验中", "正在检查封存快照，可在复验记录查看状态。"
+        elif any(item.get("failure_kind") == "product" for item in result.get("review_summary", {}).get("failures", [])):
+            next_action = "请核对产品缺陷，确认是否需要修复。复验不会修改交付文件。"
+        elif result.get("snapshot_id"):
+            next_action = "核对脚本和验收环境后，可在原快照上重新验收。"
+    if last.get("status") == "approved":
+        evidence.append(f"原快照独立复验通过 {last['passed']}/{last['total']} 项。")
     return {
         "work_id": row["work_id"], "goal": redact_sensitive_text(row["goal"], max_chars=240),
         "status": label, "attempt": row["attempt"], "history": history,
         "evidence": evidence, "next_action": next_action,
-        "blocker": blocker(row["error"], result.get("block_reason")) if state in ("failed", "blocked") else "",
+        "blocker": blocker(row["error"], result.get("block_reason")) if state in ("failed", "blocked")
+        and last.get("status") != "running" else "",
         "last_progress_at": latest["progress_at"] if latest else None,
         "effective_progress_at": (latest["effective_progress_at"] if latest and "effective_progress_at" in latest.keys() else None),
         "progress_evidence": evidence_obj if evidence_obj else None,

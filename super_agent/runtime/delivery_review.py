@@ -158,7 +158,7 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False, br
 
 
 def _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews, *,
-            baseline=None, workflow=None):
+            baseline=None, workflow=None, probes=None, only=None):
     methods = {item["method"] for item in plan["criteria"]}
     profiles = []
     python_files = [p for p in changed if p.endswith(".py")]
@@ -207,6 +207,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
             generated[profile] = ac
             profiles.append((profile, ["python", "-B", "-m", "unittest", "-v", "_sa_independent_case"]))
     for profile, argv in profiles:
+        if only is not None and profile not in only:
+            continue
         if cancelled():
             break
         if not allowed:
@@ -230,10 +232,10 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
             if profile in generated:
                 if original_web and any(p.split("/")[0] == "_sa_web_baseline" for p in files):
                     raise ValueError("web baseline directory collision")
-                code = _functional_case(gateway, plan, generated[profile], previews,
-                                        web_checks=web, browser_checks=browser, web_baseline=bool(original_web),
-                                        web_paths=web_paths,
-                                        previous_diagnostic=diagnostics.get(generated[profile]["id"], ""))
+                code = (probes or {}).get(profile) or _functional_case(
+                    gateway, plan, generated[profile], previews,
+                    web_checks=web, browser_checks=browser, web_baseline=bool(original_web),
+                    web_paths=web_paths, previous_diagnostic=diagnostics.get(generated[profile]["id"], ""))
                 if "_sa_independent_case.py" in files:
                     raise ValueError("test name collision")
                 bundle = {**files, **original_web, "_sa_independent_case.py": code.encode()}
@@ -265,9 +267,43 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
     return records
 
 
+def _recheck_probes(checks, previous, generator, plan, previews, run, cancelled):
+    from .probe_repair import repair_probe
+
+    criteria = {"functional_" + ac["id"]: ac for ac in plan["criteria"] if ac["method"] == "test"}
+    hints = {i["id"]: i["actual"] + " " + i["fix"] for i in previous.get("items", [])
+             if i.get("status") != "passed"}
+    history = []
+    for index, record in enumerate(list(checks)):
+        profile = record["profile"]
+        if profile not in criteria:
+            continue
+        ac = criteria[profile]
+        hint = hints.get(ac["id"], "")
+        for _ in range(2):
+            if cancelled() or record["status"] != "failed" or not record.get("test_code"):
+                break
+            try:
+                patch = repair_probe(generator, plan, ac, previews, record, hint)
+            except Exception:
+                # No usable correction. Keep the failed evidence for the final judge.
+                break
+            if not patch or cancelled():
+                break
+            code, hint = patch
+            fresh = run({profile: code}, {profile})
+            if len(fresh) != 1 or fresh[0]["profile"] != profile:
+                checks.extend(fresh)
+                break
+            history.append(dict(id=ac["id"], reason=hint, previous=record))
+            record = checks[index] = fresh[0]
+            record["correction"] = hint
+    return history
+
+
 def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,
                     client, cancelled, plan, inspected=(), missing_changes=False,
-                    case_verifier=None):
+                    case_verifier=None, recheck=None):
     from ..config import post_approval_model
     model = post_approval_model(config)
     result = {"model": model, "approved": False, "status": "unavailable", "plan": plan,
@@ -337,8 +373,21 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
             source = excerpt(visible[path][:16000].decode("utf-8", "replace"), remaining)
             case_previews[path] = source
             remaining -= len(source)
-    checks = _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, case_previews,
-                     baseline=baseline, workflow=task.get("workflow"))
+    def run(probes, only=None):
+        return _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, case_previews,
+                       baseline=baseline, workflow=task.get("workflow"), probes=probes, only=only)
+
+    probes = {}
+    if recheck is not None:
+        if recheck.get("plan") != plan or recheck.get("snapshot_sha256") != result["snapshot_sha256"]:
+            raise ValueError("stale review source")
+        for check in recheck.get("checks", []):
+            if (check.get("version") == plan["version"] and check.get("snapshot_sha256") == result["snapshot_sha256"]
+                    and isinstance(check.get("test_code"), str) and len(check["test_code"]) <= 12000):
+                probes[check["profile"]] = check["test_code"]
+    checks = run(probes)
+    if recheck is not None:
+        result["probe_repairs"] = _recheck_probes(checks, recheck, generator, plan, case_previews, run, cancelled)
     if plan.get("cases"):
         from .step_verifier import verify_step_cases
         verifier = case_verifier or verify_step_cases
