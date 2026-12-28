@@ -146,10 +146,16 @@ class StoreQueries:
                    "AND NOT EXISTS (SELECT 1 FROM tickets WHERE thread_id=th.id) "
                    "AND NOT EXISTS (SELECT 1 FROM sidebar_deletions d WHERE d.kind='thread' "
                    "AND d.item_id=th.id AND d.revision=th.updated_at) " if sidebar else "")
+        # An earlier draft may still be invalid after a different actor or a new
+        # clarification has taken over the conversation. Match the latest event.
+        analysis = (
+            "EXISTS(SELECT 1 FROM draft_index d WHERE d.thread_id=th.id AND d.status='invalid' "
+            "AND d.latest_event_id=(SELECT x.event_id FROM thread_events x WHERE x.thread_id=th.id "
+            "ORDER BY x.seq DESC LIMIT 1)) AS analysis_failed, " if sidebar else "")
         with self._read() as db:
             return [dict(row) for row in db.execute(
                 "SELECT th.*, COUNT(te.seq) AS event_count, "
-                "EXISTS(SELECT 1 FROM tickets tk WHERE tk.thread_id=th.id) AS has_tasks FROM threads th "
+                + analysis + "EXISTS(SELECT 1 FROM tickets tk WHERE tk.thread_id=th.id) AS has_tasks FROM threads th "
                 "LEFT JOIN thread_events te ON te.thread_id=th.id "
                 + visible + "GROUP BY th.id ORDER BY th.updated_at DESC LIMIT 200"
             )]
@@ -183,6 +189,8 @@ class StoreQueries:
             if entry["decision"] == "clarify":
                 entry["clarification_prompt"] = clarification_from_plan(plan, entry["reason"])
                 draft = json.loads(plan or "{}").get("requirements") or {}
+                if draft.get("status") == "invalid":
+                    entry["analysis_failed"] = True
                 if draft.get("execution_model"):
                     entry["execution_model"] = draft["execution_model"]
             if plan or entry["decision"] == "answered":

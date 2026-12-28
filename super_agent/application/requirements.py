@@ -5,7 +5,9 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
+from ..infrastructure.traffic import Overloaded
 from . import execution_book as book
 from .context_builder import redact_sensitive_text
 from .evaluation import EventDecision
@@ -216,6 +218,41 @@ def workflow(plan, phase, approval_event=None):
     }
 
 
+def _analysis_failure(exc, planner_mode):
+    """Report transport failures without exposing URLs, response bodies or exception text."""
+    stage = "初始规划" if planner_mode else "需求分析"
+    error = {"stage": "planning", "code": "PLANNING_FAILED" if planner_mode else "ANALYSIS_FAILED",
+             "message": type(exc).__name__}
+    # Both HTTP clients chain the original HTTPError when wrapping a rejection.
+    cause = exc.__cause__ or exc
+    status = cause.code if isinstance(cause, HTTPError) else None
+    if isinstance(exc, Overloaded):
+        status = exc.model_http_status
+        error.update(code="MODEL_PAUSED", retry_after=exc.retry_after)
+        message = "本次请求未发出。" if isinstance(exc, capture.SendDeferred) else "已暂停重试。"
+        message += f"提交时需等待 {exc.retry_after} 秒。"
+        if status:
+            message += f"此前模型服务返回 HTTP {status}。"
+            error["previous_http_status"] = status
+    elif status:
+        error.update(code="MODEL_HTTP_ERROR", http_status=status)
+        message = f"模型服务返回 HTTP {status}。"
+    elif isinstance(cause, (URLError, TimeoutError, ConnectionError)):
+        error.update(code="MODEL_CONNECTION_ERROR")
+        message = "连接模型服务失败，请检查网络和服务地址。"
+    else:
+        document = "执行书" if planner_mode else "需求报告"
+        return f"{stage}未生成有效{document}，请重新发送需求或修改意见。未授权执行。", error
+
+    message += {
+        401: "请检查模型服务的 API 密钥。",
+        402: "请检查模型服务的账户余额和计费状态。",
+        403: "请检查模型访问权限。",
+        429: "模型请求已达到速率限制。",
+    }.get(status, "")
+    return f"{stage}受阻。{message}服务恢复后请重发原需求或修改意见。未授权执行。", error
+
+
 def route(config, event, previous, event_id, intent, *, planner=None, allow_project_context=True):
     planner_mode = v2_enabled(config)
     model_name = PLANNER_NAME if planner_mode else MODEL_NAME
@@ -269,14 +306,10 @@ def route(config, event, previous, event_id, intent, *, planner=None, allow_proj
                         planning_errors=({"stage": "planning", "code": "INVALID_EXECUTION_BOOK",
                                           "message": reason},))
     except Exception as exc:
-        message = "Worker 未能生成有效需求报告，请重新发送需求或修改意见。未授权执行。"
-        if planner_mode:
-            message = "初始规划未生成有效执行书，请重新发送需求或修改意见。未授权执行。"
+        message, error = _analysis_failure(exc, planner_mode)
         return decision("clarify", message,
                         {"status": "invalid", "plan": prior, "revision": revision},
-                        planning_errors=({"stage": "planning",
-                                          "code": "PLANNING_FAILED" if planner_mode else "ANALYSIS_FAILED",
-                                          "message": type(exc).__name__},))
+                        planning_errors=(error,))
     phase = "needs_clarification" if plan["questions"] else "awaiting_approval"
     return decision("clarify", render(plan), {"status": "draft", "plan": plan,
                                              "workflow": workflow(plan, phase), "revision": revision})

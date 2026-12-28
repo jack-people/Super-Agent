@@ -89,7 +89,7 @@ def send(client, payload, budget=None, *, request_bytes=None):
     except Overloaded as exc:
         if call.attempt:
             raise
-        raise SendDeferred(exc.status, exc.retry_after) from None
+        raise SendDeferred(exc.status, exc.retry_after, model_http_status=exc.model_http_status) from None
     entered = False
     try:
         with _send(call, result, client, payload, budget, request_bytes) as response:

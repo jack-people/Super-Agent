@@ -20,9 +20,10 @@ def count_event(store, name):
 
 
 class Overloaded(RuntimeError):
-    def __init__(self, status=429, retry_after=1):
+    def __init__(self, status=429, retry_after=1, *, model_http_status=None):
         super().__init__("capacity unavailable")
         self.status, self.retry_after = status, retry_after
+        self.model_http_status = model_http_status
 
 
 def operation(method, path):
@@ -173,7 +174,8 @@ class Traffic:
 
     def model_allowed(self, role):
         with self.lock:
-            return self.can_write() and self.clock() >= self.blocked.get(role, 0) and role not in self.trial
+            until, _ = self.blocked.get(role, (0, None))
+            return self.can_write() and self.clock() >= until and role not in self.trial
 
     def before_model(self, role):
         self.ensure_writable()
@@ -182,7 +184,8 @@ class Traffic:
                 role = "other"
             if not self.model_allowed(role):
                 self.count("model_paused")
-                raise Overloaded(503, max(1, ceil(self.blocked.get(role, 0) - self.clock())))
+                until, http_code = self.blocked.get(role, (0, None))
+                raise Overloaded(503, max(1, ceil(until - self.clock())), model_http_status=http_code)
             if role in self.blocked:
                 self.trial.add(role)
             return role, role in self.trial
@@ -225,7 +228,7 @@ class Traffic:
                 self.count("model_payment_required")
             if testing or http_code in (401, 402, 403, 429) or (
                     metrics["consecutive_errors"] >= self.config.model_failure_threshold):
-                self.blocked[role] = self.clock() + self.config.model_cooldown_seconds
+                self.blocked[role] = (self.clock() + self.config.model_cooldown_seconds, http_code)
 
     def snapshot(self):
         with self.lock:

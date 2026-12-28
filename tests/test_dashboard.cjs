@@ -123,6 +123,7 @@ function mountDashboard(initialAuthed, options = {}) {
       payload: JSON.stringify(payload),
       source: payload.source, external_id: payload.external_id, repository: payload.repository,
       decision: outcome.decision, task_id: outcome.task_id || null, thread_id: outcome.thread_id || null,
+      analysis_failed: outcome.analysis_failed,
       clarification_prompt: outcome.clarification_prompt || '', final_answer: outcome.final_answer || '',
       received_at: nowIso()
     });
@@ -149,6 +150,12 @@ function mountDashboard(initialAuthed, options = {}) {
       const id = 'task-' + (tasks.length + 1);
       tasks.unshift({ id, thread_id: thread.id, thread_title: thread.title, title: payload.text, actor: payload.actor, work_id: id, status: 'blocked', created_at: nowIso(), updated_at: nowIso() });
       return recordEvent(payload, { decision: 'accepted', task_id: id, thread_id: thread.id });
+    }
+    if (options.analysisFailure && !processed.length) {
+      const thread = ensureThread(payload.thread_key, payload.text, 'awaiting_clarification');
+      thread.analysis_failed = true;
+      return recordEvent(payload, {decision:'clarify', thread_id:thread.id, analysis_failed:true,
+        clarification_prompt:'模型服务返回 HTTP 402。请检查账户余额。'});
     }
     if (options.clarifyFirst) {
       let thread = threads.find(t => t.external_key === payload.thread_key);
@@ -208,7 +215,7 @@ function mountDashboard(initialAuthed, options = {}) {
     return receipt;
   }
   function eventView(entry) {
-    const { thread_id, source, external_id, repository, ...rest } = entry;
+    const { thread_id, external_id, repository, ...rest } = entry;
     return { ...rest, event_id: 'ev-' + entry.seq };
   }
   function threadDetail(thread) {
@@ -605,6 +612,28 @@ async function scenario(test, run) {
     assert.equal(page.elements.get('chat-status').textContent, '排队中');
     assert.ok(contains(page.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
     assert.equal(page.elements.get('task-list').children.length, 1);
+  });
+
+  await scenario('analysis_failure', async () => {
+    const page = mountDashboard(true, { analysisFailure: true });
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await send(page, '实现导出功能');
+    await complete(page, 2500);
+    assert.equal(get('chat-status').textContent, '分析受阻');
+    assert.ok(contains(get('task-list'), '分析受阻'));
+    assert.ok(contains(get('detail-body'), '分析受阻'));
+    assert.ok(!contains(get('detail-body'), '待补充'));
+    assert.match(get('submit-feedback').textContent, /分析受阻/);
+    assert.match(get('task-text').placeholder, /重发/);
+    assert.equal(get('waiting-count').textContent, '1');
+    const reuse = get('detail-body').querySelectorAll('.chip-btn').find(b => b.textContent === '填入原消息');
+    await reuse.click();
+    assert.equal(get('task-text').value, '实现导出功能');
+    get('task-text').value = '还在编辑';
+    await reuse.click();
+    assert.equal(get('task-text').value, '还在编辑');
+    assert.equal(page.posts.length, 1);
   });
 
   // 5. Lost POST response is recovered through the receipt endpoint without resending.

@@ -223,6 +223,8 @@ class Router:
                 result["work_id"] = work_id
             if existing["decision"] == "clarify":
                 result["clarification_prompt"] = clarification_from_plan(evaluation["plan_json"], existing["reason"])
+                if (plan.get("requirements") or {}).get("status") == "invalid":
+                    result["analysis_failed"] = True
             answer = plan.get("final_answer")
             if answer:
                 result["final_answer"] = answer
@@ -969,6 +971,8 @@ class Router:
                 out["recovery"] = recovery_payload
             if decision == "clarify":
                 out["clarification_prompt"] = clarification or question
+                if (plan_obj.get("requirements") or {}).get("status") == "invalid":
+                    out["analysis_failed"] = True
             if final_answer:
                 out["final_answer"] = final_answer
             if intake:

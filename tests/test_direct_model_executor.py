@@ -347,6 +347,79 @@ class DirectModelExecutorTests(unittest.TestCase):
             app.close()
             sandbox.close()
 
+    def test_requirement_payment_pause_and_recovery_still_needs_approval(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        with git_temporary_directory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            cfg = self._config(repo, evaluator_mode="model_gateway", executor_review_enabled=True,
+                               model_cooldown_seconds=60)
+            app = Application(root / "state", cfg, channels=[])
+            request = self.event(thread_key="manual:analysis")
+            marker = "private-error-detail"
+            rejected = HTTPError("https://example.invalid/" + marker, 402, marker, {}, BytesIO(marker.encode()))
+            reply = {"choices": [{"message": {"content": json.dumps(_draft())}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+            try:
+                app.traffic.clock = lambda: 0
+                with patch("urllib.request.urlopen", side_effect=[rejected, BytesIO(json.dumps(reply).encode())]) as send:
+                    first = app.engine.receive(request)
+                    self.assertTrue(first["analysis_failed"])
+                    self.assertEqual(first["decision"], "clarify")
+                    self.assertIn("HTTP 402", first["clarification_prompt"])
+                    self.assertIn("账户余额", first["clarification_prompt"])
+                    self.assertNotIn(marker, str(first))
+                    self.assertTrue(app.engine.receive(request)["analysis_failed"])
+                    self.assertTrue(app.store.threads(sidebar=True)[0]["analysis_failed"])
+
+                    app.traffic.clock = lambda: 32
+                    retry = dict(request, kind="comment", external_id="retry")
+                    receipt = app.inbox.accept(retry)
+                    self.assertTrue(app.inbox.run_once())
+                    blocked = app.inbox.get(receipt["receipt_id"])
+                    self.assertTrue(blocked["analysis_failed"])
+                    self.assertIn("未发出", blocked["clarification_prompt"])
+                    self.assertIn("28 秒", blocked["clarification_prompt"])
+                    self.assertIn("HTTP 402", blocked["clarification_prompt"])
+                    self.assertNotIn(marker, str(blocked))
+                    self.assertEqual(send.call_count, 1)
+                    self.assertEqual(app.store.tasks(), [])
+
+                    app.traffic.clock = lambda: 61
+                    draft = app.engine.receive(dict(retry, external_id="recovered"))
+                    self.assertEqual(send.call_count, 2)
+                    self.assertIn("确认需求 V1-", draft["clarification_prompt"])
+                    self.assertNotIn("analysis_failed", draft)
+                    self.assertFalse(app.store.threads(sidebar=True)[0]["analysis_failed"])
+                    events = app.store.thread(first["thread_id"])["events"]
+                    self.assertEqual([bool(e.get("analysis_failed")) for e in events], [True, True, False])
+                    self.assertEqual(app.store.tasks(), [])
+                    self.assertTrue(app.traffic.model_allowed("planner"))
+            finally:
+                app.close()
+
+    def test_requirement_errors_do_not_infer_status_from_arbitrary_text(self):
+        from urllib.error import HTTPError
+        from super_agent.application import requirements
+        from super_agent.infrastructure.capture import SendDeferred
+
+        cfg = self._config(Path("."), evaluator_mode="model_gateway", executor_review_enabled=True,
+                           planner_model="deepseek-v4-pro", executor_model="deepseek-v4-flash",
+                           context_management_enabled=True)
+        for exc, expected in [(HTTPError("unused", 401, "hidden", {}, None), "HTTP 401"),
+                              (SendDeferred(503, 7), "7 秒"), (TimeoutError("hidden"), "连接模型服务失败"),
+                              (ValueError("hidden HTTP 402"), "未生成有效执行书")]:
+            with self.subTest(expected=expected), patch("urllib.request.urlopen", side_effect=exc):
+                result = requirements.route(cfg, self.event(), None, "e1", "work", allow_project_context=False)
+                self.assertEqual(result.requirements["status"], "invalid")
+                self.assertIn(expected, result.clarification_prompt)
+                self.assertIn("未授权执行", result.clarification_prompt)
+                self.assertNotIn("402", result.clarification_prompt)
+                self.assertNotIn("hidden", str(result))
+
     def test_requirement_revision_survives_restart_and_cannot_enter_subscription(self):
         with git_temporary_directory() as tmp, patch("super_agent.application.requirements.analyze") as analyze:
             root = Path(tmp)

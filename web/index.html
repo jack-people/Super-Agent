@@ -74,7 +74,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .connected,.ready_for_review,.accepted,.answered,.inspection_completed{--status:var(--success);--tint:var(--success-soft)}
 .running,.queued{--status:var(--accent);--tint:var(--accent-soft)}
 .awaiting_clarification,.pausing,.paused,.blocked{--status:var(--warn);--tint:var(--warn-soft)}
-.disconnected,.failed{--status:var(--danger);--tint:var(--danger-soft)}
+.disconnected,.failed,.analysis_failed{--status:var(--danger);--tint:var(--danger-soft)}
 .status-dot,#connection:before{
   content:"";width:7px;height:7px;border-radius:50%;background:var(--status,var(--muted));flex:none;
 }
@@ -815,6 +815,7 @@ dialog::backdrop{background:#11131842}
             <option value="pausing">暂停中</option>
             <option value="paused">已暂停</option>
             <option value="awaiting_clarification">待补充</option>
+            <option value="analysis_failed">分析受阻</option>
             <option value="answered">已答复</option>
             <option value="ready_for_review">待验收</option>
             <option value="accepted">已验收</option>
@@ -1166,7 +1167,8 @@ dialog::backdrop{background:#11131842}
 'use strict';
 (() => {
   const $ = id => document.getElementById(id);
-  const labels = { paused:'已暂停', pausing:'暂停中', accepted:'已验收', queued:'排队中', running:'运行中', awaiting_clarification:'待补充', answered:'已答复', ready_for_review:'待验收', inspection_completed:'检查完成', blocked:'已阻断', failed:'失败', cancelled:'已取消' };
+  const labels = { paused:'已暂停', pausing:'暂停中', accepted:'已验收', queued:'排队中', running:'运行中', awaiting_clarification:'待补充', analysis_failed:'分析受阻', answered:'已答复', ready_for_review:'待验收', inspection_completed:'检查完成', blocked:'已阻断', failed:'失败', cancelled:'已取消' };
+  const clarificationStatus = item => item?.analysis_failed ? 'analysis_failed' : 'awaiting_clarification';
   const modeLabels = { simulation:'模拟执行', agy_cli:'Antigravity CLI', local_process:'本地进程', opensandbox:'OpenSandbox', direct_model:'直连模型' };
   const supportedModes = new Set(Object.keys(modeLabels));
   const state = {
@@ -1339,7 +1341,8 @@ dialog::backdrop{background:#11131842}
       if (state.selectedId === data.task_id) await loadDetail(data.task_id, state.sequence);
       else await selectConversation(data.task_id);
     } else if (['clarify', 'answered'].includes(decision)) {
-      $('submit-feedback').textContent = decision === 'answered' ? '已答复。' : '已发送，等待你补充信息。';
+      $('submit-feedback').textContent = decision === 'answered' ? '已答复。'
+        : data.analysis_failed ? '分析受阻，请查看对话中的原因。' : '已发送，等待你补充信息。';
       if (data.thread_id) {
         if (currentThread && currentThread.id === data.thread_id) await loadDetail(state.selectedId, state.sequence);
         else await selectConversation('thread:' + data.thread_id, item.payload);
@@ -2443,7 +2446,8 @@ dialog::backdrop{background:#11131842}
     $('cancel-task').title = '取消后不能恢复，已保存的历史记录仍可查看。';
     $('retry-task').title = '仅失败任务可重试，最多执行 ' + maxAttempts + ' 次；取消会撤销授权，需要新建请求。';
     if (state.detailBundle?.thread?.status === 'awaiting_clarification') {
-      $('task-text').placeholder = '回复当前对话，补充问题所需的信息…';
+      $('task-text').placeholder = state.detailBundle.thread_events?.at(-1)?.analysis_failed
+        ? '问题解决后，可重发原需求或修改意见…' : '回复当前对话，补充问题所需的信息…';
     } else if (task && ['paused', 'pausing'].includes(task.status)) {
       $('task-text').placeholder = '可查询进度，恢复后再补充需求…';
     } else if (task && ['queued', 'running'].includes(task.status)) {
@@ -2967,7 +2971,7 @@ dialog::backdrop{background:#11131842}
   }
 
   const activeStates = new Set(['queued','running','pausing','paused']);
-  const waitingStates = new Set(['awaiting_clarification','ready_for_review']);
+  const waitingStates = new Set(['awaiting_clarification','analysis_failed','ready_for_review']);
   function showList(filter) {
     $('search').value = '';
     $('filter').value = filter;
@@ -3033,7 +3037,7 @@ dialog::backdrop{background:#11131842}
     $('nav-active').setAttribute('aria-pressed', String(filter === 'active'));
     $('nav-waiting').setAttribute('aria-pressed', String(filter === 'waiting'));
     $('list-empty').hidden = tasks.length > 0;
-    $('empty-copy').textContent = search ? '没有匹配的对话' : filter === 'waiting' ? '暂无待补充或待验收的对话'
+    $('empty-copy').textContent = search ? '没有匹配的对话' : filter === 'waiting' ? '暂无待处理的对话'
       : filter ? '暂无符合条件的对话' : '暂无对话记录';
     $('reset-filters').hidden = !filter && !search;
     // Polls with unchanged rows must not discard keyboard focus or restart hover.
@@ -3461,7 +3465,8 @@ dialog::backdrop{background:#11131842}
       picker.replaceChildren(...options);
       picker.value = task.id;
     }
-    const status = thread?.status === 'awaiting_clarification' ? thread.status : (task?.status || thread?.status);
+    const status = thread?.status === 'awaiting_clarification'
+      ? clarificationStatus(bundle.thread_events?.at(-1)) : (task?.status || thread?.status);
     $('chat-title').textContent = title;
     $('chat-status').textContent = labels[status] || text(status);
     $('chat-status').className = 'badge ' + text(status);
@@ -3496,10 +3501,20 @@ dialog::backdrop{background:#11131842}
         if (ev.decision === 'clarify' && (ev.clarification_prompt || ev.reason)) {
           const question = node('div', undefined, 'msg-row assistant');
           const meta = node('div', undefined, 'msg-meta');
-          meta.append(node('span', 'Super-Agent'), badge('awaiting_clarification'));
+          meta.append(node('span', 'Super-Agent'), badge(clarificationStatus(ev)));
           question.append(meta, node('div', ev.clarification_prompt || ev.reason, 'msg-bubble'));
+          if (ev.analysis_failed && ev === threadEvents.at(-1) && ev.source === 'manual' &&
+              ev.actor === currentActor() && ev.text && isAuthed()) {
+            const reuse = node('button', '填入原消息', 'chip-btn');
+            reuse.type = 'button';
+            reuse.addEventListener('click', () => {
+              restoreComposer(ev);
+              $('task-text').focus();
+            });
+            question.append(reuse);
+          }
           const approval = ev.clarification_prompt?.match(/通过请回复「(确认需求 V\d+-[a-f0-9]{10})」。$/);
-          if (approval && ev === threadEvents[threadEvents.length - 1]) {
+          if (!ev.analysis_failed && approval && ev === threadEvents[threadEvents.length - 1]) {
             const confirm = node('button', '确认需求并开始执行', 'btn');
             confirm.type = 'button';
             confirm.addEventListener('click', () => {
@@ -3855,7 +3870,8 @@ dialog::backdrop{background:#11131842}
       if (revision !== listRevision) return;
       if (!status || typeof status.repository !== 'string' || !Array.isArray(list.tasks) || !Array.isArray(list.threads)) throw new Error('状态或对话列表响应格式不正确。');
       const awaiting = list.threads.filter(thread => ['awaiting_clarification', 'answered'].includes(thread.status) && !thread.has_tasks)
-        .map(thread => ({ ...thread, id:'thread:' + thread.id }));
+        .map(thread => ({ ...thread, id:'thread:' + thread.id,
+          status:thread.status === 'awaiting_clarification' ? clarificationStatus(thread) : thread.status }));
       const settingsReady = !state.status || status.authenticated !== state.status.authenticated ||
         (status.executor_task_tokens === undefined) !== (state.status.executor_task_tokens === undefined);
       const refreshModels = settingsReady || !modelSettings || status.mode !== state.status?.mode;
