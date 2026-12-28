@@ -135,7 +135,7 @@ class Repository(Protocol):
     def due_outbound_deliveries(self, now_iso: str, channel: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         ...
 
-    def complete_outbound_delivery(self, delivery_id: str) -> None:
+    def complete_outbound_delivery(self, delivery_id: str, *, external_ref: str = "") -> None:
         ...
 
     def fail_outbound_delivery(self, delivery_id: str, error: str, next_retry_at: str) -> str:

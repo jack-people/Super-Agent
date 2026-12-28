@@ -308,8 +308,7 @@ class ReportFormatter:
             project = redact_sensitive_text(payload.get("report_project") or "", max_chars=48)
             if payload.get("report_questions"):
                 card_title = f"[待补充] {project} · {version}"
-                compact = (f"请 @ 应用机器人并发送「回复 {version} 你的答案」。"
-                           "只有一份待答报告时，可直接按 1、2、的顺序作答。\n\n" + compact)
+                compact = "引用这张卡片，@ 应用机器人并直接回答，无需填写版本号。\n\n" + compact
             else:
                 card_title = f"[待确认] {project} · {version}"
                 compact = compact.removesuffix(f"如需修改，请直接回复意见。通过请回复「确认需求 {version}」。")

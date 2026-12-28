@@ -8,8 +8,9 @@ from . import requirements
 
 
 _VERSION = re.compile(r"^(?:回复\s*)?(V\d+-[a-f0-9]{10})(?:[\s：:]+|$)", re.I)
+_PROJECT = re.compile(r"^回复\s*【([^】\r\n]+)】[\s：:]*")
 _NUMBERED = re.compile(r"^1[、．)）:：]|^1\.(?!\d)")
-STALE = "未找到对应的待答报告，或报告已更新。请查看最新卡片，@ 机器人并发送「回复 版本号 答案」。"
+STALE = "未找到对应的待答报告，或报告已更新。请引用最新的待答卡片，@ 应用机器人并作答。"
 
 
 @dataclass(frozen=True)
@@ -20,20 +21,24 @@ class Target:
     owner: str
     event_id: str
     label: str
+    project_name: str
+    message_id: str
 
 
 def _open(db, config, chat):
     # Match the actual notification, not the last active project or the newest task.
     rows = db.execute(
         "SELECT d.thread_id,t.external_key,d.project_id,d.actor,d.latest_event_id,v.plan_json,"
-        "(SELECT o.payload FROM outbound_deliveries od JOIN outbox o ON o.id=od.outbox_id "
-        " WHERE od.thread_id=d.thread_id AND od.channel='feishu' AND od.milestone='clarify' "
-        " AND od.status='delivered' ORDER BY od.created_at DESC,od.id DESC LIMIT 1) AS sent "
+        "p.display_name,o.payload AS sent,od.payload_json AS delivered "
         "FROM draft_index d JOIN threads t ON t.id=d.thread_id "
         "JOIN thread_bindings b ON b.thread_id=t.id AND b.owner=d.actor AND b.project_id=d.project_id "
         "JOIN projects p ON p.id=d.project_id AND p.status='active' AND p.repository=? "
         "JOIN project_access a ON a.project_id=p.id AND a.principal=d.actor AND a.source='manual' "
         "JOIN evaluations v ON v.trigger_id=d.latest_event_id AND v.thread_id=t.id "
+        "JOIN outbound_deliveries od ON od.id=(SELECT x.id FROM outbound_deliveries x "
+        " WHERE x.thread_id=d.thread_id AND x.channel='feishu' AND x.milestone='clarify' "
+        " AND x.status='delivered' ORDER BY x.created_at DESC,x.id DESC LIMIT 1) "
+        "JOIN outbox o ON o.id=od.outbox_id "
         "WHERE d.source='manual' AND d.actor=? AND d.status='draft' AND t.status='awaiting_clarification' "
         "AND b.source='manual' AND b.scope_status='bound' AND d.latest_event_id="
         "(SELECT x.event_id FROM thread_events x WHERE x.thread_id=t.id ORDER BY x.seq DESC LIMIT 1)",
@@ -56,8 +61,10 @@ def _open(db, config, chat):
                 continue
         elif tuple(config.feishu_allowed_chats) != (chat,):
             continue
+        delivery = json.loads(row["delivered"])
         yield Target(row["thread_id"], row["external_key"], row["project_id"], row["actor"],
-                     row["latest_event_id"], requirements.label(plan))
+                     row["latest_event_id"], requirements.label(plan), row["display_name"],
+                     delivery.get("feishu_message_id", ""))
 
 
 def notification(db, config, project_id, owner, event_id, state):
@@ -85,8 +92,10 @@ def resolve(store, config, event):
         return None
     text = event["text"].strip()
     explicit = _VERSION.match(text)
-    quoted = origin[2] != event["external_id"]
-    if not (explicit or quoted or _NUMBERED.match(text)):
+    project = _PROJECT.match(text)
+    parent = event.get("feishu_parent_id") or origin[2]
+    quoted = parent != event["external_id"]
+    if not (explicit or project or quoted or _NUMBERED.match(text)):
         return None
     with store.tx(write=False) as db:
         if db.execute("SELECT 1 FROM threads WHERE external_key=?", (origin[0],)).fetchone():
@@ -95,25 +104,43 @@ def resolve(store, config, event):
                       (event["external_id"],)).fetchone():
             return None  # Preserve the router's exact-payload idempotency check.
         candidates = list(_open(db, config, origin[1]))
-    label = ""
-    if explicit:
-        label = "V" + explicit[1][1:].lower()
-        if not text[explicit.end():].strip():
-            return "请在报告版本号后填写答案。"
+    prefix = explicit or project
+    if prefix and not text[prefix.end():].strip():
+        return "请在项目名或报告版本号后填写答案。"
+    label = "V" + explicit[1][1:].lower() if explicit else ""
+    name = project[1].strip() if project else ""
+    if project and not name:
+        return "请填写完整项目名。"
     if quoted:
-        referenced = FeishuAppClient().quoted_report(origin[1], origin[2])
-        if referenced and label and referenced != label:
+        pinned = [t for t in candidates if t.message_id == parent]
+        if pinned:
+            if len(pinned) != 1:
+                return "该卡片对应多份报告，请在控制台核对。"
+            target = pinned[0]
+            if (label and target.label != label) or (name and target.project_name != name):
+                return "引用的卡片与填写的项目或版本不同，请核对后重试。"
+            return target
+        # Only legacy webhook deliveries without a receipt ID need a remote read.
+        candidates = [t for t in candidates if not t.message_id]
+        if not candidates:
+            return STALE
+        referenced = FeishuAppClient().quoted_report(origin[1], parent)
+        if not referenced:
+            return "无法核实引用的卡片。请单独 @ 应用机器人发送「回复【项目名】答案」，或在控制台回答。"
+        if label and referenced != label:
             return "引用的卡片与填写的版本号不同，请核对后重试。"
-        label = referenced or label
-        if not label:
-            return "无法核实引用的卡片。请 @ 机器人并发送「回复 版本号 答案」。"
+        label = referenced
     if label:
         candidates = [t for t in candidates if t.label == label]
+    if name:
+        candidates = [t for t in candidates if t.project_name == name]
     if len(candidates) == 1:
         return candidates[0]
     if not candidates:
         return STALE
-    return "有多份报告等待补充，请引用原卡片，或 @ 机器人并发送「回复 版本号 答案」。"
+    if name:
+        return "该项目有多份报告待答，请引用对应的应用机器人卡片，或在控制台逐一回答。"
+    return "有多份报告等待补充，请引用对应的应用机器人卡片，或单独 @ 应用机器人发送「回复【项目名】答案」。"
 
 
 def current(db, config, event, target):

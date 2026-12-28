@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from super_agent.adapters.feishu import FeishuAppClient, normalize_message
+from super_agent.adapters.channels import create_channels_from_config
+from super_agent.adapters.feishu import FeishuAppClient, FeishuRejected, normalize_message
 from super_agent.application import feishu_reports, requirements
 from super_agent.application.engine import Engine
 from super_agent.application.outbox import OutboxDispatcher
@@ -117,6 +118,92 @@ class ReportReplies(unittest.TestCase):
         self.planner.responses.append(proposal())
         result = self.engine.receive(self.incoming("回复 " + other + " 文本", "om_second"))
         self.assertEqual(result["thread_id"], second)
+
+    def test_app_receipt_routes_direct_parent_without_reading_messages(self):
+        channel, = create_channels_from_config(self.cfg)
+        self.outbox = OutboxDispatcher(self.store, config=self.cfg, channels=[channel])
+        client = channel.report_client
+        with patch.object(client, "_access_token", return_value=""), \
+                patch.object(client, "_post", side_effect=[
+                    {"data": {"message_id": "om_card_a"}}, {"data": {"message_id": "om_card_b"}},
+                ]) as post, patch.object(channel, "send_request") as hook:
+            web, first, _ = self.draft("First")
+            _, second, other = self.draft("Second")
+            hook.assert_not_called()
+            args = post.call_args_list[0].args
+            self.assertEqual(args[0], "im/v1/messages?receive_id_type=chat_id")
+            self.assertEqual(args[1]["receive_id"], "oc_team")
+            self.assertIn("引用这张卡片", args[1]["content"])
+            self.assertNotEqual(args[1]["uuid"], post.call_args_list[1].args[1]["uuid"])
+        # No in-memory cache or API token is available to the new router.
+        engine = Engine(self.store, self.cfg)
+        engine.router.planner = self.planner
+        with patch.object(FeishuAppClient, "quoted_report") as read:
+            conflict = engine.receive(self.incoming("回复 " + other + " 文本", "om_conflict", "om_card_a"))
+            self.assertIn("不同", conflict["final_answer"])
+            data = message("om_answer", "om_card_b")
+            data["event"]["message"]["parent_id"] = "om_card_a"
+            event = dict(normalize_message(data, self.cfg), text="使用表格")
+            self.planner.responses.append(proposal())
+            result = engine.receive(event)
+            self.assertEqual(result["thread_id"], first)
+            self.assertEqual(result["project_id"], web["project_id"])
+            self.assertTrue(engine.receive(event)["duplicate"])
+            stale = engine.receive(self.incoming("另一个回答", "om_stale", "om_card_a"))
+            self.assertIn("已更新", stale["final_answer"])
+            self.assertIsNone(stale["thread_id"])
+            self.assertEqual(len(self.store.thread(second)["events"]), 1)
+            self.planner.responses.append(proposal())
+            self.assertEqual(engine.receive(self.incoming("表格", "om_two", "om_card_b"))["thread_id"], second)
+            read.assert_not_called()
+
+    def test_policy_denial_falls_back_to_webhook_and_unique_project(self):
+        channel, = create_channels_from_config(self.cfg)
+        channel.url = "https://example.invalid/hook"
+        self.outbox = OutboxDispatcher(self.store, config=self.cfg, channels=[channel])
+        with patch.object(channel.report_client, "_access_token", side_effect=FeishuRejected("Feishu API code 21001")), \
+                patch.object(channel, "send_request", return_value=(200, '{"code":0,"data":{}}')) as hook:
+            _, first, _ = self.draft("First")
+            _, second, _ = self.draft("Second")
+            self.assertEqual(hook.call_count, 2)
+            text = json.loads(hook.call_args.args[2])["card"]["elements"][0]["content"]
+            self.assertIn("回复【项目名】", text)
+            self.assertIn("格式", text)
+        with patch.object(FeishuAppClient, "quoted_report", return_value=None):
+            failed = self.engine.receive(self.incoming("用表格", "om_quote", "om_unverified"))
+        self.assertIsNone(failed["thread_id"])
+        self.assertIn("回复【项目名】", failed["final_answer"])
+        unknown = self.engine.receive(self.incoming("回复【Third】用表格", "om_missing"))
+        self.assertIsNone(unknown["thread_id"])
+        self.planner.responses.append(proposal())
+        result = self.engine.receive(self.incoming("回复【First】用表格", "om_choose"))
+        self.assertEqual(result["thread_id"], first)
+        self.assertEqual(len(self.store.thread(second)["events"]), 1)
+
+    def test_webhook_receipt_id_is_used_when_available(self):
+        channel, = create_channels_from_config(self.cfg)
+        channel.url = "https://example.invalid/hook"
+        self.outbox = OutboxDispatcher(self.store, config=self.cfg, channels=[channel])
+        with patch.object(channel.report_client, "_access_token", return_value=""), \
+                patch.object(channel.report_client, "_post", side_effect=FeishuRejected("Feishu HTTP 403")), \
+                patch.object(channel, "send_request", return_value=(200, '{"code":0,"data":{"message_id":"om_hook"}}')):
+            _, thread, _ = self.draft("Hook")
+        with patch.object(FeishuAppClient, "quoted_report") as read:
+            self.planner.responses.append(proposal())
+            result = self.engine.receive(self.incoming("用表格", "om_answer", "om_hook"))
+            self.assertEqual(result["thread_id"], thread)
+            read.assert_not_called()
+
+    def test_uncertain_app_send_never_immediately_sends_second_card(self):
+        channel, = create_channels_from_config(self.cfg)
+        self.outbox = OutboxDispatcher(self.store, config=self.cfg, channels=[channel])
+        with patch.object(channel.report_client, "_access_token", return_value=""), \
+                patch.object(channel.report_client, "_post", side_effect=TimeoutError), \
+                patch.object(channel, "send_request") as hook:
+            _, _, version = self.draft("Timeout")
+            hook.assert_not_called()
+        self.assertEqual(feishu_reports.resolve(self.store, self.cfg, self.incoming("回复 " + version + " 用表格")),
+                         feishu_reports.STALE)
 
     def test_scope_and_completed_delivery_required(self):
         web, _, version = self.draft("Pending", deliver=False)

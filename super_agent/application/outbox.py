@@ -60,6 +60,11 @@ class OutboxDispatcher:
 
         for channel in self.channels:
             dedupe_key = f"{channel.name}:{decision.dedupe_scope}"
+            encoded = encoded_envelope
+            if (channel.name == "feishu" and decision.milestone == "clarify"
+                    and payload.get("report_questions") and payload.get("report_chat")):
+                # Only the Feishu transport needs the private destination.
+                encoded = json.dumps({**envelope, "report_chat": payload["report_chat"]}, ensure_ascii=False)
             self.store.enqueue_outbound_delivery(
                 outbox_id=event["id"],
                 ticket_id=decision.ticket_id,
@@ -67,7 +72,7 @@ class OutboxDispatcher:
                 channel=channel.name,
                 milestone=decision.milestone,
                 dedupe_key=dedupe_key,
-                payload_json=encoded_envelope,
+                payload_json=encoded,
                 rendered_body=rendered,
                 status=initial_status,
                 max_attempts=self.max_attempts,
@@ -112,7 +117,10 @@ class OutboxDispatcher:
                 self._record_failure(item, type(exc).__name__)
                 continue
             if receipt.delivered:
-                self.store.complete_outbound_delivery(item["id"])
+                if item["channel"] == "feishu" and item["milestone"] == "clarify" and receipt.external_ref:
+                    self.store.complete_outbound_delivery(item["id"], external_ref=receipt.external_ref)
+                else:
+                    self.store.complete_outbound_delivery(item["id"])
                 sent += 1
             else:
                 self._record_failure(item, receipt.detail or "channel returned delivered=False")

@@ -95,6 +95,7 @@ class Receipt(Decision):
 class FeishuEvent(ManualEvent):
     source: Literal["feishu"]
     thread_key: str = Field(min_length=1, max_length=300)
+    feishu_parent_id: str | None = Field(default=None, pattern=r"^om_[A-Za-z0-9_-]{1,157}$")
 
 
 class GitHubEvent(StrictModel):

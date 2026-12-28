@@ -41,6 +41,12 @@ def validate_event(data):
         if not isinstance(thread_key, str) or not thread_key.strip() or len(thread_key) > 300:
             raise UserError("thread_key must be a non-empty string of at most 300 characters")
         result["thread_key"] = thread_key.strip()
+    if data.get("feishu_parent_id") is not None:
+        parent = data["feishu_parent_id"]
+        if (data["source"] != "feishu" or not isinstance(parent, str)
+                or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,157}", parent)):
+            raise UserError("invalid Feishu parent message ID")
+        result["feishu_parent_id"] = parent
     for optional_bool in ("read_only", "untrusted_fork", "review_changes_requested"):
         if optional_bool in data and data[optional_bool] is not None:
             if type(data[optional_bool]) is not bool:

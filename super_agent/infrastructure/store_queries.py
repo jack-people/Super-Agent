@@ -405,7 +405,7 @@ class StoreQueries:
                 )
             return [dict(r) for r in rows]
 
-    def complete_outbound_delivery(self, delivery_id):
+    def complete_outbound_delivery(self, delivery_id, *, external_ref=""):
         stamp = now()
         with self.tx() as db:
             updated = db.execute(
@@ -414,6 +414,16 @@ class StoreQueries:
                 (stamp, delivery_id, "sending" if getattr(self, "coordinator", None) else "pending"),
             )
             if updated.rowcount:
+                if re.fullmatch(r"om_[A-Za-z0-9_-]{1,157}", external_ref):
+                    # Keep the message ID and the successful delivery in one transaction.
+                    row = db.execute("SELECT payload_json FROM outbound_deliveries "
+                                     "WHERE id=? AND channel='feishu' AND milestone='clarify'",
+                                     (delivery_id,)).fetchone()
+                    if row:
+                        payload = json.loads(row["payload_json"])
+                        payload["feishu_message_id"] = external_ref
+                        db.execute("UPDATE outbound_deliveries SET payload_json=? WHERE id=?",
+                                   (json.dumps(payload, ensure_ascii=False), delivery_id))
                 journal.delivery(db, delivery_id, "confirmed")
 
     def fail_outbound_delivery(self, delivery_id, error, next_retry_at):

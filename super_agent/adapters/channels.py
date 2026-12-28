@@ -197,20 +197,34 @@ class FeishuNotificationChannel(WebhookNotificationChannel):
 
     name = "feishu"
 
-    def __init__(self, webhook_url: str = "", secret: str = "", timeout: float = 10.0):
+    def __init__(self, webhook_url: str = "", secret: str = "", timeout: float = 10.0, *, report_chat=""):
         super().__init__(
             url=webhook_url or os.environ.get("SUPER_AGENT_FEISHU_WEBHOOK_URL", "").strip(),
             secret=secret or os.environ.get("SUPER_AGENT_FEISHU_WEBHOOK_SECRET", "").strip(),
             timeout=timeout,
         )
+        self.report_chat = report_chat
+        if report_chat:
+            from .feishu import FeishuAppClient
+            self.report_client = FeishuAppClient()
 
     def deliver(self, delivery: dict[str, Any]) -> DeliveryReceipt:
+        payload = json.loads(delivery.get("payload_json") or "{}")
+        card = payload.get("feishu_card") or {}
+        if self.report_chat and payload.get("report_chat") == self.report_chat:
+            ref = self.report_client.send_report(self.report_chat, card, delivery["dedupe_key"])
+            if ref is not None:
+                return DeliveryReceipt(delivered=True, external_ref=ref)
+            # Webhook success normally returns no ID. Give a usable offline alternative.
+            content = card["elements"][0]["content"]
+            card["elements"][0]["content"] = (
+                "请 @ 应用机器人。仅一份待答时以「1、」开头作答，多项目可发送「回复【项目名】答案」。"
+                "\n\n" + content.partition("\n\n")[2])
         if not self.url:
             raise RuntimeError(f"SUPER_AGENT_FEISHU_WEBHOOK_URL is not configured for {self.name}")
-        payload = json.loads(delivery.get("payload_json") or "{}")
         body_obj: dict[str, Any] = {
             "msg_type": "interactive",
-            "card": payload.get("feishu_card") or {},
+            "card": card,
         }
         if self.secret:
             ts = str(int(time.time()))
@@ -226,6 +240,9 @@ class FeishuNotificationChannel(WebhookNotificationChannel):
                     code = parsed.get("code", parsed.get("StatusCode", 0))
                     if code not in (0, None):
                         return DeliveryReceipt(delivered=False, detail=f"Feishu error code {code}: {resp_body[:200]}")
+                    data = parsed.get("data")
+                    if isinstance(data, dict) and isinstance(data.get("message_id"), str):
+                        return DeliveryReceipt(delivered=True, external_ref=data["message_id"])
             except ValueError:
                 pass
             return DeliveryReceipt(delivered=True, external_ref=f"feishu:{status}", detail=resp_body[:200])
@@ -247,7 +264,9 @@ def create_channels_from_config(config, state_dir: Path | None = None) -> list[A
         "local_sink": lambda: LocalSinkChannel(state_dir),
         "github": lambda: GitHubNotificationChannel(api_base=api_base, timeout=timeout, token_env=token_env),
         "github_stub": lambda: GitHubCommentChannelTemplate(api_base=api_base, timeout=timeout, token_env=token_env),
-        "feishu": lambda: FeishuNotificationChannel(timeout=timeout),
+        "feishu": lambda: FeishuNotificationChannel(
+            timeout=timeout, report_chat=next(iter(getattr(config, "feishu_report_replies", {}).values()), "")
+            if getattr(config, "feishu_enabled", False) else ""),
         "feishu_app": FeishuAppChannel,
         "feishu_stub": lambda: FeishuCardChannelTemplate(timeout=timeout),
         "webhook": lambda: WebhookNotificationChannel(timeout=timeout),

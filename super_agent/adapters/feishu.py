@@ -42,8 +42,11 @@ def normalize_message(data, config):
     if message.get("message_type") != "text":
         return None
     mid = message.get("message_id")
-    root = message.get("root_id") or message.get("parent_id") or mid
+    parent = message.get("parent_id")
+    root = message.get("root_id") or parent or mid
     if not all(isinstance(value, str) and _ID.fullmatch(value) for value in (mid, root)):
+        return None
+    if parent and (not isinstance(parent, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,157}", parent)):
         return None
     if not mid.startswith("om_") or not root.startswith("om_"):
         return None
@@ -74,7 +77,12 @@ def normalize_message(data, config):
         "source": "feishu", "external_id": mid, "repository": config.repository,
         "actor": actor, "kind": "comment" if root != mid else "issue",
         "thread_key": f"feishu:{chat}:{root}", "text": text, "addressed": True,
+        **({"feishu_parent_id": parent} if parent and parent != root else {}),
     }
+
+
+class FeishuRejected(RuntimeError):
+    """Feishu explicitly declined a request, as opposed to an unknown send outcome."""
 
 
 class FeishuAppClient:
@@ -102,10 +110,14 @@ class FeishuAppClient:
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
+            if status in (400, 401, 403, 404):
+                raise FeishuRejected(f"Feishu HTTP {status}") from None
             raise RuntimeError(f"Feishu HTTP {status}") from None
         if not isinstance(data, dict) or data.get("code") != 0:
             code = data.get("code") if isinstance(data, dict) else "invalid_response"
-            raise RuntimeError(f"Feishu API code {code}")
+            if isinstance(code, int) and code != 0:
+                raise FeishuRejected(f"Feishu API code {code}")
+            raise RuntimeError("Invalid Feishu response")
         return data
 
     def _access_token(self):
@@ -132,6 +144,25 @@ class FeishuAppClient:
         except RuntimeError:
             self.expires = 0
             raise
+
+    def send_report(self, chat_id, card, dedupe_key):
+        """Return None only when no card was sent. Never double-send after a timeout."""
+        try:
+            token = self._access_token()
+        except (UserError, RuntimeError, OSError, ValueError, KeyError):
+            return None
+        try:
+            result = self._post("im/v1/messages?receive_id_type=chat_id", {
+                "receive_id": chat_id,
+                "msg_type": "interactive",
+                "content": json.dumps(card, ensure_ascii=False),
+                "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, dedupe_key)),
+            }, token)
+        except FeishuRejected:
+            self.expires = 0
+            return None
+        data = result.get("data")
+        return data["message_id"] if isinstance(data, dict) and isinstance(data.get("message_id"), str) else ""
 
     def quoted_report(self, chat_id, message_id):
         """Read only the referenced bot card. No history enumeration or content persistence."""
