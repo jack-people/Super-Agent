@@ -274,7 +274,10 @@ class Dispatcher:
                 task["previous_snapshot_digest"] = str(source_anchor.get("snapshot_sha256") or "")
                 original_goal = (work["goal"] if work else source_row["text"])[:1500]
                 router_plan = f"Resume the selected task: {source_row['title']}\nOriginal request:\n{original_goal}\n{router_plan}".strip()
-            elif eval_row and eval_row["decision"] != "reopened":
+            elif task.get("project_id") or (eval_row and eval_row["decision"] != "reopened"):
+                # A newly approved revision can reopen the conversation without authorizing
+                # a cross-ticket restore. Bound tasks start at their own pinned commit unless
+                # a verified resume source above or their own checkpoint below supplies files.
                 prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
             if parent_conv_id != initial_parent:
                 db.execute("UPDATE assignments SET parent_conversation_id=? WHERE id=?", (parent_conv_id, assignment_id))

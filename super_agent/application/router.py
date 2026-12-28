@@ -421,7 +421,7 @@ class Router:
                     else:
                         transfer = False
                 if transfer and intent == "restart" and not has_draft:
-                    transfer = False
+                    transfer = requirements.restart_request(event)
                 if (needs_context and not controls and target is None and not (project_denied or key_conflict)
                         and (intent == "resume" or event.get("choice_id") or event.get("target_task_id"))):
                     recovery_decision = resolve_recovery(
@@ -484,7 +484,7 @@ class Router:
                         ctx = models.current()
                         prior = eff_prev if eff_prev and eff_prev.get("status") == "draft" and intent not in (
                             "fresh", "restart") else {}
-                        choice = prior.get("execution_model")
+                        choice = prior.get("execution_model") or state.get("execution_model")
                         if not choice or event.get("executor_provider") not in (None, choice["provider"]):
                             choice = ctx.choose("executor", event.get("executor_provider"))
                         state["execution_model"] = choice

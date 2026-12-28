@@ -111,6 +111,68 @@ class AuthorizationChainTests(unittest.TestCase):
             db.execute("UPDATE evaluations SET plan_json=? WHERE id=?",
                        (json.dumps(plan, ensure_ascii=False), row["id"]))
 
+    def test_approved_project_revision_uses_its_fixed_baseline_on_claim_and_retry(self):
+        from super_agent.application.engine import Engine
+        from super_agent.infrastructure.sqlite_store import Store
+        from tests.test_execution_book import StubPlanner, proposal, v2_config
+
+        for changed in (True, False):
+            with self.subTest(changed_baseline=changed):
+                root = self._temp()
+                source = root / "source"
+                source.mkdir()
+                (source / "app.txt").write_text("start", encoding="utf-8")
+                state = root / "state"
+                state.mkdir()
+                cfg = v2_config(workspace_root=str(root / "workers"), workspace_mode="isolated")
+                store = Store(state / "state.sqlite")
+                self.addCleanup(store.close)
+                store.local_state_dir = state
+                project = ProjectService(store, cfg, state).register_local_project(
+                    repository=cfg.repository, owner="local-user", source="manual",
+                    display_name="Example", root_ref=str(source))
+                engine = Engine(store, cfg)
+                engine.router.planner = StubPlanner([proposal(), proposal()])
+                runner = self._runner(root)
+
+                def approve(key, request):
+                    event = self._event(key, request, project["id"], "web:revise")
+                    draft = engine.receive(event)
+                    report = store.thread(draft["thread_id"])["events"][-1]["requirement_report"]
+                    return engine.receive(dict(event, external_id=key + "-ok", text="确认需求 " + report["label"]))
+
+                first = approve("first", "实现网页消息发送")
+                original = engine.claim()
+                tree, branch = runner._prepare_worktree(original, root / "first")
+                (tree / "app.txt").write_text("prior delivery", encoding="utf-8")
+                snap = runner.snapshot_store.capture(
+                    tree, "git", ticket_id=original["id"], attempt=1, project_id=project["id"],
+                    binding_version=original["binding_version"], base_commit=original["base_commit"])
+                result = dict(worktree=str(tree), branch=branch, changed_files=["app.txt"],
+                              snapshot_id=snap["snapshot_id"], snapshot_sha256=snap["sha256"])
+                engine.finish_managed(first["task_id"], "ready_for_review", result=json.dumps(result))
+                if changed:
+                    (source / "app.txt").write_text("updated locally", encoding="utf-8")
+                expected = (source / "app.txt").read_bytes()
+                revision = approve("revision", "加入发送后继续输入功能")
+                self.assertEqual(revision["decision"], "reopened")
+                self.assertEqual(first["thread_id"], revision["thread_id"])
+                self.assertEqual(store.thread(first["thread_id"])["thread"]["last_snapshot_id"], snap["snapshot_id"])
+                (source / "app.txt").write_text("after approval", encoding="utf-8")
+                for attempt in (1, 2):
+                    claimed = engine.claim()
+                    self.assertEqual(claimed["id"], revision["task_id"])
+                    self.assertEqual(claimed["attempt"], attempt)
+                    self.assertEqual(original["base_commit"] != claimed["base_commit"], changed)
+                    self.assertFalse(claimed["resume_required"])
+                    checkout, _ = runner._prepare_worktree(claimed, root / f"revision-{attempt}")
+                    self.assertEqual((checkout / "app.txt").read_bytes(), expected)
+                    for field in ("previous_branch", "previous_worktree", "previous_snapshot_id"):
+                        self.assertIsNone(claimed[field])
+                    if attempt == 1:
+                        engine.finish_managed(claimed["id"], "failed", error="test retry")
+                        engine.retry(claimed["id"])
+
     def test_w2_router_dispatcher_chain_a_to_b_and_b_checkpoint_switch(self):
         root = self._temp()
         app, cfg, repo, base, project = self._setup(root)

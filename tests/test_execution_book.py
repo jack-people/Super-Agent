@@ -405,6 +405,48 @@ class RouterPriorityTests(unittest.TestCase):
             tasks = db.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
         self.assertEqual(tasks, 0, "pending clarification must not create a write task")
 
+    def test_restart_approved_requirements_creates_a_fresh_unapproved_copy(self):
+        _, first = self.confirm_and_claim()
+        self.engine.finish_managed(first["id"], "failed", error="setup failed")
+        plan = first["requirements"]["plan"]
+        before = len(self.planner.calls)
+        restart = self.send("按原需求重新开始")
+        self.assertEqual(restart["decision"], "clarify")
+        self.assertIsNone(restart["task_id"])
+        self.assertIsNone(self.engine.claim())
+        self.assertEqual(len(self.planner.calls), before)
+        report = self.store.thread(first["thread_id"])["events"][-1]["requirement_report"]
+        self.assertNotEqual(report["label"], book.label(plan))
+        self.assertIsNone(self.send("确认需求 " + book.label(plan))["task_id"])
+        second = self.send("确认需求 " + report["label"])
+        task = self.engine.claim()
+        self.assertEqual(second["task_id"], task["id"])
+        self.assertNotEqual(first["id"], task["id"])
+        self.assertEqual(first["execution_model"], task["execution_model"])
+        self.assertEqual(task["attempt"], 1)
+        self.assertFalse(task["resume_required"])
+        for key in plan.keys() - {"version", "number", "source_hash"}:
+            self.assertEqual(task["requirements"]["plan"][key], plan[key])
+        self.assertEqual(self.store.task(first["id"])["task"]["status"], "failed")
+
+    def test_restart_v1_requires_valid_previous_approval_and_new_confirmation(self):
+        cfg = v2_config(planner_model="")
+        event = dict(source="manual", text="按原需求重新开始", kind="comment", addressed=True)
+        plan = requirements.report(dict(goal="导出", current="已有数据", scope="本地", delivery="文件",
+            questions=[], requirements=[dict(text="导出", criteria=[
+                dict(method="test", verify="点击导出", expected="文件可读")])]), 5, "old")
+        original = dict(status="approved", plan=plan, reply="确认需求 " + requirements.label(plan))
+        for previous in (None, dict(original, reply="确认"), dict(original, plan=dict(plan, goal="changed"))):
+            denied = requirements.route(cfg, event, previous, "new", "work")
+            self.assertEqual(denied.decision, "answered")
+        draft = requirements.route(cfg, event, original, "new", "work").requirements
+        self.assertIsNone(requirements.approved(draft))
+        self.assertEqual(draft["plan"]["number"], 6)
+        self.assertEqual(plan["number"], 5)
+        approved = requirements.route(cfg, dict(event, text="确认需求 " + requirements.label(draft["plan"])),
+                                      draft, "approve", "work")
+        self.assertEqual(requirements.approved(approved.requirements)["criteria"], plan["criteria"])
+
     def test_closed_subscription_supplement_is_not_broadcast(self):
         approved, claimed = self.confirm_and_claim("web:closed")
         self.engine.finish_managed(approved["task_id"], "ready_for_review",

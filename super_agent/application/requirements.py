@@ -297,6 +297,11 @@ def _analysis_failure(exc, planner_mode):
     return f"{stage}受阻。{message}服务恢复后请重发原需求或修改意见。未授权执行。", error
 
 
+def restart_request(event):
+    return (event.get("source") == "manual" and event["text"].strip() == "按原需求重新开始"
+            and not event.get("read_only") and not event.get("target_task_id"))
+
+
 def route(config, event, previous, event_id, intent, *, planner=None, allow_project_context=True):
     planner_mode = v2_enabled(config)
     model_name = PLANNER_NAME if planner_mode else MODEL_NAME
@@ -312,6 +317,18 @@ def route(config, event, previous, event_id, intent, *, planner=None, allow_proj
     prior = previous.get("plan") if previous else None
     if not event["addressed"] or event["kind"] == "ci":
         return decision("ignored")
+    if restart_request(event) and not draft:
+        # Copy only verified requirements. A new event and version require a new
+        # confirmation, with fresh workflow state and no previous execution grant.
+        if not consistent(prior) or not approved(previous):
+            return decision("answered", "当前对话没有可重新提交的已确认需求。请先提交需求。")
+        plan = dict(prior, number=prior["number"] + 1, source_hash=digest(event_id))
+        plan["version"] = book.plan_digest(plan)
+        return decision("clarify", render(plan), {
+            "status": "draft", "plan": plan, "revision": True,
+            "workflow": workflow(plan, "awaiting_approval"),
+            "execution_model": previous.get("execution_model"),
+        })
     if draft and text in ("取消", "取消需求", "取消任务"):
         return decision("answered", "已取消待确认的需求。", {"status": "cancelled"})
     if intent == "resume" and draft:

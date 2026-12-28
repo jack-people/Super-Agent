@@ -594,6 +594,19 @@ class DirectModelExecutor(OpenSandboxExecutor):
         jit_enabled = bool(getattr(self.config, "context_management_enabled", False))
         jit_manager = None
         resume_plan: dict[str, Any] = {"status": "disabled"}
+        prepared = None
+
+        def prepare_worktree():
+            mark_timing("worktree_start")
+            try:
+                checkout = self._prepare_worktree(task, workspace)
+            except (OSError, ValueError, RuntimeError) as exc:
+                if self.config.cross_node_enabled and (task.get("resume_required") or resume_plan.get("status") == "resumed"):
+                    raise SharedCheckpointError("shared_workspace_restore_blocked") from exc
+                raise
+            mark_timing("worktree_ready")
+            return checkout
+
         if jit_enabled:
             state_dir = workspace.parent.parent
             store = self.context_store
@@ -614,6 +627,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
             resume_status = str(resumed.get("status") or "")
             if resume_status == "no_checkpoint":
                 if store.get_state(task["id"]) is None:
+                    # A failed checkout must not leave a new context and lease that
+                    # turn an ordinary retry into a takeover. Existing contexts still
+                    # require the original lease checks before any workspace changes.
+                    prepared = prepare_worktree()
                     wave = int(task.get("continuation_wave") or 0)
                     required_checks = task.get("required_checks")
                     if required_checks is None:
@@ -667,18 +684,16 @@ class DirectModelExecutor(OpenSandboxExecutor):
         tracked = managed and bool(task.get("requirements"))
         if tracked:
             workflow.bind(jit_manager, task["requirements"])
-        mark_timing("worktree_start")
-        try:
-            repo_worktree, branch = self._prepare_worktree(task, workspace)
-            mark_timing("worktree_ready")
-            if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
+        repo_worktree, branch = prepared if prepared is not None else prepare_worktree()
+        if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
+            try:
                 resume_plan["checkpoint"] = self._restore_resume_state(
                     jit_manager, repo_worktree, task,
                     checkpoint=None if resume_plan.get("no_checkpoint") else resume_plan.get("checkpoint"))
-        except (OSError, ValueError, RuntimeError) as exc:
-            if self.config.cross_node_enabled and (task.get("resume_required") or resume_plan.get("status") == "resumed"):
-                raise SharedCheckpointError("shared_workspace_restore_blocked") from exc
-            raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                if self.config.cross_node_enabled:
+                    raise SharedCheckpointError("shared_workspace_restore_blocked") from exc
+                raise
         user_prompt = self._build_prompt(task, workspace=workspace)
         if self.config.executor_review_enabled:
             (workspace / "acceptance.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2),

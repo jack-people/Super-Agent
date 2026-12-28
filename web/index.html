@@ -4356,7 +4356,15 @@ dialog::backdrop{background:#11131842}
       agentBubble.append(node('div', task.status === 'queued' ? '任务已进入调度队列，等待 Worker 认领执行…' : 'Worker 正在处理该任务…'));
     }
 
-    if (task.error != null && task.error !== '') {
+    const snapshotMismatch = /workspace snapshot ownership mismatch \((base_commit|ticket_id)\)/.exec(task.error || '');
+    const takeoverBlocked = String(task.error || '').includes('context_resume_blocked[takeover_disabled]');
+    if (snapshotMismatch) {
+      const why = snapshotMismatch[1] === 'base_commit'
+        ? '快照与本轮确认的代码版本不一致。' : '快照属于另一项任务。';
+      agentBubble.append(node('div', why + '系统已停止恢复，避免覆盖当前文件。请核对项目和任务轮次，确认后再重试。', 'pre err'));
+    } else if (takeoverBlocked) {
+      agentBubble.append(node('div', '上一次执行留下了上下文，当前设置禁止其他执行实例接管。请先核对已完成的操作。如需重新执行，请在原对话发送「按原需求重新开始」并核对新报告。', 'pre err'));
+    } else if (task.error != null && task.error !== '') {
       agentBubble.append(node('div', task.error, 'pre err'));
     }
 
@@ -4372,6 +4380,9 @@ dialog::backdrop{background:#11131842}
       ['更新时间', date(task.updated_at)],
       ['工作目录', task.workspace],
     ];
+    if ((snapshotMismatch || takeoverBlocked) && !logs.some(log => String(log.message).includes(task.error))) {
+      rows.push(['原始错误', task.error]);
+    }
     if (bundle && bundle.mandate && Array.isArray(bundle.mandate.permissions)) {
       rows.push(['Mandate', bundle.mandate.permissions.join(', ')]);
     }

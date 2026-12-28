@@ -566,6 +566,47 @@ class DirectModelExecutorTests(unittest.TestCase):
                 app.close()
                 sandbox.close()
 
+    def test_worktree_failure_leaves_no_context_owner_and_retry_can_run(self):
+        with git_temporary_directory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            return_value=_verdict(_judgment(ref="file:notes.md")),
+        ):
+            root = Path(tmp)
+            _init_git_repo(root / "repo")
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
+                               context_management_enabled=True, context_takeover_enabled=False, max_attempts=2)
+            app = Application(root / "state", cfg)
+            sandbox = LocalSandboxClient()
+            executor = app.workers.executor
+            try:
+                if getattr(executor, "client", None):
+                    executor.client.close()
+                executor.client = sandbox
+                executor.chat_client = FakeChatClient([
+                    _reply_tool(("write_file", {"path": "notes.md", "content": "v2"})), _reply_text("submit"),
+                ])
+                event = self.event(thread_key="test:retry")
+                with patch("super_agent.application.requirements.analyze", return_value=_draft()):
+                    draft = app.engine.receive(event)
+                reply = draft["clarification_prompt"].split("「")[-1].split("」")[0]
+                task_id = app.engine.receive(dict(event, external_id="approve", text=reply))["task_id"]
+                with patch.object(executor, "_prepare_worktree", side_effect=UserError("worktree unavailable")):
+                    with self.assertRaisesRegex(UserError, "worktree unavailable"):
+                        app.workers.execute(app.engine.claim(worker_id="first"))
+                app.engine.finish_managed(task_id, "failed", error="worktree unavailable")
+                self.assertEqual(app.store.task(task_id)["task"]["status"], "failed")
+                self.assertIsNone(executor.context_store.get_state(task_id))
+                self.assertFalse(executor.chat_client.requests)
+                app.engine.retry(task_id)
+                retried = app.engine.claim(worker_id="second")
+                self.assertEqual(retried["attempt"], 2)
+                app.workers.execute(retried)
+                task = app.store.task(task_id)["task"]
+                self.assertEqual(task["status"], "ready_for_review", task.get("error"))
+            finally:
+                app.close()
+                sandbox.close()
+
     def test_approved_workflow_in_every_context_and_revision(self):
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",

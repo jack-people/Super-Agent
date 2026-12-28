@@ -1286,6 +1286,29 @@ async function scenario(test, run) {
     assert.equal(page.elements.get('project-select').value, 'proj-local');
   });
 
+  await scenario('snapshot ownership errors explain the stop and retain the original log', async () => {
+    for (const [field, reason] of [['base_commit', '快照与本轮确认的代码版本不一致'], ['ticket_id', '快照属于另一项任务']]) {
+      const error = 'UserError: workspace snapshot ownership mismatch (' + field + ') for snap-example';
+      const page = mountDashboard(true, { initialTasks: [
+        {id:'failed-snapshot', title:'修改导出', status:'failed', attempt:1, error}
+      ] });
+      await page.settle();
+      await page.elements.get('task-list').querySelector('.conv-item').click();
+      const body = page.elements.get('detail-body');
+      assert.ok(contains(body, reason + '。系统已停止恢复，避免覆盖当前文件。请核对项目和任务轮次，确认后再重试。'));
+      assert.ok(contains(body.querySelector('.exec-details'), error));
+    }
+    const error = 'RuntimeError: context_resume_blocked[takeover_disabled]';
+    const page = mountDashboard(true, { initialTasks: [
+      {id:'failed-context', title:'原任务', status:'failed', attempt:2, error}
+    ] });
+    await page.settle();
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    const body = page.elements.get('detail-body');
+    assert.match(body.querySelector('.err').textContent, /按原需求重新开始/);
+    assert.ok(contains(body.querySelector('.exec-details'), error));
+  });
+
   // Navigation uses the latest round, and shortcuts only add editable text.
   await scenario('navigation', async () => {
     const page = mountDashboard(true, { initialTasks: [
