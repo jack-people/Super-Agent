@@ -246,8 +246,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     q = query.get("q", [None])[0]
                     self.send(200, {"memories": app.memory.list(status=status_filter, query=q)})
                 elif path == "/api/sidebar":
-                    self.send(200, {"tasks": app.with_token_usage(app.store.tasks(sidebar=True)),
-                                    "threads": app.store.threads(sidebar=True)})
+                    self.send(200, queries.sidebar(app, self.local_dashboard("/api/status") or self.is_authenticated()))
                 elif path == "/api/tasks":
                     self.send(200, {"tasks": app.with_token_usage(app.store.tasks())})
                 elif path == "/api/events":

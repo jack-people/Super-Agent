@@ -69,6 +69,7 @@ function mountDashboard(initialAuthed, options = {}) {
   });
   elements.get('submit-task').textContent = html.match(/<button id="submit-task"[^>]*>([^<]*)</)[1];
   const status = {
+    dashboard_actor:options.viewer || '',
     repository: 'example/demo', allowed_actors: options.actors || ['local-user'], mode: 'simulation',
     executor_modes: ['opensandbox', 'simulation'], database_backend: 'postgresql', workers: 2,
     auto_accept: false, max_attempts: 5, authenticated: initialAuthed, executor_task_tokens: 0,
@@ -243,6 +244,7 @@ function mountDashboard(initialAuthed, options = {}) {
 
   async function fetch(url, fetchOptions = {}) {
     if (options.requests) options.requests.push(url);
+    if (url === '/api/dependencies') return result(options.dependencies);
     if (url === '/api/settings/skills' && options.skills) {
       if (fetchOptions.body) {
         const payload = JSON.parse(fetchOptions.body);
@@ -262,6 +264,8 @@ function mountDashboard(initialAuthed, options = {}) {
       if (fetchOptions.body) {
         const payload = JSON.parse(fetchOptions.body);
         posts.push({url,payload});
+        if (payload.action === 'check') return result({steps:payload.flow.nodes.map(n =>
+          ({name:n.agent || n.confirm,permission:n.agent ? 'read' : 'confirm'})),warnings:[]});
         options.flows = {...payload,revision:'two'};
       }
       return result({...options.flows,supported:true});
@@ -1272,6 +1276,64 @@ async function scenario(test, run) {
     assert.equal(lastPost.payload.project_id, 'proj-a');
   });
 
+  await scenario('guide_is_optional_and_never_sends', async () => {
+    const requests = [], history = {state:{},replaceState(state) {this.state=state;}};
+    const page = mountDashboard(true,{history,requests,projects:[],dependencies:{healthy:false,
+      dependencies:[{name:'docker',healthy:false,required:true},{name:'postgresql',healthy:false,required:false}]}});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    assert.equal(get('quick-start').hidden,false);
+    assert.equal(get('profile-name').textContent,'共享控制台');
+    assert.equal(requests.includes('/api/dependencies'),false);
+    await get('start-open').click();
+    assert.equal(get('start-guide').open,true);
+    await get('guide-check').click();
+    assert.match(get('guide-health').textContent,/Docker/);
+    assert.doesNotMatch(get('guide-health').textContent,/PostgreSQL/);
+    await get('settings-close').click();
+    await get('start-simulate').click();
+    assert.match(get('task-text').value,/模拟任务/);
+    assert.equal(page.posts.length,0);
+    assert.equal(history.state.guideDismissed,true);
+    const other = mountDashboard(true,{history});
+    await other.settle();
+    assert.equal(other.elements.get('quick-start').hidden,true);
+    const guest = mountDashboard(false,{});
+    await guest.settle();
+    assert.equal(guest.elements.get('start-guide').hidden,true);
+    assert.equal(guest.elements.get('quick-start').hidden,true);
+  });
+  await scenario('history_project_groups_and_identity', async () => {
+    const projects = ['甲','乙'].map((name,i) => ({id:'p'+i,display_name:name+'项目',status:'active'}));
+    const page = mountDashboard(true,{projects,viewer:'viewer',actors:['viewer','owner'],holdReceipts:true,
+      initialTasks:projects.map((p,i) => ({id:'t'+i,thread_id:'th'+i,actor:'owner',project_id:p.id,status:'accepted',title:'相同标题'})),
+      initialThreads:[{id:'th1',actor:'owner',external_key:'web:th1',status:'active',has_tasks:true},
+        {id:'q',actor:'owner',title:'询问',status:'answered',project_id:'p0',has_tasks:false}]});
+    const get = id => page.elements.get(id), list = get('task-list');
+    await page.settle();
+    assert.equal(get('quick-start').hidden,true);
+    assert.equal(list.children.length,3);
+    assert.ok(contains(list,'甲项目'));
+    await get('history-group').click();
+    assert.equal(list.children.length,2);
+    assert.equal(list.querySelectorAll('.conv-item').length,3);
+    get('search').value='乙项目';
+    await get('search').fire('input');
+    assert.equal(list.querySelectorAll('.conv-item').length,1);
+    assert.equal(get('project-select').value,'');
+    await list.querySelector('.conv-item').click();
+    assert.equal(get('project-select').value,'p1');
+    assert.equal(get('actor-label').textContent,'viewer');
+    assert.equal(get('task-actor').textContent,'owner');
+    get('search').value='';
+    await get('history-current').click();
+    assert.equal(list.children.length,1);
+    await get('history-all').click();
+    assert.equal(list.children.length,3);
+    await send(page,'本次继续');
+    assert.equal(page.posts.at(-1).payload.actor,'owner');
+  });
+
   // Drafts stay attached to the current project and conversation until sent.
   await scenario('project_drafts', async () => {
     const page = mountDashboard(true, { projects: [
@@ -2006,6 +2068,71 @@ async function scenario(test, run) {
     get('agent-output').value = '按优先级输出'; await get('agent-output').fire('input');
     assert.equal(get('agent-stale').hidden,false);
     assert.equal(get('agent-advanced').open,false);
+    assert.equal(get('task-flow').value,'');
+  });
+
+  await scenario('cross_edit_role_skill_flow_and_one_shot', async () => {
+    const role = {id:'reader',name:'分析',permission:'read',provider:'inherit',model:'',instructions:'分析'};
+    const flows = {revision:'one',agents:[role,{...role,id:'reviewer',name:'评审',permission:'review'}],
+      flows:[{id:'plan',name:'原流程',nodes:[{agent:'reader'}],max_repairs:0}]};
+    const skills = {revision:'one',skills:[{id:'demo',name:'已有技能',description:'示例',source:'builtin',
+      version:'12345678',history:[],used_by:[],files:[]}],mcp:[]};
+    const page = mountDashboard(true,{models:true,flows,skills,holdReceipts:true});
+    const get = id => page.elements.get(id);
+    const input = async (id,value) => {get(id).value=value; await get(id).fire('input');};
+    await page.settle();
+    assert.ok(get('task-flow').options.some(o => o.value === 'agent:reader'));
+    assert.ok(!get('task-flow').options.some(o => o.value === 'agent:reviewer'));
+    await get('nav-settings').click();
+    await page.settle();
+    await get('tab-models').click();
+    await get('library-list').querySelector('.link-action').click();
+    assert.equal(get('flow-name').value,'分析');
+    await get('agent-links').querySelector('.link-action').click();
+    await input('flow-name','流程草稿');
+    await get('flow-confirm').click();
+    await get('flow-steps').children[0].children.at(-1).click();
+    assert.equal(get('flow-name').value,'分析');
+    page.confirm(false);
+    await get('settings-close').click();
+    assert.equal(get('settings').open,true);
+    await get('flow-return').click();
+    assert.equal(get('flow-name').value,'流程草稿');
+    await get('flow-new-agent').click();
+    await input('flow-name','文案');
+    await input('agent-instructions','写文档');
+    await get('agent-create-skill').click();
+    await input('skill-name','写作');
+    await input('skill-description','规范');
+    await input('skill-instructions','检查');
+    await get('skill-save').click();
+    assert.equal(get('flow-name').value,'文案');
+    assert.ok(contains(get('agent-skills'),'写作'));
+    await get('flow-save').click();
+    const saved = page.posts.at(-1).payload;
+    assert.deepEqual(saved.agents.at(-1).skills,[{id:'new',mode:'auto'}]);
+    assert.deepEqual(saved.flows,flows.flows);
+    assert.equal(get('flow-name').value,'流程草稿');
+    assert.equal(get('flow-steps').children.length,3);
+    await get('flow-check').click();
+    assert.ok(contains(get('flow-report'),'配置检查通过'));
+    const checked = page.posts.at(-1).payload;
+    assert.equal(checked.revision,'two');
+    assert.equal(checked.flow.nodes[2].agent,saved.agents.at(-1).id);
+    await get('flow-save').click();
+    assert.deepEqual(page.posts.at(-1).payload.flows[0],checked.flow);
+    await get('tab-skills').click();
+    await page.settle();
+    get('skill-target').value='reader';
+    await get('skill-list').children[0].children[4].children.at(-1).click();
+    assert.equal(get('flow-name').value,'分析');
+    await get('flow-save').click();
+    assert.deepEqual(page.posts.at(-1).payload.agents[0].skills,[{id:'demo',mode:'auto'}]);
+    await get('settings-close').click();
+    get('task-flow').value='agent:reader';
+    await get('task-flow').fire('change');
+    await send(page,'单独分析');
+    assert.equal(page.posts.at(-1).payload.agent_flow_id,'agent:reader');
     assert.equal(get('task-flow').value,'');
   });
 

@@ -196,7 +196,13 @@ def settings(app, name, data):
         with app.engine.execution_operation():
             return run(app, data)
     if name == "agent-flows":
-        from ..agent_flows import save
+        from ..agent_flows import check, save
+        if isinstance(data, dict) and data.get("action") == "check":
+            from ..model_management import ModelSession
+            if set(data) != {"action", "revision", "flow"}:
+                raise UserError("请提供要检查的工作流和设置版本。")
+            ctx = ModelSession(app.budget_dir, app.engine.config, ledger=app.ledger)
+            return check(ctx, data["flow"], data["revision"])
         return save(app.budget_dir, app.engine.config, data)
     if name == "model-library":
         if set(data) - {"revision"} != {"action", "profile"}:

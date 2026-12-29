@@ -65,8 +65,8 @@ def traces(request: Request) -> dict[str, list[dict]]:
 @router.get("/api/sidebar", response_model=Sidebar)
 def sidebar(request: Request):
     app = request.app.state.runtime
-    return {"tasks": app.with_token_usage(app.store.tasks(sidebar=True)),
-            "threads": app.store.threads(sidebar=True)}
+    local = request.state.loopback and app.engine.config.local_dashboard_access
+    return queries.sidebar(app, request.state.credentials or local)
 
 
 @router.post("/api/sidebar/delete")

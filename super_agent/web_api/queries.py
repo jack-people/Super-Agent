@@ -125,6 +125,7 @@ def metrics(app, params):
 
 
 def status(app, authenticated, webhook_enabled):
+    from ..application.timeline import Viewer
     config = app.engine.config
     poller = app.github_poller.status()
     if poller.get("last_error"):
@@ -135,6 +136,7 @@ def status(app, authenticated, webhook_enabled):
         "executor_modes": list(app.executor_modes),
         "executor_task_tokens": app.get_task_token_limit(),
         "model_management": True,
+        "dashboard_actor": Viewer.from_config(config).actor if authenticated else "",
         "allowed_actors": [a for a in config.allowed_actors if not a.startswith("v1:")], "workers": config.workers,
         "auto_accept": config.auto_accept, "max_attempts": config.max_attempts,
         "evaluator_mode": config.evaluator_mode, "evaluator_provider": config.evaluator_provider,
@@ -151,6 +153,15 @@ def status(app, authenticated, webhook_enabled):
         "memory_background": (memory_scheduler.status() if memory_scheduler else {"enabled": False, "running": False}),
         "authenticated": authenticated,
     }
+
+
+def sidebar(app, authenticated):
+    tasks = app.with_token_usage(app.store.tasks(sidebar=True))
+    threads = app.store.threads(sidebar=True)
+    if not authenticated:
+        for thread in threads:
+            thread.pop("project_id", None)
+    return {"tasks": tasks, "threads": threads}
 
 
 def traces(app):

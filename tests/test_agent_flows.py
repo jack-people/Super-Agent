@@ -79,6 +79,55 @@ class FlowTests(unittest.TestCase):
         with self.assertRaises(UserError):
             validate_event(self.helper.event(agent_flow_id="../outside"))
 
+    def test_check_editor_draft_is_read_only_and_uses_saved_roles(self):
+        data = flows.catalog(self.directory)
+        data["agents"][2].update(skills=[dict(id="testing", mode="always")], tools=[])
+        saved = flows.save(self.directory, self.config, data)
+        draft = deepcopy(saved["flows"][1])
+        draft["nodes"] = [{"agent": "developer"}, {"confirm": "交接"}]
+        with models.model_session(self.directory, self.config) as ctx:
+            result = flows.check(ctx, draft, saved["revision"])
+            self.assertEqual(result["steps"][0]["skills"], 1)
+            self.assertEqual(result["steps"][1]["permission"], "confirm")
+            self.assertIn("无法写入", result["warnings"][0])
+            self.assertNotIn("instructions", json.dumps(result))
+            with self.assertRaises(ModelSettingsConflict):
+                flows.check(ctx, draft, "stale")
+            with self.assertRaises(UserError):
+                flows.check(ctx, dict(draft, nodes=[{"agent": "reviewer"}]), saved["revision"])
+            for choice in ("agent:reviewer", "agent:unknown"):
+                with self.assertRaises(UserError):
+                    flows.freeze(ctx, choice, ctx.choose("executor"))
+        for source, choice in (("github", "agent:developer"), ("manual", "agent:"), ("manual", "agent:../a")):
+            with self.assertRaises(UserError):
+                validate_event(self.helper.event(source=source, agent_flow_id=choice))
+        self.assertFalse((self.directory / "skill-versions").exists())
+        self.assertFalse((self.directory / "flow-versions").exists())
+        self.assertEqual(flows.catalog(self.directory), saved)
+
+    def test_check_preload_and_unavailable_cli(self):
+        data = flows.catalog(self.directory)
+        data["agents"][2].update(provider="codex", model="worker-test",
+                                 skills=[dict(id=s, mode="always") for s in ("testing", "review", "frontend")])
+        saved = flows.save(self.directory, self.config, data)
+        with models.model_session(self.directory, self.config) as ctx:
+            with patch.object(flows.codex_cli, "executable", return_value=None):
+                result = flows.check(ctx, saved["flows"][0], saved["revision"])
+                self.assertIn("Codex CLI", str(result["warnings"]))
+            with patch.object(flows.skill_library, "version", return_value={"instructions": "x" * 12000}):
+                with self.assertRaisesRegex(UserError, "第 1 步.*32000"):
+                    flows.check(ctx, saved["flows"][0], saved["revision"])
+
+    def test_single_agent_requires_approval_and_independent_review(self):
+        self.start([dm._reply_tool(("write_file", {"path": "notes.md", "content": "v2"})),
+                    dm._reply_text("notes.md ready")], flow="agent:developer")
+        task = self.run_next()
+        self.assertEqual(task["status"], "ready_for_review", task.get("error"))
+        self.assertEqual(task["agent_flow"]["id"], "agent:developer")
+        self.assertEqual(len(task["agent_flow"]["nodes"]), 1)
+        self.assertTrue(self.gateway.called)
+        self.assertEqual(flows.catalog(self.directory)["flows"], [])
+
     def start(self, replies, flow="develop", steps=None):
         dm._init_git_repo(self.root / "repo")
         app = self.app = Application(self.directory, self.config)

@@ -105,8 +105,13 @@ class JournalContract(ServerCase):
         self.assertEqual(self.request("/api/logs?task_id=" + task)["projects"], [])
 
     def test_direct_answer_can_be_traced_without_a_task(self):
-        rid, thread, task = self.submit(text="当前进度")
+        self.project()
+        rid, thread, task = self.submit(text="当前进度", project_id=self.tag)
         self.assertIsNone(task)
+        entry = next(t for t in self.request("/api/sidebar")["threads"] if t["id"] == thread)
+        self.assertEqual(entry["project_id"], self.tag)
+        public = self.request("/api/sidebar", auth=False)["threads"]
+        self.assertNotIn("project_id", next(t for t in public if t["id"] == thread))
         receipt = self.request("/api/timeline?receipt_id=" + rid)
         self.assertEqual(receipt["decision"], "answered")
         page = self.request("/api/timeline?thread_id=" + thread)
@@ -231,6 +236,7 @@ class JournalContract(ServerCase):
 
 class SQLiteTimeline(JournalContract, unittest.TestCase):
     def test_local_metadata_only_and_missing_identity(self):
+        self.assertEqual(self.request("/api/status")["dashboard_actor"], self.actor)
         rid, thread, task = self.submit()
         scope = "?receipt_id=" + rid
         self.app.engine.config = replace(self.config, local_dashboard_access=True, timeline_export_access=False)
@@ -240,6 +246,7 @@ class SQLiteTimeline(JournalContract, unittest.TestCase):
         self.request(body, auth=False, code=403)
         self.request("/api/timeline/export" + scope, code=403)
         self.app.engine.config = replace(self.config, dashboard_actor="")
+        self.assertEqual(self.request("/api/status")["dashboard_actor"], "")
         self.request("/api/timeline" + scope, code=404)
         self.request("/api/tasks/" + task + "/stream?once=1", code=404)
         self.app.engine.config = replace(self.config, dashboard_source="github")

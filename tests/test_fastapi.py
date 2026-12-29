@@ -283,11 +283,17 @@ class WebTests(unittest.TestCase):
         data = compare(path, headers=self.auth)[1]
         self.assertTrue(data.pop("supported"))
         data["flows"][0]["name"] = "自定义流程"
+        check = {"action": "check", "flow": data["flows"][0], "revision": data["revision"]}
+        compare(path, check, status=401)
+        preview = compare(path, check, self.auth)[1]
+        self.assertEqual(len(preview["steps"]), 2)
+        self.assertTrue(preview["warnings"])
         for role in data["agents"]:
             role.update(instructions="文" * 3500, output="说明" * 300)
         self.assertGreater(len(json.dumps(data, ensure_ascii=False).encode()), 65536)
         self.assertEqual(compare(path, data, self.auth)[1]["flows"][0]["name"], "自定义流程")
         compare(path, data, self.auth, 409)
+        compare(path, check, self.auth, 409)
         for header in ({"Origin": "https://example.org"}, {"Host": "example.org"},
                        {"Sec-Fetch-Site": "cross-site"}):
             compare("/api/events", EVENT, {**header, **self.auth}, 403)
@@ -328,6 +334,7 @@ class WebTests(unittest.TestCase):
         self.assertTrue(self.request(server, "/api/status")[1]["authenticated"])
         forwarded = {"X-Forwarded-For": "127.0.0.1"}
         self.assertFalse(self.request(server, "/api/status", headers=forwarded)[1]["authenticated"])
+        self.assertEqual(self.request(server, "/api/status", headers=forwarded)[1]["dashboard_actor"], "")
         self.assertEqual(self.request(server, "/api/events", EVENT, forwarded)[0], 401)
         wildcard = create_app(app, "0.0.0.0", server.server_port, self.token)
         self.assertFalse(wildcard.state.access.local_dashboard("/api/events", "127.0.0.1"))

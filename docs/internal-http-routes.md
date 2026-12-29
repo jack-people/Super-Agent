@@ -64,11 +64,11 @@
 | GET | `/` | 读 | token 可选 | 200 HTML 或 302 回到 /，有效令牌设置 Cookie | 浏览器 |
 | POST | `/api/auth/session` | 登录 | token | 200 authenticated 及会话 Cookie，401 令牌无效 | 网页 |
 | POST | `/api/auth/logout` | 凭据 | 空对象 | 200 authenticated=false 并清 Cookie | 网页 |
-| GET | `/api/status` | 读 | 无 | 200 模式、存储、路由、模型、代理及 authenticated | 网页、启动探测 |
-| GET | `/api/dependencies` | 本机 | 无 | 200 healthy 与 dependencies | 运维 |
+| GET | `/api/status` | 读 | 无 | 200 模式、存储、路由、模型、代理、authenticated 和 dashboard_actor，未授权或无绑定时该身份为空串 | 网页、启动探测 |
+| GET | `/api/dependencies` | 本机 | 无 | 200 healthy 与 dependencies | 运维、使用引导 |
 | GET | `/api/logs` | 本机 | category、days、problems、status、project_id、task_id、trace_id、event_id、limit、cursor | 200 当前告警、授权项目、日志摘要与下一页游标 | 网页 |
 | GET | `/api/route-traces` | 本机 | 无 | 200 traces 倒序，去掉 receipt_ms | 兼容旧客户端 |
-| GET | `/api/sidebar` | 读 | 无 | 200 tasks、threads | 网页 |
+| GET | `/api/sidebar` | 读 | 无 | 200 tasks、threads，已授权控制台的无任务话题也带 project_id | 网页 |
 | POST | `/api/sidebar/delete` | 本机 | kind、id | 200 删除结果，400 非法对象 | 网页 |
 | GET | `/api/projects` | 读 | actor、source、repository | 200 projects，未授权为空数组 | 网页 |
 | POST | `/api/projects` | 本机 | 查询 actor，正文 repository、display_name、request_id | 201 项目摘要，400 非法项目或作用域 | 网页 |
@@ -85,7 +85,7 @@
 | GET | `/api/assignments` | 读 | 无 | 200 assignments | 本机客户端 |
 | GET | `/api/assignments/{assignment_id}/events` | 读 | 路径 assignment_id | 200 events，读取会推进确认游标 | Worker |
 | GET | `/api/events` | 读 | 无 | 200 events | 本机客户端 |
-| POST | `/api/events` | 本机 | source=manual、external_id、actor、repository、kind、text、addressed，可选话题与 agent_flow_id，支持异步头 | 200 路由结果或 202 持久回执，400、404、409 | 网页、本机客户端 |
+| POST | `/api/events` | 本机 | source=manual、external_id、actor、repository、kind、text、addressed，可选话题与 agent_flow_id（工作流 ID 或 `agent:<角色ID>`），支持异步头 | 200 路由结果或 202 持久回执，400、404、409 | 网页、本机客户端 |
 | GET | `/api/receipts` | 本机 | source、external_id 及范围 | 200 回执，400 缺少参数，404 无权或不存在 | 网页 |
 | GET | `/api/receipts/{receipt_id}` | 本机 | 路径 receipt_id 及范围 | 200 回执，404 无权或不存在 | 网页 |
 | POST | `/api/tasks/{task_id}/cancel` | 本机 | 空对象 | 200 取消结果，404 未找到 | 网页 |
@@ -111,7 +111,7 @@
 | GET | `/api/settings/skills` | 本机 | 无 | 200 技能目录、引用、版本和可选 MCP 工具 | 网页 |
 | POST | `/api/settings/skills` | 本机 | action 为 load、save、delete、rollback、import 或 export，写入附 revision | 200 目录或技能数据，400 输入无效，409 版本冲突 | 网页 |
 | POST | `/api/settings/agent-test` | 本机 | agent、prompt | 200 隔离调试结果和用量，400 配置或输入无效 | 网页 |
-| POST | `/api/settings/agent-flows` | 本机 | agents、flows、revision | 200 保存结果，400 非法设置，409 版本冲突 | 网页 |
+| POST | `/api/settings/agent-flows` | 本机 | 保存传 agents、flows、revision，运行前只读检查传 action=check、flow、revision | 200 保存结果或检查结果 steps、warnings，400 非法设置，409 版本冲突 | 网页 |
 | GET | `/api/settings/models` | 本机 | 无 | 200 [角色、覆盖及版本](model-roles.md)，含兼容的 11 项 roles | 网页 |
 | POST | `/api/settings/models` | 本机 | groups 与 revision，兼容 roles | 200 配置，400 非法设置，409 版本冲突 | 网页 |
 | POST | `/api/settings/model-library` | 本机 | action、profile，可带 revision | 200 模型库结果，400 非法设置，409 版本冲突 | 网页 |

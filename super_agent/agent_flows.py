@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from . import model_management as models, skill_library
+from .adapters import codex_cli
 from .domain.errors import ModelSettingsConflict, UserError
 from .domain.mandates import effective_permission_ceiling
 
@@ -203,13 +204,73 @@ def resolve_agent(ctx, agent, default, request, *, pin):
     return node
 
 
+def check(ctx, flow, revision):
+    """Check an editor draft against saved roles without pinning or executing anything."""
+    data = catalog(ctx.directory)
+    if data["revision"] != revision:
+        raise ModelSettingsConflict("角色或流程已在其他页面修改，请重新加载。")
+    _validate({"agents": data["agents"], "flows": [flow]})
+    roles = {row["id"]: row for row in data["agents"]}
+    steps, warnings = [], []
+    try:
+        available(ctx.config)
+    except UserError as exc:
+        warnings.append(str(exc))
+    default = ctx.choose("executor")
+    grants = effective_permission_ceiling(ctx.config)
+    policies = remote_tools(ctx.config)
+    sizes = {}
+    cli_available = None
+    for i, item in enumerate(flow["nodes"], 1):
+        if "confirm" in item:
+            steps.append(dict(name=item["confirm"], permission="confirm"))
+            continue
+        role = roles[item["agent"]]
+        prefix = f"第 {i} 步「{role['name']}」"
+        try:
+            node = resolve_agent(ctx, role, default, "", pin=False)
+            preload = 0
+            for skill in node.get("skills", []):
+                digest = skill["version"]
+                if digest not in sizes:
+                    sizes[digest] = len(skill_library.version(ctx.directory, digest)["instructions"])
+                if skill["active"]:
+                    preload += sizes[digest]
+            skill_library.check_preload(preload)
+        except UserError as exc:
+            raise UserError(f"{prefix}：{exc}") from exc
+        provider = node["choice"]["provider"]
+        if provider == "codex" or ctx.profiles.get(provider, {}).get("kind") == "codex":
+            if cli_available is None:
+                cli_available = bool(codex_cli.executable())
+            if not cli_available:
+                warnings.append(prefix + " 未检测到 Codex CLI。")
+        if any(not policies[key]["available"] for key in node.get("mcp", {})):
+            warnings.append(prefix + " 的部分 MCP 工具在当前权限下不可用。")
+        if role["permission"] == "write" and ("workspace.write" not in grants or
+                                              not WRITE_TOOLS.intersection(node.get("tools", WRITE_TOOLS))):
+            warnings.append(prefix + " 在当前设置下无法写入文件。")
+        steps.append(dict(name=node["name"], permission=node["permission"], choice=node["choice"],
+                          skills=len(node.get("skills", []))))
+    return dict(steps=steps, warnings=warnings)
+
+
 def freeze(ctx, flow_id, default, request=""):
     available(ctx.config)
     data = catalog(ctx.directory)
-    selected = next((f for f in data["flows"] if f["id"] == flow_id), None)
-    if not selected:
-        raise UserError("所选工作流不存在，请刷新后重新选择。")
     roles = {row["id"]: row for row in data["agents"]}
+    if flow_id.startswith("agent:"):
+        # The colon cannot occur in a saved template ID. Use the normal approval snapshot.
+        agent = roles.get(flow_id.removeprefix("agent:"))
+        if not agent:
+            raise UserError("所选角色不存在，请刷新后重新选择。")
+        if agent["permission"] == "review":
+            raise UserError("返修评审不能单独运行，请选择含可编辑角色的工作流。")
+        selected = dict(id=flow_id, name=agent["name"], max_repairs=0, nodes=[{"agent": agent["id"]}])
+    else:
+        selected = next((f for f in data["flows"] if f["id"] == flow_id), None)
+        if not selected:
+            raise UserError("所选工作流不存在，请刷新后重新选择。")
     nodes = []
     for item in selected["nodes"]:
         if "confirm" in item:

@@ -35,6 +35,7 @@ class Status(Session):
     executor_modes: list[str]
     executor_task_tokens: int | None
     model_management: bool
+    dashboard_actor: str
     allowed_actors: list[str]
     workers: int
     auto_accept: bool

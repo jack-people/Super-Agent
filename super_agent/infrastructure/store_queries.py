@@ -177,6 +177,7 @@ class StoreQueries:
         # An earlier draft may still be invalid after a different actor or a new
         # clarification has taken over the conversation. Match the latest event.
         analysis = (
+            "(SELECT b.project_id FROM thread_bindings b WHERE b.thread_id=th.id) AS project_id, "
             "EXISTS(SELECT 1 FROM draft_index d WHERE d.thread_id=th.id AND d.status='invalid' "
             "AND d.latest_event_id=(SELECT x.event_id FROM thread_events x WHERE x.thread_id=th.id "
             "ORDER BY x.seq DESC LIMIT 1)) AS analysis_failed, " if sidebar else "")

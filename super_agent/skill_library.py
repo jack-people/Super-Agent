@@ -306,6 +306,11 @@ def manage(directory, data):
         return catalog(directory)
 
 
+def check_preload(size):
+    if size > 32000:
+        raise UserError("预加载技能正文超过 32000 字，请改为按需加载。")
+
+
 def bind(directory, mounts, request, *, pin):
     if not mounts:
         return []

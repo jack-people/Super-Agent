@@ -89,8 +89,7 @@ class RoleSession:
             summaries = [{k: s[k] for k in ("id", "name", "description")}
                          for s in self.skills.values() if not s["active"]]
             documents = [self._load(key) for key, s in self.skills.items() if s["active"]]
-            if sum(len(d["instructions"]) for d in documents) > 32000:
-                raise UserError("预加载技能正文超过 32000 字，请改为按需加载。")
+            skill_library.check_preload(sum(len(d["instructions"]) for d in documents))
             prompt += "\n技能资料\n" + json.dumps({"optional": summaries, "loaded": documents}, ensure_ascii=False)
         instruction += ('仅输出 JSON 对象 {"passed":true,"feedback":"评审意见"}，需返修时 passed 为 false。'
                         if role["permission"] == "review" else

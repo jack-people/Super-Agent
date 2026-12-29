@@ -744,6 +744,23 @@ kbd{font:11.5px/1.6 var(--mono);border:1px solid var(--line-strong);border-radiu
 #nav-chats{display:flex;gap:7px;border-radius:4px}
 #add-project{width:25px;height:25px}
 #project-list{max-height:24dvh;overflow:auto}
+.history-views{display:flex;gap:3px;padding:3px;margin:2px 4px 8px;background:var(--surface-muted);border-radius:9px}
+.history-views button{flex:1;background:transparent;color:var(--muted);font-size:12px;padding:5px 1px;border-radius:6px}
+.history-views button[aria-pressed=true]{background:var(--bg);color:var(--text);box-shadow:0 1px 3px #0001}
+.history-project,.conv-project{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.history-project{margin:12px 10px 3px;color:var(--text-secondary);font-size:12px;font-weight:600}
+.conv-project{flex:1;color:var(--text-secondary)}
+#quick-start{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:0 0 18px;padding:12px 14px;
+  border:1px solid var(--line);border-radius:14px;font-size:13px;color:var(--text-secondary)}
+#quick-start>div{flex:1 1 240px}
+#quick-start strong{display:block;color:var(--text);margin-bottom:2px;font-size:14px}
+#start-guide summary{cursor:pointer;font-size:14px;padding-block:15px;font-weight:600}
+#start-guide small{display:block;overflow-wrap:anywhere;color:var(--muted);margin:4px 0}
+#start-guide .setting-line{padding:10px 0;border-top:1px solid var(--line)}
+#start-guide button{flex-shrink:0}
+#task-actor{overflow-wrap:anywhere}
+.welcome:has(#quick-start:not([hidden])){overflow-y:auto}
+@media(max-height:650px){.welcome:has(#quick-start:not([hidden])) .starters{display:none}}
 .project-row{position:relative}
 .project-row .project-link{padding-right:38px}
 .project-more{position:absolute;right:5px;top:4px;width:30px;height:30px;opacity:0;border-radius:6px;
@@ -978,6 +995,12 @@ dialog::backdrop{background:#11131842}
 .flow-step strong{color:var(--accent);font-variant-numeric:tabular-nums}
 .flow-step button{padding:5px 8px;min-width:32px}
 .flow-step button:last-child{color:var(--muted)}
+.link-action{padding:2px 4px;border-radius:5px;background:transparent;color:var(--accent);font-size:12px;overflow-wrap:anywhere}
+.link-action:hover{background:var(--surface-muted)}
+#flow-report:not(:empty){padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px;line-height:1.8;overflow-wrap:anywhere}
+#flow-report small{display:block;color:var(--muted)}
+#agent-links{overflow-wrap:anywhere;font-size:13px;color:var(--muted);margin-top:12px}
+#role-context{margin:8px 0;display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:13px;overflow-wrap:anywhere}
 .flow-progress{margin-bottom:14px}
 .flow-progress summary,.flow-progress>div{padding:5px 0;overflow-wrap:anywhere}
 .flow-progress summary{cursor:pointer}
@@ -1041,6 +1064,8 @@ dialog::backdrop{background:#11131842}
 #skill-search{flex:3;min-width:130px}
 #skill-message:empty{display:none}
 #skill-library>.flow-controls{margin:12px 0}
+#skill-library>label{display:flex;align-items:center;gap:12px;margin:16px 0}
+#skill-target{min-width:0;flex:1}
 #skill-editor :is(input,textarea){width:100%}
 #skill-list{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
 .skill-card{border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;gap:8px;padding:15px;overflow-wrap:anywhere}
@@ -1055,7 +1080,9 @@ dialog::backdrop{background:#11131842}
   #skill-library>.flow-controls{display:grid;grid-template-columns:1fr 1fr}
   .flow-step{flex-wrap:wrap;gap:5px}
   .flow-step>input,.flow-step>select{flex-basis:calc(100% - 34px)}
-  .flow-step small{margin:0 auto 0 25px}
+  .flow-step small{width:auto;margin:0 auto 0 0}
+  .flow-step button{padding-inline:5px;font-size:12px}
+  #flow-next,#agent-skill-add{flex-basis:100%}
   .flow-toolbar select{flex-basis:100%}
 }
 @media (prefers-reduced-motion:reduce){
@@ -1074,7 +1101,7 @@ dialog::backdrop{background:#11131842}
         </div>
         <label class="search-field">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
-          <input id="search" type="search" aria-label="搜索对话或 ID" placeholder="搜索对话或 ID" autocomplete="off">
+          <input id="search" type="search" aria-label="搜索对话、项目或 ID" placeholder="搜索对话、项目或 ID" autocomplete="off">
         <kbd>Ctrl K</kbd></label>
         <nav class="workspace-nav" aria-label="工作台导航">
           <button id="new-chat-btn" class="new-chat-btn" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 3 10l8 3 3 8 7-18Zm-10 10L21 3"/></svg>新对话<kbd>Alt N</kbd></button>
@@ -1114,6 +1141,11 @@ dialog::backdrop{background:#11131842}
             </select>
           </label>
         </div>
+        <div id="history-views" class="history-views" role="group" aria-label="对话范围" hidden>
+          <button id="history-all" aria-pressed="true">全部</button>
+          <button id="history-group" aria-pressed="false">按项目</button>
+          <button id="history-current" aria-pressed="false">当前项目</button>
+        </div>
         <div id="delete-error" class="error" role="alert" hidden></div>
         <div id="task-list" class="conv-list"></div>
         <div id="list-empty" class="sidebar-empty" hidden>
@@ -1123,7 +1155,7 @@ dialog::backdrop{background:#11131842}
         </div>
       </div>
       <div class="sidebar-footer">
-        <button id="profile" class="icon-btn avatar" aria-label="当前身份与偏好设置" aria-haspopup="dialog">SA</button>
+        <button id="profile" class="icon-btn avatar" aria-label="控制台身份与偏好设置" aria-haspopup="dialog">SA</button>
         <button id="profile-link" title="常规设置"><strong id="actor-label"></strong><span id="repository"></span></button>
         <button id="appearance" class="icon-btn" aria-label="切换明暗外观">
         <span id="moon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A9 9 0 0 1 9.5 3.2a9 9 0 1 0 11 11.3Z"/></svg></span>
@@ -1173,6 +1205,12 @@ dialog::backdrop{background:#11131842}
       </button>
       <div class="composer-inner">
 
+        <section id="quick-start" aria-label="首次使用" hidden>
+          <div><strong id="start-title"></strong><span id="start-note"></span></div>
+          <button id="start-open" class="btn">快速配置</button>
+          <button id="start-simulate" class="btn">先体验模拟模式</button>
+          <button id="start-dismiss" class="icon-btn" aria-label="关闭使用引导" title="可在常规设置中重新打开">×</button>
+        </section>
         <div id="submit-error" class="error" role="alert" hidden></div>
         <div id="retry-draft" class="composer-notice" hidden>
           <span>有未成功发送的消息</span>
@@ -1200,7 +1238,7 @@ dialog::backdrop{background:#11131842}
           <div class="composer-tools">
             <button type="button" class="icon-btn" id="project-actions" popovertarget="project-menu" title="新建项目或打开本地文件夹" aria-label="新建项目或打开本地文件夹"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
             <button type="button" id="composer-models" class="icon-btn" title="模型设置" aria-label="模型设置"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h10m4 0h2M9 5h4v4H9zM14 15h4v4h-4z"/></svg></button>
-            <select id="task-flow" aria-label="本次任务工作流" hidden><option value="">默认流程</option></select>
+            <select id="task-flow" aria-label="本次任务工作流或单个角色" hidden><option value="">默认流程</option></select>
             <select id="task-provider" aria-label="本次任务执行模型" title="选择本次任务的执行模型" hidden>
               <option value="deepseek">DeepSeek</option>
               <option value="codex" id="task-codex">Codex</option>
@@ -1261,12 +1299,20 @@ dialog::backdrop{background:#11131842}
     <h2>常规</h2>
     <h3>工作区</h3>
     <div class="pref-group">
-      <div class="setting-line">当前身份<span id="profile-name"></span></div>
+      <div class="setting-line">控制台身份<span id="profile-name"></span></div>
+      <div class="setting-line">任务发起人<span id="task-actor"></span></div>
       <div class="setting-line">默认仓库<span id="default-repo"></span></div>
       <div class="setting-line">当前执行模式<span id="running-mode"></span></div>
       <label class="setting-line">新对话显示任务示例<input class="switch" id="show-starters" type="checkbox" checked></label>
       <label class="setting-line">显示快捷键提示<input class="switch" id="show-tips" type="checkbox" checked></label>
     </div>
+    <details id="start-guide" class="pref-group" hidden>
+      <summary>使用引导</summary>
+      <div class="setting-line"><div>1　选择工作项目<small id="guide-project-info"></small></div><button id="guide-project" class="btn">选择项目</button></div>
+      <div class="setting-line"><div>2　配置 AI 模型<small id="guide-model-info"></small></div><button id="guide-model" class="btn">管理模型</button></div>
+      <div class="setting-line"><div>3　检查执行环境<small id="guide-health" role="status"></small></div><button id="guide-check" class="btn">开始检查</button></div>
+      <div class="setting-line"><div>4　开始第一个任务<small>返回输入框确认内容后手动发送，沿用当前审批设置。</small></div><button id="guide-go" class="btn">去写任务</button></div>
+    </details>
     <h3>键盘快捷键</h3>
     <div class="pref-group shortcuts">
       <div>新对话<kbd>Alt N</kbd></div><div>搜索对话<kbd>Ctrl / ⌘ K</kbd></div>
@@ -1331,7 +1377,7 @@ dialog::backdrop{background:#11131842}
   </dialog>
   <div class="dialog-body" id="skills-pane" hidden>
     <h2>技能仓库</h2>
-    <p>在角色库中为 Agent 添加技能。未添加的技能不会参与任务。修改只影响之后创建的任务。</p>
+    <p>选择目标角色，再从下方添加技能。保存角色后对新任务生效。</p>
     <button class="btn" id="skill-back" hidden>← 返回角色配置</button>
     <p id="skill-message" role="status"></p>
     <fieldset id="skill-library">
@@ -1348,6 +1394,7 @@ dialog::backdrop{background:#11131842}
         <input type="file" id="skill-directory" webkitdirectory multiple hidden>
       </div>
       <p>支持 SKILL.md、文件夹或 ZIP。每包最多 64 个文件，解压后合计不超过 1 MiB。请先检查内容，移除凭据。脚本不会运行。</p>
+      <label>添加到角色<select id="skill-target" aria-label="目标角色"></select></label>
       <div id="skill-list"></div>
     </fieldset>
     <fieldset id="skill-editor" hidden>
@@ -1373,6 +1420,7 @@ dialog::backdrop{background:#11131842}
       <button id="flow-list" aria-pressed="true">工作流</button>
       <button id="agent-list" aria-pressed="false">角色库</button>
     </div>
+    <div id="role-context" hidden><button class="btn" id="flow-return">← 返回工作流</button><span id="role-origin"></span></div>
     <div class="flow-toolbar">
       <select id="flow-select" aria-label="选择工作流或角色"></select>
       <button class="btn" id="flow-create">＋ 新建</button>
@@ -1388,7 +1436,8 @@ dialog::backdrop{background:#11131842}
         <div id="agent-skills"></div>
         <div class="flow-controls">
           <select id="agent-skill-add" aria-label="添加技能"></select>
-        <button class="btn" id="agent-library">技能仓库</button>
+          <button class="btn" id="agent-create-skill">新建技能</button>
+          <button class="btn" id="agent-library">技能仓库</button>
         </div>
         <small id="agent-skill-tip"></small>
         <label>操作权限<select id="agent-permission"><option value="read">只读 · 分析与建议</option><option value="write">编辑 · 读取、创建和修改文件</option><option value="review">评审 · 只读，可要求返修</option></select></label>
@@ -1405,12 +1454,14 @@ dialog::backdrop{background:#11131842}
           <label>输出要求<textarea id="agent-output" maxlength="2000" placeholder="例如，按严重程度列出问题、依据和建议。评审角色仍须遵守系统判定格式。"></textarea></label>
         </details>
       </div>
+      <div id="agent-links" hidden></div>
       <div id="flow-fields">
         <h3>执行顺序</h3>
         <div id="flow-steps" class="flow-steps"></div>
         <div class="flow-controls">
           <select id="flow-next" aria-label="要添加的角色"></select>
           <button class="btn" id="flow-add">＋ 添加角色</button>
+          <button class="btn" id="flow-new-agent">新建角色</button>
           <button class="btn" id="flow-confirm">＋ 人工确认</button>
         </div>
         <label>自动返修上限<select id="flow-repairs"><option value="0">不自动返修</option><option value="1">最多 1 次</option><option value="2">最多 2 次</option></select></label>
@@ -1418,8 +1469,10 @@ dialog::backdrop{background:#11131842}
         <p>各步骤共享任务额度。未配置 Token 或时间上限时，自定义流程分别按 25 万 Token、60 分钟执行时间限制。等待确认不计时。</p>
       </div>
     </fieldset>
+    <div id="flow-report" role="status"></div>
     <div class="flow-controls">
       <span id="flow-message" role="status"></span>
+      <button class="btn" id="flow-check" hidden>运行前检查</button>
       <button class="btn" id="agent-test" hidden aria-expanded="false" aria-controls="agent-test-area">单独调试</button>
       <button class="btn" id="flow-reload">重新加载</button>
       <button class="btn primary" id="flow-save">保存工作流</button>
@@ -2095,6 +2148,35 @@ dialog::backdrop{background:#11131842}
   const skillRoute = '/api/settings/skills';
   const skillSources = {builtin:'内置',custom:'自建',imported:'已导入'};
   let skillData = null, skillEdit = null, skillDirty = false, skillBusy = false, skillRequest = 0;
+  let skillOrigin = '';
+  function skillTargets() {
+    const select = $('skill-target');
+    const current = flowKind === 'agents' && flowEdit;
+    const roles = (flowData?.agents || []).filter(a => a.id !== current?.id && !flowReturn);
+    if (current) roles.unshift(current);
+    select.replaceChildren(flowOption('',roles.length ? '选择目标角色' : '请先新建角色'),
+      ...roles.map(a => flowOption(a.id,a.name || '未命名角色')));
+    select.value = current?.id || '';
+    select.disabled = !roles.length;
+  }
+  function attachSkill(item, target) {
+    const current = flowKind === 'agents' && flowEdit?.id === target;
+    const role = current ? flowEdit : flowData?.agents.find(a => a.id === target);
+    if (!role || flowBusy || (flowReturn && !current)) return skillMessage('请先选择可编辑的目标角色。',true);
+    if (role.skills?.some(s => s.id === item.id)) return skillMessage('该角色已添加此技能。',true);
+    if (role.skills?.length >= 12) return skillMessage('每个角色最多添加 12 个技能。',true);
+    if (!current) {
+      if (flowDirty) return skillMessage('请先返回角色与工作流，保存正在编辑的内容。',true);
+      flowKind = 'agents';
+      editFlow(role);
+    }
+    (flowEdit.skills ||= []).push({id:item.id,mode:'auto'});
+    flowDirty = true;
+    settingsTab('flow');
+    drawAgentOptions();
+    flowMessage('已添加「' + item.name + '」，保存角色后生效。');
+    $('agent-skills').scrollIntoView?.({block:'nearest'});
+  }
   function skillMessage(message, failed = false) {
     $('skill-message').textContent = message;
     $('skill-message').className = failed ? 'err' : '';
@@ -2111,6 +2193,7 @@ dialog::backdrop{background:#11131842}
       const actions = node('div',undefined,'flow-controls');
       actions.append(reviewButton('查看与编辑',() => openSkill(item)),
         reviewButton('复制',() => openSkill(item,true)),reviewButton('导出',() => exportSkill(item)));
+      actions.append(reviewButton('添加到角色',() => attachSkill(item,$('skill-target').value)));
       card.append(node('small',skillSources[item.source] + ' · ' + item.version.slice(0,8)),
         node('strong',item.name),node('span',item.description),
         node('small',item.used_by.length ? '使用角色 · ' + item.used_by.join('、') : '暂无角色使用'),actions);
@@ -2119,6 +2202,8 @@ dialog::backdrop{background:#11131842}
     if (skillData && !list.children.length) list.append(node('p','没有符合条件的技能。'));
   }
   function closeSkill() {
+    skillOrigin = '';
+    $('skill-save').textContent = '保存技能';
     skillEdit = null; skillDirty = false;
     $('skill-editor').hidden = true;
     $('skill-library').hidden = false;
@@ -2184,12 +2269,19 @@ dialog::backdrop{background:#11131842}
     });
   }
   async function changeSkill(action, fields) {
+    const origin = skillOrigin;
     const data = await api(skillRoute,{action,...fields,revision:skillData.revision});
     closeSkill();
     resetSkillFilters();
     showSkillData({...data,mcp:skillData.mcp});
     skillMessage(({save:'技能已保存',import:'导入成功',delete:'技能已删除',rollback:'已恢复历史版本'})[action]);
     $('skills-pane').scrollTop = 0;
+    if (origin && action === 'save') {
+      const created = data.skills.find(s => s.name === fields.name);
+      if (created && flowKind === 'agents' && flowEdit?.id === origin && !$('skills-pane').hidden)
+        attachSkill(created,origin);
+      else skillMessage('技能已保存，请从列表选择要添加的角色。');
+    }
   }
   function exportSkill(item) {
     return skillAction(async () => {
@@ -2246,6 +2338,18 @@ dialog::backdrop{background:#11131842}
       return skillAction(() => changeSkill('delete',skillEdit));
   });
   $('agent-library').addEventListener('click',() => settingsTab('skills'));
+  $('agent-create-skill').addEventListener('click',async () => {
+    if (skillBusy || !flowEdit) return;
+    const origin = flowEdit.id;
+    await settingsTab('skills');
+    if (skillEdit) return skillMessage('请先完成当前技能编辑。',true);
+    if (!skillData || skillEdit || $('skills-pane').hidden || flowEdit?.id !== origin) return;
+    await openSkill();
+    if (!skillEdit) return;
+    skillOrigin = origin;
+    $('skill-save').textContent = '保存并添加到角色';
+    $('skill-name').focus();
+  });
   $('skill-back').addEventListener('click',() => settingsTab('flow'));
 
   const localTools = {list_files:'浏览文件',read_file:'读取文件',search_text:'搜索文本',get_diff:'查看差异',
@@ -2323,6 +2427,7 @@ dialog::backdrop{background:#11131842}
       ...[...available.values()].map(s => flowOption(s.id,s.name)));
     select.value = '';
     select.disabled = !available.size || mounted.length >= 12;
+    $('agent-create-skill').disabled = mounted.length >= 12;
     $('agent-skill-tip').textContent = mounted.length ? '按需加载时，模型先读简介，再决定是否读取正文。手动调用请在任务中输入 /技能名称。' : '';
     drawTools(); extraLabel();
   }
@@ -2381,6 +2486,7 @@ dialog::backdrop{background:#11131842}
   const flowDrafts = new Map();
   const accessLabels = {read:'只读', write:'编辑', review:'评审', confirm:'人工确认'};
   let flowData = null, flowKind = 'flows', flowEdit = null, flowDirty = false, flowBusy = false, flowRequest = 0;
+  let flowReturn = null;
   const copyFlow = item => JSON.parse(JSON.stringify(item));
   function flowOption(id, name) {
     const option = node('option', name);
@@ -2400,10 +2506,13 @@ dialog::backdrop{background:#11131842}
       ? state.detailBundle.thread_events?.slice().reverse().find(e => e.execution_model) : null;
     const locked = active ? state.detail.agent_flow : pending?.agent_flow;
     select.disabled = Boolean(active || pending);
-    const items = locked ? [locked] : flowData.flows;
+    const items = locked ? [locked] : [...flowData.flows,
+      ...flowData.agents.filter(a => a.permission !== 'review').map(a => ({
+        id:'agent:' + a.id,name:'角色 · ' + a.name + '（' + accessLabels[a.permission] + '）',nodes:[a]
+      }))];
     const signature = JSON.stringify(items.map(f => [f.id,f.name]));
     if (signature !== select.flowSignature) {
-      select.replaceChildren(flowOption('', '默认流程'), ...items.map(f => flowOption(f.id, f.name)), flowOption('+', '管理工作流…'));
+      select.replaceChildren(flowOption('', '默认流程'), ...items.map(f => flowOption(f.id, f.name)), flowOption('+', '管理角色与工作流…'));
       select.flowSignature = signature;
     }
     const selected = select.disabled ? locked?.id : flowDrafts.get(draftSlot());
@@ -2430,6 +2539,17 @@ dialog::backdrop{background:#11131842}
     $('flow-editor').disabled = flowBusy;
     $('flow-reload').disabled = flowBusy;
     $('flow-save').textContent = flowKind === 'flows' ? '保存工作流' : '保存角色';
+    $('role-context').hidden = !flowReturn;
+    $('flow-return').disabled = flowBusy;
+    $('flow-check').hidden = flowKind !== 'flows' || !flowEdit;
+    $('flow-check').disabled = flowBusy;
+    if (flowReturn) {
+      for (const key of ['flow-copy','flow-delete','flow-create','flow-select','flow-list','agent-list','flow-reload'])
+        $(key).disabled = true;
+      $('role-origin').textContent = (flowReturn.item.name || '未命名工作流') +
+        (flowReturn.add ? ' · 保存角色后追加到草稿' : ' · 保存会更新所有引用此角色的工作流');
+      $('flow-save').textContent = flowReturn.add ? '保存并添加到工作流' : '保存并返回工作流';
+    }
     const count = flowData?.[flowKind].length || 0, max = flowKind === 'flows' ? 32 : 48;
     $('flow-select').title = (flowKind === 'flows' ? '工作流' : '角色') + ' · 已保存 ' + count + ' / ' + max;
     if (count >= max) {
@@ -2447,7 +2567,88 @@ dialog::backdrop{background:#11131842}
     field.value = field.disabled ? (findProfile(source)?.model || '') : flowEdit.model;
     field.placeholder = source === 'inherit' ? '跟随本次任务执行模型' : '留空沿用已配置的模型';
   }
+  function selectDefinition(kind, item) {
+    if (flowBusy || !item) return;
+    if (kind !== flowKind || flowEdit?.id !== item.id) {
+      if (flowReturn) {
+        settingsTab('flow');
+        flowMessage('请先返回正在编排的工作流。',true);
+        return;
+      }
+      if (!discardFlow()) return;
+      flowKind = kind;
+      editFlow(item);
+    }
+    settingsTab('flow');
+  }
+  function definitionLink(kind,item) {
+    const link = node('button',item.name,'link-action');
+    link.type = 'button';
+    link.addEventListener('click',() => selectDefinition(kind,item));
+    return link;
+  }
+  function relatedFlows(role) {
+    const links = $('agent-links');
+    links.hidden = false;
+    const uses = flowData.flows.filter(f => f.nodes.some(n => n.agent === role.id));
+    links.replaceChildren(node('span',uses.length ? '关联工作流 · ' : '暂无已保存的工作流使用此角色'));
+    for (const f of uses) links.append(flowReturn ? node('span',f.name + ' ') : definitionLink('flows',f));
+  }
+  function newRole() {
+    return {id:'u-'+uniqueToken(),name:'',instructions:'',permission:'read',provider:'inherit',model:''};
+  }
+  function editStepRole(id) {
+    if (flowBusy || flowReturn || flowKind !== 'flows') return;
+    const role = id ? flowData.agents.find(a => a.id === id) : newRole();
+    if (!role) return flowMessage('角色不可用，请重新选择。',true);
+    flowReturn = {item:flowEdit,dirty:flowDirty,add:!id};
+    flowKind = 'agents';
+    editFlow(role);
+    $('flow-name').focus();
+  }
+  function returnToFlow(role) {
+    const {item,dirty,add} = flowReturn;
+    if (add && role) item.nodes.push({agent:role.id});
+    flowReturn = null;
+    flowKind = 'flows';
+    editFlow(item);
+    flowDirty = dirty || Boolean(add && role);
+    flowMessage(!role ? '' : add ? '角色已保存并追加到草稿，请保存工作流。' : '角色已保存，工作流草稿已保留。');
+  }
+  $('flow-new-agent').addEventListener('click',() => editStepRole());
+  $('flow-return').addEventListener('click',() => {
+    if (flowReturn && discardFlow()) returnToFlow();
+  });
+  $('flow-check').addEventListener('click',async () => {
+    if (flowBusy || flowKind !== 'flows' || !flowEdit) return;
+    const report = $('flow-report');
+    flowBusy = true;
+    ++flowRequest;
+    flowButtons();
+    flowMessage('正在检查…');
+    report.replaceChildren();
+    try {
+      const flow = {...flowEdit,name:flowEdit.name.trim()};
+      const {steps,warnings} = await api('/api/settings/agent-flows',{action:'check',flow,revision:flowData.revision});
+      flowMessage('');
+      report.append(node('strong',warnings.length ? '需要留意' : '配置检查通过'));
+      for (const message of warnings) report.append(node('div',message,'err'));
+      steps.forEach((step,i) => {
+        const choice = step.choice;
+        const model = choice && [choice.label || providerNames[choice.provider],choice.model].filter(Boolean).join(' · ');
+        report.append(node('div',[i+1 + '. ' + step.name,accessLabels[step.permission],model,
+          step.skills && step.skills + ' 个技能'].filter(Boolean).join(' · ')));
+      });
+      report.append(node('small','使用已保存的角色和默认执行模型做配置检查，不保存流程、不调用模型。实际权限以任务审批为准。'));
+    } catch (err) {
+      flowMessage('检查未通过，' + err.message,true);
+    } finally {
+      flowBusy = false;
+      flowButtons();
+    }
+  });
   function drawSteps() {
+    $('flow-report').replaceChildren();
     const steps = flowEdit.nodes;
     const list = $('flow-steps');
     list.replaceChildren();
@@ -2472,6 +2673,7 @@ dialog::backdrop{background:#11131842}
       field.addEventListener(manual ? 'input' : 'change', () => {
         step[manual ? 'confirm' : 'agent'] = field.value;
         label(); flowDirty = true;
+        $('flow-report').replaceChildren();
       });
       row.append(node('strong',String(i+1).padStart(2,'0')),field,badge);
       for (const [title, text, offset] of [['上移','↑',-1],['下移','↓',1],['移除','移除',0]]) {
@@ -2487,14 +2689,18 @@ dialog::backdrop{background:#11131842}
         });
         row.append(button);
       }
+      if (!manual) row.append(reviewButton('编辑角色', () => editStepRole(step.agent)));
       list.append(row);
     });
+    $('flow-new-agent').disabled = flowData.agents.length >= 48 || steps.length >= 16;
     $('flow-add').disabled = !flowData.agents.length || steps.length >= 16;
     $('flow-confirm').disabled = !steps.length || steps.length >= 16 || 'confirm' in steps.at(-1);
   }
   function editFlow(item) {
     if (!flowData || !modelSettings) return flowButtons();
     const isFlow = flowKind === 'flows';
+    $('flow-report').replaceChildren();
+    $('agent-links').hidden = true;
     const items = flowData[flowKind];
     const target = item || items[0];
     flowEdit = target ? copyFlow(target) : null;
@@ -2531,23 +2737,25 @@ dialog::backdrop{background:#11131842}
       $('agent-output').value = target.output || '';
       sourceFields();
       drawAgentOptions();
+      relatedFlows(target);
       if (!skillData) loadSkills();
     }
   }
   const discardFlow = () => !flowBusy && (!flowDirty || window.confirm('放弃尚未保存的角色或流程修改？'));
   async function loadFlows() {
-    if (flowDirty || flowBusy || !modelSettings) return;
+    if (flowDirty || flowBusy || flowReturn || !modelSettings) return;
     const request = ++flowRequest;
     try {
       const data = await api('/api/settings/agent-flows');
-      if (flowDirty || flowBusy || request !== flowRequest || !isAuthed()) return;
+      if (flowDirty || flowBusy || flowReturn || request !== flowRequest || !isAuthed()) return;
       if (!Array.isArray(data.agents) || !Array.isArray(data.flows)) throw new Error('无效的工作流设置');
       flowData = data;
       flowPicker();
+      if (!$('skills-pane').hidden) skillTargets();
       if (!$('model-pane').hidden) renderLibrary();
       if (!$('flow-pane').hidden) editFlow(data[flowKind].find(i => i.id === flowEdit?.id));
       $('flow-intro').textContent = data.supported && state.status?.mode === 'direct_model'
-        ? '新任务沿用默认流程。在输入框下方选择工作流，多个角色将按顺序接力。修改只影响新任务。'
+        ? '新任务沿用默认流程。可在输入框下方为本次任务选择工作流或单个角色。评审角色须跟在编辑角色之后。'
         : '可以编辑模板。运行自定义工作流需要单机 direct_model 执行模式。';
     } catch (err) {
       flowMessage('工作流读取失败，' + err.message, true);
@@ -2569,6 +2777,7 @@ dialog::backdrop{background:#11131842}
     $(id).addEventListener(select ? 'change' : 'input', () => {
       flowDirty = true;
       flowEdit[prop] = prop === 'max_repairs' ? Number($(id).value) : $(id).value;
+      $('flow-report').replaceChildren();
       if (prop === 'provider') { flowEdit.model = ''; sourceFields(); }
       if (prop === 'permission') {
         if (flowEdit.tools) flowEdit.tools = flowEdit.tools.filter(key => Object.hasOwn(roleTools(),key));
@@ -2579,9 +2788,7 @@ dialog::backdrop{background:#11131842}
   }
   $('flow-create').addEventListener('click', () => {
     if (!discardFlow()) return;
-    const fields = flowKind === 'flows' ? {nodes:[],max_repairs:1}
-      : {instructions:'',permission:'read',provider:'inherit',model:''};
-    editFlow({id:'u-'+uniqueToken(),name:'',...fields});
+    editFlow(flowKind === 'flows' ? {id:'u-'+uniqueToken(),name:'',nodes:[],max_repairs:1} : newRole());
     $('flow-name').focus();
   });
   $('flow-copy').addEventListener('click', () => {
@@ -2614,8 +2821,9 @@ dialog::backdrop{background:#11131842}
       const saved = await api('/api/settings/agent-flows',{agents:data.agents,flows:data.flows,revision:data.revision});
       flowData = {...saved,supported:data.supported};
       if (flowKind === 'agents' && skillData) loadSkills();
-      editFlow(saved[flowKind].find(i => i.id === item.id));
       flowPicker();
+      if (flowReturn) return returnToFlow(item);
+      editFlow(saved[flowKind].find(i => i.id === item.id));
       flowMessage(remove ? '已删除' : '已保存，仅对新任务生效。');
     } catch (err) { flowMessage(err.message,true); }
     finally { flowBusy = false; flowButtons(); }
@@ -2858,9 +3066,20 @@ dialog::backdrop{background:#11131842}
       const row = node('div', undefined, 'model-entry');
       const info = node('div');
       info.append(node('strong', name), node('small', subtitle));
-      if (profile) {
-        const refs = modelUsers(profile.id);
-        if (refs) info.append(node('small',refs));
+      const id = profile?.id || (mark === 'DS' ? 'deepseek' : 'codex');
+      const roles = (flowData?.agents || []).filter(a => a.provider === id);
+      const inherited = id === data.roles.executor.provider && flowData?.agents.filter(a => a.provider === 'inherit');
+      for (const [label,users] of [['指定来源',roles],['跟随默认执行模型',inherited]]) {
+        if (!users?.length) continue;
+        const links = node('small',label + ' · ');
+        for (const role of users) links.append(definitionLink('agents',role));
+        info.append(links);
+      }
+      const related = flowData?.flows.filter(f => f.nodes.some(n => roles.some(a => a.id === n.agent)));
+      if (related?.length) {
+        const links = node('small','工作流 · ');
+        for (const f of related) links.append(definitionLink('flows',f));
+        info.append(links);
       }
       row.append(node('span', mark, 'model-mark' + (profile ? ' api' : '')), info);
       if (!profile) {
@@ -3144,7 +3363,7 @@ dialog::backdrop{background:#11131842}
     $('model-feedback').textContent = message;
     $('model-feedback').className = invalid ? 'invalid' : '';
   }
-  const panes = {general:'常规 身份 快捷键',appearance:'外观 主题 字号 深色 浅色',token:'Token 与用量 额度 预算',
+  const panes = {general:'常规 身份 快捷键 使用引导 快速配置 环境检查',appearance:'外观 主题 字号 深色 浅色',token:'Token 与用量 额度 预算',
     flow:'Agent 与工作流 自定义角色 角色库 人工确认 返修 编排 流程 工具 MCP 输出要求 调试',
     skills:'技能仓库 Skills 技能库 挂载 导入 导出 版本',
     model:'模型管理 模型库 角色 核心模型 辅助模型 专家设置 需求规划 任务执行 质量验收 对话助手 长期记忆 运行监控',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};
@@ -3172,10 +3391,12 @@ dialog::backdrop{background:#11131842}
     $('config-actions').hidden = key !== 'advanced';
     if (key === 'advanced' && !catalog && !$('config-reload').disabled) loadConfig();
     if (key === 'model') renderModelSettings();
-    if (key === 'flow' && !flowDirty && !flowBusy) editFlow(flowData?.[flowKind].find(i => i.id === flowEdit?.id));
+    if (key === 'flow' && !flowDirty && !flowBusy && !flowReturn) editFlow(flowData?.[flowKind].find(i => i.id === flowEdit?.id));
     if (key === 'skills') {
+      $('skills-pane').scrollTop = 0;
+      skillTargets();
       $('skill-back').hidden = flowKind !== 'agents' || !flowEdit;
-      loadSkills();
+      return loadSkills();
     }
     if (key === 'activity') renderActivity();
     $(key + '-pane').scrollTop = 0;
@@ -3218,7 +3439,7 @@ dialog::backdrop{background:#11131842}
       (!settingsChanged() || window.confirm('放弃尚未保存的配置更改？'));
   }
   function settingsChanged() {
-    return edits.size || flowDirty || skillDirty || assignmentsChanged() || profileChanged();
+    return edits.size || flowDirty || flowReturn?.dirty || skillDirty || assignmentsChanged() || profileChanged();
   }
   function resetConfig() {
     closeEditor();
@@ -3229,6 +3450,7 @@ dialog::backdrop{background:#11131842}
     resetTrial();
     editingRoles = null;
     flowDirty = false;
+    flowReturn = null;
     flowEdit = null;
     generation++;
     catalog = null;
@@ -3792,6 +4014,84 @@ dialog::backdrop{background:#11131842}
   });
   $('project-menu').addEventListener('click', () => $('project-menu').hidePopover());
 
+  let guideDismissed = typeof history !== 'undefined' && history.state?.guideDismissed;
+  let healthMode = '', healthRequest = 0;
+  function dismissGuide() {
+    guideDismissed = true;
+    $('quick-start').hidden = true;
+    try { history.replaceState({...history.state, guideDismissed:true}, ''); } catch (_) {}
+  }
+  function renderGuide() {
+    const info = state.status;
+    $('start-guide').hidden = !isAuthed();
+    if (!isAuthed() || healthMode !== info.mode) {
+      ++healthRequest;
+      healthMode = isAuthed() ? info.mode : '';
+      $('guide-check').disabled = false;
+      $('guide-health').textContent = '按当前模式检查所需服务，不会运行任务。';
+    }
+    $('quick-start').hidden = !isAuthed() || guideDismissed || Boolean(state.selectedId || state.tasks.length ||
+      state.pending.length || state.projects.length || modelSettings?.profiles?.length);
+    if (!isAuthed()) return;
+    const simulation = info.mode === 'simulation';
+    $('start-title').textContent = simulation ? '当前是模拟执行' : '开始使用 Super-Agent';
+    $('start-note').textContent = simulation ? '可以体验任务流程，执行器不会实际修改项目。'
+      : '当前使用' + (modeLabels[info.mode] || '未知模式') + '，发送前可检查项目、模型与环境。';
+    $('start-simulate').hidden = !simulation;
+    $('guide-project').hidden = !info.project_selection_enabled;
+    $('guide-project-info').textContent = !info.project_selection_enabled ? '使用默认仓库 · ' + info.repository
+      : state.projects.find(p => p.id === state.projectId)?.display_name || '未绑定项目，可打开本地工作区。';
+    $('guide-model').hidden = !info.model_management;
+    $('guide-model-info').textContent = simulation ? '模拟执行无需配置执行模型。实际使用前请配置模型并启用真实执行模式。'
+      : info.mode === 'direct_model' ? '直连模型 · 请核对执行模型并测试连接。' : '当前使用' + (modeLabels[info.mode] || '未知模式') + '，添加模型不会切换执行模式。';
+    $('guide-go').textContent = state.selectedId ? '返回对话' : '去写任务';
+  }
+  $('start-dismiss').addEventListener('click', dismissGuide);
+  $('start-simulate').addEventListener('click', () => {
+    if (!isAuthed() || state.status.mode !== 'simulation') return;
+    dismissGuide();
+    if (!$('task-text').value) $('example').click();
+    else $('task-text').focus();
+  });
+  $('start-open').addEventListener('click', () => {
+    $('start-guide').open = true;
+    openSettings('general');
+    $('start-guide').scrollIntoView?.({block:'nearest'});
+  });
+  $('guide-project').addEventListener('click', () => {
+    if (!leaveSettings()) return;
+    if (state.projects.length) $('project-select').focus();
+    else openLocalProjectDialog();
+  });
+  $('guide-go').addEventListener('click', () => {
+    if (!leaveSettings()) return;
+    dismissGuide();
+    $('start-guide').open = false;
+    $('task-text').focus();
+  });
+  $('guide-model').addEventListener('click', () => settingsTab('model'));
+  $('guide-check').addEventListener('click', async () => {
+    if (!isAuthed() || $('guide-check').disabled) return;
+    const request = ++healthRequest, target = $('guide-health');
+    const labels = {postgresql:'PostgreSQL',docker:'Docker',opensandbox:'OpenSandbox',model_service:'模型服务'};
+    target.textContent = '正在检查…';
+    $('guide-check').disabled = true;
+    try {
+      const data = await api('/api/dependencies',undefined,{timeoutMs:30000});
+      if (request !== healthRequest) return;
+      const services = data.dependencies.filter(d => d.required);
+      const issues = services.filter(d => !d.healthy);
+      const names = rows => rows.map(d => labels[d.name] || d.name).join('、');
+      target.textContent = issues.length ? names(issues) + ' 异常，请核对服务启动状态和连接设置后重试。'
+        : !data.healthy ? '检查未通过，请核对依赖服务。'
+        : services.length ? names(services) + ' 检查通过。执行模型请在模型管理中单独测试。'
+        : '当前模式无需外部依赖检查。切换执行模式后请重新检查。';
+    } catch (err) {
+      if (request === healthRequest) target.textContent = '检查失败，' + err.message;
+    } finally {
+      if (request === healthRequest) $('guide-check').disabled = false;
+    }
+  });
   function currentActor() {
     const actors = state.status?.allowed_actors;
     if (!Array.isArray(actors)) return '';
@@ -3828,11 +4128,15 @@ dialog::backdrop{background:#11131842}
       $('workbench').className = layout;
       autoSizeComposer();
     }
-    $('profile-name').textContent = authed && actor ? actor : '访客';
+    const viewer = authed && state.status.dashboard_actor;
+    $('profile-name').textContent = !authed ? '访客' : viewer || '共享控制台';
     $('actor-label').textContent = $('profile-name').textContent;
+    $('profile-link').title = viewer ? '控制台绑定身份 · ' + viewer : authed ? '未绑定单一身份' : '常规设置';
+    $('task-actor').textContent = authed ? state.detail?.actor || state.detailBundle?.thread?.actor || actor || '无' : '—';
+    renderGuide();
     $('composer-models').hidden = !authed || !state.status?.model_management;
     $('project-actions').hidden = $('workspace-projects').hidden = !authed || !state.status?.project_selection_enabled;
-    $('profile').textContent = authed && actor ? actor.slice(0, 2) : 'SA';
+    $('profile').textContent = viewer ? viewer.slice(0, 2) : 'SA';
     error('access-hint', !state.status ? '' : !authed ? '请使用服务启动链接打开页面。'
       : !allowed ? '当前没有可用的任务发起人。' : !modeOk ? '当前执行模式不支持发送消息。'
       : tooLong ? '修改要求过长，请缩短至 ' + $('task-text').maxLength + ' 字以内。' : '');
@@ -4528,7 +4832,15 @@ dialog::backdrop{background:#11131842}
 
   const activeStates = new Set(['queued','running','pausing','paused']);
   const waitingStates = new Set(['awaiting_clarification','analysis_failed','ready_for_review']);
+  let historyView = 'all';
+  for (const key of ['all','group','current']) {
+    $('history-' + key).addEventListener('click', () => {
+      historyView = key;
+      renderTasks();
+    });
+  }
   function showList(filter) {
+    historyView = 'all';
     $('search').value = '';
     $('filter').value = filter;
     updateSidebar(false);
@@ -4567,6 +4879,17 @@ dialog::backdrop{background:#11131842}
     if ($('settings').open) renderActivity();
     const search = $('search').value.toLowerCase().trim();
     const filter = $('filter').value;
+    const multi = isAuthed() && state.status.project_selection_enabled &&
+      (state.projects.length || state.tasks.some(t => t.project_id));
+    $('history-views').hidden = !multi;
+    if (!multi) historyView = 'all';
+    const scoped = historyView === 'current';
+    const grouped = historyView === 'group';
+    const projectNames = new Map(state.projects.map(p => [p.id, p.display_name || p.id]));
+    const projectLabel = id => id ? projectNames.get(id) || '项目 · ' + id.slice(0,8) : '未绑定项目';
+    $('history-current').textContent = state.projectId ? '当前项目' : '未绑定';
+    $('history-current').title = projectLabel(state.projectId);
+    for (const key of ['all','group','current']) $('history-' + key).setAttribute('aria-pressed',String(historyView === key));
     const groups = new Map();
     for (const task of state.tasks) {
       const key = task.thread_id ? 'thread:' + task.thread_id : task.id;
@@ -4581,11 +4904,13 @@ dialog::backdrop{background:#11131842}
       const current = rows[0];
       if (waitingStates.has(current.status)) waiting++;
       if (filter && !(subset ? subset.has(current.status) : current.status === filter)) continue;
-      if (search && !rows.some(r => [r.thread_title,r.title,r.id,r.work_goal,r.work_id].map(text).join(' ').toLowerCase().includes(search))) continue;
-      tasks.push({...current, rounds:rows.length, selected:rows.some(r => r.id === state.selectedId || 'thread:' + r.thread_id === state.selectedId),
+      if (scoped && (current.project_id || '') !== state.projectId) continue;
+      const project = multi ? projectLabel(current.project_id) : '';
+      if (search && !rows.some(r => [project,r.thread_title,r.title,r.id,r.work_goal,r.work_id].map(text).join(' ').toLowerCase().includes(search))) continue;
+      tasks.push({...current, project, rounds:rows.length, selected:rows.some(r => r.id === state.selectedId || 'thread:' + r.thread_id === state.selectedId),
         active:rows.some(r => activeStates.has(r.status))});
     }
-    $('task-count').textContent = filter || search ? tasks.length + ' / ' + groups.size : String(groups.size);
+    $('task-count').textContent = filter || search || scoped ? tasks.length + ' / ' + groups.size : String(groups.size);
     $('waiting-count').textContent = waiting > 99 ? '99+' : String(waiting);
     $('waiting-count').hidden = !waiting;
     $('sidebar-title').textContent = filter === 'active' ? '执行中' : filter === 'waiting' ? '待处理' : '全部对话';
@@ -4595,14 +4920,24 @@ dialog::backdrop{background:#11131842}
     $('list-empty').hidden = tasks.length > 0;
     $('empty-copy').textContent = search ? '没有匹配的对话' : filter === 'waiting' ? '暂无待处理的对话'
       : filter ? '暂无符合条件的对话' : '暂无对话记录';
-    $('reset-filters').hidden = !filter && !search;
+    $('reset-filters').hidden = !filter && !search && !scoped;
     // Polls with unchanged rows must not discard keyboard focus or restart hover.
-    const signature = JSON.stringify([isAuthed(), deleting, new Date().toDateString(), tasks.map(t => [
-      t.id,t.thread_id,t.project_id,t.thread_title,t.title,t.status,t.updated_at,t.rounds,t.selected,t.active
+    const signature = JSON.stringify([isAuthed(), historyView, deleting, new Date().toDateString(), tasks.map(t => [
+      t.id,t.thread_id,t.project_id,t.project,t.thread_title,t.title,t.status,t.updated_at,t.rounds,t.selected,t.active
     ])]);
     if (signature === listSignature) return;
     const fragment = document.createDocumentFragment();
+    const sections = new Map();
     for (const task of tasks) {
+      const key = task.project_id || '';
+      if (grouped && !sections.has(key)) {
+        const section = node('section');
+        const heading = node('h3',task.project,'history-project');
+        heading.title = task.project;
+        section.append(heading);
+        fragment.append(section);
+        sections.set(key,section);
+      }
       const item = node('button', undefined, 'conv-item' + (task.selected ? ' selected' : ''));
       item.type = 'button';
       item.setAttribute('aria-current', String(task.selected));
@@ -4610,11 +4945,12 @@ dialog::backdrop{background:#11131842}
       const dot = node('span', undefined, 'status-dot ' + text(task.status));
       const meta = node('div', undefined, 'conv-meta');
       const title = task.thread_title || task.title || '未命名对话';
-      item.title = title + ' · ' + date(task.updated_at);
+      item.title = [title,task.project,date(task.updated_at)].filter(Boolean).join(' · ');
       meta.append(node('div', title, 'conv-title'));
       const sub = node('div', undefined, 'conv-sub');
       sub.append(node('span', labels[task.status] || text(task.status)), node('span', shortDate(task.updated_at)));
       if (task.rounds > 1) sub.append(node('span', task.rounds + ' 轮'));
+      if (task.project && !grouped) sub.append(node('span',task.project,'conv-project'));
       meta.append(sub);
       item.append(dot, meta);
       const row = node('div', undefined, 'conv-row');
@@ -4627,7 +4963,7 @@ dialog::backdrop{background:#11131842}
       remove.setAttribute('aria-label', remove.title);
       remove.addEventListener('click', () => !remove.disabled && deleteConversation(kind, id, title));
       row.append(item, remove);
-      fragment.append(row);
+      (sections.get(key) || fragment).append(row);
     }
     $('task-list').replaceChildren(fragment);
     listSignature = signature;
