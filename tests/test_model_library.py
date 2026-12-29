@@ -134,6 +134,28 @@ class ModelLibraryTests(unittest.TestCase):
         self.assertFalse(self.action("remove", {"id": profile["id"]})["profiles"])
         self.assertFalse(list(self.keys.glob("*.key")))
 
+    def test_openai_profile_uses_completion_limit_for_probe_worker_and_gateway(self):
+        draft = dict(self.draft, base_url="https://api.openai.com/v1", model="gpt-5.4-mini", key="")
+        with patch.object(library, "open_request") as request:
+            request.return_value.__enter__.return_value.read.return_value = b'{"choices":[{"message":{"content":"OK"}}]}'
+            self.assertEqual(self.action("verify", draft), {"ok": True})
+            saved = self.action("save", draft)
+            for row in saved["roles"].values():
+                row["provider"] = saved["profiles"][0]["id"]
+            models.save_settings(self.state, self.config, saved["roles"])
+            with models.model_session(self.state, self.config):
+                worker = models.worker_client(self.config, "executor", None, worker_chat)
+                gateway = models.gateway(self.config, "verifier", HttpJsonModelGateway)
+                self.assertEqual(worker.complete([], [])["content"], "OK")
+                self.assertEqual(gateway.complete_text("test", "check", max_tokens=128), "OK")
+            self.assertEqual(request.call_count, 3)
+            for call, limit in zip(request.call_args_list, (64, worker.max_tokens, 128)):
+                req = call.args[0]
+                self.assertEqual(req.full_url, draft["base_url"] + "/chat/completions")
+                body = json.loads(req.data)
+                self.assertEqual(body["max_completion_tokens"], limit)
+                self.assertNotIn("max_tokens", body)
+
     def test_custom_worker_gateway_and_usage(self):
         saved = self.action("save", self.draft)
         identifier = saved["profiles"][0]["id"]
@@ -158,6 +180,8 @@ class ModelLibraryTests(unittest.TestCase):
             self.assertEqual(path, "/v1/chat/completions")
             self.assertEqual(authorization, "Bearer " + self.key)
             self.assertEqual(body["model"], "local:1")
+            self.assertIn("max_tokens", body)
+            self.assertNotIn("max_completion_tokens", body)
             self.assertNotIn("thinking", body)
         usage = task_token_usage(self.state / "worker-budget.sqlite", ["task"])["task"]
         self.assertEqual(usage["total_tokens"], 30)

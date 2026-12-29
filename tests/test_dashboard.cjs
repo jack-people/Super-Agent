@@ -258,6 +258,7 @@ function mountDashboard(initialAuthed, options = {}) {
       if (!status.authenticated) return result({ error: 'valid session or X-Super-Agent-Token required' }, 401);
       if (url === '/api/settings/model-library') {
         const {action, profile} = payload;
+        options.onLibrary?.(payload);
         if (action === 'discover') return result({models:['demo-local:1']});
         if (action === 'verify') return result({ok:true});
         const {key, clear_key, ...fields} = profile;
@@ -1545,6 +1546,79 @@ async function scenario(test, run) {
     await get('token-form').requestSubmit();
     assert.equal(page.posts.length, authed ? 1 : 0);
     assert.equal(get('token-feedback').className, 'invalid');
+  });
+  await scenario('model_provider_templates', async () => {
+    const calls = [];
+    const page = mountDashboard(true, {models:true, width:390, onLibrary:data => calls.push(data)});
+    const get = id => page.elements.get(id);
+    const kind = get('profile-kind');
+    const choose = async value => { kind.value = value; await kind.fire('change'); };
+    await page.settle();
+    await get('nav-settings').click();
+    await get('tab-models').click();
+    await get('library-add').click();
+    assert.equal(kind.value, 'api');
+    assert.equal(get('profile-url').value, '');
+    const templates = kind.children.flatMap(group => group.children.map(option => option.value));
+    const urls = new Set();
+    for (const id of templates.filter(id => !['codex','ollama','lmstudio'].includes(id))) {
+      await choose(id);
+      const url = get('profile-url').value;
+      assert.match(url, /^https:\/\/[a-z0-9.-]+(?:\/[a-z0-9._-]+)*$/);
+      assert.doesNotMatch(url, /\/chat\/completions$/);
+      assert.match(get('profile-model').value, /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/);
+      assert.match(get('profile-docs').href, /^https:\/\//);
+      assert.equal(get('profile-docs').hidden, false);
+      assert.equal(get('profile-key').value, '');
+      urls.add(url);
+    }
+    assert.equal(urls.size, 20);
+    assert.equal(calls.length, 0);
+    await choose('qwen');
+    assert.equal(get('profile-url').value, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    assert.equal(get('profile-model').value, 'qwen-plus');
+    get('profile-key').value = 'temporary';
+    get('profile-window').value = '8192';
+    await get('profile-discover').click();
+    assert.equal(get('profile-select').hidden, false);
+    await choose('qwen-intl');
+    assert.equal(get('profile-url').value, 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1');
+    assert.equal(get('profile-key').value, '');
+    assert.equal(get('profile-window').value, '');
+    assert.equal(get('profile-select').hidden, true);
+    assert.equal(get('profile-options').children.length, 0);
+    await choose('openai');
+    get('profile-model').value = 'another-chat-model';
+    get('profile-key').value = 'temporary';
+    await get('profile-editor').requestSubmit();
+    assert.deepEqual(calls.at(-1).profile, {id:'', name:'', kind:'api', base_url:'https://api.openai.com/v1',
+      key:'temporary', clear_key:false, model:'another-chat-model', window:0, enabled:true});
+    const row = get('library-list').children.at(-1);
+    assert.match(row.children[1].children[1].textContent, /OpenAI/);
+    await row.children[2].click();
+    assert.equal(kind.value, 'openai');
+    assert.equal(get('profile-model').value, 'another-chat-model');
+    assert.equal(get('profile-key').value, '');
+    assert.match(get('profile-key').placeholder, /已保存/);
+    get('profile-key').value = 'temporary';
+    get('profile-url').value = 'https://api.openai.com.example.invalid/v1';
+    await get('profile-url').fire('input');
+    assert.equal(kind.value, 'api');
+    assert.equal(get('profile-docs').hidden, true);
+    assert.equal(get('profile-model').value, 'another-chat-model');
+    assert.equal(get('profile-key').value, '');
+    assert.match(get('profile-key').placeholder, /重新填写/);
+    await choose('gemini');
+    assert.equal(get('profile-url').value, 'https://generativelanguage.googleapis.com/v1beta/openai');
+    await choose('codex');
+    assert.equal(get('profile-url-field').hidden, true);
+    assert.equal(get('profile-key-field').hidden, true);
+    assert.equal(get('profile-model').value, '');
+    await choose('lmstudio');
+    assert.equal(get('profile-url').value, 'http://127.0.0.1:1234/v1');
+    assert.equal(get('profile-url-field').hidden, false);
+    await choose('api');
+    assert.equal(get('profile-url').value, '');
   });
   await scenario('custom_model_library', async () => {
     const page = mountDashboard(true, {models:true, holdReceipts:true});

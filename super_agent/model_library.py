@@ -13,6 +13,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
 from .adapters import codex_cli
+from .adapters.models import chat_token_limit_field
 from .domain.errors import UserError
 
 LOCK = RLock()
@@ -240,7 +241,7 @@ def probe(directory, action, data):
     else:
         url += "/chat/completions"
         headers["Content-Type"] = "application/json"
-        payload = json.dumps({"model": profile["model"], "max_tokens": 64,
+        payload = json.dumps({"model": profile["model"], chat_token_limit_field(url): 64,
                               "messages": [{"role": "user", "content": "Reply with OK."}]}).encode()
     try:
         with open_request(Request(url, data=payload, headers=headers), 15) as response:

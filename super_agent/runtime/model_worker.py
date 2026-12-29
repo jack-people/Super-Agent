@@ -27,6 +27,7 @@ from typing import Any, Callable
 from .. import __version__
 from .worker_budget import BudgetExceeded, WorkerBudget
 from ..adapters.codex_cli import CodexClient
+from ..adapters.models import chat_token_limit_field
 
 _USER_AGENT = f"Super-Agent/{__version__}"
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
@@ -165,7 +166,7 @@ class OpenAICompatibleChatClient:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": self.max_tokens,
+            chat_token_limit_field(self.endpoint): self.max_tokens,
         }
         if self.thinking is not None:
             payload["thinking"] = {"type": "enabled" if self.thinking else "disabled"}

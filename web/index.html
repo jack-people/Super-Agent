@@ -550,15 +550,16 @@ dialog[open]{display:flex;flex-direction:column}
 #profile-editor fieldset{display:grid;grid-template-columns:1fr 1fr;gap:15px;border:none;margin:0;padding:0;min-width:0}
 #profile-editor label{display:block;font-weight:500;font-size:13px;min-width:0}
 #profile-editor input:not([type=checkbox]),#profile-editor select,#library-search{width:100%;margin-top:6px;color:var(--text);background:var(--surface);border:1px solid var(--line-strong);border-radius:8px;padding:8px 10px;font-size:13px}
-#profile-editor .wide{grid-column:1/-1}
+#profile-editor .wide{grid-column:1/-1;min-width:0}
+#profile-docs{color:var(--accent);font-size:12px;text-underline-offset:3px}
 #profile-editor .profile-hint{font-weight:400;display:block;color:var(--muted);font-size:12px;margin:5px 0 0}
 #profile-editor .profile-buttons{justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:14px}
 #profile-remove{margin-right:auto}
 #profile-message{font-size:13px;color:var(--success);overflow-wrap:anywhere}
 #profile-message.invalid{color:var(--danger)}
 #profile-message:empty{display:none}
-.library-controls input{flex:1}
-.library-controls .btn{margin-top:6px}
+.library-controls input{flex:1;min-width:0}
+.library-controls .btn{margin-top:6px;flex:none}
 #library-list:empty{display:none}
 #usage-summary small{overflow-wrap:anywhere}
 .usage-detail{font-size:13px;margin-top:8px;color:var(--text-secondary)}
@@ -1203,15 +1204,18 @@ dialog::backdrop{background:#11131842}
     <form id="profile-editor" autocomplete="off" hidden>
       <div class="model-status"><button type="button" id="profile-back" class="btn">‹ 返回模型库</button><strong id="profile-heading">添加模型</strong></div>
       <fieldset id="profile-fields">
-        <label>接入方式<select id="profile-kind">
-          <option value="api">OpenAI 兼容 API</option><option value="ollama">Ollama 本地服务</option>
-          <option value="lmstudio">LM Studio 本地服务</option><option value="codex">Codex CLI</option>
+        <label>供应商模板<select id="profile-kind">
+          <option value="api">自定义 · OpenAI 兼容 API</option>
         </select></label>
         <label>显示名称<input id="profile-alias" maxlength="60" placeholder="留空使用模型 ID"></label>
-        <label class="wide" id="profile-url-field">服务地址 · Base URL
+        <div class="wide" id="profile-url-field">
+          <div class="library-controls">
+            <label for="profile-url">服务地址 · Base URL</label>
+            <a id="profile-docs" target="_blank" rel="noopener noreferrer" hidden>接入文档 ↗</a>
+          </div>
           <input id="profile-url" type="url" maxlength="500" placeholder="https://api.example.com/v1" spellcheck="false">
-          <span class="profile-hint">使用 Chat Completions 接口。远程服务需使用 HTTPS，本机可以使用 HTTP。</span>
-        </label>
+          <span class="profile-hint" id="profile-url-hint"></span>
+        </div>
         <div class="wide" id="profile-key-field">
           <label>API Key<input id="profile-key" type="password" autocomplete="new-password" maxlength="4096" placeholder="无需认证的服务可留空"></label>
           <span class="profile-hint">由服务账户保存在项目目录外，保存后不会回显。更换服务地址需要重新授权。</span>
@@ -1868,12 +1872,79 @@ dialog::backdrop{background:#11131842}
     addEntry('Codex', '使用本机 CLI 登录 · 任务内容会发送至该账号', 'CLI', null,
              data.codex_available ? '已检测到 CLI' : '未检测到 CLI');
     for (const p of modelProfiles()) {
-      const kind = p.kind === 'codex' ? 'Codex CLI' : p.has_key ? 'API · 已配置密钥' : 'API · 无密钥';
+      const provider = presetForUrl(p.base_url)?.name || 'API';
+      const kind = p.kind === 'codex' ? 'Codex CLI' : provider + (p.has_key ? ' · 已配置密钥' : ' · 无密钥');
       addEntry(p.name, p.model + ' · ' + kind, p.kind === 'codex' ? 'CLI' : 'API', p);
     }
     $('library-list').replaceChildren(...(entries.length ? entries : [node('div','没有匹配的模型','sidebar-empty')]));
   }
-  const presets = {ollama:'http://127.0.0.1:11434/v1', lmstudio:'http://127.0.0.1:1234/v1'};
+  // Presets only seed the editor. The server still receives an API or CLI profile.
+  const presets = new Map();
+  function addPresetGroup(label, entries) {
+    const group = node('optgroup');
+    group.label = label;
+    for (const entry of entries) {
+      presets.set(entry.id, entry);
+      const option = node('option', entry.name);
+      option.value = entry.id;
+      group.append(option);
+    }
+    $('profile-kind').append(group);
+  }
+  addPresetGroup('国内服务', [
+    {id:'deepseek', name:'DeepSeek', url:'https://api.deepseek.com', model:'deepseek-flash',
+      docs:'https://api-docs.deepseek.com/zh-cn/'},
+    {id:'qwen', name:'阿里云百炼 · 通义千问（北京）', url:'https://dashscope.aliyuncs.com/compatible-mode/v1', model:'qwen-plus',
+      docs:'https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope/', hint:'请使用北京地域的 API Key。'},
+    {id:'kimi', name:'月之暗面 · Kimi', url:'https://api.moonshot.cn/v1', model:'kimi-k3',
+      docs:'https://platform.kimi.com/docs/get-api-key'},
+    {id:'glm', name:'智谱 · GLM', url:'https://open.bigmodel.cn/api/paas/v4', model:'glm-5.4',
+      docs:'https://docs.bigmodel.cn/cn/guide/develop/openai/introduction', hint:'使用通用 API 地址，Coding Plan 请填写专用地址。'},
+    {id:'minimax', name:'MiniMax（国内）', url:'https://api.minimax.cn/v1', model:'MiniMax-M4',
+      docs:'https://platform.minimaxi.com/docs/api-reference/text-openai-api'},
+    {id:'doubao', name:'火山方舟 · 豆包', url:'https://ark.cn-beijing.volces.com/api/v3', model:'doubao-seed-2-2-turbo-261215',
+      docs:'https://docs.volcengine.com/docs/ark/compatible-with-openai-sdk', hint:'模型 ID 也可填写已开通的推理接入点 ID（ep-…）。'},
+    {id:'hunyuan', name:'腾讯混元 · TokenHub', url:'https://tokenhub.tencentmaas.com/v1', model:'hy4-flash',
+      docs:'https://cloud.tencent.com/document/product/1823/130078', hint:'请使用 TokenHub 广州地域的 API Key。'},
+    {id:'qianfan', name:'百度千帆 · 文心', url:'https://qianfan.baidubce.com/v2', model:'ernie-4.5-turbo-128k',
+      docs:'https://cloud.baidu.com/doc/qianfan-docs/s/4m8r4x5ej'}
+  ]);
+  addPresetGroup('国际服务', [
+    {id:'openai', name:'OpenAI · GPT', url:'https://api.openai.com/v1', model:'gpt-5.4-mini',
+      docs:'https://developers.openai.com/api/docs/models/gpt-5.4-mini'},
+    {id:'anthropic', name:'Anthropic · Claude', url:'https://api.anthropic.com/v1', model:'claude-sonnet-5-6',
+      docs:'https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk', hint:'使用 Claude 的 OpenAI 兼容接口，部分原生功能不可用。'},
+    {id:'gemini', name:'Google · Gemini', url:'https://generativelanguage.googleapis.com/v1beta/openai', model:'gemini-helium',
+      docs:'https://ai.google.dev/gemini-api/docs/openai'},
+    {id:'grok', name:'xAI · Grok', url:'https://api.grok.com/v1', model:'grok-4.7',
+      docs:'https://docs.grok.com/developers/model-capabilities/legacy/chat-completions', hint:'使用 Grok 的旧版 Chat Completions 接口。'},
+    {id:'mistral', name:'Mistral AI', url:'https://api.mistral.ai/v1', model:'mistral-large-latest',
+      docs:'https://docs.mistral.ai/inference/conversations/chat-completion'},
+    {id:'groq', name:'Groq', url:'https://api.groq.com/openai/v1', model:'openai/gpt-oss-120b',
+      docs:'https://console.groq.com/docs/openai'},
+    {id:'qwen-intl', name:'阿里云百炼 · 千问（新加坡）', url:'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model:'qwen-plus',
+      docs:'https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope/', hint:'请使用新加坡地域的 API Key。'},
+    {id:'kimi-intl', name:'Kimi（国际）', url:'https://api.moonshot.ai/v1', model:'kimi-k3',
+      docs:'https://platform.kimi.ai/docs/get-your-api-key'},
+    {id:'glm-intl', name:'Z.AI · GLM（国际）', url:'https://api.z.ai/api/paas/v4', model:'glm-5.4',
+      docs:'https://docs.z.ai/guides/overview/quick-start'},
+    {id:'minimax-intl', name:'MiniMax（国际）', url:'https://api.minimax.io/v1', model:'MiniMax-M4',
+      docs:'https://platform.minimax.io/docs/api-reference/text-openai-api'}
+  ]);
+  addPresetGroup('模型聚合平台', [
+    {id:'siliconflow', name:'硅基流动 · SiliconFlow', url:'https://api.siliconflow.cn/v1', model:'deepseek-ai/DeepSeek-V4.1-Flash',
+      docs:'https://docs.siliconflow.cn/docs/userguide/quickstart'},
+    {id:'openrouter', name:'OpenRouter', url:'https://openrouter.ai/api/v1', model:'openai/gpt-5.4-mini',
+      docs:'https://openrouter.ai/docs/quickstart'}
+  ]);
+  addPresetGroup('本地服务与 CLI', [
+    {id:'ollama', name:'Ollama 本地服务', url:'http://127.0.0.1:11434/v1'},
+    {id:'lmstudio', name:'LM Studio 本地服务', url:'http://127.0.0.1:1234/v1'},
+    {id:'codex', name:'Codex CLI'}
+  ]);
+  function presetForUrl(url) {
+    if (url) return [...presets.values()].find(p => p.url === url);
+  }
   function profileFeedback(msg = '', invalid = false) {
     $('profile-message').className = 'wide' + (invalid ? ' invalid' : '');
     $('profile-message').textContent = msg;
@@ -1886,17 +1957,28 @@ dialog::backdrop{background:#11131842}
   }
   function setEditorKind(reset) {
     const kind = $('profile-kind').value;
+    const preset = presets.get(kind);
     const cli = kind === 'codex';
     $('profile-url-field').hidden = $('profile-key-field').hidden = cli;
     $('profile-cli').hidden = !cli;
     $('profile-url').required = !cli;
     $('profile-clear-field').hidden = !editingProfile?.has_key;
     if (reset) {
-      $('profile-url').value = presets[kind] || '';
+      $('profile-url').value = preset?.url || '';
       $('profile-key').value = '';
       $('profile-clear').checked = false;
-      $('profile-model').value = '';
+      $('profile-model').value = preset?.model || '';
+      $('profile-window').value = '';
     }
+    $('profile-docs').hidden = !preset?.docs;
+    $('profile-docs').href = preset?.docs || '';
+    $('profile-url-hint').textContent = preset?.docs
+      ? (preset.hint || '') + '可按账号权限修改模型 ID，或填写密钥后获取模型。'
+      : '使用 Chat Completions 接口。远程服务需使用 HTTPS，本机可以使用 HTTP。';
+    const sameUrl = editingProfile?.base_url === $('profile-url').value.trim();
+    $('profile-key').placeholder = editingProfile?.has_key
+      ? (sameUrl ? '已保存，留空保持不变' : '地址已变化，请重新填写或清除原密钥')
+      : (preset?.docs ? '填写该平台的 API Key' : '无需认证的服务可留空');
     $('profile-key').disabled = $('profile-clear').checked;
     clearChoices();
   }
@@ -1907,11 +1989,10 @@ dialog::backdrop{background:#11131842}
     $('model-main').hidden = $('model-actions').hidden = true;
     $('profile-editor').hidden = false;
     $('profile-heading').textContent = p ? '编辑模型' : '添加模型';
-    $('profile-kind').value = Object.keys(presets).find(k => presets[k] === p?.base_url) || p?.kind || 'api';
+    $('profile-kind').value = presetForUrl(p?.base_url)?.id || p?.kind || 'api';
     $('profile-alias').value = p?.name || '';
     $('profile-url').value = p?.base_url || '';
     $('profile-key').value = '';
-    $('profile-key').placeholder = p?.has_key ? '已保存，留空保持不变' : '无需认证的服务可留空';
     $('profile-clear').checked = false;
     $('profile-window').value = p?.window || '';
     $('profile-model').value = p?.model || '';
@@ -1989,7 +2070,8 @@ dialog::backdrop{background:#11131842}
   $('profile-kind').addEventListener('change', () => setEditorKind(true));
   $('profile-url').addEventListener('input', () => {
     $('profile-key').value = '';
-    clearChoices();
+    $('profile-kind').value = presetForUrl($('profile-url').value.trim())?.id || 'api';
+    setEditorKind(false);
   });
   $('profile-key').addEventListener('input', clearChoices);
   $('profile-model').addEventListener('input', () => profileFeedback());

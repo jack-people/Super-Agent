@@ -30,6 +30,11 @@ _USER_AGENT = f"Super-Agent/{__version__}"
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
 
 
+def chat_token_limit_field(url: str) -> str:
+    """OpenAI requires the newer field. Compatible endpoints may only accept max_tokens."""
+    return "max_completion_tokens" if urllib.parse.urlsplit(url).hostname == "api.openai.com" else "max_tokens"
+
+
 class OutputTruncated(ValueError):
     """The provider stopped at the output limit, even if the prefix parses."""
 
@@ -272,7 +277,7 @@ class HttpJsonModelGateway:
             headers["Authorization"] = f"Bearer {api_key}"
         payload = {
             "model": self.model_name,
-            "max_tokens": max_tokens,
+            chat_token_limit_field(url): max_tokens,
             "messages": [
                 {"role": "system", "content": prompt_bundle["system_prompt"]},
                 {"role": "user", "content": prompt_bundle["user_prompt"]},
