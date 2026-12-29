@@ -179,7 +179,7 @@ Use the printed login link. The dashboard defaults to `http://127.0.0.1:8765/`. 
 
 - **Task context** tracks goals, constraints, progress, and next actions. With experimental [context management](docs/即时上下文.md) enabled, the worker decides what to keep, summarize, or archive when deduplicated input reaches 80% of the effective budget. Set `"context_management_enabled": true` in `direct_model` to opt in.
 - **Long-term memory** uses eligible evidence from the [interaction journal](docs/journal-memory.md). Recalled memories and model repetitions do not count as fresh evidence. Background extraction is off by default. Its initial shadow mode tracks progress separately and can incur model charges. Publishing and automatic approval require explicit configuration.
-- **Model selection** groups 11 operations under Router, Worker, Verifier, and Memory, with separate Planner and Watchdog settings. [Per-operation overrides](docs/model-roles.md) preserve each step’s tool permissions and verification requirements.
+- **Model selection** shows planning, execution, and verification by default. Expand Auxiliary models for chat, memory, and monitoring. In Expert settings, [assign a model to an individual operation](docs/model-roles.md) or restore its default.
 
 ## Delivery and recovery
 

@@ -519,15 +519,28 @@ dialog[open]{display:flex;flex-direction:column}
 #task-provider{background:transparent;border:0;border-radius:6px;padding:4px 2px;color:var(--text-secondary);font-size:13px;max-width:170px;text-overflow:ellipsis}
 #task-provider option{background:var(--bg);color:var(--text)}
 #task-provider:hover{background:var(--surface-muted)}
-.model-row{display:grid;align-items:center;grid-template-columns:1.1fr 1.2fr 1.55fr;gap:9px;padding:10px 0;border-bottom:1px solid var(--line)}
+.model-row{display:grid;align-items:center;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.4fr);gap:3px 12px;padding:14px 0;border-bottom:1px solid var(--line)}
 .model-row select,.model-row input{width:100%;padding:6px 8px;font-size:13px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface)}
 .model-row input::placeholder{color:var(--muted);opacity:1}
-.model-row input:disabled{opacity:.6;background:var(--surface-subtle)}
-.model-row > span{font-size:13px;font-weight:500}
-.model-row small{grid-column:1/-1;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
-.model-section{margin:16px 0 4px}
-.model-section summary{font-size:13px;font-weight:600;color:var(--accent);cursor:pointer;padding:6px 0}
-.model-section p{margin:6px 0}
+.model-row input:disabled{opacity:.8}
+.model-row > span{font-size:14px;font-weight:550}
+.model-row small{grid-column:1;grid-row:2;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.model-row.has-override small{color:var(--accent)}
+.model-row select,.model-row input,.model-row button{grid-row:1/3}
+.model-row select{grid-column:2;text-overflow:ellipsis}
+.model-row input{grid-column:3}
+.model-section+.model-section,.model-section[open] .model-row:first-of-type{border-top:1px solid var(--line)}
+.model-section summary{display:flex;align-items:center;gap:10px;font-weight:550;cursor:pointer;padding:14px 0;list-style:none}
+.model-section summary::-webkit-details-marker{display:none}
+.model-section summary:before{content:"";flex:none;width:6px;height:6px;margin:0 3px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.model-section[open] summary:before{transform:rotate(45deg)}
+.model-section summary small{margin-left:auto;text-align:right;color:var(--muted);font-size:12px;font-weight:400}
+.model-section summary small.has-override{color:var(--accent);font-weight:550}
+.model-rule{grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.4fr) auto}
+.model-rule button{grid-column:4;color:var(--accent);font-size:13px;white-space:nowrap;padding:6px 0}
+.model-rule-add{display:flex;align-items:center;gap:9px;padding:12px 0;border-top:1px solid var(--line)}
+.model-rule-add select{flex:1}
+.model-rule-help{display:block;color:var(--muted);font-size:12px;padding-bottom:12px}
 .model-status{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 #model-feedback{color:var(--success);overflow-wrap:anywhere}
 #model-feedback.invalid{color:var(--danger)}
@@ -652,12 +665,20 @@ dialog[open]{display:flex;flex-direction:column}
 }
 @media (max-width:640px){
   .model-row{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:6px}
+  .model-row small{grid-row:auto;grid-column:1/-1}
+  .model-row select,.model-row input{grid-row:3}
+  .model-row select{grid-column:1}
+  .model-row input{grid-column:2}
+  .model-row > span{grid-column:1/-1}
+  .model-rule > span{grid-row:1;padding-right:66px}
+  .model-rule button{grid-row:1;grid-column:2;justify-self:end;padding:0}
+  .model-section summary{gap:6px}
+  .model-section summary small{font-size:11px}
   #profile-editor fieldset{grid-template-columns:minmax(0,1fr);gap:12px}
   .model-entry .model-mark{display:none}
   .model-entry{padding:10px;gap:7px}
   .model-entry .badge{font-size:11px;padding:1px 5px}
   #profile-editor .profile-buttons .btn{padding:6px 8px}
-  .model-row input{grid-column:1/-1}
   #task-provider{font-size:12px;max-width:94px}
   .token-row{padding-inline:0;gap:8px;font-size:13px}
   .token-options button{padding-inline:8px}
@@ -921,6 +942,10 @@ dialog::backdrop{background:#11131842}
   #review-tabs .btn{padding:4px 7px}
   .config-tools{gap:6px}
   .config-tools select{flex:1}
+}
+@media(max-width:370px){
+  .model-row select,.model-row input{grid-column:1/-1}
+  .model-row input{grid-row:4}
 }
 @media(max-height:540px){
   .sidebar-top{gap:3px;padding-top:3px}
@@ -1189,12 +1214,12 @@ dialog::backdrop{background:#11131842}
     <div id="model-main">
     <h2>模型管理</h2>
     <div class="model-status"><strong>我的模型</strong><button id="library-add" class="btn primary">＋ 添加模型</button></div>
-    <p>添加自己的 API 或本地模型。启用后，可在任务输入框和下方各环节中选择。</p>
+    <p>启用后，可在任务输入框和下方设置中选择。</p>
     <input type="search" id="library-search" aria-label="搜索模型" placeholder="搜索名称或模型 ID" hidden>
     <div class="model-stack" id="library-list"></div>
     <form id="model-form">
-      <div class="model-status"><strong>核心角色</strong><span class="token-sub">可在高级设置中逐环节覆盖</span></div>
-      <p>Worker 用于新任务。确认需求后锁定执行模型，重试沿用原选择。角色共用模型时，各自的权限和验收要求保持独立。</p>
+      <div class="model-status"><strong>核心模型</strong></div>
+      <p>新任务默认使用以下模型。确认需求后，重试仍沿用原执行模型。</p>
       <datalist id="deepseek-ids"></datalist>
       <datalist id="codex-ids"></datalist>
       <div id="model-rows"></div>
@@ -2104,7 +2129,7 @@ dialog::backdrop{background:#11131842}
     $('model-feedback').className = invalid ? 'invalid' : '';
   }
   const panes = {general:'常规 身份 快捷键',appearance:'外观 主题 字号 深色 浅色',token:'Token 与用量 额度 预算',
-    model:'模型管理 模型库 角色',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};
+    model:'模型管理 模型库 角色 核心模型 辅助模型 专家设置 需求规划 任务执行 质量验收 对话助手 长期记忆 运行监控',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};
   const tabFor = key => $('tab-' + (['token','model'].includes(key) ? key + 's' : key));
   function filterSettings() {
     const term = $('settings-search').value.toLowerCase().trim();
@@ -2392,13 +2417,16 @@ dialog::backdrop{background:#11131842}
     }
     const rows = [], refresh = [];
     const groups = editingRoles.groups;
-    const names = {router:'Router', worker:'Worker', verifier:'Verifier', memory:'Memory',
-                   planner:'Planner', watchdog:'Watchdog'};
+    const names = {planner:'需求规划', worker:'任务执行', verifier:'质量验收',
+                   router:'对话助手', memory:'长期记忆', watchdog:'运行监控'};
+    const hints = {planner:data.independent_planner ? '分析需求，制定执行书' : '分析需求，制定计划',
+      worker:'编写代码，完成任务', verifier:'验证步骤，检查交付成果',
+      router:'理解意图，回复与整理对话', memory:'提取项目经验和偏好', watchdog:'检查任务进度与异常'};
     function effective(group) {
       const spec = groups.core[group] || groups.special[group];
       if (spec.provider !== 'inherit') return spec;
       if (group === 'watchdog') return groups.core.router;
-      return data.independent_planner ? {provider:'deepseek'} : groups.core.worker;
+      return data.independent_planner ? {provider:'deepseek', deepseek:'', codex:''} : groups.core.worker;
     }
     function describe(spec, role) {
       const provider = spec.provider;
@@ -2406,25 +2434,24 @@ dialog::backdrop{background:#11131842}
         (provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '服务默认模型');
       return modelLabel(provider) + ' · ' + name;
     }
-    function modelRow(label, role, spec, inherit = '', hint, override = false) {
-      const row = node('div', undefined, 'model-row');
-      const select = node('select');
-      select.setAttribute('aria-label', label + '来源');
+    function modelRow(label, role, spec, {inherit = '', hint, inheritedModel, rule = false} = {}) {
+      const row = node('div', undefined, rule ? 'model-row model-rule' : 'model-row');
+      const select = node('select', undefined, rule ? 'model-rule-source' : 'model-source');
+      const accessible = rule ? '单独指定' + label : label;
+      select.setAttribute('aria-label', accessible + '来源');
       fillSources(select, inherit);
       if (inherit) select.options[0].textContent = inherit;
       select.value = spec.provider;
       const field = node('input');
       field.maxLength = 120;
       field.autocomplete = 'off';
-      field.setAttribute('aria-label', label + '模型 ID');
-      const note = node('small');
+      field.setAttribute('aria-label', accessible + '模型 ID');
       function showModel() {
         const profile = findProfile(spec.provider);
         field.disabled = Boolean(profile) || spec.provider === 'inherit' || savingModels;
         field.setAttribute('list', spec.provider + '-ids');
         field.value = profile?.model || spec[spec.provider] || '';
-        field.placeholder = spec.provider === 'inherit' ? '自动选择' :
-          spec.provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '服务默认模型';
+        field.placeholder = spec.provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '服务默认模型';
       }
       function changed() {
         modelFeedback('');
@@ -2432,10 +2459,6 @@ dialog::backdrop{background:#11131842}
       }
       select.addEventListener('change', () => {
         spec.provider = select.value;
-        if (override) {
-          if (spec.provider === 'inherit') delete groups.overrides[role];
-          else groups.overrides[role] = spec;
-        }
         showModel();
         changed();
       });
@@ -2443,51 +2466,105 @@ dialog::backdrop{background:#11131842}
       select.disabled = savingModels;
       showModel();
       row.append(node('span', label), select, field);
-      if (hint) {
-        refresh.push(() => { note.textContent = hint(); });
-        row.append(note);
-      }
+      if (inherit) refresh.push(() => {
+        if (spec.provider === 'inherit') field.placeholder = inheritedModel ? inheritedModel() : '跟随本次执行';
+      });
+      if (hint) row.append(node('small', hint));
       return row;
     }
-    function section(key, title) {
+    function section(key, title, detail, active = false) {
       const box = node('details', undefined, 'model-section ' + key);
       box.open = Boolean($('model-rows').querySelector('.' + key)?.open);
-      const head = node('summary');
-      refresh.push(() => { head.textContent = title(); });
+      const head = node('summary', title);
+      head.append(node('small', detail, active ? 'has-override' : ''));
       box.append(head);
       rows.push(box);
       return box;
     }
     if (groups) {
       const {core, special, overrides} = groups;
-      for (const [key, title] of Object.entries({router:'路由', worker:'执行', verifier:'验证', memory:'记忆'})) {
+      const operations = Object.keys(data.owners);
+      function roleRow(key) {
         const role = key === 'worker' ? 'executor' : key;
-        rows.push(modelRow(names[key] + ' · ' + title, role, core[key], '', () => {
-          const scope = Object.keys(data.owners).filter(id => data.owners[id] === key && !overrides[id]);
-          return describe(core[key], role) + ' ｜ ' + (scope.map(id => id === 'context_review' ?
-            '整理跟随本次执行' : data.labels[id]).join('、') || '所辖环节已单独设置');
-        }));
+        const follow = key === 'watchdog' ? '跟随对话助手' :
+          key === 'planner' ? (data.independent_planner ? '独立规划默认值' : '跟随执行默认值') : '';
+        const custom = operations.filter(id => data.owners[id] === key && overrides[id]);
+        const hint = custom.length ? '专家设置优先 · ' + custom.map(id => data.labels[id]).join('、') : hints[key];
+        const row = modelRow(names[key], role, core[key] || special[key],
+          {inherit:follow, hint, inheritedModel:() => describe(effective(key), role)});
+        if (custom.length) row.className += ' has-override';
+        return row;
       }
-      const extra = section('special-models', () => '特殊角色 · Planner 与 Watchdog');
-      for (const key of ['planner','watchdog']) {
-        const follow = key === 'watchdog' ? '跟随 Router' : data.independent_planner ? '独立规划默认值' : '跟随 Worker';
-        extra.append(modelRow(names[key], key, special[key], follow, () =>
-          (key === 'watchdog' ? '独立监控' : data.independent_planner ? 'V2 执行书规划' : 'V1 需求分析') +
-          ' ｜ ' + (overrides[key] ? '已由高级设置覆盖' : describe(effective(key), key))));
+      rows.push(roleRow('planner'), roleRow('worker'), roleRow('verifier'));
+      const extra = section('auxiliary-models', '辅助模型', '对话助手 · 长期记忆 · 运行监控');
+      extra.append(roleRow('router'), roleRow('memory'), roleRow('watchdog'));
+
+      const assigned = Object.keys(overrides);
+      const expert = section('expert-models', '专家设置',
+        assigned.length ? '已单独指定 ' + assigned.length + ' 项' : '按环节指定模型', assigned.length > 0);
+      const available = operations.filter(id => !overrides[id]);
+      const picker = node('select', undefined, 'model-rule-picker');
+      picker.setAttribute('aria-label', '选择要单独指定模型的环节');
+      function redrawRules() {
+        modelFeedback('');
+        renderModelSettings();
       }
-      const advanced = section('advanced-models', () =>
-        '高级设置 · 逐环节覆盖（' + Object.keys(overrides).length + ' / ' + Object.keys(data.owners).length + '）');
-      advanced.append(node('p', '只改变指定环节。选择“跟随”可恢复继承，已批准任务的执行模型保持不变。'));
-      for (const [role, group] of Object.entries(data.owners)) {
-        const spec = overrides[role] || {provider:'inherit', deepseek:'', codex:''};
-        const review = role === 'context_review';
-        advanced.append(modelRow(data.labels[role], role, spec, review ? '跟随本次执行' : '跟随 ' + names[group],
-          () => spec.provider !== 'inherit' ? '单独指定 ｜ ' + describe(spec, role) :
-            review ? '沿用本次任务锁定的来源与模型' : describe(effective(group), role), true));
+      for (const role of assigned) {
+        const group = data.owners[role];
+        const spec = overrides[role];
+        const follow = role === 'context_review' ? '跟随本次执行' : '跟随' + names[group];
+        const row = modelRow(data.labels[role], role, spec, {rule:true, hint:'默认' + follow,
+          inherit:spec.provider === 'inherit' ? follow : ''});
+        const remove = node('button', '恢复跟随', 'model-rule-remove');
+        remove.type = 'button';
+        remove.disabled = savingModels;
+        remove.setAttribute('aria-label', data.labels[role] + '恢复跟随');
+        remove.addEventListener('click', () => {
+          delete overrides[role];
+          redrawRules();
+          $('model-rows').querySelector('.model-rule-picker').focus();
+        });
+        row.append(remove);
+        expert.append(row);
       }
+      if (available.length) {
+        const controls = node('div', undefined, 'model-rule-add');
+        const prompt = node('option', '选择环节');
+        prompt.value = '';
+        picker.append(prompt);
+        for (const role of available) {
+          const option = node('option', data.labels[role]);
+          option.value = role;
+          picker.append(option);
+        }
+        picker.disabled = savingModels;
+        const add = node('button', '＋ 添加规则', 'btn');
+        add.type = 'button';
+        add.disabled = true;
+        picker.addEventListener('change', () => { add.disabled = savingModels || !picker.value; });
+        add.addEventListener('click', () => {
+          const role = picker.value;
+          if (!available.includes(role)) return;
+          const source = (role === 'context_review' && overrides.executor) || effective(data.owners[role]);
+          overrides[role] = {...source};
+          redrawRules();
+          $('model-rows').querySelectorAll('.model-rule-source')[assigned.length].focus();
+        });
+        controls.append(picker, add);
+        expert.append(controls);
+      }
+      expert.append(node('small', available.length
+        ? '单独指定只影响所选环节。恢复跟随后，该环节使用默认分配。'
+        : '所有环节均已单独指定。', 'model-rule-help'));
     } else {
-      for (const [role, spec] of Object.entries(editingRoles.roles))
-        rows.push(modelRow(data.labels[role], role, spec, role === 'context_review' ? '跟随本次执行' : ''));
+      // Older servers require all flat entries to be returned and have no override API.
+      const legacy = Object.entries(editingRoles.roles);
+      const main = ['executor', 'planner', 'verifier'];
+      const flatRow = ([role, spec]) => modelRow(data.labels[role], role, spec,
+        {inherit:role === 'context_review' ? '跟随本次执行' : ''});
+      rows.push(...legacy.filter(([role]) => main.includes(role)).map(flatRow));
+      const other = legacy.filter(([role]) => !main.includes(role));
+      if (other.length) section('auxiliary-models', '辅助模型', '旧版逐环节设置').append(...other.map(flatRow));
     }
     refresh.forEach(fn => fn());
     $('model-rows').replaceChildren(...rows);
@@ -2618,6 +2695,7 @@ dialog::backdrop{background:#11131842}
     $('default-repo').textContent = state.status?.repository || '—';
     $('running-mode').textContent = modeLabels[state.status?.mode] || '—';
     editingRoles = null;
+    $('model-rows').replaceChildren();
     $('library-search').value = '';
     modelFeedback('');
     settingsTab(section);

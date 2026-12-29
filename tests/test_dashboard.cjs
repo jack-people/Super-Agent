@@ -94,6 +94,7 @@ function mountDashboard(initialAuthed, options = {}) {
       context_review:'worker', step_verifier:'verifier', test_generator:'verifier', verifier:'verifier',
       summary:'router', memory:'memory', watchdog:'watchdog'};
     for (const role of Object.keys(models.owners)) models.labels[role] ||= role;
+    if (options.modelData) Object.assign(models, options.modelData);
   }
   let projects = (options.projects || []).map(p => ({ ...p }));
   let tasks = (options.initialTasks || []).map(t => ({ ...t }));
@@ -1661,22 +1662,37 @@ async function scenario(test, run) {
     await get('nav-settings').click();
     await get('tab-models').click();
     const rows = get('model-rows');
-    const [router, worker, verifier, memory, special, advanced] = rows.children;
-    assert.equal(rows.children.length, 6);
-    assert.equal(special.open || advanced.open, false);
-    assert.equal(special.querySelectorAll('.model-row').length, 2);
-    assert.equal(advanced.querySelectorAll('.model-row').length, 11);
+    const [planner, worker, verifier, auxiliary, expert] = rows.children;
+    assert.equal(rows.children.length, 5);
+    const labels = items => items.map(row => row.children[0].textContent);
+    assert.deepEqual(labels([planner, worker, verifier]), ['需求规划','任务执行','质量验收']);
+    assert.equal(auxiliary.open || expert.open, false);
+    const others = auxiliary.querySelectorAll('.model-row');
+    assert.deepEqual(labels(others), ['对话助手','长期记忆','运行监控']);
+    assert.equal(expert.querySelectorAll('.model-row').length, 0);
+    const [router,, watchdog] = others;
+    auxiliary.open = true;
     router.children[2].value = 'shared-router';
     await router.children[2].fire('input');
-    const summary = advanced.querySelectorAll('.model-row').find(r => r.children[0].textContent === 'summary');
-    assert.match(summary.children[3].textContent, /shared-router/);
-    advanced.open = true;
-    summary.children[1].value = 'deepseek';
-    await summary.children[1].fire('change');
-    summary.children[2].value = 'own-summary';
-    await summary.children[2].fire('input');
+    assert.match(watchdog.children[2].placeholder, /shared-router/);
     worker.children[1].value = 'codex';
     await worker.children[1].fire('change');
+    assert.match(planner.children[2].placeholder, /Codex/);
+    expert.open = true;
+    const picker = expert.querySelector('.model-rule-picker');
+    const add = expert.querySelector('.model-rule-add').children[1];
+    assert.equal(picker.options.length, 12);
+    assert.equal(add.disabled, true);
+    picker.value = 'summary';
+    await picker.fire('change');
+    assert.equal(add.disabled, false);
+    await add.click();
+    const summary = rows.querySelector('.model-rule');
+    assert.equal(summary.children[2].value, 'shared-router');
+    assert.equal(rows.querySelector('.model-rule-picker').options.some(o => o.value === 'summary'), false);
+    summary.children[2].value = 'own-summary';
+    await summary.children[2].fire('input');
+    assert.equal(page.posts.length, 0);
     await get('model-form').requestSubmit();
     const {groups, revision} = page.posts.at(-1).payload;
     assert.equal(revision, 'a'.repeat(64));
@@ -1684,14 +1700,87 @@ async function scenario(test, run) {
     assert.equal(groups.special.planner.provider, 'inherit');
     assert.equal(groups.core.router.deepseek, 'shared-router');
     assert.equal(get('task-provider').value, 'codex');
-    const again = rows.querySelector('.advanced-models');
+    const again = rows.querySelector('.expert-models');
     assert.equal(again.open, true);
-    const select = again.querySelectorAll('.model-row').find(r => r.children[0].textContent === 'summary').children[1];
-    select.value = 'inherit';
-    await select.fire('change');
+    assert.equal(rows.querySelector('.auxiliary-models').open, true);
+    assert.equal(contains(again, '已单独指定 1 项'), true);
+    await again.querySelector('.model-rule-remove').click();
+    assert.equal(rows.querySelectorAll('.model-rule').length, 0);
+    assert.equal(rows.querySelector('.model-rule-picker').options.length, 12);
     await get('model-form').requestSubmit();
     assert.equal(page.posts.at(-1).payload.revision, 'b'.repeat(64));
     assert.deepEqual(page.posts.at(-1).payload.groups.overrides, {});
+    await get('settings-close').click();
+    await get('composer-models').click();
+    assert.equal(rows.querySelector('.auxiliary-models').open, false);
+    assert.equal(rows.querySelector('.expert-models').open, false);
+  });
+  await scenario('preserve_existing_model_assignments', async () => {
+    const id = 'custom-' + '2'.repeat(32);
+    const spec = (provider, deepseek, codex = '') => ({provider, deepseek, codex});
+    const groups = {
+      core:{worker:spec('deepseek','main'), verifier:spec('codex','fallback','verify'),
+        router:spec('deepseek','assistant'), memory:spec(id,'unused')},
+      special:{planner:spec('inherit','kept','kept-cli'), watchdog:spec('codex','','monitor')},
+      overrides:{executor:spec('codex','','pinned'), test_generator:spec(id,''), memory:spec('deepseek','archive')}
+    };
+    const page = mountDashboard(true, {models:true, grouped:true, modelData:{
+      groups:structuredClone(groups), independent_planner:true, defaults:{planner:'planner-v2', executor:'worker-default'},
+      profiles:[{id,kind:'api',name:'Profile',model:'profile-id',enabled:true}]
+    }});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('composer-models').click();
+    const rows = get('model-rows');
+    const [planner, worker,,, expert] = rows.children;
+    assert.match(planner.children[2].placeholder, /planner-v2/);
+    assert.match(worker.children[3].textContent, /专家设置优先/);
+    assert.equal(expert.open, false);
+    assert.equal(expert.querySelectorAll('.model-rule').length, 3);
+    assert.equal(expert.querySelectorAll('.model-rule')[1].children[2].value, 'profile-id');
+    await get('model-form').requestSubmit();
+    assert.deepEqual(page.posts.at(-1).payload.groups, groups);
+    rows.querySelector('.expert-models').open = true;
+    const picker = rows.querySelector('.model-rule-picker');
+    picker.value = 'context_review';
+    await picker.fire('change');
+    await rows.querySelector('.model-rule-add').children[1].click();
+    const context = rows.querySelectorAll('.model-rule').at(-1);
+    assert.equal(context.children[2].value, 'pinned');
+    context.children[2].value = 'compact';
+    await context.children[2].fire('input');
+    await rows.querySelectorAll('.model-rule')[2].querySelector('.model-rule-remove').click();
+    await get('model-form').requestSubmit();
+    delete groups.overrides.memory;
+    groups.overrides.context_review = spec('codex','','compact');
+    assert.deepEqual(page.posts.at(-1).payload.groups, groups);
+  });
+  await scenario('all_model_rules_and_failed_save', async () => {
+    const page = mountDashboard(true, {models:true, grouped:true, saveError:true,
+      modelData:{independent_planner:true}});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('composer-models').click();
+    const rows = get('model-rows');
+    rows.querySelector('.expert-models').open = true;
+    for (let remaining = 11; remaining > 0; remaining--) {
+      const picker = rows.querySelector('.model-rule-picker');
+      assert.equal(picker.options.length, remaining + 1);
+      picker.value = picker.options[1].value;
+      await picker.fire('change');
+      await rows.querySelector('.model-rule-add').children[1].click();
+    }
+    assert.equal(rows.querySelector('.model-rule-picker'), null);
+    await get('model-form').requestSubmit();
+    assert.match(get('model-feedback').textContent, /保存失败/);
+    assert.equal(rows.querySelector('.expert-models').open, true);
+    assert.equal(rows.querySelectorAll('.model-rule').length, 11);
+    const {overrides} = page.posts.at(-1).payload.groups;
+    assert.equal(Object.keys(overrides).length, 11);
+    assert.deepEqual(overrides.planner, {provider:'deepseek', deepseek:'', codex:''});
+    assert.equal(overrides.watchdog.provider, 'deepseek');
+    await rows.querySelector('.model-rule-remove').click();
+    assert.equal(rows.querySelector('.model-rule-picker').options.length, 2);
   });
   await scenario('model_management', async () => {
     const page = mountDashboard(true, {models:true, holdReceipts:true});
