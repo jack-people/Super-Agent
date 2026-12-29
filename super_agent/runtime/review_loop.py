@@ -48,9 +48,13 @@ def _group_cases(plan, records):
         status = "passed" if all(s == "passed" for s in states) else "failed"
         if any(s not in ("passed", "failed") for s in states):
             status = "error"
+        outcomes = {}
+        for n, (key, state) in enumerate(zip(ids, states), 1):
+            outcome = {"outcome": "ok" if state == "passed" else state}
+            outcomes[f"case:{ac['id']}:{n}"] = outcome
+            outcomes[f"case:{key}:1"] = outcome
         yield dict(profile="functional_" + ac["id"], status=status, output="逐条复测完成",
-                   cases={f"case:{ac['id']}:{n}": {"outcome": "ok" if s == "passed" else s}
-                          for n, s in enumerate(states, 1)}, case_ids=ids)
+                   cases=outcomes, case_ids=ids)
 
 
 def _equivalent(before, after):

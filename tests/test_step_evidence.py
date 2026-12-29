@@ -225,7 +225,7 @@ class StepVerifierAdapterTests(unittest.TestCase):
                          ["TC01", "TC02", "TC03", "TC04", "TC05"])
         self.assertEqual([row["status"] for row in records],
                          ["zero_tests", "unsupported", "timeout", "dependency_missing", "passed"])
-        # dashboard_dom has no adapter: no sandbox and no generated test is spent on it.
+        # The configured test image lacks Chromium. No model or sandbox call is spent on it.
         self.assertEqual(len(client.created), 4)
         self.assertEqual(len(gateway.calls), 4)
         evaluation = evaluate_step_cases(plan, step, records, snapshot(files))

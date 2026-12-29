@@ -42,6 +42,10 @@ def repair_probe(gateway, plan, criterion, previews, record, history):
         '{"kind":"product|test_script|environment|uncertain","reason":"...",'
         '"edits":[{"before":"exact substring","after":"replacement"}]}.'
     )
+    if (criterion.get("case") or {}).get("profile") == "dashboard_dom":
+        prompt += (" self.page is the host's preloaded Playwright Chromium page. Preserve real user inputs, "
+                   "original expected results and observable assertions. A working selector with a wrong "
+                   "product result is a product failure. Never patch the page, skip an action, or launch a browser.")
     body = json.dumps(dict(criterion=criterion, report=plan, files=previews,
                            max_growth=_MAX_CODE - len(record["test_code"]),
                            code=excerpt(record["test_code"], _MAX_CODE), output=record["output"],

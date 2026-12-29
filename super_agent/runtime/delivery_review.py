@@ -66,11 +66,11 @@ def _run(client, sid, profile, argv):
         diagnostic = diagnostic[:2000] + "\n...[truncated]...\n" + diagnostic[-1980:]
     record = {"profile": profile, "exit_code": code, "output": diagnostic,
               "output_sha256": hashlib.sha256(output.encode()).hexdigest()}
-    if profile == "python_unittest":
+    if profile in ("python_unittest", "dashboard_dom"):
         # Compare the full observation, including anything omitted by the display limit.
         stable = re.sub(r"(?m)^(Ran \d+ tests? in )[\d.]+s$", r"\1<s>", output)
         record["observation_sha256"] = hashlib.sha256(stable.encode()).hexdigest()
-        report = output.rpartition(_REPORT_MARK)[2] if argv == _PROBE_ARGV else output
+        report = output.rpartition(_REPORT_MARK)[2] if profile == "dashboard_dom" or argv == _PROBE_ARGV else output
         counts = re.findall(r"^Ran (\d+) tests? in ", report, re.M)
         skipped = re.findall(r"skipped=(\d+)", report)
         count = int(counts[-1]) if counts else 0
@@ -85,6 +85,15 @@ def _run(client, sid, profile, argv):
             status = "zero_tests" if count == 0 else "all_skipped"
         elif record["failures"]:
             status = "failed"
+        if profile == "dashboard_dom" and status == "passed":
+            proof = re.search(r"^DOM_OK (\d+)x(\d+) events=(\d+)$", report, re.M)
+            if (not proof or count != 1 or skip or len(cases) != 1
+                    or cases["case:1"]["outcome"] != "ok"
+                    or (argv[-1] == "interaction" and not int(proof[3]))):
+                status = "not_verified"
+            else:
+                record["browser"] = dict(engine="chromium", width=int(proof[1]), height=int(proof[2]),
+                                         events=int(proof[3]))
     if code in (124, 126, 127):
         status = "error"
     record["status"] = status
@@ -395,7 +404,7 @@ def _web_case_previews(visible, previews):
 
 def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,
                     client, cancelled, plan, inspected=(), missing_changes=False,
-                    case_verifier=None, recheck=None, revision=None):
+                    case_verifier=None, recheck=None, revision=None, step_probes=None):
     from ..config import post_approval_model
     model = post_approval_model(config)
     result = {"model": model, "approved": False, "status": "unavailable", "plan": plan,
@@ -487,6 +496,8 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
             if (check.get("version") == plan["version"] and check.get("snapshot_sha256") == source.get("snapshot_sha256")
                     and isinstance(check.get("test_code"), str) and len(check["test_code"]) <= 12000):
                 probes[check_key(check)] = check["test_code"]
+    if step_probes is not None:
+        probes.update(step_probes.scripts)
     checks = run(probes, prior=revision)
     if recheck is not None:
         result["probe_repairs"] = _recheck_probes(checks, recheck, generator, plan, case_previews, run, cancelled)

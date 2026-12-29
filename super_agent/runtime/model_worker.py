@@ -872,6 +872,12 @@ def run_tool_loop(
             step_transitions.append({
                 "turn": steps, "request": request, "evidence": evidence, "finalized": finalized,
             })
+            if not finalized.get("ok") and evidence.get("case_results"):
+                from .dashboard_dom import blocked_reason
+                reason = blocked_reason(step_transitions)
+                if reason:
+                    status, error = "blocked", reason + "。 " + str(finalized.get("reason", ""))[:500]
+                    break
             if finalized.get("ok"):
                 # A real business step boundary: keep the task, turn counter and budget;
                 # discard the completed step's temporary conversation work set.

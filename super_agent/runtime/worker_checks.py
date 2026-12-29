@@ -2,6 +2,7 @@
 from pathlib import PurePosixPath
 
 from .delivery_review import _COMPILE, _run
+from . import dashboard_dom as dom
 from ..tools.cli.testing import snapshot
 
 _START = """import subprocess, sys
@@ -97,10 +98,17 @@ def _basic_checks(config, client, files, baseline, permissions, cancelled):
                     name = ".".join(PurePosixPath(path).with_suffix("").parts)
                     steps.append(("python_import", ["python", "-B", "-c",
                                   "import importlib,sys; importlib.import_module(sys.argv[1])", name]))
+    entry = dom.entry_for(files) if config.opensandbox_image == dom.BROWSER_IMAGE else None
     for path in js:
-        steps.append(("node_syntax", ["node", "--check", "./" + path]))
+        if entry and path.endswith(".js"):
+            # .js may be an ES module loaded directly by the HTML without package.json.
+            steps.append(("node_syntax", ["node", "--experimental-detect-module", "--check", "./" + path]))
+        else:
+            steps.append(("node_syntax", ["node", "--check", "./" + path]))
     web = "index.html" in files and config.opensandbox_image.startswith("super-agent-web-checks:")
-    if web and (js or "index.html" in changed or any(p.endswith(".css") for p in changed)):
+    if entry and (js or any(p.endswith((".html", ".htm", ".css")) for p in changed)):
+        steps.append(("browser_start", dom.command(entry, "startup")))
+    elif web and (js or "index.html" in changed or any(p.endswith(".css") for p in changed)):
         steps.append(("browser_start", ["node", "-e", _DOM_START]))
     elif js:
         entry = next((p for p in ("server.js", "index.js", "main.js") if p in files), None)

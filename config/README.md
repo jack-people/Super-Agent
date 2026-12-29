@@ -98,12 +98,30 @@ direct-model configuration:
 `verifier_permissions` must include `checks.run` and the task mandate must also grant
 `checks.run` for per-case independent checks to run. Without that intersection, every case is
 recorded as `denied` and the step can never complete. Case profiles currently supported by the
-host: `inspect` (step artifacts exist), `python_compile` (changed Python files compile) and
-`python_unittest` (independent Flash verifier generates a unittest per case, preserving the
-case ID, actions and expected result, and runs it in a disposable offline sandbox). A
-`dashboard_dom` case can be approved in a book but has no adapter, so it is reported as
-`unsupported` and never passes. Zero tests, all skipped, missing tests, timeouts, missing
-dependencies, denied permissions and unsupported profiles are all recorded as not verified.
+host include `inspect` for artifact presence, `python_compile` for changed Python files,
+`python_unittest` for independent behavioral tests and `dashboard_dom` for browser cases.
+Zero or skipped tests, missing dependencies, timeouts, denied permissions and unsupported
+profiles cannot satisfy a case.
+
+### Offline browser verification
+
+Set `opensandbox_image` to `super-agent-web-checks:browser-1`. Both the verifier and the
+task need `workspace.read` and `checks.run`. The book must allow checks. Use `method=test`
+with `profile=dashboard_dom` and list the HTML entry in the step's artifacts. Specify the
+actions, viewport if relevant and observable results. Other images report this profile as
+`unsupported` without generating a script.
+
+Each case gets a fresh sandbox with network access denied. Chromium loads delivered HTML,
+CSS, JavaScript modules and local assets at `https://project.invalid/<entry>` through
+intercepted requests. There is no live backend or external website. A case may explicitly
+require a same-origin API fixture. The synchronous Playwright page is available as
+`self.page` in one independent unittest. The runner records the viewport and trusted input
+events, checks for executed assertions and rejects uncaught page errors. A step can reuse
+the verifier's script after a code change. Final review reruns cases on the delivery snapshot.
+
+To run the opt-in integration tests with an existing OpenSandbox instance, set
+`SA_TEST_DASHBOARD_DOM=1`, `SA_TEST_DOM_DOMAIN` and, if required, `SA_TEST_DOM_KEY` in the
+test process environment. Run `python -m unittest tests.test_dashboard_dom.ChromiumIntegrationTests`.
 
 Rollback: set `planner_model` to `""` (or remove it) to stop creating new v2 tasks. Tasks
 already approved under v2 keep their persisted `workflow.plan` and digest in the context

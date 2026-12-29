@@ -21,9 +21,7 @@ MAX_STEPS = 40
 MAX_CASES = 80
 MAX_REQUIREMENTS = 40
 ALLOWED_METHODS = ("inspect", "test", "compile")
-# Logical check names the host can actually execute for per-case evidence.
-# Profiles without an adapter (e.g. dashboard_dom) stay listed so a plan can be
-# approved, but verification reports them as unsupported and never passed.
+# Execution also checks the permissions and runtime image of each profile.
 ALLOWED_PROFILES = ("python_compile", "python_unittest", "inspect", "dashboard_dom")
 
 _SHORT_TEXT = 600
@@ -703,6 +701,10 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
             "evidence_ref": str(row.get("evidence_ref") or row.get("profile") or ""),
             "executor": str(row.get("executor") or ""), "at": str(row.get("at") or ""),
         }
+        if case["profile"] == "dashboard_dom":
+            for key in ("entry", "test_count", "exit_code", "browser", "observation_sha256", "correction"):
+                if key in row:
+                    normalized[key] = row[key]
         records.append(normalized)
         if not row_snapshot or row_snapshot != snapshot_sha256:
             stale.append(case_id)

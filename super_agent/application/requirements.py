@@ -89,7 +89,9 @@ PLANNER_PROMPT = """你只负责本任务的初始规划。基于用户原始目
 "requirements":[{"id":"R1","text":"功能或约束","criteria":[{"id":"C1","method":"test|compile|inspect","verify":"条件和操作","expected":"可观察结果"}]}],
 "cases":[{"id":"T1","criterion":"C1","preconditions":["前置条件"],"actions":["操作步骤"],"expected":"预期结果","evidence":"所需证据","profile":"python_unittest|python_compile|inspect|dashboard_dom"}],
 "steps":[{"id":"P1","objective":"本步骤工作","requires":[],"artifacts":["相对路径"],"case_ids":["T1"]}]}
-规则：每项需求至少一条验收标准，每条标准至少一条用例，每条用例至少归属一个步骤；requires 只能引用其他步骤且不得成环；artifacts 使用工作区相对路径；profile 必须是 python_compile、python_unittest、inspect、dashboard_dom 之一；不得输出 approved、version、status、permissions、evidence_results 等审批、权限、通过状态或证据字段；文档不超过 64 KiB。""" + QUESTION_FORMAT
+网页交互、布局或触控验收在有浏览器的环境选择 dashboard_dom 和 method=test。步骤产物明确列出 HTML 入口，写出实际操作与可见结果。
+离线浏览器可以加载交付的静态资源与模块，不能访问外部网站。若只有 inspect，不得把文件存在等同于行为通过。测试由平台启动，避免指定重复启动测试的命令。
+规则：每项需求至少一条验收标准，每条标准至少一条用例，每条用例至少归属一个步骤；requires 只能引用其他步骤且不得成环；artifacts 使用工作区相对路径；profile 只能使用 capabilities 列出的类型；不得输出 approved、version、status、permissions、evidence_results 等审批、权限、通过状态或证据字段；文档不超过 64 KiB。""" + QUESTION_FORMAT
 
 
 def planner_gateway(config):
@@ -130,7 +132,9 @@ def analyze(config, inputs, *, planner=None, allow_project_context=True):
     if planner is None and v2_enabled(config):
         planner = planner_gateway(config)
     if planner is not None:
-        inputs.setdefault("capabilities", list(book.ALLOWED_PROFILES))
+        from ..runtime.dashboard_dom import BROWSER_IMAGE
+        inputs.setdefault("capabilities", [p for p in book.ALLOWED_PROFILES
+                                           if p != "dashboard_dom" or config.opensandbox_image == BROWSER_IMAGE])
         response_text = capture.invoke("planner", planner.complete_text,
             PLANNER_PROMPT, json.dumps(inputs, ensure_ascii=False), max_tokens=4096,
             operation="build_execution_book",

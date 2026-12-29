@@ -1,0 +1,261 @@
+"""V2 browser cases. Opt in to real isolated Chromium with SA_TEST_DASHBOARD_DOM=1."""
+import json
+import os
+from unittest import TestCase, skipUnless
+from unittest.mock import Mock, patch
+
+from super_agent.application import requirements
+from super_agent.config import Config
+from super_agent.runtime import dashboard_dom as dom
+from super_agent.runtime.delivery_review import review_delivery
+from super_agent.runtime.step_verifier import verify_step_cases
+from super_agent.runtime.worker_checks import basic_checks
+from super_agent.tools.cli.testing import snapshot
+
+PAGE = b"""<!DOCTYPE html><meta charset="utf-8"><link rel="stylesheet" href="./ui.css">
+<button id="up">Add</button><output id="count">0</output><script type="module" src="app.js"></script>"""
+FILES = {"web/index.html": PAGE, "web/ui.css": b"button{width:110px;height:44px}",
+         "web/app.js": b"""import { next } from './logic.js';
+document.querySelector('#up').onclick = () => document.querySelector('#count').textContent = next();""",
+         "web/logic.js": b"export function next(){return 1;}"}
+CODE = """import unittest
+class UI(unittest.TestCase):
+    def test_counter(self):
+        page = self.page
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertEqual(page.locator('#count').inner_text(), '0')
+        self.assertEqual(page.locator('#up').bounding_box()['width'], 110)
+        page.locator('#up').tap()
+        self.assertEqual(page.locator('#count').inner_text(), '1')
+"""
+GRANTS = ["workspace.read", "checks.run"]
+
+
+def book():
+    return dict(schema_version=2, version="v", goal="use the counter", scope="local", delivery="web",
+                requirements=[dict(id="REQ01", text="counter")], allow_checks=True,
+                criteria=[dict(id="AC01", requirement="REQ01", method="test",
+                               verify="tap", expected="the count increments")],
+                cases=[dict(id="TC01", actions=["tap Add"], profile="dashboard_dom", criterion="AC01")],
+                steps=[dict(id="S01", case_ids=["TC01"], artifacts=["web/index.html"])])
+
+
+def verify(client, *, files=FILES, gateway=None, probes=None, cfg=None, plan=None, step=None,
+           permissions=GRANTS, cancelled=lambda: False, step_probes=None):
+    plan = plan or book()
+    return verify_step_cases(
+        cfg or Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS),
+        client, gateway or Mock(complete_text=Mock(return_value=json.dumps({"code": CODE}))),
+        files=files, baseline={}, plan=plan, step=step or plan["steps"][0],
+        permissions=permissions, cancelled=cancelled, probes=probes, step_probes=step_probes)
+
+
+SUCCESS = dict(exit_code=0, stdout="", stderr=(
+    "=== Super-Agent outer unittest report ===\n"
+    "test_counter (UI.test_counter) ... ok\nRan 1 test in 0.2s\nOK\nDOM_OK 390x844 events=3\n"))
+FAILURE = dict(exit_code=1, stdout="", stderr=(
+    "=== Super-Agent outer unittest report ===\n"
+    "test_counter (UI.test_counter) ... FAIL\nAssertionError: 0 != 1\nRan 1 test in 0.1s\nFAILED\n"))
+
+
+class BrowserAdapterTests(TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.client.create_sandbox.side_effect = [f"sandbox-{i}" for i in range(10)]
+        self.client.run_command.return_value = SUCCESS
+        self.gateway = Mock(model_name="unit-test")
+        self.gateway.complete_text.return_value = json.dumps({"code": CODE})
+        self.cfg = Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS)
+
+    def test_planner_only_advertises_dom_on_browser_image(self):
+        for image, expected in [(dom.BROWSER_IMAGE, True), ("super-agent-web-checks:1", False)]:
+            planner = Mock(complete_text=Mock(return_value="{}"))
+            requirements.analyze(Config(opensandbox_image=image), {}, planner=planner, allow_project_context=False)
+            payload = json.loads(planner.complete_text.call_args.args[1])
+            self.assertEqual("dashboard_dom" in payload["capabilities"], expected)
+
+    def test_product_failure_keeps_assertions_and_stops_identical_resubmission(self):
+        self.client.run_command.return_value = FAILURE
+        self.gateway.complete_text.side_effect = [json.dumps({"code": CODE}), json.dumps({"kind": "product"})]
+        probes = dom.StepProbes()
+        attempts = []
+        for _ in range(2):
+            row, = verify(self.client, gateway=self.gateway, step_probes=probes)
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["test_code"], CODE)
+            attempts.append(dict(finalized=dict(ok=False), evidence=dict(
+                step_id="S01", case_results=[row], snapshot_sha256=row["snapshot_sha256"])))
+        self.assertEqual(self.gateway.complete_text.call_count, 2)
+        self.assertEqual(self.client.create_sandbox.call_count, 2)
+        self.assertEqual(dom.blocked_reason(attempts[:1]), "")
+        self.assertIn("TC01", dom.blocked_reason(attempts))
+        attempts[-1]["evidence"]["snapshot_sha256"] = "changed"
+        self.assertEqual(dom.blocked_reason(attempts), "")
+        attempts[-1]["evidence"]["case_results"][0]["cleanup_failed"] = True
+        self.assertTrue(dom.blocked_reason(attempts))
+
+    def test_offline_case_scoped_to_entry_artifacts_and_filtered_files(self):
+        files = {**FILES, "index.html": b"<p>unrelated</p>", "config.local.json": b"{}",
+                 ".env": b"example", "secrets/server.py": b"", "../other.html": b"", ".git/fake.js": b""}
+        result, = verify(self.client, files=files, gateway=self.gateway)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["evidence_ref"], "case:TC01:1")
+        self.assertEqual(result["entry"], "web/index.html")
+        self.assertEqual(result["snapshot_sha256"], snapshot(files))
+        self.assertEqual(result["browser"], dict(engine="chromium", width=390, height=844, events=3))
+        self.client.create_sandbox.assert_called_once_with(image=dom.BROWSER_IMAGE,
+                    timeout_seconds=self.cfg.opensandbox_timeout_seconds, network_policy="deny_all", env={})
+        self.client.delete_sandbox.assert_called_once_with("sandbox-0")
+        _, payload = self.gateway.complete_text.call_args.args
+        self.assertEqual(json.loads(payload)["entry"], "web/index.html")
+        self.assertIn("Playwright", self.gateway.complete_text.call_args.args[0])
+        self.assertEqual(set(json.loads(payload)["files"]), set(FILES))
+        bundle = self.client.upload_files.call_args.args[1]
+        self.assertEqual(set(bundle), {*FILES, "index.html", "_sa_independent_case.py"})
+        self.assertNotIn("_sa_independent_case.py", files)
+        self.assertEqual(self.client.run_command.call_args.args[1][-2:], ["web/index.html", "interaction"])
+
+    def test_denial_unsupported_missing_entry_collision_and_cancellation_do_not_spend_tokens(self):
+        for args, status in [
+                (dict(permissions=["checks.run"]), "denied"), (dict(permissions=["workspace.read"]), "denied"),
+                (dict(plan=dict(book(), allow_checks=False)), "denied"),
+                (dict(cfg=Config(opensandbox_image="super-agent-web-checks:1", verifier_permissions=GRANTS)),
+                 "unsupported"),
+                (dict(files={"index.html": PAGE}), "failed"),
+                (dict(files={**FILES, "_sa_independent_case.py": b""}), "error"),
+                (dict(cancelled=lambda: True), "not_verified")]:
+            with self.subTest(status=status):
+                row, = verify(self.client, gateway=self.gateway, **args)
+                self.assertEqual(row["status"], status)
+        self.gateway.complete_text.assert_not_called()
+        self.client.create_sandbox.assert_not_called()
+
+    def test_cancel_after_upload_always_cleans_up_and_never_runs(self):
+        row, = verify(self.client, cancelled=lambda: bool(self.client.upload_files.call_count))
+        self.assertEqual(row["status"], "not_verified")
+        self.client.run_command.assert_not_called()
+        self.client.delete_sandbox.assert_called_once_with("sandbox-0")
+
+    def test_no_browser_evidence_or_no_executed_case_cannot_pass(self):
+        for response, expected in [
+            (dict(SUCCESS, stderr="Ran 1 test in 0.2s\nOK"), "not_verified"),
+            (dict(SUCCESS, stderr=SUCCESS["stderr"].replace("events=3", "events=0")), "not_verified"),
+            (dict(SUCCESS, stderr=SUCCESS["stderr"].replace("1 test", "0 tests")), "zero_tests"),
+            (dict(SUCCESS, stderr=SUCCESS["stderr"].replace("OK", "OK (skipped=1)")), "all_skipped"),
+            (dict(SUCCESS, exit_code=124), "timeout"),
+            (dict(SUCCESS, exit_code=127), "dependency_missing"),
+            (FAILURE, "failed"),
+        ]:
+            with self.subTest(expected=expected):
+                self.client.run_command.return_value = response
+                row, = verify(self.client)
+                self.assertEqual(row["status"], expected)
+        self.assertEqual(self.client.delete_sandbox.call_count, 7)
+
+    def test_empty_or_static_probe_is_rejected_before_launch(self):
+        self.gateway.complete_text.return_value = json.dumps({"code": CODE.replace("self.page", "'static'")})
+        row, = verify(self.client, gateway=self.gateway)
+        self.assertEqual(row["status"], "unsupported")
+        self.assertEqual(self.gateway.complete_text.call_count, 2)
+        row, = verify(self.client, probes={"case:TC01": "assert True"})
+        self.assertEqual(row["status"], "unsupported")
+        self.client.create_sandbox.assert_not_called()
+
+    def test_browser_cases_with_shared_profile_keep_distinct_scripts_on_final_snapshot(self):
+        plan = book()
+        plan["cases"].append(dict(plan["cases"][0], id="TC02"))
+        plan["steps"][0]["case_ids"].append("TC02")
+        scripts = {"case:TC01": CODE, "case:TC02": CODE.replace("test_counter", "test_again")}
+        rows = verify(self.client, plan=plan, gateway=self.gateway, probes=scripts,
+                      step=dict(id="FINAL", case_ids=["TC01", "TC02"], artifacts=list(FILES)))
+        self.assertEqual([r["entry"] for r in rows], ["web/index.html"] * 2)
+        self.assertEqual([r["test_code"] for r in rows], list(scripts.values()))
+        self.assertEqual([r["status"] for r in rows], ["passed", "passed"])
+        self.gateway.complete_text.assert_not_called()
+        self.assertEqual(self.client.delete_sandbox.call_count, 2)
+
+    def test_bounded_selector_repair_then_fresh_final_replay(self):
+        probes = dom.StepProbes()
+        self.gateway.complete_text.side_effect = [
+            json.dumps({"code": CODE.replace("#up", "#old", 1)}),
+            json.dumps(dict(kind="test_script", reason="selector", edits=[dict(before="#old", after="#up")])),
+            json.dumps(dict(items=[dict(id="AC01", status="passed", failure_kind="none",
+                                        evidence=["case:TC01:1"], fix="", actual="1")]))]
+        self.client.run_command.side_effect = [FAILURE, SUCCESS, SUCCESS]
+        row, = verify(self.client, gateway=self.gateway, step_probes=probes)
+        self.assertEqual(row["status"], "passed")
+        self.assertEqual(row["correction"], "selector")
+        self.assertEqual(row["test_code"], CODE)
+        with patch("super_agent.model_management.gateway", return_value=self.gateway):
+            report = review_delivery(self.cfg, {"text": "counter"}, dict(changed_files=list(FILES), diff_preview=""),
+                                     [], "", files=FILES, baseline={}, permissions=GRANTS, client=self.client,
+                                     cancelled=lambda: False, plan=book(), step_probes=probes)
+        self.assertTrue(report["approved"], report["reason"])
+        self.assertEqual(self.gateway.complete_text.call_count, 3)
+        self.assertEqual(self.client.run_command.call_count, 3)
+        self.assertEqual(self.client.delete_sandbox.call_count, 3)
+
+    def test_step_transient_error_retries_once_but_cleanup_failure_blocks(self):
+        probes = dom.StepProbes()
+        self.client.run_command.side_effect = [TimeoutError(), SUCCESS, SUCCESS]
+        self.client.delete_sandbox.side_effect = [None, None, RuntimeError()]
+        first, = verify(self.client, gateway=self.gateway, step_probes=probes)
+        self.assertEqual(first["status"], "passed")
+        self.assertTrue(first["sandbox_retry"])
+        second, = verify(self.client, gateway=self.gateway, step_probes=probes)
+        self.assertEqual(second["status"], "error")
+        self.assertTrue(second["cleanup_failed"])
+        self.assertEqual(self.gateway.complete_text.call_count, 1)
+        self.assertEqual(self.client.create_sandbox.call_count, 3)
+
+
+@skipUnless(os.environ.get("SA_TEST_DASHBOARD_DOM") == "1", "needs offline browser image and OpenSandbox")
+class ChromiumIntegrationTests(TestCase):
+    def setUp(self):
+        from super_agent.runtime.opensandbox_executor import OpenSandboxSdkClient
+        self.client = OpenSandboxSdkClient(domain=os.environ["SA_TEST_DOM_DOMAIN"],
+                                           api_key=os.environ.get("SA_TEST_DOM_KEY", ""))
+        self.addCleanup(self.client.close)
+
+    def test_module_startup_and_mobile_tap(self):
+        cfg = Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS)
+        rows = basic_checks(cfg, self.client, FILES, {}, GRANTS, lambda: False)
+        self.assertIn("browser_start", [r["profile"] for r in rows])
+        self.assertTrue(all(r["status"] == "passed" for r in rows), rows)
+        row, = verify(self.client)
+        self.assertEqual(row["status"], "passed", row.get("output"))
+        self.assertEqual(row["test_count"], 1)
+        self.assertEqual(row["browser"]["width"], 390)
+        self.assertGreater(row["browser"]["events"], 0)
+        self.assertEqual(row["snapshot_sha256"], snapshot(FILES))
+
+    def test_broken_handler_and_runtime_error_cannot_pass(self):
+        for script, message in [(b"// no click handler", "AssertionError"),
+                                (FILES["web/app.js"] + b"\nthrow Error('page crashed');", "pageerror")]:
+            with self.subTest(message=message):
+                row, = verify(self.client, files={**FILES, "web/app.js": script})
+                self.assertEqual(row["status"], "failed", row)
+                self.assertIn(message, row["output"])
+
+    def test_synthetic_click_and_unreachable_assertions_cannot_pass(self):
+        fake = CODE.replace("page.locator('#up').tap()", "page.locator('#up').dispatch_event('click')")
+        untested = CODE.replace("page = self.page", "page = self.page\n        page.click('#up')\n        return")
+        for source, message in [(fake, "No real user input"), (untested, "did not run any assertions")]:
+            with self.subTest(message=message):
+                row, = verify(self.client, probes={"case:TC01": source})
+                self.assertEqual(row["status"], "failed", row)
+                self.assertIn(message, row["output"])
+
+    def test_same_origin_fixture_and_external_requests_blocked(self):
+        probe = """import unittest
+class Offline(unittest.TestCase):
+    def test_access(self):
+        page = self.page
+        page.route('**/api/count', lambda r: r.fulfill(json={'count': 5}))
+        page.click('#up')
+        self.assertEqual(page.evaluate("fetch('/api/count').then(r=>r.json())"), {'count': 5})
+        self.assertFalse(page.evaluate("fetch('https://external.invalid').then(()=>true,()=>false)"))
+        self.assertEqual(page.evaluate("fetch('/config.local.json').then(r=>r.status)"), 404)
+"""
+        row, = verify(self.client, files={**FILES, "config.local.json": b"{}"}, probes={"case:TC01": probe})
+        self.assertEqual(row["status"], "passed", row)

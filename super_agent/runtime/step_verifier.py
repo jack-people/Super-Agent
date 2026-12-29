@@ -17,6 +17,7 @@ from ..domain.clock import now
 from ..tools.cli.testing import snapshot
 from .acceptance import excerpt, generate_test_case
 from .delivery_review import _COMPILE, _PROBE_ARGV, _run
+from . import dashboard_dom as dom
 
 _MAX_PREVIEW_CHARS = 12000
 
@@ -71,13 +72,18 @@ def _importable_case(code: str) -> str:
     return code
 
 
-def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict) -> str:
+def _case_gateway(gateway):
     # Preserve the original step/final verifier client unless case generation is overridden.
     session = models.current()
     role = "step_verifier"
     if session and "test_generator" in session.groups["overrides"]:
         role = "test_generator"
         gateway = models.gateway(session.config, role, HttpJsonModelGateway)
+    return role, gateway
+
+
+def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict, *, entry=None) -> str:
+    role, gateway = _case_gateway(gateway)
     prompt = (
         "You are the independent Verifier. Implement executable Python unittest tests for ONE approved "
         "execution-book case. Preserve the case ID, preconditions, actions, assertions and original "
@@ -91,6 +97,9 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict)
         "report": {key: plan[key] for key in ("goal", "scope", "delivery", "version")},
         "case": case, "criterion": criterion, "files": previews,
     }
+    if entry:
+        prompt += dom.PROMPT
+        payload["entry"] = entry
     last_error = None
     for _ in range(2):
         try:
@@ -109,8 +118,12 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict)
             continue
         try:
             compile(code, "<verifier-case>", "exec")
-        except SyntaxError as exc:
+            if entry:
+                dom.validate_probe(code)
+        except (SyntaxError, ValueError) as exc:
             last_error = exc
+            if entry:
+                payload["invalid_probe"] = str(exc)[:150]
             continue
         return code
     raise ValueError(f"no executable case ({type(last_error).__name__})") from last_error
@@ -129,12 +142,16 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
             network_policy="deny_all", env={},
         )
         client.upload_files(sid, bundle)
-        record = _run(client, sid, "python_unittest" if profile == "python_unittest" else profile, argv)
+        if cancelled():
+            raise InterruptedError
+        record = _run(client, sid, profile, argv)
         status = str(record.get("status") or "error")
         output = str(record.get("output") or "")
         if record.get("exit_code") == 124:
             status = "timeout"
-        elif profile == "python_unittest" and status == "failed" and "ModuleNotFoundError" in output:
+        elif profile == "dashboard_dom" and record.get("exit_code") in (126, 127):
+            status = "dependency_missing"
+        elif profile in ("python_unittest", "dashboard_dom") and status == "failed" and "ModuleNotFoundError" in output:
             status = "dependency_missing"
         result = _record(
             case_id, status, current_snapshot, output, profile=profile,
@@ -144,8 +161,14 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
         for field in ("exit_code", "output_sha256", "observation_sha256"):
             if field in record:
                 result[field] = record[field]
+        if profile == "dashboard_dom":
+            result.update(entry=argv[-2], output=output, browser=record.get("browser", {}))
+            if status != "passed":
+                result["actual"] = output.strip()[-300:]
         if code:
             result["test_code"] = code
+    except InterruptedError:
+        result = _record(case_id, "not_verified", current_snapshot, "cancelled", profile=profile)
     except Exception as exc:  # noqa: BLE001 - surfaced as evidence, never as a pass
         result = _record(case_id, "error", current_snapshot,
                          f"独立检查未完成 ({type(exc).__name__})", profile=profile,
@@ -165,7 +188,7 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
 
 def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                       baseline: dict[str, bytes] | None, plan: dict, step: dict,
-                      permissions, cancelled, probes=None) -> list[dict]:
+                      permissions, cancelled, probes=None, step_probes=None) -> list[dict]:
     """Return one evidence record per case required by ``step``."""
     current_snapshot = snapshot(files)
     cases = {case["id"]: case for case in plan.get("cases") or []}
@@ -182,9 +205,9 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
         if cancelled():
             results.append(_record(case_id, "not_verified", current_snapshot, "cancelled"))
             continue
-        if not allowed:
+        if not allowed or (case["profile"] == "dashboard_dom" and "workspace.read" not in grants):
             results.append(_record(case_id, "denied", current_snapshot,
-                                   "验证授权不足或需求禁止运行检查"))
+                                   "验证授权不足或需求禁止运行检查", profile=case["profile"]))
             continue
         profile = case["profile"]
         criterion = criteria.get(case["criterion"], {})
@@ -215,24 +238,49 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 files, current_snapshot, cancelled,
             ))
             continue
-        if profile == "python_unittest":
-            try:
-                code = (probes or {}).get("case:" + case_id) or _case_code(gateway, plan, case, criterion, previews)
-                code = _importable_case(code)
-            except Exception as exc:  # noqa: BLE001
-                results.append(_record(case_id, "unsupported", current_snapshot,
-                                       f"独立用例生成失败 ({type(exc).__name__})", profile=profile))
-                continue
+        if profile in ("python_unittest", "dashboard_dom"):
+            entry = None
+            if profile == "dashboard_dom":
+                if config.opensandbox_image != dom.BROWSER_IMAGE:
+                    results.append(_record(case_id, "unsupported", current_snapshot,
+                                           f"网页交互需要浏览器镜像 {dom.BROWSER_IMAGE}", profile=profile))
+                    continue
+                entry = dom.case_entry(files, plan, step, case_id)
+                if not entry:
+                    results.append(_record(case_id, "failed", current_snapshot,
+                                           "缺少明确的网页入口，请核对步骤的 HTML 产物", profile=profile))
+                    continue
             if "_sa_independent_case.py" in files:
                 results.append(_record(case_id, "error", current_snapshot,
                                        "test name collision", profile=profile))
                 continue
-            bundle = dict(files, **{"_sa_independent_case.py": code.encode("utf-8")})
-            results.append(_run_isolated(
-                config, client, case_id, profile,
-                _PROBE_ARGV,
-                bundle, current_snapshot, cancelled, code=code,
-            ))
+            try:
+                scripts = step_probes.scripts if entry and step_probes is not None else probes
+                code = (scripts or {}).get("case:" + case_id) or _case_code(
+                    gateway, plan, case, criterion, dom.page_previews(files, entry) if entry else previews, entry=entry)
+                code = _importable_case(code)
+                if entry:
+                    dom.validate_probe(code)
+            except Exception as exc:  # noqa: BLE001
+                results.append(_record(case_id, "unsupported", current_snapshot,
+                                       f"独立用例生成失败 ({type(exc).__name__})", profile=profile))
+                continue
+            argv = _PROBE_ARGV
+            bundle = dict(files)
+            if entry:
+                argv = dom.command(entry, "interaction" if dom.interaction(case) else "render")
+                bundle = {p: data for p, data in files.items() if dom.static_path(p) and _shareable(p)}
+
+            def execute(source):
+                return _run_isolated(config, client, case_id, profile, argv,
+                                     {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
+                                     current_snapshot, cancelled, code=source)
+
+            if entry and step_probes is not None:
+                results.append(step_probes.run(execute, code, lambda: _case_gateway(gateway)[1],
+                                               plan, case, criterion, files, entry, cancelled))
+            else:
+                results.append(execute(code))
             continue
         results.append(_record(case_id, "unsupported", current_snapshot,
                                f"当前环境缺少 {profile} 检查适配器", profile=profile))

@@ -528,6 +528,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
     def _execute_task(self, task, workspace, heartbeat, cancelled, stopping, poll_inbox, ack_inbox, session):
         # Keep the original assignment, deadline, budget ledger and worktree across corrections.
+        from .dashboard_dom import StepProbes
         reviews = []
         budget_config = self.config
         if hasattr(self, "model_dir"):
@@ -537,6 +538,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         choice = task.get("execution_model") or session.choose("executor")
         chat = models.worker_client(self.config, "executor", self.chat_client, worker_chat, choice)
         state = {"deadline": session.deadline, "reviews": reviews, "totals": {}, "inspected": set(),
+                 "step_probes": StepProbes(),
                  "chat": chat, "review_client": models.worker_client(self.config, "context_review", chat, worker_chat),
                  "execution_model": choice,
                  "budget_config": budget_config,
@@ -1719,12 +1721,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                     "case_ids": [str(item) for item in (state.current_step.get("case_ids") or [])]}
                     from .step_verifier import verify_step_cases
                     runner = self.case_verifier or verify_step_cases
+                    options = {} if self.case_verifier else {"step_probes": state_for_review["step_probes"]}
                     with self._command_heartbeat(heartbeat):
                         case_results = runner(
                             self.config, self.client, self._verifier_gateway(),
                             files=files, baseline=state_for_review["baseline"], plan=v2_plan,
                             step=step_def, permissions=self._effective_permissions(task),
-                            cancelled=cancelled,
+                            cancelled=cancelled, **options,
                         )
                 statuses = {str(r.get("status") or "not_verified") for r in records}
                 reason_code = ""
@@ -2076,6 +2079,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         client=self.client, cancelled=lambda: cancelled() or stopping.is_set(),
                         plan=plan, missing_changes=missing_changes, inspected=state_for_review["inspected"],
                         case_verifier=self.case_verifier,
+                        step_probes=state_for_review["step_probes"],
                         revision=reviews[-1] if reviews and reviews[-1].get("items") else None,
                     )
                     mark_timing("review_done")
