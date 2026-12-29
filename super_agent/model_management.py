@@ -175,7 +175,24 @@ def manage(directory, config, action, data, *, revision=None):
         groups, generation, _, _ = _load(directory, config, profiles)
         if revision is not None:
             _check_revision(revision, groups, generation, config, profiles)
-        library.update(directory, profiles, action, data, lambda rows: _resolve(groups, config, rows))
+        def validate_profiles(rows):
+            _resolve(groups, config, rows)
+            key = data.get("id")
+            if not key or rows.get(key, {}).get("enabled"):
+                return
+            # Read the saved roles under the same settings lock as role edits.
+            # Frozen tasks retain their independent provider/version checks.
+            from .agent_flows import catalog
+            saved = catalog(directory)
+            users = {a["id"]: a["name"] for a in saved["agents"] if a["provider"] == key}
+            if users:
+                flows = [f["name"] for f in saved["flows"] if any(
+                    n.get("agent") in users for n in f["nodes"])]
+                affected = "，涉及工作流「" + "、".join(flows) + "」" if flows else ""
+                raise UserError("模型仍由角色「" + "、".join(users.values()) + "」使用" + affected
+                                + "。请先在角色库更换模型并保存，再停用或删除。")
+
+        library.update(directory, profiles, action, data, validate_profiles)
         return settings(directory, config)
 
 

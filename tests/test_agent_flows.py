@@ -32,6 +32,26 @@ class FlowTests(unittest.TestCase):
                                           context_takeover_enabled=False, executor_review_enabled=True,
                                           evaluator_mode="model_gateway")
 
+    def test_model_removal_checks_saved_roles_including_unused_ones(self):
+        profile = dict(kind="api", base_url="http://127.0.0.1:9/v1", model="sample",
+                       key="", name="Sample", window=65536, enabled=True)
+        key = models.manage(self.directory, self.config, "save", profile)["profiles"][0]["id"]
+        data = flows.catalog(self.directory)
+        role = next(a for a in data["agents"] if a["id"] == "developer")
+        role["provider"] = key
+        data = flows.save(self.directory, self.config, data)
+        for action, args in (("save", dict(profile, id=key, enabled=False)), ("remove", {"id": key})):
+            with self.assertRaisesRegex(UserError, "开发工程师.*开发与评审"):
+                models.manage(self.directory, self.config, action, args)
+            self.assertTrue(models.settings(self.directory, self.config)["profiles"][0]["enabled"])
+        data["flows"] = []
+        data = flows.save(self.directory, self.config, data)
+        with self.assertRaisesRegex(UserError, "开发工程师"):
+            models.manage(self.directory, self.config, "remove", {"id": key})
+        next(a for a in data["agents"] if a["id"] == "developer")["provider"] = "inherit"
+        flows.save(self.directory, self.config, data)
+        self.assertFalse(models.manage(self.directory, self.config, "remove", {"id": key})["profiles"])
+
     def test_catalog_opt_in_and_validation(self):
         initial = flows.catalog(self.directory)
         self.assertEqual(list(self.directory.iterdir()), [])

@@ -471,7 +471,12 @@ function mountDashboard(initialAuthed, options = {}) {
   return {
     elements, posts, settle, advance,
     release: () => { holdReceipts = false; },
-    confirm: answer => { sandbox.confirm = () => answer; }
+    beforeUnload: () => {
+      let prevented = false;
+      window.events.beforeunload({preventDefault(){ prevented = true; }});
+      return prevented;
+    },
+    confirm: answer => { window.confirm = sandbox.confirm = () => answer; }
   };
 }
 
@@ -1077,19 +1082,31 @@ async function scenario(test, run) {
   await scenario('review_delivery', async () => {
     const page = mountDashboard(true, { actors: ['other-user', 'local-user'], initialTasks: [{
       id: 'reviewed', actor: 'local-user', thread_id: 'one', title: 'Review', status: 'ready_for_review',
-      result: JSON.stringify({ snapshot_id: 'snap', snapshot_sha256: 'snapshot-digest', delivery_archive: { files: 1 } })
+      result: JSON.stringify({ snapshot_id: 'snap', snapshot_sha256: 'snapshot-digest', delivery_archive: { files: 1 },
+        changed_files:['web.py'],summary:'更新登录校验',review_summary:{counts:{passed:3,failed:0,unverified:0}} })
     }] });
     await page.settle();
     await page.elements.get('task-list').querySelector('.conv-item').click();
     await page.settle();
     const bar = page.elements.get('detail-body').querySelector('.delivery-actions');
-    const btn = label => bar.children.find(b => b.textContent === label);
+    const card = page.elements.get('detail-body').querySelector('.outcome-card');
+    assert.ok(contains(card,'验收项 3/3 通过'));
+    assert.ok(contains(card,'变更 1 个文件'));
+    assert.equal(card.querySelector('.technical-output').open,false);
+    assert.equal(card.querySelector('.delivery-more').open,false);
+    assert.deepEqual(bar.children.map(b => b.textContent),['运行预览','查看变更','要求修改','验收通过']);
+    const btn = label => card.querySelectorAll('.btn').find(b => b.textContent === label);
     await btn('查看文件').click();
     assert.equal(page.elements.get('review').open, true);
     assert.equal(page.elements.get('review-panel').children.at(-1).textContent, '<script>untrusted file</script>');
     await page.elements.get('review-close').click();
     await btn('要求修改').click();
-    assert.match(page.elements.get('task-text').value, /继续 reviewed/);
+    assert.equal(page.elements.get('task-text').value,'');
+    assert.equal(page.elements.get('revision-note').hidden,false);
+    assert.ok(contains(page.elements.get('revision-note'),'修改本轮交付 · Review') ||
+      page.elements.get('revision-label').textContent.includes('Review'));
+    await page.elements.get('revision-cancel').click();
+    assert.equal(page.elements.get('revision-note').hidden,true);
     page.confirm(false);
     await btn('验收通过').click();
     assert.equal(page.posts.filter(post => post.url === '/api/events').length, 0);
@@ -1805,6 +1822,123 @@ async function scenario(test, run) {
     await rows.querySelector('.model-rule-remove').click();
     assert.equal(rows.querySelector('.model-rule-picker').options.length, 2);
   });
+  await scenario('drafts_and_request_choices_survive_rejection', async () => {
+    const flows = {revision:'one', agents:[{id:'a',name:'分析',permission:'read',provider:'inherit',
+      model:'',instructions:'分析'}], flows:[{id:'plan', name:'先确认', nodes:[{agent:'a'}],max_repairs:0}]};
+    for (const options of [{refuseOnce:true},{rejectText:'恢复原选择'}]) {
+      const page = mountDashboard(true,{models:true,flows,...options});
+      const get = id => page.elements.get(id);
+      await page.settle();
+      for (const [id,value] of [['task-flow','plan'],['task-provider','codex']]) {
+        get(id).value = value; await get(id).fire('change');
+      }
+      await send(page,'恢复原选择');
+      await complete(page);
+      assert.equal(get('task-text').value,'恢复原选择');
+      assert.equal(get('task-provider').value,'codex');
+      assert.equal(get('task-flow').value,'plan');
+      assert.equal(page.beforeUnload(),true);
+      await send(page,'改完再发');
+      const request = page.posts.at(-1).payload;
+      assert.equal(request.kind,'issue');
+      assert.equal(request.executor_provider,'codex');
+      assert.equal(request.agent_flow_id,'plan');
+      assert.equal(get('task-flow').value,'');
+      assert.equal(page.beforeUnload(),false);
+    }
+    const busy = mountDashboard(true,{models:true,flows,rejectText:'上一次'});
+    const get = id => busy.elements.get(id);
+    await busy.settle();
+    get('task-provider').value = 'codex'; await get('task-provider').fire('change');
+    await send(busy,'上一次');
+    get('task-text').value='下一条'; await get('task-text').fire('input');
+    await complete(busy);
+    assert.equal(get('task-text').value,'下一条');
+    assert.equal(get('retry-draft').hidden,false);
+    busy.confirm(false); await get('retry-restore').click();
+    assert.equal(get('task-text').value,'下一条');
+    busy.confirm(true); await get('retry-restore').click();
+    assert.equal(get('task-text').value,'上一次');
+    assert.equal(get('task-provider').value,'codex');
+  });
+  await scenario('models_preserve_forms_and_warn_before_discard', async () => {
+    const page = mountDashboard(true,{models:true,grouped:true});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('composer-models').click();
+    assert.equal(page.beforeUnload(),false);
+    const field = get('model-rows').querySelector('.model-row').children[1];
+    field.value = 'codex'; await field.fire('change');
+    page.confirm(false);
+    assert.equal(page.beforeUnload(),true);
+    await get('settings-close').click();
+    assert.equal(get('settings').open,true);
+    await get('library-add').click();
+    get('profile-alias').value = '模型草稿';
+    await get('tab-general').click();
+    await get('tab-models').click();
+    assert.equal(get('model-actions').hidden,true);
+    assert.equal(get('profile-editor').hidden,false);
+    assert.equal(get('profile-alias').value,'模型草稿');
+    await get('profile-back').click();
+    assert.equal(get('profile-editor').hidden,false);
+    page.confirm(true); await get('profile-back').click();
+    assert.equal(get('profile-editor').hidden,true);
+    assert.equal(get('model-rows').querySelector('.model-row').children[1].value,'codex');
+    await get('settings-close').click();
+    assert.equal(page.beforeUnload(),false);
+    await get('composer-models').click();
+    await get('library-add').click();
+    get('profile-key').value = 'temporary';
+    assert.equal(page.beforeUnload(),true);
+    page.confirm(false); await get('settings-close').click();
+    assert.equal(get('settings').open,true);
+    page.confirm(true); await get('settings-close').click();
+    assert.equal(get('profile-key').value,'');
+    assert.equal(page.beforeUnload(),false);
+  });
+  await scenario('revision_is_bound_without_exposing_editable_identifiers', async () => {
+    const id = '1'.repeat(32);
+    const page = mountDashboard(true,{refuseOnce:true,holdReceipts:true,initialThreads:[
+      {id:'t',external_key:'web:t',status:'ready_for_review',has_tasks:true,actor:'local-user'}],initialTasks:[
+      {id,thread_id:'t',actor:'local-user',title:'页面',status:'ready_for_review',
+        result:{snapshot_id:'snap',snapshot_sha256:'digest',summary:'页面已更新'}}]});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('task-list').querySelector('.conv-item').click();
+    await get('detail-body').querySelector('.delivery-actions').children[2].click();
+    await send(page,'改一下标题');
+    assert.equal(get('revision-note').hidden,false);
+    assert.equal(get('task-text').value,'改一下标题');
+    await send(page,'改一下标题');
+    assert.equal(page.posts.at(-1).payload.text,'继续 '+id+'，修改要求：改一下标题');
+    assert.equal(get('revision-note').hidden,true);
+  });
+  await scenario('progress_and_recovery_use_recorded_state', async () => {
+    for (const task of [
+      {status:'running'},
+      {status:'paused',result:{flow_confirmation:'internal-code'},agent_flow:{id:'flow',name:'先确认',cursor:1,
+        status:'waiting',nodes:[{name:'分析师'},{name:'人工确认'}],outputs:['核对原方案']}},
+      {status:'blocked',error:'Context budget exceeded'},
+      {status:'failed',error:'worker model HTTP 402'}]) {
+      const page = mountDashboard(true,{models:true,initialTasks:[{id:'t',title:'验收',attempt:1,...task}]});
+      const get = id => page.elements.get(id);
+      await page.settle(); await get('task-list').querySelector('.conv-item').click();
+      const body = get('detail-body');
+      if (task.status === 'running') {
+        assert.ok(contains(body.querySelector('.phase-current'),'执行任务'));
+        assert.ok(contains(body.querySelector('.phase-later'),'查看结果'));
+      } else if (task.status === 'paused') {
+        assert.ok(contains(body,'等待确认'));
+        assert.ok(contains(body,'核对原方案'));
+        assert.equal(get('resume-task').textContent,'确认并继续');
+        assert.ok(!contains(body,'internal-code'));
+      } else {
+        assert.ok(contains(body,task.status === 'blocked' ? '上下文超出模型容量' : '模型服务额度不足'));
+        assert.ok(contains(body.querySelector('.exec-details'),task.error));
+      }
+    }
+  });
   await scenario('skills_and_agent_trial', async () => {
     const legacy = {id:'reader',name:'分析',permission:'read',provider:'inherit',model:'',instructions:'梳理需求'};
     const flows = {revision:'one',agents:[legacy],flows:[]};
@@ -1863,6 +1997,14 @@ async function scenario(test, run) {
     assert.equal(trial.output,'列出边界');
     await get('flow-save').click();
     assert.deepEqual(page.posts.at(-1).payload.agents[0],trial);
+    await get('agent-run').click();
+    await get('agent-library').click(); await page.settle();
+    await get('skill-back').click();
+    assert.equal(get('agent-test-area').hidden,false);
+    assert.ok(contains(get('agent-result'),'测试成功'));
+    assert.equal(get('agent-prompt').value,'/测试用例设计 演示');
+    get('agent-output').value = '按优先级输出'; await get('agent-output').fire('input');
+    assert.equal(get('agent-stale').hidden,false);
     assert.equal(get('agent-advanced').open,false);
     assert.equal(get('task-flow').value,'');
   });

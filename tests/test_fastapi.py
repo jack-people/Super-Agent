@@ -283,6 +283,9 @@ class WebTests(unittest.TestCase):
         data = compare(path, headers=self.auth)[1]
         self.assertTrue(data.pop("supported"))
         data["flows"][0]["name"] = "自定义流程"
+        for role in data["agents"]:
+            role.update(instructions="文" * 3500, output="说明" * 300)
+        self.assertGreater(len(json.dumps(data, ensure_ascii=False).encode()), 65536)
         self.assertEqual(compare(path, data, self.auth)[1]["flows"][0]["name"], "自定义流程")
         compare(path, data, self.auth, 409)
         for header in ({"Origin": "https://example.org"}, {"Host": "example.org"},

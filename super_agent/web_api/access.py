@@ -45,7 +45,10 @@ def body_length(headers, path=""):
         size = int(headers.get("Content-Length", "-1"))
     except ValueError:
         raise UserError("invalid Content-Length") from None
-    limit = 2 * 1024 * 1024 if path == "/api/settings/skills" else MAX_BODY
+    # The dashboard saves all 48 roles (up to 6000 characters each) together.
+    # Allow JSON Unicode escapes as well as UTF-8 without enlarging event bodies.
+    limit = {"/api/settings/skills": 2 * 1024 * 1024,
+             "/api/settings/agent-flows": 4 * 1024 * 1024}.get(path, MAX_BODY)
     if size < 0 or size > limit:
         raise UserError(f"Content-Length must be between 0 and {limit}")
     if headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":

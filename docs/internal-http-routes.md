@@ -6,7 +6,7 @@
 
 - 所有请求检查 Host（localhost 或 127.0.0.1 加实际端口）、Origin 和 Sec-Fetch-Site。拒绝跨站请求并返回 403。转发头不授予本机访问权。
 - “读”沿用原有无需会话的查询范围。“凭据”要求 X-Super-Agent-Token 或 super_agent_session Cookie。“本机”在凭据之外允许显式启用的本机控制台，要求监听端和对端均为回环。“登录”使用正文令牌。“签名”使用 X-Hub-Signature-256 验证原始字节，另需 X-GitHub-Delivery 和 X-GitHub-Event。
-- POST 要求 Content-Type 为 application/json，Content-Length 在 0 到 65,536 字节之间。仅技能包接口 `/api/settings/skills` 放宽至 2 MiB，解压后文件合计不超过 1 MiB。拒绝 Transfer-Encoding。认证失败返回 401，错误的 JSON 或业务输入返回 400，未找到返回 404，回执冲突返回 409，未处理异常只返回通用 500。应用错误均使用 error 字段。
+- POST 要求 Content-Type 为 application/json，Content-Length 默认为 0 至 65,536 字节。技能包接口 `/api/settings/skills` 上限为 2 MiB，解压后文件合计不超过 1 MiB。全量保存角色和流程的 `/api/settings/agent-flows` 上限为 4 MiB，仍校验各项字数和数量。拒绝 Transfer-Encoding。认证失败返回 401，错误的 JSON 或业务输入返回 400，未找到返回 404，回执冲突返回 409，未处理异常只返回通用 500。应用错误均使用 error 字段。
 - 异步头 X-Super-Agent-Async 可取 1、true 或 yes。回执范围包括 actor、project_id 和 thread_key。任务与回执按现有授权检查。工作项通过话题、任务与恢复选择返回。
 
 ## 两个入口的差异
