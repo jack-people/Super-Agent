@@ -498,7 +498,7 @@ class Router:
                             choice = ctx.choose("executor", event.get("executor_provider"))
                         state["execution_model"] = choice
                         if not flow and event.get("agent_flow_id"):
-                            flow = agent_flows.freeze(ctx, event["agent_flow_id"], choice)
+                            flow = agent_flows.freeze(ctx, event["agent_flow_id"], choice, event["text"])
                         if flow:
                             state["agent_flow"] = flow
                             if state["status"] == "draft":
@@ -944,7 +944,8 @@ class Router:
                 if approval.get("agent_flow"):
                     plan_obj["agent_flow"] = approval["agent_flow"]
                 elif event.get("agent_flow_id"):
-                    plan_obj["agent_flow"] = agent_flows.freeze(ctx, event["agent_flow_id"], plan_obj["execution_model"])
+                    plan_obj["agent_flow"] = agent_flows.freeze(
+                        ctx, event["agent_flow_id"], plan_obj["execution_model"], event["text"])
                 if "planning_usage" in approval:
                     ctx.entries = approval["planning_usage"]
             if getattr(evaluated, "requirements", None) and (

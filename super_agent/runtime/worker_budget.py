@@ -135,6 +135,16 @@ def nano_price(input_rate, output_rate, inputs, outputs):
 
 class WorkerBudget:
     INPUT_MARGIN = 256
+    _default_tokens = 0
+
+    def with_token_default(self, limit):
+        """Keep the ledger policy intact while bounding an otherwise unlimited task."""
+        self._default_tokens = limit
+        return self
+
+    @property
+    def token_limit(self):
+        return self.config.executor_task_tokens or self._default_tokens
 
     def __init__(self, path, task_id, config, *, provider=None, role="executor"):
         if getattr(config, "postgres_budget_ledger_id", "") or getattr(config, "cross_node_enabled", False):
@@ -185,18 +195,18 @@ class WorkerBudget:
 
     def task_byte_limit(self, max_output):
         """Advisory only. reserve() rechecks all quotas in one write transaction."""
-        if not self.config.executor_task_tokens:
+        if not self.token_limit:
             return None
-        remaining = self.config.executor_task_tokens - self.snapshot()["task_tokens"]
+        remaining = self.token_limit - self.snapshot()["task_tokens"]
         return max(0, remaining - self.INPUT_MARGIN - max_output)
 
     def _check_limits(self, request_bytes, max_output, charge, tokens, cost, daily):
         c = self.config
         inputs = request_bytes + self.INPUT_MARGIN
-        if c.executor_task_tokens and tokens + inputs + max_output > c.executor_task_tokens:
+        if self.token_limit and tokens + inputs + max_output > self.token_limit:
             raise BudgetExceeded(
-                "task_tokens", limit=c.executor_task_tokens, charged=tokens,
-                remaining=max(0, c.executor_task_tokens - tokens),
+                "task_tokens", limit=self.token_limit, charged=tokens,
+                remaining=max(0, self.token_limit - tokens),
                 request_bytes=request_bytes, margin=self.INPUT_MARGIN,
                 max_output=max_output, required=inputs + max_output,
             )
@@ -215,7 +225,7 @@ class WorkerBudget:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             tokens = cost = daily = 0
-            if c.executor_task_tokens or c.executor_task_usd or c.executor_daily_usd:
+            if self.token_limit or c.executor_task_usd or c.executor_daily_usd:
                 tokens, cost, daily, _ = self._totals(db, day)
             self._check_limits(request_bytes, max_output, charge, tokens, cost, daily)
             _link_attempt(db, "charges")

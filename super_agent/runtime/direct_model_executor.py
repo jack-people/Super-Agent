@@ -71,6 +71,7 @@ from .context.config import settings_from_config
 from .context.manager import JITContextManager
 from .context import workflow
 from .agent_flow import FlowRun
+from ..agent_flows import DEFAULT_TASK_TOKENS, remote_tools
 from .worker_checks import basic_checks
 from .workspace_binding import read_repo_head
 from .shared_storage import SharedCheckpointError
@@ -545,8 +546,6 @@ class DirectModelExecutor(OpenSandboxExecutor):
             session.deadline = min(session.deadline, flow.started + (self.config.task_timeout or 3600)) - flow.elapsed
             if session.deadline <= time.monotonic():
                 return {"status": "blocked", "error": "工作流执行时间已用完。"}
-            if not budget_config.executor_task_tokens:
-                budget_config = replace(budget_config, executor_task_tokens=250000)
         choice = task.get("execution_model") or session.choose("executor")
         chat = models.worker_client(self.config, "executor", self.chat_client, worker_chat, choice)
         state = {"deadline": session.deadline, "reviews": reviews, "totals": {}, "inspected": set(),
@@ -584,7 +583,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         flow = state_for_review.get("flow")
         perms = self._effective_permissions(task)
         if flow and not any(n["permission"] == "write" for n in flow.nodes):
-            perms = tuple(p for p in perms if p == "workspace.read")
+            perms = tuple(p for p in perms if p in ("workspace.read", "mcp.access", "network.access"))
         v2_plan = None
         if self.config.executor_review_enabled:
             plan = approved(task.get("requirements"))
@@ -604,7 +603,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         budget_config = state_for_review["budget_config"]
         # The HTTP client reports actual usage even with every quota disabled.
         chat = state_for_review["chat"]
-        if (getattr(getattr(self, "ledger", None), "postgres", False)
+        if (flow or getattr(getattr(self, "ledger", None), "postgres", False)
                 or isinstance(chat, (OpenAICompatibleChatClient, CodexClient)) or budget_config.executor_task_tokens
                 or budget_config.executor_task_usd or budget_config.executor_daily_usd):
             # Workers allocate <state>/workspaces/<task>/<attempt> across retries and continuations.
@@ -1894,6 +1893,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     return chat
                 return models.worker_client(self.config, "executor", self.chat_client, worker_chat, choice)
 
+            def role_budget(choice):
+                role = ledger.worker(task["id"], budget_config, provider=choice["provider"])
+                return role.with_token_default(DEFAULT_TASK_TOKENS)
+
             def role_system(schemas, writable):
                 prompt = _build_system_prompt(schemas, writable=writable).split("- Verify your change")[0]
                 return prompt + "\nOnly the host runs checks and approves evidence. Do not claim unobserved results."
@@ -1906,9 +1909,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     mark_timing("model_loop_start")
                     if flow:
                         loop_result = flow.run(
+                            remote=remote_tools(self.config),
                             tools=tools, execute_tool=flow_tool, prompt=user_prompt,
                             system=role_system, writable=writable, client_for=role_client,
-                            budget_for=lambda c: ledger.worker(task["id"], budget_config, provider=c["provider"]),
+                            budget_for=role_budget,
                             read_files=_read_current_files, max_steps=max_steps, deadline=deadline,
                             repeat_limit=self.config.executor_repeat_limit, stall_limit=self.config.executor_stall_limit,
                             heartbeat=heartbeat, cancelled=cancelled, log=log, poll_inbox=deliver_inbox,

@@ -1,4 +1,5 @@
 """Real loopback HTTP checks. Each adapter gets its own state and consumers."""
+import base64
 import hashlib
 import hmac
 import http.client
@@ -222,7 +223,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 72)
+        self.assertEqual(len(expected), 75)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:
@@ -261,8 +262,23 @@ class WebTests(unittest.TestCase):
                      "/api/route-traces", "/api/logs", "/api/recovery/choices/unknown"):
             compare(path, headers=self.auth)
         for path in ("/api/route-traces", "/api/logs", "/api/receipts", "/api/settings/models",
-                     "/api/settings/agent-flows", "/api/fs/dirs", "/api/dependencies"):
+                     "/api/settings/agent-flows", "/api/settings/skills", "/api/fs/dirs", "/api/dependencies"):
             compare(path, status=401)
+        compare("/api/settings/agent-test", {}, status=401)
+        compare("/api/settings/skills", {}, status=401)
+        skills = compare("/api/settings/skills", headers=self.auth)[1]
+        created = compare("/api/settings/skills", {"action": "save", "id": "review", "revision": skills["revision"],
+                          "name": "审查样例", "description": "本地测试", "instructions": "检查交接"}, self.auth)[1]
+        self.assertIn("审查样例", [item["name"] for item in created["skills"]])
+        compare("/api/settings/skills", {"action": "load", "id": []}, self.auth, 400)
+        compare("/api/settings/agent-test", {}, self.auth, 400)
+        large = {"action": "import", "revision": created["revision"], "files": {
+            "SKILL.md": base64.b64encode(b"---\nname: large\ndescription: test\n---\nRead help").decode(),
+            "references/help.txt": base64.b64encode(b"x" * 72000).decode()}}
+        for server in (old, new):
+            status, body, _ = self.request(server, "/api/settings/skills", large, self.auth)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["skills"][-1]["files"], ["references/help.txt"])
         path = "/api/settings/agent-flows"
         data = compare(path, headers=self.auth)[1]
         self.assertTrue(data.pop("supported"))

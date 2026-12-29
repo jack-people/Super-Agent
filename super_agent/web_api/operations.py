@@ -173,6 +173,14 @@ def experiment(app, data):
     return {"id": experiment_id, "status": "proposed", "automatic_rollout": False}
 
 
+def skills(app):
+    from ..skill_library import catalog
+    from ..agent_flows import remote_tools
+    remote = remote_tools(app.engine.config)
+    return dict(catalog(app.budget_dir), mcp=[dict(id=k, label=p["label"], available=p["available"])
+                                              for k, p in remote.items()])
+
+
 def flows(app):
     from ..agent_flows import catalog
     return dict(catalog(app.budget_dir), supported=not app.engine.config.cross_node_enabled)
@@ -180,6 +188,13 @@ def flows(app):
 
 def settings(app, name, data):
     from ..model_management import manage, save_settings
+    if name == "skills":
+        from ..skill_library import manage as manage_skill
+        return manage_skill(app.budget_dir, data)
+    if name == "agent-test":
+        from ..runtime.agent_test import run
+        with app.engine.execution_operation():
+            return run(app, data)
     if name == "agent-flows":
         from ..agent_flows import save
         return save(app.budget_dir, app.engine.config, data)

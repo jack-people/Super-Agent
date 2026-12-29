@@ -4,8 +4,57 @@ import json
 from pathlib import Path
 import re
 
-from . import model_management as models
+from . import model_management as models, skill_library
 from .domain.errors import ModelSettingsConflict, UserError
+from .domain.mandates import effective_permission_ceiling
+
+
+DEFAULT_TASK_TOKENS = 250000
+READ_TOOLS = {"list_files", "read_file", "search_text", "get_diff", "repo_map", "list_symbols", "find_symbol"}
+WRITE_TOOLS = {"write_file", "edit_file"}
+
+
+def remote_tools(config):
+    """Expose trusted read policies, never server commands, environment or arguments."""
+    if not config.mcp_enabled:
+        return {}
+    result = {}
+    grants = set(effective_permission_ceiling(config))
+    for namespace, server in config.mcp_servers.items():
+        if not server.get("enabled"):
+            continue
+        for name in server["allowed_tools"]:
+            policy = server["tools"][name]
+            permissions = {"mcp.access", *policy["permissions"]}
+            if permissions <= {"workspace.read", "mcp.access", "network.access"}:
+                key = f"mcp_{namespace}_{name}"
+                result[key] = dict(label=f"{namespace} · {name}", version=_digest([server, name]),
+                                   available=not config.executor_review_enabled and permissions <= grants)
+    return result
+
+
+def _extras(role):
+    mounts = role.get("skills", [])
+    if not isinstance(mounts, list) or len(mounts) > 12:
+        raise UserError("每个角色最多挂载 12 个技能。")
+    ids = set()
+    for item in mounts:
+        if (not isinstance(item, dict) or set(item) != {"id", "mode"}
+                or not isinstance(item["id"], str) or not re.fullmatch("[a-z][a-z0-9_-]{0,47}", item["id"])
+                or item["mode"] not in ("auto", "always", "manual") or item["id"] in ids):
+            raise UserError("请检查技能、加载方式及重复挂载。")
+        ids.add(item["id"])
+    for field in ("tools", "mcp"):
+        keys = role.get(field, [])
+        if (not isinstance(keys, list) or len(keys) > 64 or not all(isinstance(k, str) for k in keys)
+                or len(set(keys)) != len(keys)):
+            raise UserError("工具列表无效。")
+    allowed = READ_TOOLS | (WRITE_TOOLS if role["permission"] == "write" else set())
+    if set(role.get("tools", [])) - allowed or any(not re.fullmatch(r"mcp_[\w-]{1,60}", k)
+                                                  for k in role.get("mcp", [])):
+        raise UserError("工具超出角色权限。")
+    if role.get("output", "") != "" and not _valid(role["output"], 2000):
+        raise UserError("输出要求最多 2000 字。")
 
 
 def _examples():
@@ -64,7 +113,8 @@ def _validate(data):
             names.add(row["name"].casefold())
     agents = {row["id"]: row for row in data["agents"]}
     for role in agents.values():
-        if (set(role) != {"id", "name", "permission", "instructions", "provider", "model"}
+        if (set(role) - {"skills", "tools", "mcp", "output"} != {
+                "id", "name", "permission", "instructions", "provider", "model"}
                 or role["permission"] not in ("read", "write", "review")
                 or not _valid(role["instructions"], 4000)
                 or not isinstance(role["provider"], str)
@@ -72,6 +122,7 @@ def _validate(data):
                 or (role["model"] != "" and (role["provider"] not in ("deepseek", "codex")
                                             or not models.library.valid_model(role["model"])))):
             raise UserError("请检查角色权限、职责（1–4000 字）和模型 ID。")
+        _extras(role)
     for flow in data["flows"]:
         if (set(flow) != {"id", "name", "nodes", "max_repairs"}
                 or type(flow["max_repairs"]) is not int or not 0 <= flow["max_repairs"] <= 2
@@ -125,7 +176,7 @@ def save(directory, config, data):
         ctx = models.ModelSession(directory, config)
         for agent in data["agents"]:
             if agent not in current["agents"]:
-                _choice(ctx, agent, None)
+                resolve_agent(ctx, agent, None, "", pin=False)
         models._atomic_write(Path(directory) / "agent-flows.json",
                              _encode({key: data[key] for key in ("agents", "flows")}))
         return catalog(directory)
@@ -136,7 +187,23 @@ def available(config):
         raise UserError("自定义工作流需要单机 direct_model 执行模式。")
 
 
-def freeze(ctx, flow_id, default):
+def resolve_agent(ctx, agent, default, request, *, pin):
+    node = dict(name=agent["name"], permission=agent["permission"], instructions=agent["instructions"],
+                choice=_choice(ctx, agent, default))
+    for key in ("tools", "output"):
+        if key in agent:
+            node[key] = agent[key]
+    if agent.get("mcp"):
+        policies = remote_tools(ctx.config)
+        if set(agent["mcp"]) - policies.keys():
+            raise UserError("角色引用的 MCP 工具已不可用，请重新选择。")
+        node["mcp"] = {k: policies[k]["version"] for k in agent["mcp"]}
+    if agent.get("skills"):
+        node["skills"] = skill_library.bind(ctx.directory, agent["skills"], request, pin=pin)
+    return node
+
+
+def freeze(ctx, flow_id, default, request=""):
     available(ctx.config)
     data = catalog(ctx.directory)
     selected = next((f for f in data["flows"] if f["id"] == flow_id), None)
@@ -149,15 +216,19 @@ def freeze(ctx, flow_id, default):
             nodes.append(dict(name=item["confirm"], permission="confirm"))
         else:
             agent = roles[item["agent"]]
-            nodes.append(dict(name=agent["name"], permission=agent["permission"],
-                              instructions=agent["instructions"], choice=_choice(ctx, agent, default)))
+            nodes.append(resolve_agent(ctx, agent, default, request, pin=True))
     flow = dict(selected, nodes=nodes)
     version = _digest(flow)
     path = Path(ctx.directory) / "flow-versions" / (version + ".json")
     path.parent.mkdir(parents=True, exist_ok=True)
     models._atomic_write(path, _encode(flow))
-    return dict(flow, version=version, nodes=[{k: v for k, v in n.items() if k != "instructions"}
-                                             for n in nodes])
+    public = []
+    for node in nodes:
+        summary = {k: node[k] for k in ("name", "permission", "choice") if k in node}
+        if node.get("skills"):
+            summary["skills"] = [{k: s[k] for k in ("name", "version", "mode")} for s in node["skills"]]
+        public.append(summary)
+    return dict(flow, version=version, nodes=public)
 
 
 def frozen(directory, ref):

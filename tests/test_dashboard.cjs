@@ -243,6 +243,21 @@ function mountDashboard(initialAuthed, options = {}) {
 
   async function fetch(url, fetchOptions = {}) {
     if (options.requests) options.requests.push(url);
+    if (url === '/api/settings/skills' && options.skills) {
+      if (fetchOptions.body) {
+        const payload = JSON.parse(fetchOptions.body);
+        posts.push({url,payload});
+        if (payload.action === 'save') options.skills.skills.push({...payload,id:'new',source:'custom',
+          version:'new12345',used_by:[],history:[],files:[]});
+        if (payload.action === 'load') return result(options.skills.skills.find(s => s.id === payload.id));
+      }
+      return result(options.skills);
+    }
+    if (url === '/api/settings/agent-test' && options.skills) {
+      posts.push({url,payload:JSON.parse(fetchOptions.body)});
+      return result({status:'completed',model:{provider:'deepseek',model:'demo'},output:'测试成功',
+        skills:[options.skills.skills[0]],tools:['read_file'],elapsed_ms:1250,prompt_tokens:15,completion_tokens:5});
+    }
     if (url === '/api/settings/agent-flows' && options.flows) {
       if (fetchOptions.body) {
         const payload = JSON.parse(fetchOptions.body);
@@ -1790,6 +1805,68 @@ async function scenario(test, run) {
     await rows.querySelector('.model-rule-remove').click();
     assert.equal(rows.querySelector('.model-rule-picker').options.length, 2);
   });
+  await scenario('skills_and_agent_trial', async () => {
+    const legacy = {id:'reader',name:'分析',permission:'read',provider:'inherit',model:'',instructions:'梳理需求'};
+    const flows = {revision:'one',agents:[legacy],flows:[]};
+    const skills = {revision:'one',skills:[{id:'testing',name:'测试用例设计',description:'测试',instructions:'覆盖边界',
+      source:'builtin',version:'12345678',history:[],used_by:[],files:[]}],
+      mcp:[{id:'mcp_docs_lookup',label:'docs',available:true}]};
+    const page = mountDashboard(true,{models:true,flows,skills});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('nav-settings').click();
+    await page.settle();
+    await get('tab-flow').click();
+    await get('agent-list').click();
+    await page.settle();
+    assert.equal(get('agent-advanced').open,false);
+    assert.equal(get('agent-test-area').hidden,true);
+    await get('flow-save').click();
+    assert.deepEqual(page.posts.at(-1).payload.agents[0],legacy);
+    get('agent-skill-add').value = 'testing';
+    await get('agent-skill-add').fire('change');
+    const mode = get('agent-skills').children[0].children[1];
+    assert.equal(mode.value,'auto');
+    mode.value = 'manual';
+    await mode.fire('change');
+    await get('agent-library').click();
+    await page.settle();
+    assert.equal(get('skill-list').children.length,1);
+    await get('skill-list').children[0].children[4].children[1].click();
+    assert.equal(get('skill-instructions').value,'覆盖边界');
+    await get('skill-save').click();
+    assert.equal(page.posts.at(-1).payload.copy_from,'testing');
+    assert.equal(get('skill-list').children.length,2);
+    get('skill-search').value = '副本';
+    await get('skill-search').fire('input');
+    assert.equal(get('skill-list').children.length,1);
+    await get('skill-back').click();
+    assert.equal(get('agent-skills').children[0].children[1].value,'manual');
+    const tool = get('agent-tools').children[0].children[0];
+    tool.checked = false;
+    await tool.fire('change');
+    assert.equal(get('agent-tools-reset').disabled,false);
+    const remote = get('agent-mcp').children[0].children[0];
+    remote.checked = true;
+    await remote.fire('change');
+    get('agent-output').value = '列出边界';
+    await get('agent-output').fire('input');
+    await get('agent-test').click();
+    get('agent-prompt').value = '/测试用例设计 演示';
+    await get('agent-run').click();
+    assert.ok(contains(get('agent-result'),'测试成功'));
+    const trial = page.posts.at(-1).payload.agent;
+    assert.deepEqual(trial.skills,[{id:'testing',mode:'manual'}]);
+    assert.deepEqual(trial.mcp,['mcp_docs_lookup']);
+    assert.ok(!trial.tools.includes('list_files'));
+    assert.ok(!trial.tools.includes('write_file'));
+    assert.equal(trial.output,'列出边界');
+    await get('flow-save').click();
+    assert.deepEqual(page.posts.at(-1).payload.agents[0],trial);
+    assert.equal(get('agent-advanced').open,false);
+    assert.equal(get('task-flow').value,'');
+  });
+
   await scenario('optional_agent_flows', async () => {
     const flows = {revision:'one', agents:[{id:'reader', name:'分析', permission:'read', provider:'inherit',
       model:'', instructions:'梳理需求'}], flows:[{id:'plan',name:'分析流程',nodes:[{agent:'reader'}],max_repairs:0}]};

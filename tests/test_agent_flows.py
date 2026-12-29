@@ -99,6 +99,26 @@ class FlowTests(unittest.TestCase):
             self.app.workers.execute(claimed)
         return task_detail(self.app, self.key)["task"]
 
+    def test_role_loads_frozen_skill_and_passes_only_result_to_reviewer(self):
+        data = flows.catalog(self.directory)
+        agent = next(a for a in data["agents"] if a["id"] == "developer")
+        agent.update(skills=[dict(id="testing", mode="auto")], tools=["write_file"], output="include changed files")
+        flows.save(self.directory, self.config, data)
+        self.start([dm._reply_tool(("load_skill", {"id": "testing"})),
+                    dm._reply_tool(("write_file", {"path": "notes.md", "content": "v2"})),
+                    dm._reply_text("notes.md ready"), dm._reply_text('{"passed":true,"feedback":"done"}')])
+        task = self.run_next()
+        self.assertEqual(task["status"], "ready_for_review", task.get("error"))
+        flow = task["agent_flow"]
+        self.assertEqual(flow["activity"]["0"]["tools"], ["load_skill", "write_file"])
+        skill = flow["activity"]["0"]["skills"][0]
+        self.assertEqual(skill["version"], flow["nodes"][0]["skills"][0]["version"])
+        self.assertIn("include changed files", str(self.chat.requests[0]))
+        self.assertNotIn("read_file", str(self.chat.requests[0]["tools"]))
+        self.assertIn("notes.md ready", str(self.chat.requests[-1]))
+        self.assertNotIn("load_skill", str(self.chat.requests[-1]))
+        self.assertTrue(self.gateway.called)
+
     def test_confirm_before_write_then_rework(self):
         self.start([
             dm._reply_tool(("write_file", {"path": "forbidden.md", "content": "bad"})),

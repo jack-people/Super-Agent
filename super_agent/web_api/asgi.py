@@ -68,7 +68,8 @@ class Boundary:
                     return error(404, "GitHub webhook disabled")
             elif path != "/api/auth/session" and not request.state.authorized:
                 return error(401, "valid session or X-Super-Agent-Token required")
-        elif (path in ("/api/settings/models", "/api/settings/agent-flows", "/api/settings/advanced", "/api/fs/dirs",
+        elif (path in ("/api/settings/models", "/api/settings/agent-flows", "/api/settings/skills",
+                       "/api/settings/advanced", "/api/fs/dirs",
                        "/api/route-traces", "/api/logs", "/api/receipts", "/api/dependencies")
               or path.startswith(("/api/receipts/", "/api/timeline/")) or path == "/api/timeline"
               or path.endswith("/stream")) and not request.state.authorized:
@@ -113,7 +114,7 @@ class Boundary:
                 return await denial(scope, receive, secured_send)
             capacity.admit(request.client.host if request.client else "unknown")
             if request.method == "POST":
-                size = body_length(request.headers)
+                size = body_length(request.headers, scope["path"])
                 raw = await asyncio.wait_for(read_body(request, size), timeout=5)
                 if scope["path"] == "/api/github/webhook" and not self.access.signed(request.headers, raw):
                     return await error(401, "invalid GitHub signature")(scope, receive, secured_send)
@@ -162,7 +163,7 @@ class Boundary:
 async def validation_error(request, exc):
     if request.method != "POST":
         return error(400, "invalid query parameters")
-    if any(item["type"] == "json_invalid" for item in exc.errors()) or body_length(request.headers) == 0:
+    if any(item["type"] == "json_invalid" for item in exc.errors()) or body_length(request.headers, request.url.path) == 0:
         return error(400, "invalid JSON body")
     if not isinstance(exc.body, dict):
         return error(400, "JSON body must be an object")

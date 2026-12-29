@@ -7,6 +7,8 @@ data/
 model-library.json
 model-settings.json
 agent-flows.json
+agent-skills.json
+skill-versions/
 flow-versions/
 flow-runs/
 models_cache.json

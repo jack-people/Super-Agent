@@ -136,6 +136,14 @@ class PostgresBudgetTests(unittest.TestCase):
                 self.assertEqual(results.count(key.removeprefix("executor_")), 7, results)
                 self.assertEqual(len(self.rows()), 1)
 
+    def test_role_default_limit_does_not_change_shared_policy(self):
+        self.activate_fixture(executor_task_tokens=0)
+        worker = self.worker.with_token_default(500)
+        self.assertEqual(worker.config.executor_task_tokens, 0)
+        worker.reserve(100, 100, call_id="first")
+        with self.assertRaisesRegex(BudgetExceeded, "task_tokens"):
+            worker.reserve(100, 100, call_id="second")
+
     def test_reservation_replay_settlement_conflict_and_actual_overage(self):
         self.activate_fixture(executor_task_tokens=500)
         args = dict(attempt_id=self.tag, call_id="operation")

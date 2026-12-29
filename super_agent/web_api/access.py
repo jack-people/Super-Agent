@@ -38,15 +38,16 @@ def boundary_error(headers, port):
     return None
 
 
-def body_length(headers):
+def body_length(headers, path=""):
     if headers.get("Transfer-Encoding"):
         raise UserError("Transfer-Encoding is not supported")
     try:
         size = int(headers.get("Content-Length", "-1"))
     except ValueError:
         raise UserError("invalid Content-Length") from None
-    if size < 0 or size > MAX_BODY:
-        raise UserError("Content-Length must be between 0 and 65536")
+    limit = 2 * 1024 * 1024 if path == "/api/settings/skills" else MAX_BODY
+    if size < 0 or size > limit:
+        raise UserError(f"Content-Length must be between 0 and {limit}")
     if headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise UserError("Content-Type must be application/json")
     return size
@@ -92,7 +93,8 @@ class Access:
             return False
         if path in ("/api/status", "/api/dependencies", "/api/route-traces", "/api/logs", "/api/events", "/api/sidebar/delete",
                     "/api/settings/tokens", "/api/settings/models", "/api/settings/model-library",
-                    "/api/settings/advanced", "/api/settings/agent-flows"):
+                    "/api/settings/advanced", "/api/settings/agent-flows",
+                    "/api/settings/skills", "/api/settings/agent-test"):
             return True
         if path == "/api/receipts" or path.startswith("/api/receipts/"):
             return True

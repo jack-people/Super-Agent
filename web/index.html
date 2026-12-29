@@ -965,8 +965,8 @@ dialog::backdrop{background:#11131842}
 .flow-switch{gap:3px;border-radius:10px;padding:4px;width:fit-content;background:var(--surface-muted)}
 .flow-switch button{padding:6px 16px;border-radius:7px;color:var(--muted);font-size:14px}
 .flow-switch button[aria-pressed=true]{background:var(--bg);color:var(--text);box-shadow:0 1px 3px #0002;font-weight:600}
-#flow-pane input,#flow-pane select,#flow-pane textarea{background:var(--bg);color:var(--text);border:1px solid var(--line-strong);border-radius:8px;padding:9px 11px;font:inherit;max-width:100%}
-#flow-pane textarea{resize:vertical;min-height:128px;line-height:1.6}
+:is(#flow-pane,#skills-pane) :is(input,select,textarea){background:var(--bg);color:var(--text);border:1px solid var(--line-strong);border-radius:8px;padding:9px 11px;font:inherit;max-width:100%;min-width:0}
+:is(#flow-pane,#skills-pane) textarea{resize:vertical;min-height:96px;line-height:1.6;width:100%}
 #flow-editor{padding:18px;min-width:0;margin:0;font-size:14px;border:1px solid var(--line);border-radius:14px;background:var(--surface-subtle)}
 #flow-editor label{display:grid;gap:7px;min-width:0}
 #flow-editor label>*{width:100%;min-width:0}
@@ -984,10 +984,36 @@ dialog::backdrop{background:#11131842}
 .flow-progress .active-node{color:var(--accent);font-weight:600}
 .flow-progress .pre{font-size:13px;padding:8px 12px;margin:3px 0;background:var(--surface-muted);border-radius:8px;overflow-wrap:anywhere}
 #flow-message{font-size:13px;flex:1;min-width:110px}
+#agent-fields>label,#agent-fields>details,#agent-test-area,#skill-editor label{margin-top:16px}
+#agent-fields>details{padding-top:12px;border-top:1px solid var(--line)}
+#agent-fields summary{cursor:pointer;font-weight:500;overflow-wrap:anywhere}
+#agent-fields :is(.flow-controls,p){margin:7px 0}
+#agent-fields small,#skills-pane small,#agent-result small{display:block;color:var(--muted);line-height:1.6;overflow-wrap:anywhere}
+.mount-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+.mount-row>span{flex:1;min-width:90px;overflow-wrap:anywhere}
+.mount-row button{padding:4px 9px}
+#flow-editor .tool-list{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(165px,100%),1fr))}
+#flow-editor .tool-list label{display:flex;align-items:center;overflow-wrap:anywhere}
+#flow-editor .tool-list input{width:16px;height:16px;margin:0;flex:none;accent-color:var(--accent)}
+#agent-result,#skill-message,#skill-files{overflow-wrap:anywhere;font-size:14px}
+#agent-result .pre{background:var(--surface-subtle);padding:12px;border-radius:10px;margin-top:10px}
+#skill-library,#skill-editor{padding:0;border:0;min-width:0;margin:0;font-size:14px}
+#skill-editor label{display:grid;gap:7px}
+#skill-search{flex:3;min-width:130px}
+#skill-message:empty{display:none}
+#skill-library>.flow-controls{margin:12px 0}
+#skill-editor :is(input,textarea){width:100%}
+#skill-list{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
+.skill-card{border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;gap:8px;padding:15px;overflow-wrap:anywhere}
+.skill-card strong{font-size:16px;font-weight:600}
+.skill-card>span{color:var(--text-secondary);line-height:1.5;flex:1}
+.skill-card .flow-controls{margin:2px 0 0}
+.skill-card .btn{padding:5px 12px;font-size:13px}
 @media(max-width:640px){
   #task-flow{font-size:12px;max-width:96px}
   .flow-fields{grid-template-columns:1fr}
   #flow-editor{padding:12px}
+  #skill-library>.flow-controls{display:grid;grid-template-columns:1fr 1fr}
   .flow-step{flex-wrap:wrap;gap:5px}
   .flow-step>input,.flow-step>select{flex-basis:calc(100% - 34px)}
   .flow-step small{margin:0 auto 0 25px}
@@ -1171,6 +1197,7 @@ dialog::backdrop{background:#11131842}
       <button id="tab-tokens" aria-pressed="false" aria-controls="token-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 10h18M7 15h3"/></svg>Token 与用量</button>
       <button id="tab-models" aria-pressed="false" aria-controls="model-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>模型管理</button>
       <button id="tab-flow" aria-pressed="false" aria-controls="flow-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="6" rx="2"/><rect x="14" y="15" width="7" height="6" rx="2"/><path d="M7 9v6q0 3 3 3h4"/></svg>Agent 与工作流</button>
+      <button id="tab-skills" aria-pressed="false" aria-controls="skills-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 4v16M13 5l5-1 3 15-5 1zM4 8h4"/></svg>技能仓库</button>
       <button id="tab-activity" aria-pressed="false" aria-controls="activity-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行概览</button>
       <button id="tab-advanced" aria-pressed="false" aria-controls="advanced-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h10m4 0h2M9 5h4v4H9zM14 15h4v4h-4z"/></svg>功能管理</button>
       <span id="settings-no-match" hidden>没有匹配的页面</span>
@@ -1250,6 +1277,43 @@ dialog::backdrop{background:#11131842}
     <div class="dialog-body"><p>将更新本机启动文件。权限、执行命令和服务地址会影响所有使用者，请核对后保存。</p><div id="config-changes"></div></div>
     <div class="review-bar"><span id="config-error" class="err" role="alert"></span><button class="btn primary" id="config-save">确认保存</button></div>
   </dialog>
+  <div class="dialog-body" id="skills-pane" hidden>
+    <h2>技能仓库</h2>
+    <p>在角色库中为 Agent 添加技能。未添加的技能不会参与任务。修改只影响之后创建的任务。</p>
+    <button class="btn" id="skill-back" hidden>← 返回角色配置</button>
+    <p id="skill-message" role="status"></p>
+    <fieldset id="skill-library">
+      <div class="flow-toolbar">
+        <input id="skill-search" type="search" aria-label="搜索技能" placeholder="搜索名称、简介或角色">
+        <select id="skill-filter" aria-label="筛选来源"><option value="">全部来源</option><option value="builtin">内置</option><option value="custom">自建</option><option value="imported">已导入</option></select>
+      </div>
+      <div class="flow-controls">
+        <button class="btn primary" id="skill-new">＋ 新建技能</button>
+        <button class="btn" id="skill-import">导入文件</button>
+        <button class="btn" id="skill-folder">导入文件夹</button>
+        <button class="btn" id="skill-refresh">刷新</button>
+        <input type="file" id="skill-file" accept=".md,.zip" hidden>
+        <input type="file" id="skill-directory" webkitdirectory multiple hidden>
+      </div>
+      <p>支持 SKILL.md、文件夹或 ZIP。每包最多 64 个文件，解压后合计不超过 1 MiB。请先检查内容，移除凭据。脚本不会运行。</p>
+      <div id="skill-list"></div>
+    </fieldset>
+    <fieldset id="skill-editor" hidden>
+      <label>技能名称<input id="skill-name" maxlength="64" placeholder="例如，接口评审"></label>
+      <label>简介<textarea id="skill-description" rows="2" maxlength="500" placeholder="描述适用场景，帮助模型判断何时加载。"></textarea></label>
+      <label>技能指令 · SKILL.md 正文<textarea id="skill-instructions" rows="10" maxlength="12000" placeholder="写下操作步骤、检查标准和示例。不要填写凭据。"></textarea></label>
+      <p id="skill-files"></p>
+      <div class="flow-controls" id="skill-history" hidden>
+        <select id="skill-versions" aria-label="历史版本"></select>
+        <button class="btn" id="skill-rollback">恢复此版本</button>
+      </div>
+      <div class="flow-controls">
+        <button class="btn primary" id="skill-save">保存技能</button>
+        <button class="btn" id="skill-cancel">返回列表</button>
+        <button class="btn danger" id="skill-delete">删除</button>
+      </div>
+    </fieldset>
+  </div>
   <div class="dialog-body" id="flow-pane" hidden>
     <h2>Agent 与工作流</h2>
     <p id="flow-intro">新任务沿用默认流程。在输入框下方选择工作流，即可让多个角色按顺序接力。修改只影响新任务。</p>
@@ -1266,14 +1330,28 @@ dialog::backdrop{background:#11131842}
     <fieldset id="flow-editor" hidden>
       <label><span id="flow-name-label">工作流名称</span><input id="flow-name" maxlength="48" autocomplete="off"></label>
       <div id="agent-fields" hidden>
-        <div class="flow-fields">
-          <label>模型来源<select id="agent-source"></select></label>
-          <label>模型 ID<input id="agent-model" maxlength="120" placeholder="留空沿用已配置的模型"></label>
-        </div>
-        <h3>权限与职责</h3>
-        <label><select aria-label="角色权限" id="agent-permission"><option value="read">只读 · 分析与建议</option><option value="write">编辑 · 读取、创建和修改文件</option><option value="review">评审 · 只读，可要求返修</option></select></label>
-        <p>权限受任务授权限制。角色无法运行命令、删除文件或替代独立验收。</p>
+        <label>使用模型<select id="agent-source"></select></label>
         <label>角色指令<textarea id="agent-instructions" maxlength="4000" placeholder="说明工作范围、应交给下一步的内容和注意事项。请勿填写密钥。"></textarea></label>
+        <h3>技能</h3>
+        <div id="agent-skills"></div>
+        <div class="flow-controls">
+          <select id="agent-skill-add" aria-label="添加技能"></select>
+        <button class="btn" id="agent-library">技能仓库</button>
+        </div>
+        <small id="agent-skill-tip"></small>
+        <label>操作权限<select id="agent-permission"><option value="read">只读 · 分析与建议</option><option value="write">编辑 · 读取、创建和修改文件</option><option value="review">评审 · 只读，可要求返修</option></select></label>
+        <details id="agent-advanced">
+          <summary id="agent-extra-label">高级设置</summary>
+          <label id="agent-model-field">指定模型 ID<input id="agent-model" maxlength="120" placeholder="留空沿用已配置的模型"></label>
+          <h3>可用工具</h3>
+          <div class="tool-list" id="agent-tools"></div>
+          <p>未单独限制时，沿用角色权限内的工具。实际可用范围还受任务授权限制。</p>
+          <button class="btn" id="agent-tools-reset">跟随角色权限</button>
+          <h3>只读 MCP 工具</h3>
+          <div class="tool-list" id="agent-mcp"></div>
+          <p>仅可选择管理员允许的工具。启用独立执行评审时，工作流禁用 MCP。</p>
+          <label>输出要求<textarea id="agent-output" maxlength="2000" placeholder="例如，按严重程度列出问题、依据和建议。评审角色仍须遵守系统判定格式。"></textarea></label>
+        </details>
       </div>
       <div id="flow-fields">
         <h3>执行顺序</h3>
@@ -1290,8 +1368,16 @@ dialog::backdrop{background:#11131842}
     </fieldset>
     <div class="flow-controls">
       <span id="flow-message" role="status"></span>
+      <button class="btn" id="agent-test" hidden aria-expanded="false" aria-controls="agent-test-area">单独调试</button>
       <button class="btn" id="flow-reload">重新加载</button>
       <button class="btn primary" id="flow-save">保存工作流</button>
+    </div>
+    <div id="agent-test-area" hidden>
+      <h3>单独调试</h3>
+      <p>使用当前表单和真实模型，会消耗额度。跟随任务时使用默认执行模型。仅操作临时内存文件，不读取项目、不调用 MCP，也不创建任务。</p>
+      <textarea id="agent-prompt" aria-label="测试任务" maxlength="4000" placeholder="输入测试任务，手动技能可用 /技能名称 调用。"></textarea>
+      <div class="flow-controls"><button class="btn primary" id="agent-run">运行测试</button></div>
+      <div id="agent-result" role="status"></div>
     </div>
   </div>
   <div class="dialog-body" id="model-pane" hidden>
@@ -1900,6 +1986,273 @@ dialog::backdrop{background:#11131842}
   let libraryBusy = false, editorVersion = 0;
   const providerNames = {deepseek:'DeepSeek', codex:'Codex', inherit:'跟随执行模型'};
   const providerDrafts = new Map();
+  const skillRoute = '/api/settings/skills';
+  const skillSources = {builtin:'内置',custom:'自建',imported:'已导入'};
+  let skillData = null, skillEdit = null, skillDirty = false, skillBusy = false, skillRequest = 0;
+  function skillMessage(message, failed = false) {
+    $('skill-message').textContent = message;
+    $('skill-message').className = failed ? 'err' : '';
+  }
+  function skillList() {
+    const term = $('skill-search').value.trim().toLowerCase();
+    const filter = $('skill-filter').value;
+    const list = $('skill-list');
+    list.replaceChildren();
+    for (const item of skillData?.skills || []) {
+      if ((filter && filter !== item.source) ||
+          ![item.name,item.description,...item.used_by].join(' ').toLowerCase().includes(term)) continue;
+      const card = node('article',undefined,'skill-card');
+      const actions = node('div',undefined,'flow-controls');
+      actions.append(reviewButton('查看与编辑',() => openSkill(item)),
+        reviewButton('复制',() => openSkill(item,true)),reviewButton('导出',() => exportSkill(item)));
+      card.append(node('small',skillSources[item.source] + ' · ' + item.version.slice(0,8)),
+        node('strong',item.name),node('span',item.description),
+        node('small',item.used_by.length ? '使用角色 · ' + item.used_by.join('、') : '暂无角色使用'),actions);
+      list.append(card);
+    }
+    if (skillData && !list.children.length) list.append(node('p','没有符合条件的技能。'));
+  }
+  function closeSkill() {
+    skillEdit = null; skillDirty = false;
+    $('skill-editor').hidden = true;
+    $('skill-library').hidden = false;
+    $('skill-name').value = $('skill-description').value = $('skill-instructions').value = '';
+  }
+  function resetSkillFilters() {
+    $('skill-search').value = $('skill-filter').value = '';
+  }
+  function showSkillData(data) {
+    skillData = data;
+    for (const id of ['skill-new','skill-import','skill-folder']) $(id).disabled = !data;
+    skillList();
+    drawAgentOptions();
+  }
+  async function loadSkills() {
+    if (skillBusy || skillEdit) return;
+    const request = ++skillRequest;
+    skillMessage('正在读取技能…');
+    try {
+      const data = await api(skillRoute);
+      if (request !== skillRequest || !isAuthed()) return;
+      if (!Array.isArray(data.skills)) throw new Error('技能仓库不可用。');
+      showSkillData(data);
+      skillMessage('');
+    } catch (err) {
+      if (request !== skillRequest) return;
+      skillMessage(err.message,true);
+      if (!skillData) $('agent-skill-tip').textContent = '技能仓库读取失败，可进入仓库重试。';
+    }
+  }
+  async function skillAction(callback) {
+    if (skillBusy || !skillData) return;
+    skillBusy = $('skill-editor').disabled = $('skill-library').disabled = true;
+    skillRequest++;
+    skillMessage('');
+    try { await callback(); }
+    catch (err) { skillMessage(err.message,true); $('skills-pane').scrollTop = 0; }
+    finally { skillBusy = $('skill-editor').disabled = $('skill-library').disabled = false; }
+  }
+  function openSkill(item, copy = false) {
+    return skillAction(async () => {
+      const data = item ? await api(skillRoute,{action:'load',id:item.id}) : {};
+      if (item && data.version !== item.version) throw new Error('技能已更新，请刷新列表。');
+      skillEdit = !item ? {} : copy ? {copy_from:item.id} : {id:item.id};
+      skillDirty = copy;
+      $('skill-name').value = copy ? data.name.slice(0,60) + ' 副本' : data.name || '';
+      $('skill-description').value = data.description || '';
+      $('skill-instructions').value = data.instructions || '';
+      const history = !copy && data.history || [];
+      $('skill-history').hidden = !history.length;
+      $('skill-versions').replaceChildren(...history.map((v,i) => flowOption(v,'历史版本 ' + (i+1) + ' · ' + v.slice(0,12))));
+      $('skill-files').textContent = [
+        item && !copy ? '当前版本 ' + item.version.slice(0,12) : '',
+        item && !copy && item.used_by.length ? '已挂载到 ' + item.used_by.join('、') + '。删除前请先从角色移除。' : '',
+        data.files?.length ? '保留附件 · ' + data.files.join('、') : '',
+        item?.source === 'imported' && !copy ? '保存时将按名称、简介和正文重建 SKILL.md。' : ''
+      ].filter(Boolean).join('　');
+      $('skill-delete').hidden = copy || !item || item.source === 'builtin';
+      $('skill-delete').disabled = Boolean(item?.used_by.length);
+      $('skill-editor').hidden = false;
+      $('skill-library').hidden = true;
+      $('skills-pane').scrollTop = 0;
+    });
+  }
+  async function changeSkill(action, fields) {
+    const data = await api(skillRoute,{action,...fields,revision:skillData.revision});
+    closeSkill();
+    resetSkillFilters();
+    showSkillData({...data,mcp:skillData.mcp});
+    skillMessage(({save:'技能已保存',import:'导入成功',delete:'技能已删除',rollback:'已恢复历史版本'})[action]);
+    $('skills-pane').scrollTop = 0;
+  }
+  function exportSkill(item) {
+    return skillAction(async () => {
+      const data = await api(skillRoute,{action:'export',id:item.id});
+      const bytes = Uint8Array.from(atob(data.zip), c => c.charCodeAt(0));
+      const link = node('a');
+      link.href = URL.createObjectURL(new Blob([bytes],{type:'application/zip'}));
+      link.download = item.name + '.zip';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href),30000);
+    });
+  }
+  for (const [button,input] of [['skill-import','skill-file'],['skill-folder','skill-directory']]) {
+    $(button).addEventListener('click',() => $(input).click());
+    $(input).addEventListener('change',() => skillAction(async () => {
+      const files = [...$(input).files];
+      $(input).value = '';
+      if (!files.length) return;
+      const zip = input === 'skill-file' && /\.zip$/i.test(files[0].name);
+      if (files.length > 64 || files.reduce((sum,f) => sum+f.size,0) > (zip ? 1200000 : 1048576))
+        throw new Error('技能包过大，请检查文件数量与大小。');
+      const payload = zip ? {} : {files:Object.create(null)};
+      for (const file of files) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = '';
+        for (let i=0; i<bytes.length; i+=8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192));
+        if (zip) payload.zip = btoa(binary);
+        else payload.files[file.webkitRelativePath || file.name] = btoa(binary);
+      }
+      await changeSkill('import',payload);
+    }));
+  }
+  $('skill-refresh').addEventListener('click',loadSkills);
+  $('skill-search').addEventListener('input',skillList);
+  $('skill-filter').addEventListener('change',skillList);
+  $('skill-new').addEventListener('click',() => openSkill());
+  $('skill-cancel').addEventListener('click',() => {
+    if (skillDirty && !window.confirm('放弃技能修改？')) return;
+    closeSkill(); skillMessage('');
+  });
+  for (const key of ['name','instructions','description']) {
+    $('skill-'+key).addEventListener('input',() => { skillDirty = true; });
+  }
+  $('skill-save').addEventListener('click',() => skillAction(() => changeSkill('save',{
+    ...skillEdit,name:$('skill-name').value.trim(),description:$('skill-description').value.trim(),
+    instructions:$('skill-instructions').value.trim()
+  })));
+  $('skill-rollback').addEventListener('click',() => {
+    if (window.confirm('恢复所选版本并放弃未保存的修改？'))
+      return skillAction(() => changeSkill('rollback',{...skillEdit,version:$('skill-versions').value}));
+  });
+  $('skill-delete').addEventListener('click',() => {
+    if (window.confirm('确认删除这个技能？已锁定的任务会保留原版本。'))
+      return skillAction(() => changeSkill('delete',skillEdit));
+  });
+  $('agent-library').addEventListener('click',() => settingsTab('skills'));
+  $('skill-back').addEventListener('click',() => settingsTab('flow'));
+
+  const localTools = {list_files:'浏览文件',read_file:'读取文件',search_text:'搜索文本',get_diff:'查看差异',
+    repo_map:'项目概览',list_symbols:'列出符号',find_symbol:'查找符号'};
+  function roleTools() {
+    return flowEdit.permission === 'write' ? {...localTools,write_file:'写入文件',edit_file:'编辑文件'} : localTools;
+  }
+  function extraLabel() {
+    const labels = [flowEdit.model,flowEdit.tools && '工具 ' + flowEdit.tools.length,
+      flowEdit.mcp?.length && 'MCP ' + flowEdit.mcp.length,flowEdit.output && '输出要求'].filter(Boolean);
+    $('agent-extra-label').textContent = labels.length ? '高级设置 · ' + labels.join(' / ') : '高级设置 · 工具、MCP 与输出要求';
+  }
+  function drawTools() {
+    const choices = roleTools();
+    const remote = new Map((skillData?.mcp || []).map(t => [t.id,t]));
+    for (const key of flowEdit.mcp || []) if (!remote.has(key)) remote.set(key,{id:key,label:key,available:false});
+    for (const field of ['tools','mcp']) {
+      const box = $('agent-'+field);
+      box.replaceChildren();
+      const items = field === 'tools' ? Object.entries(choices).map(([id,label]) => ({id,label,available:true})) : [...remote.values()];
+      const selected = new Set(flowEdit[field] || (field === 'tools' ? Object.keys(choices) : []));
+      for (const {id,label,available} of items) {
+        const row = node('label');
+        const input = node('input');
+        input.type = 'checkbox';
+        input.value = id;
+        input.checked = selected.has(id);
+        input.disabled = !available && !input.checked;
+        input.addEventListener('change',() => {
+          if (input.checked) selected.add(id); else selected.delete(id);
+          input.disabled = !available && !input.checked;
+          flowEdit[field] = [...selected];
+          if (field === 'tools') $('agent-tools-reset').disabled = false;
+          flowDirty = true; extraLabel();
+        });
+        row.append(input,node('span',label + (available ? '' : '（不可用）')));
+        box.append(row);
+      }
+      if (!items.length) box.append(node('small','暂无可用服务'));
+    }
+    $('agent-tools-reset').disabled = !flowEdit.tools;
+  }
+  $('agent-tools-reset').addEventListener('click',() => {
+    delete flowEdit.tools; flowDirty = true; drawTools(); extraLabel();
+  });
+  function drawAgentOptions() {
+    if (flowKind !== 'agents' || !flowEdit) return;
+    const list = $('agent-skills');
+    const mounted = flowEdit.skills || [];
+    const available = new Map((skillData?.skills || []).map(s => [s.id,s]));
+    list.replaceChildren();
+    mounted.forEach((mount,i) => {
+      const item = available.get(mount.id);
+      available.delete(mount.id);
+      const name = item?.name || mount.id;
+      const row = node('div',undefined,'mount-row');
+      const title = node('span',name);
+      title.title = item?.description || '';
+      if (mount.mode === 'manual') title.append(node('small','/' + name));
+      const mode = node('select');
+      mode.setAttribute('aria-label',name + ' 加载方式');
+      mode.append(flowOption('auto','按需加载'),flowOption('always','始终加载'),flowOption('manual','手动调用'));
+      mode.value = mount.mode;
+      mode.addEventListener('change',() => { mount.mode = mode.value; flowDirty = true; drawAgentOptions(); });
+      const remove = reviewButton('×',() => {
+        mounted.splice(i,1); flowDirty = true; drawAgentOptions();
+      });
+      remove.setAttribute('aria-label','移除 ' + name);
+      row.append(title,mode,remove);
+      list.append(row);
+    });
+    const select = $('agent-skill-add');
+    select.replaceChildren(flowOption('',mounted.length >= 12 ? '已添加 12 个技能' : '＋ 添加技能'),
+      ...[...available.values()].map(s => flowOption(s.id,s.name)));
+    select.value = '';
+    select.disabled = !available.size || mounted.length >= 12;
+    $('agent-skill-tip').textContent = mounted.length ? '按需加载时，模型先读简介，再决定是否读取正文。手动调用请在任务中输入 /技能名称。' : '';
+    drawTools(); extraLabel();
+  }
+  $('agent-skill-add').addEventListener('change',() => {
+    const id = $('agent-skill-add').value;
+    if (!id) return;
+    (flowEdit.skills ||= []).push({id,mode:'auto'});
+    flowDirty = true; drawAgentOptions();
+  });
+  function activityText(data) {
+    const names = (data.skills || []).map(s => s.name + ' (' + s.version.slice(0,8) + ')');
+    return '已加载技能 · ' + (names.join('、') || '无') + '　调用工具 · ' + (data.tools?.join(' → ') || '无');
+  }
+  $('agent-test').addEventListener('click',() => {
+    const panel = $('agent-test-area');
+    panel.hidden = !panel.hidden;
+    $('agent-test').setAttribute('aria-expanded',String(!panel.hidden));
+    if (!panel.hidden) $('agent-prompt').focus();
+  });
+  $('agent-run').addEventListener('click',async () => {
+    if (flowBusy || flowKind !== 'agents') return;
+    const result = $('agent-result');
+    const prompt = $('agent-prompt').value.trim();
+    if (!prompt) { result.textContent = '请先输入测试任务。'; return; }
+    flowBusy = $('agent-run').disabled = $('agent-prompt').disabled = true;
+    flowRequest++; flowButtons();
+    result.replaceChildren(node('span','正在测试…'));
+    try {
+      const data = await api('/api/settings/agent-test',{agent:flowEdit,prompt},{timeoutMs:110000});
+      const status = data.status === 'completed' ? '已完成' : data.status === 'invalid_review' ? '评审格式无效' : '未完成 · ' + data.status;
+      result.replaceChildren(node('strong',status + ' · ' + (data.model.label || modelLabel(data.model.provider)) + ' · ' + data.model.model),
+        node('small',activityText(data)),node('small','输入 ' + data.prompt_tokens + ' / 输出 ' + data.completion_tokens
+          + ' Token · ' + (data.elapsed_ms/1000).toFixed(1) + ' 秒'),node('div',data.output,'pre'));
+    } catch (err) { result.replaceChildren(node('span',err.message,'err')); }
+    finally { flowBusy = $('agent-run').disabled = $('agent-prompt').disabled = false; flowButtons(); }
+  });
+
   const flowDrafts = new Map();
   const accessLabels = {read:'只读', write:'编辑', review:'评审', confirm:'人工确认'};
   let flowData = null, flowKind = 'flows', flowEdit = null, flowDirty = false, flowBusy = false, flowRequest = 0;
@@ -1952,11 +2305,14 @@ dialog::backdrop{background:#11131842}
     $('flow-editor').disabled = flowBusy;
     $('flow-reload').disabled = flowBusy;
     $('flow-save').textContent = flowKind === 'flows' ? '保存工作流' : '保存角色';
+    $('agent-test').hidden = flowKind !== 'agents' || !flowEdit;
+    $('agent-test').disabled = flowBusy || !flowData?.supported || state.status?.mode !== 'direct_model';
   }
   function sourceFields() {
     const source = $('agent-source').value;
     const field = $('agent-model');
     field.disabled = !['codex','deepseek'].includes(source);
+    $('agent-model-field').hidden = field.disabled;
     field.value = field.disabled ? (findProfile(source)?.model || '') : flowEdit.model;
     field.placeholder = source === 'inherit' ? '跟随本次任务执行模型' : '留空沿用已配置的模型';
   }
@@ -2022,6 +2378,10 @@ dialog::backdrop{background:#11131842}
     $('agent-fields').hidden = isFlow;
     $('flow-fields').hidden = !isFlow;
     $('flow-name-label').textContent = isFlow ? '工作流名称' : '角色名称';
+    $('agent-test-area').hidden = true;
+    $('agent-test').setAttribute('aria-expanded','false');
+    $('agent-result').replaceChildren();
+    $('agent-prompt').value = '';
     flowButtons();
     if (!target) return;
     $('flow-name').value = target.name;
@@ -2038,7 +2398,11 @@ dialog::backdrop{background:#11131842}
       select.value = target.provider;
       $('agent-instructions').value = target.instructions;
       $('agent-permission').value = target.permission;
+      $('agent-advanced').open = false;
+      $('agent-output').value = target.output || '';
       sourceFields();
+      drawAgentOptions();
+      if (!skillData) loadSkills();
     }
   }
   const discardFlow = () => !flowBusy && (!flowDirty || window.confirm('放弃尚未保存的角色或流程修改？'));
@@ -2069,13 +2433,18 @@ dialog::backdrop{background:#11131842}
     if (discardFlow()) editFlow(flowData[flowKind].find(item => item.id === $('flow-select').value));
     else $('flow-select').value = flowEdit.id;
   });
-  for (const [id,prop] of [['flow-name','name'],['agent-instructions','instructions'],['agent-model','model'],
+  for (const [id,prop] of [['flow-name','name'],['agent-instructions','instructions'],['agent-model','model'],['agent-output','output'],
                             ['agent-permission','permission'],['flow-repairs','max_repairs'],['agent-source','provider']]) {
     const select = ['permission','max_repairs','provider'].includes(prop);
     $(id).addEventListener(select ? 'change' : 'input', () => {
       flowDirty = true;
       flowEdit[prop] = prop === 'max_repairs' ? Number($(id).value) : $(id).value;
       if (prop === 'provider') { flowEdit.model = ''; sourceFields(); }
+      if (prop === 'permission') {
+        if (flowEdit.tools) flowEdit.tools = flowEdit.tools.filter(key => Object.hasOwn(roleTools(),key));
+        drawTools();
+      }
+      if (flowKind === 'agents') extraLabel();
     });
   }
   $('flow-create').addEventListener('click', () => {
@@ -2114,6 +2483,7 @@ dialog::backdrop{background:#11131842}
     try {
       const saved = await api('/api/settings/agent-flows',{agents:data.agents,flows:data.flows,revision:data.revision});
       flowData = {...saved,supported:data.supported};
+      if (flowKind === 'agents' && skillData) loadSkills();
       editFlow(saved[flowKind].find(i => i.id === item.id));
       flowPicker();
       flowMessage(remove ? '已删除' : '已保存，仅对新任务生效。');
@@ -2148,6 +2518,8 @@ dialog::backdrop{background:#11131842}
         row.open = previous?.flowId === task.id && previous?.open || Boolean(waitingToken(task) && i+1 === f.cursor);
         row.flowId = task.id;
         row.append(node('summary',label),node('div',f.outputs[i],'pre'));
+        const activity = f.activity?.[i];
+        if (activity?.skills?.length || activity?.tools?.length) row.append(node('small',activityText(activity)));
       } else row.textContent = label;
       row.title = n.choice ? (n.choice.label || modelLabel(n.choice.provider)) + ' · ' + n.choice.model : '人工确认';
       card.append(row);
@@ -2480,14 +2852,15 @@ dialog::backdrop{background:#11131842}
     $('model-feedback').className = invalid ? 'invalid' : '';
   }
   const panes = {general:'常规 身份 快捷键',appearance:'外观 主题 字号 深色 浅色',token:'Token 与用量 额度 预算',
-    flow:'Agent 与工作流 自定义角色 角色库 人工确认 返修 编排 流程',
+    flow:'Agent 与工作流 自定义角色 角色库 人工确认 返修 编排 流程 工具 MCP 输出要求 调试',
+    skills:'技能仓库 Skills 技能库 挂载 导入 导出 版本',
     model:'模型管理 模型库 角色 核心模型 辅助模型 专家设置 需求规划 任务执行 质量验收 对话助手 长期记忆 运行监控',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};
   const tabFor = key => $('tab-' + (['token','model'].includes(key) ? key + 's' : key));
   function filterSettings() {
     const term = $('settings-search').value.toLowerCase().trim();
     let count = 0;
     for (const [key, title] of Object.entries(panes)) {
-      const available = !['model','flow'].includes(key) || (state.status?.model_management && isAuthed());
+      const available = !['model','flow','skills'].includes(key) || (state.status?.model_management && isAuthed());
       tabFor(key).hidden = !available || !title.toLowerCase().includes(term);
       if (!tabFor(key).hidden) count++;
     }
@@ -2507,7 +2880,11 @@ dialog::backdrop{background:#11131842}
     $('config-actions').hidden = key !== 'advanced';
     if (key === 'advanced' && !catalog && !$('config-reload').disabled) loadConfig();
     if (key === 'model') renderModelSettings();
-    if (key === 'flow' && !flowDirty) editFlow(flowData?.[flowKind].find(i => i.id === flowEdit?.id));
+    if (key === 'flow' && !flowDirty && !flowBusy) editFlow(flowData?.[flowKind].find(i => i.id === flowEdit?.id));
+    if (key === 'skills') {
+      $('skill-back').hidden = flowKind !== 'agents' || !flowEdit;
+      loadSkills();
+    }
     if (key === 'activity') renderActivity();
     $(key + '-pane').scrollTop = 0;
   }
@@ -2545,9 +2922,15 @@ dialog::backdrop{background:#11131842}
     $('config-message').className = failed ? 'err' : '';
   }
   function dirtyConfig() {
-    return !savingConfig && !flowBusy && (!(edits.size || flowDirty) || window.confirm('放弃尚未保存的配置更改？'));
+    return !savingConfig && !flowBusy && !skillBusy && (!(edits.size || flowDirty || skillDirty) || window.confirm('放弃尚未保存的配置更改？'));
   }
   function resetConfig() {
+    skillRequest++;
+    closeSkill();
+    resetSkillFilters();
+    showSkillData(null);
+    $('agent-prompt').value = '';
+    $('agent-result').replaceChildren();
     flowDirty = false;
     flowEdit = null;
     generation++;
@@ -2741,7 +3124,7 @@ dialog::backdrop{background:#11131842}
   });
   $('settings').addEventListener('cancel', event => { if (!dirtyConfig()) event.preventDefault(); });
   $('settings').addEventListener('close', resetConfig);
-  window.addEventListener('beforeunload', e => { if (edits.size || flowDirty) {e.preventDefault(); e.returnValue = '';} });
+  window.addEventListener('beforeunload', e => { if (edits.size || flowDirty || skillDirty) {e.preventDefault(); e.returnValue = '';} });
   resetConfig();
   async function loadModels() {
     if (!isAuthed() || !state.status?.model_management) { modelSettings = null; return; }

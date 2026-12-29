@@ -46,6 +46,21 @@ def save_advanced(request: Request, response: Response, data: dict) -> dict:
     return _advanced(request, response, data)
 
 
+@router.get("/settings/skills")
+def skills(request: Request) -> dict:
+    return operations.skills(request.app.state.runtime)
+
+
+@router.post("/settings/skills")
+def manage_skill(request: Request, data: dict) -> dict:
+    return operations.settings(request.app.state.runtime, "skills", data)
+
+
+@router.post("/settings/agent-test")
+def test_role(request: Request, data: dict) -> dict:
+    return operations.settings(request.app.state.runtime, "agent-test", data)
+
+
 @router.get("/settings/agent-flows")
 def flows(request: Request) -> dict:
     return operations.flows(request.app.state.runtime)

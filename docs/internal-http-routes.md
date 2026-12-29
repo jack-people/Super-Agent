@@ -6,7 +6,7 @@
 
 - 所有请求检查 Host（localhost 或 127.0.0.1 加实际端口）、Origin 和 Sec-Fetch-Site。拒绝跨站请求并返回 403。转发头不授予本机访问权。
 - “读”沿用原有无需会话的查询范围。“凭据”要求 X-Super-Agent-Token 或 super_agent_session Cookie。“本机”在凭据之外允许显式启用的本机控制台，要求监听端和对端均为回环。“登录”使用正文令牌。“签名”使用 X-Hub-Signature-256 验证原始字节，另需 X-GitHub-Delivery 和 X-GitHub-Event。
-- POST 要求 Content-Type 为 application/json，Content-Length 在 0 到 65,536 字节之间，拒绝 Transfer-Encoding。认证失败返回 401，错误的 JSON 或业务输入返回 400，未找到返回 404，回执冲突返回 409，未处理异常只返回通用 500。应用错误均使用 error 字段。
+- POST 要求 Content-Type 为 application/json，Content-Length 在 0 到 65,536 字节之间。仅技能包接口 `/api/settings/skills` 放宽至 2 MiB，解压后文件合计不超过 1 MiB。拒绝 Transfer-Encoding。认证失败返回 401，错误的 JSON 或业务输入返回 400，未找到返回 404，回执冲突返回 409，未处理异常只返回通用 500。应用错误均使用 error 字段。
 - 异步头 X-Super-Agent-Async 可取 1、true 或 yes。回执范围包括 actor、project_id 和 thread_key。任务与回执按现有授权检查。工作项通过话题、任务与恢复选择返回。
 
 ## 两个入口的差异
@@ -108,6 +108,9 @@
 | GET | `/api/settings/advanced` | 已获访问权限且直连本机的普通控制台用户 | 无 | 200 功能管理配置目录、版本与生效范围，401 未登录，403 不可用 | 系统设置 |
 | POST | `/api/settings/advanced` | 同上 | revision、changes | 200 保存后目录，400 无效配置，409 并发冲突 | 系统设置 |
 | GET | `/api/settings/agent-flows` | 本机 | 无 | 200 [角色与顺序流程](agent-workflows.md)、版本及支持状态 | 网页 |
+| GET | `/api/settings/skills` | 本机 | 无 | 200 技能目录、引用、版本和可选 MCP 工具 | 网页 |
+| POST | `/api/settings/skills` | 本机 | action 为 load、save、delete、rollback、import 或 export，写入附 revision | 200 目录或技能数据，400 输入无效，409 版本冲突 | 网页 |
+| POST | `/api/settings/agent-test` | 本机 | agent、prompt | 200 隔离调试结果和用量，400 配置或输入无效 | 网页 |
 | POST | `/api/settings/agent-flows` | 本机 | agents、flows、revision | 200 保存结果，400 非法设置，409 版本冲突 | 网页 |
 | GET | `/api/settings/models` | 本机 | 无 | 200 [角色、覆盖及版本](model-roles.md)，含兼容的 11 项 roles | 网页 |
 | POST | `/api/settings/models` | 本机 | groups 与 revision，兼容 roles | 200 配置，400 非法设置，409 版本冲突 | 网页 |

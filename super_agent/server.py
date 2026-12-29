@@ -207,11 +207,11 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     peer = direct_peer(self.headers, self.client_address[0])
                     allowed = access.loopback(peer) and (self.local_dashboard(path) or self.is_authenticated())
                     self.send(*handle(app, allowed))
-                elif path == "/api/settings/agent-flows":
+                elif path in ("/api/settings/agent-flows", "/api/settings/skills"):
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})
                         return
-                    self.send(200, operations.flows(app))
+                    self.send(200, operations.skills(app) if path.endswith("/skills") else operations.flows(app))
                 elif path == "/api/settings/models":
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})
@@ -320,8 +320,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
             except Exception:
                 self.send(500, {"error": "internal server error"})
 
-        def body(self):
-            size = body_length(self.headers)
+        def body(self, path=""):
+            size = body_length(self.headers, path)
             raw = self.rfile.read(size)
             if len(raw) != size:
                 raise UserError("incomplete request body")
@@ -339,7 +339,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 return
             self.capacity.admit(self.client_address[0])
             try:
-                raw = self.body()
+                raw = self.body(path)
                 if webhook:
                     if not access.signed(self.headers, raw):
                         self.send(401, {"error": "invalid GitHub signature"})
@@ -369,6 +369,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     self.send(*handle(app, access.loopback(peer), data))
                     return
                 if path in ("/api/settings/model-library", "/api/settings/models", "/api/settings/agent-flows",
+                            "/api/settings/skills", "/api/settings/agent-test",
                             "/api/settings/tokens", "/api/settings/executor-mode"):
                     self.send(200, operations.settings(app, path.rsplit("/", 1)[1], data))
                 elif path == "/api/projects":
