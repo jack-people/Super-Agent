@@ -46,7 +46,9 @@ class ReducedWindowTests(unittest.TestCase):
             cwd=str(ROOT), env=_env(), capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=300)
         self.assertEqual(proc.returncode, 0, f"{name}: {proc.stderr[-2000:]}")
-        return json.loads((root / "report.json").read_text(encoding="utf-8"))
+        report = json.loads((root / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["assembled_requests"], report["main_requests"])
+        return report
 
     def test_soft_limit_compresses_and_reports_actual_rounds(self):
         report = self.run_control("soft", "--target", "3000")
@@ -54,6 +56,7 @@ class ReducedWindowTests(unittest.TestCase):
         self.assertGreater(report["review_calls"], 0)
         self.assertGreater(report["compressed_turns"], 0)
         self.assertGreater(report["main_requests"], 0)
+        self.assertGreater(report["peak_final_request_tokens"], 0)
         self.assertLessEqual(report["peak_final_request_tokens"], 3000)
 
     def test_hard_limit_stops_before_model_request(self):
@@ -61,6 +64,8 @@ class ReducedWindowTests(unittest.TestCase):
         # fixed protocol must stop with a specific reason and no model request.
         report = self.run_control("hard", "--target", "1024")
         self.assertEqual(report["main_requests"], 0)
+        self.assertEqual(report["peak_final_request_tokens"], 0)
+        self.assertGreater(report["peak_blocked_tokens"], 1024)
         self.assertEqual(report["task_status"], "blocked")
         self.assertIn("context_budget", report.get("task_error") or "")
 

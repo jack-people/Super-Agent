@@ -285,8 +285,12 @@ def _summary_metrics(report: dict, chat: LongScriptChat, app, task_id: str) -> d
     compressed = sum(1 for item in context_metrics if item.get("compressed"))
     review_applied = sum(1 for item in context_metrics
                          if item.get("review_status") == "applied")
-    peak_request = max((int(item.get("final_request_tokens") or 0) for item in context_metrics),
-                       default=0)
+    # The executor also records the rejected assembly on ContextBudgetError.
+    # Preserve its size separately: it never reaches LongScriptChat.complete.
+    assembled = [item for item in context_metrics if not item.get("blocked")]
+    peak_request = max((int(item.get("final_request_tokens") or 0) for item in assembled), default=0)
+    peak_blocked = max((int(item.get("final_request_tokens") or 0) for item in context_metrics
+                        if item.get("blocked")), default=0)
     max_estimated = max((int(item.get("estimated_input_tokens") or 0) for item in context_metrics),
                         default=0)
     assembly_ms = sum(float(item.get("elapsed_ms") or 0) for item in context_metrics)
@@ -335,6 +339,8 @@ def _summary_metrics(report: dict, chat: LongScriptChat, app, task_id: str) -> d
         },
         "compressed_turns": compressed,
         "review_applied_turns": review_applied,
+        "assembled_requests": len(assembled),
+        "peak_blocked_tokens": peak_blocked,
         "peak_final_request_tokens": peak_request,
         "peak_estimated_input_tokens": max_estimated,
         "assembly_ms_total": round(assembly_ms, 2),
