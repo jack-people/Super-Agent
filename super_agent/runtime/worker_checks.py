@@ -66,6 +66,20 @@ JSDOM.fromFile('index.html', {
 
 
 def basic_checks(config, client, files, baseline, permissions, cancelled):
+    records = _basic_checks(config, client, files, baseline, permissions, cancelled)
+    # A disposable sandbox can fail before startup. Do not turn syntax failures,
+    # revoked grants or an unsupported image into retries.
+    if (not cancelled() and any(r["status"] == "error" and r.get("exit_code") not in (126, 127)
+                                for r in records)
+            and all(r["status"] in ("passed", "error") and not r.get("cleanup_failed") for r in records)):
+        fresh = _basic_checks(config, client, files, baseline, permissions, cancelled)
+        for row in fresh:
+            row["sandbox_retry"] = True
+        return fresh or records
+    return records
+
+
+def _basic_checks(config, client, files, baseline, permissions, cancelled):
     changed = sorted(p for p in files if files[p] != baseline.get(p))
     py = [p for p in changed if p.endswith(".py")]
     js = [p for p in changed if p.endswith((".js", ".mjs", ".cjs"))]
@@ -117,7 +131,11 @@ def basic_checks(config, client, files, baseline, permissions, cancelled):
         records.append(dict(profile="startup", status="error", output=type(exc).__name__))
     finally:
         if sid is not None:
-            client.delete_sandbox(sid)
+            try:
+                client.delete_sandbox(sid)
+            except Exception:
+                records.append(dict(profile="startup_cleanup", status="error", cleanup_failed=True,
+                                    output="基础检查沙箱清理失败，需要检查残留资源"))
     identity = snapshot(files)
     for record in records:
         record["snapshot_sha256"] = identity

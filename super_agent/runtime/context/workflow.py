@@ -114,8 +114,9 @@ def record_review(manager, review, report_name, retry):
         rows = {item["id"]: item for item in review.get("items", [])}
         flow["criteria"] = {key: rows.get(key, {}).get("status", "unverified")
                             for key in flow["criteria"]}
-        flow["issues"] = [f"{key} {item['actual']} {item['fix']}"[:350]
-                          for key, item in rows.items() if item["status"] != "passed"]
+        failed = [key for key, item in rows.items() if item["status"] != "passed"
+                  and (not retry or item.get("failure_kind", "product") == "product")]
+        flow["issues"] = [f"{key} {rows[key]['actual']} {rows[key]['fix']}"[:350] for key in failed]
         if not review["approved"] and not flow["issues"]:
             flow["issues"] = [review["reason"][:600]]
         if review["approved"]:
@@ -128,7 +129,6 @@ def record_review(manager, review, report_name, retry):
             step = {"id": f"repair-{flow['round']}", "objective": "集中修复本轮问题并重新提交",
                     "requires": [], "checks": [], "status": "pending"}
             if flow.get("schema_version") == book.SCHEMA_VERSION and flow.get("plan"):
-                failed = [key for key, item in rows.items() if item.get("status") != "passed"]
                 step["case_ids"] = book.repair_case_ids(flow["plan"], failed)
                 step["repair"] = True
                 flow.setdefault("steps", {})[step["id"]] = "in_progress"

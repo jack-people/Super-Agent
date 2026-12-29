@@ -1019,13 +1019,20 @@ async function scenario(test, run) {
       id:'reviewed', actor:'local-user', project_id:'demo', thread_id:'one', title:'Review', status:'blocked',
       result:JSON.stringify({snapshot_id:'snap-v2-example', snapshot_sha256:'snapshot-digest', mode:'direct_model',
         block_reason:'evaluator_review_failed', rechecks:[{id:'first', digest:'snapshot-digest', status:'unavailable'}],
-        review_summary:{failures:[{id:'AC01', failure_kind:'test_script', actual:'bad fixture', fix:'replace fixture'}]}})
+        review_summary:{automation:{stop:'stalled',rounds:[
+          {stage:'initial', executed:['functional_AC01','functional_AC02'], judged:['AC01','AC02'], reused:[], pending:['AC01']},
+          {stage:'incremental', executed:['functional_AC01'], judged:['AC01'], reused:['AC02'], pending:['AC01']},
+          {stage:'incremental', executed:['functional_AC01'], judged:['AC01'], reused:['AC02'], pending:['AC01']}]},
+          failures:[{id:'AC01', failure_kind:'test_script', actual:'bad fixture', fix:'replace fixture'}]}})
     }]});
     await page.settle();
     await page.elements.get('task-list').querySelector('.conv-item').click();
     await page.settle();
     const body = page.elements.get('detail-body');
     assert.ok(contains(body, 'AC01 · 验收脚本缺陷'));
+    assert.ok(contains(body, '自动验收记录（3 轮） · 省去 2 次重复判定'));
+    assert.ok(contains(body, '连续两轮没有新增通过项，已停止自动复验。'));
+    assert.ok(contains(body, '增量复验 · 运行 1 项检查 · 模型判定 1 项 · 复用 1 项 · 待解决 AC01'));
     assert.ok(!contains(body, '验收通过'));
     const button = () => body.querySelector('.delivery-actions').children[0];
     assert.equal(button().textContent, '重新验收');

@@ -9,8 +9,8 @@ from ..adapters.models import HttpJsonModelGateway
 from .. import model_management as models
 from ..tools.cli.testing import snapshot
 from .workspace_snapshot import safe_relative_posix_path
-from .acceptance import (assess, excerpt, finish_review, follow_up, generate_test_case,
-                         judge_batch, judgement_problem)
+from .acceptance import excerpt, follow_up, generate_test_case
+from .review_loop import check_key, complete_review
 
 
 def _shareable(path):
@@ -29,6 +29,20 @@ for path in sys.argv[1:]:
         print(path, ''.join(traceback.format_exception_only(type(exc), exc)))
 sys.exit(bool(failures))
 """
+
+
+_REPORT_MARK = "=== Super-Agent outer unittest report ==="
+# A nested unittest in a child process inherits stderr. Buffer the outer runner
+# separately so the child's output cannot split a case name from its outcome.
+_PROBE_ARGV = ["python", "-B", "-c", f"""
+import io, sys, unittest
+report = io.StringIO()
+runner = unittest.TextTestRunner(stream=report, verbosity=2)
+result = unittest.main(module="_sa_independent_case", testRunner=runner, exit=False).result
+print("\\n" + {_REPORT_MARK!r}, file=sys.stderr)
+print(report.getvalue(), file=sys.stderr)
+sys.exit(0 if result.wasSuccessful() else 1)
+"""]
 
 
 def _run(client, sid, profile, argv):
@@ -53,15 +67,19 @@ def _run(client, sid, profile, argv):
     record = {"profile": profile, "exit_code": code, "output": diagnostic,
               "output_sha256": hashlib.sha256(output.encode()).hexdigest()}
     if profile == "python_unittest":
-        counts = re.findall(r"^Ran (\d+) tests? in ", output, re.M)
-        skipped = re.findall(r"skipped=(\d+)", output)
+        # Compare the full observation, including anything omitted by the display limit.
+        stable = re.sub(r"(?m)^(Ran \d+ tests? in )[\d.]+s$", r"\1<s>", output)
+        record["observation_sha256"] = hashlib.sha256(stable.encode()).hexdigest()
+        report = output.rpartition(_REPORT_MARK)[2] if argv == _PROBE_ARGV else output
+        counts = re.findall(r"^Ran (\d+) tests? in ", report, re.M)
+        skipped = re.findall(r"skipped=(\d+)", report)
         count = int(counts[-1]) if counts else 0
         skip = int(skipped[-1]) if skipped else 0
         cases = {}
-        for label, outcome in re.findall(r"^(.+?) \.\.\. (ok|FAIL|ERROR|skipped.*)$", output, re.M):
+        for label, outcome in re.findall(r"^(.+?) \.\.\. (ok|FAIL|ERROR|skipped.*)$", report, re.M):
             cases[f"case:{len(cases)+1}"] = {"name": excerpt(label, 240), "outcome": outcome.split()[0]}
         record.update(test_count=count, skipped=skip, cases=cases,
-                      failures=[excerpt(line, 300) for line in output.splitlines()
+                      failures=[excerpt(line, 300) for line in report.splitlines()
                                 if line.startswith(("FAIL: ", "ERROR: "))])
         if code in (0, 5) and count <= skip:
             status = "zero_tests" if count == 0 else "all_skipped"
@@ -215,7 +233,7 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
         }
     # v2 cases are verified one-by-one by step_verifier below.  Keep the
     # legacy criterion-level generator only for v1 plans.
-    if independent and not plan.get("cases"):
+    if (independent or (browser and recheck and "requirements" in plan)) and not plan.get("cases"):
         # Only an already authorized browser recheck may add rendered evidence for an
         # inconclusive inspection. A repeated inconclusive measurement needs a
         # new observation, while functional tests and known defects keep their probes.
@@ -238,7 +256,7 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
             profile = "functional_" + ac["id"]
             required[profile] = "test"
             generated[profile] = ac
-            profiles.append((profile, ["python", "-B", "-m", "unittest", "-v", "_sa_independent_case"]))
+            profiles.append((profile, _PROBE_ARGV))
     for profile, argv in profiles:
         if only is not None and profile not in only:
             continue
@@ -258,7 +276,7 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
                             "output": "请补充 tests/test*.py 有效测试" if missing else "无匹配的独立检查方式"})
             continue
         # Fresh copies ensure a failed or mutating check cannot affect the next check.
-        sid = None
+        sid = code = None
         sandbox = {"network_policy": "deny_all", "image": config.opensandbox_image}
         try:
             bundle = files
@@ -286,6 +304,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
             record = {"profile": profile, "status": "unsupported", "output": "验证器无法为当前交付物生成可运行的检查"}
         except Exception as exc:
             record = {"profile": profile, "status": "error", "output": f"检查未完成 ({type(exc).__name__})"}
+            if code:
+                record["test_code"] = code
             if sid is not None:
                 record["sandbox"] = dict(sandbox)
         finally:
@@ -312,9 +332,12 @@ def _recheck_probes(checks, previous, generator, plan, previews, run, cancelled)
     history = []
     for index, record in enumerate(list(checks)):
         profile = record["profile"]
-        if profile not in criteria:
+        if profile not in criteria or record.get("case_id"):
             continue
         ac = criteria[profile]
+        if any(i["id"] == ac["id"] and i.get("failure_kind") == "product"
+               for i in previous.get("items", [])):
+            continue
         hint = hints.get(ac["id"], "")
         old = prior.get(profile, {})
         # A previous probe can exit successfully while omitting a required interaction.
@@ -372,7 +395,7 @@ def _web_case_previews(visible, previews):
 
 def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,
                     client, cancelled, plan, inspected=(), missing_changes=False,
-                    case_verifier=None, recheck=None):
+                    case_verifier=None, recheck=None, revision=None):
     from ..config import post_approval_model
     model = post_approval_model(config)
     result = {"model": model, "approved": False, "status": "unavailable", "plan": plan,
@@ -433,54 +456,43 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         case_previews = _web_case_previews(visible, previews)
         # The final inspector needs the same markup as the generator, including inline scripts.
         previews["index.html"] = case_previews["index.html"]
-    def run(probes, only=None):
-        return _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, case_previews,
-                       baseline=baseline, workflow=task.get("workflow"), probes=probes, only=only, recheck=recheck)
+
+    def run(probes, only=None, prior=None):
+        records = _checks(client, config, files, changed, removed, cancelled, plan, grants, generator,
+                          case_previews, baseline=baseline, workflow=task.get("workflow"), probes=probes,
+                          only=only, recheck=prior if prior is not None else recheck)
+        ids = [c["id"] for c in plan.get("cases", []) if only is None or "case:" + c["id"] in only]
+        if ids and not cancelled():
+            from .step_verifier import verify_step_cases
+            verifier = case_verifier or verify_step_cases
+            options = {} if case_verifier else {"probes": probes}
+            rows = verifier(config, client, gateway, files=files, baseline=baseline, plan=plan,
+                            step={"id": "FINAL", "case_ids": ids, "artifacts": sorted(files)},
+                            permissions=permissions, cancelled=cancelled, **options)
+            if (sorted(r.get("case_id", "") for r in rows) != sorted(ids)
+                    or any(r.get("snapshot_sha256") != result["snapshot_sha256"] for r in rows)):
+                records.append(dict(profile="case_evidence", status="error", output="用例缺失、重复或快照不符"))
+            else:
+                records.extend(rows)
+        return records
 
     probes = {}
-    if recheck is not None:
-        if recheck.get("plan") != plan or recheck.get("snapshot_sha256") != result["snapshot_sha256"]:
+    if recheck is not None or revision is not None:
+        source = recheck if recheck is not None else revision
+        if source.get("plan") != plan or (recheck is not None and
+                                          source.get("snapshot_sha256") != result["snapshot_sha256"]):
             raise ValueError("stale review source")
-        for check in recheck.get("checks", []):
-            if (check.get("version") == plan["version"] and check.get("snapshot_sha256") == result["snapshot_sha256"]
+        # Only verifier-owned code can travel to a revised snapshot. Never reuse a prior verdict.
+        for check in source.get("checks", []):
+            if (check.get("version") == plan["version"] and check.get("snapshot_sha256") == source.get("snapshot_sha256")
                     and isinstance(check.get("test_code"), str) and len(check["test_code"]) <= 12000):
-                probes[check["profile"]] = check["test_code"]
-    checks = run(probes)
+                probes[check_key(check)] = check["test_code"]
+    checks = run(probes, prior=revision)
     if recheck is not None:
         result["probe_repairs"] = _recheck_probes(checks, recheck, generator, plan, case_previews, run, cancelled)
-    if plan.get("cases"):
-        from .step_verifier import verify_step_cases
-        verifier = case_verifier or verify_step_cases
-        final_step = {"id": "FINAL", "case_ids": [case["id"] for case in plan["cases"]],
-                      "artifacts": sorted(files)}
-        case_records = verifier(
-            config, client, gateway, files=files, baseline=baseline, plan=plan,
-            step=final_step, permissions=permissions, cancelled=cancelled,
-        )
-        checks.extend(case_records)
-        # Preserve the acceptance assessor's criterion-oriented interface while
-        # making the underlying evidence one record per approved test case.
-        for criterion in plan.get("criteria") or []:
-            rows = [row for row in case_records if row.get("case_id") in {
-                case["id"] for case in plan.get("cases") or []
-                if case.get("criterion") == criterion["id"]
-            }]
-            if not rows:
-                continue
-            aggregate = {
-                "profile": "functional_" + criterion["id"],
-                "status": "passed" if all(row.get("status") == "passed" for row in rows) else "failed",
-                "output": "逐条复测完成",
-                "cases": {f"case:{criterion['id']}:{index}": {"outcome": row.get("status")}
-                          for index, row in enumerate(rows, 1)},
-                "case_ids": [row.get("case_id") for row in rows],
-            }
-            checks.append(aggregate)
     result["checks"] = checks
     if missing_changes:
         checks.append({"profile": "delivery", "status": "failed", "output": "写入任务没有产生可验收的文件变更"})
-    for record in checks:
-        record.update(snapshot_sha256=result["snapshot_sha256"], version=plan["version"])
     diff = excerpt(changes["diff_preview"], 12000) if all(
         _shareable(p) for p in set(files) | set(baseline) if files.get(p) != baseline.get(p)) else ""
     refs = ["file:" + p for p, text in previews.items() if text.strip()]
@@ -489,9 +501,6 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         refs.append("diff")
     if "workspace.write" not in permissions and summary:
         refs.append("answer")
-    for check in checks:
-        refs.append(check["profile"])
-        refs.extend(check.get("cases", {}))
     evidence = {
         "goal": excerpt(task.get("text") or task.get("title"), 4000),
         "follow_ups": excerpt([follow_up(ev) for ev in (task.get("follow_up_events") or [])[-8:]
@@ -507,29 +516,7 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         evidence["approved_report"] = plan
         if task.get("workflow"):
             evidence["workflow"] = task["workflow"]
-    criteria = plan["criteria"]
-    diagnostics = []
-    for start in range(0, len(criteria), 3):
-        if cancelled():
-            return result
-        batch = criteria[start:start + 3]
-        try:
-            rows = judge_batch(gateway, evidence, batch, visible, result["reads"], cancelled) or {}
-        except Exception as exc:  # noqa: BLE001 - recorded below, never treated as a pass
-            rows = {}
-            diagnostics.append({"ids": [item["id"] for item in batch],
-                                "error": excerpt(f"{type(exc).__name__}: {exc}", 300)})
-        for criterion in batch:
-            row = rows.get(criterion["id"])
-            problem = judgement_problem(row, evidence)
-            if problem:
-                diagnostics.append({"ids": [criterion["id"]], "error": problem})
-            item = assess(criterion, row, evidence, checks)
-            item.update(snapshot_sha256=result["snapshot_sha256"], version=plan["version"])
-            result["items"].append(item)
-    result["judge_diagnostics"] = diagnostics
-    result["evidence"] = {k: evidence[k] for k in ("diff_preview", "changed_text", "file_manifest", "evidence_ids")}
-    result["evidence"]["chunks"] = evidence.get("chunks", {})
-    if "answer" in refs:
-        result["evidence"]["answer"] = evidence["worker_claim"]
-    return finish_review(result)
+    return complete_review(result, evidence, visible, case_previews, run, gateway, generator, cancelled,
+                           allowed="checks.run" in grants and plan["allow_checks"],
+                           browser=config.opensandbox_image == "super-agent-web-checks:browser-1"
+                           and "index.html" in visible)

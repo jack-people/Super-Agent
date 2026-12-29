@@ -230,10 +230,13 @@ FAILURE_LABELS = {"product": "产品缺陷", "test_script": "验收脚本缺陷"
 
 
 def review_summary(review):
-    return {"counts": review.get("counts", {}), "failures": [
+    summary = {"counts": review.get("counts", {}), "failures": [
         {key: item[key] for key in ("id", "failure_kind", "actual", "fix")}
         for item in review.get("items", []) if item["status"] != "passed"
     ]}
+    if review.get("automation"):
+        summary["automation"] = review["automation"]
+    return summary
 
 
 def finish_review(result):

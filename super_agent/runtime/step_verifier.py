@@ -15,7 +15,7 @@ from ..adapters.models import HttpJsonModelGateway
 from ..domain.clock import now
 from ..tools.cli.testing import snapshot
 from .acceptance import excerpt, generate_test_case
-from .delivery_review import _COMPILE, _run
+from .delivery_review import _COMPILE, _PROBE_ARGV, _run
 
 _MAX_PREVIEW_CHARS = 12000
 
@@ -124,24 +124,31 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
             evidence_ref=f"case:{case_id}:1", test_count=record.get("test_count"),
             sandbox=sandbox,
         )
+        for field in ("exit_code", "output_sha256", "observation_sha256"):
+            if field in record:
+                result[field] = record[field]
         if code:
             result["test_code"] = code
-        return result
     except Exception as exc:  # noqa: BLE001 - surfaced as evidence, never as a pass
-        return _record(case_id, "error", current_snapshot,
-                       f"独立检查未完成 ({type(exc).__name__})", profile=profile,
-                       sandbox=sandbox if sid is not None else None)
+        result = _record(case_id, "error", current_snapshot,
+                         f"独立检查未完成 ({type(exc).__name__})", profile=profile,
+                         sandbox=sandbox if sid is not None else None)
+        if code:
+            result["test_code"] = code
     finally:
         if sid is not None:
             try:
                 client.delete_sandbox(sid)
             except Exception:
-                pass
+                result = _record(case_id, "error", current_snapshot, "验证沙箱清理失败，需要检查残留资源",
+                                 profile=profile, sandbox=sandbox)
+                result["cleanup_failed"] = True
+    return result
 
 
 def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                       baseline: dict[str, bytes] | None, plan: dict, step: dict,
-                      permissions, cancelled) -> list[dict]:
+                      permissions, cancelled, probes=None) -> list[dict]:
     """Return one evidence record per case required by ``step``."""
     current_snapshot = snapshot(files)
     cases = {case["id"]: case for case in plan.get("cases") or []}
@@ -193,7 +200,7 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
             continue
         if profile == "python_unittest":
             try:
-                code = _case_code(gateway, plan, case, criterion, previews)
+                code = (probes or {}).get("case:" + case_id) or _case_code(gateway, plan, case, criterion, previews)
             except Exception as exc:  # noqa: BLE001
                 results.append(_record(case_id, "unsupported", current_snapshot,
                                        f"独立用例生成失败 ({type(exc).__name__})", profile=profile))
@@ -205,7 +212,7 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
             bundle = dict(files, **{"_sa_independent_case.py": code.encode("utf-8")})
             results.append(_run_isolated(
                 config, client, case_id, profile,
-                ["python", "-B", "-m", "unittest", "-v", "_sa_independent_case"],
+                _PROBE_ARGV,
                 bundle, current_snapshot, cancelled, code=code,
             ))
             continue

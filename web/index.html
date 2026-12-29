@@ -3433,7 +3433,9 @@ dialog::backdrop{background:#11131842}
     const eligible = task.status === 'blocked' && result?.block_reason === 'evaluator_review_failed' &&
       result.mode === 'direct_model' && result.snapshot_id?.startsWith('snap-v2-') && task.project_id && result.snapshot_sha256;
     const failures = result?.review_summary?.failures || [];
-    if (!last && !eligible && !failures.length) return;
+    const recovery = result?.review_summary?.automation;
+    const rounds = Array.isArray(recovery?.rounds) ? recovery.rounds : [];
+    if (!last && !eligible && !failures.length && !rounds.length) return;
     const active = last?.status === 'running' && Date.now() - Date.parse(last.heartbeat) < 600000;
     const labels = {product:'产品缺陷', test_script:'验收脚本缺陷', environment:'验收环境异常', uncertain:'证据不足'};
     const states = {approved:'通过', rejected:'未通过', unavailable:'未完成', interrupted:'已中断', running:'进行中'};
@@ -3448,7 +3450,26 @@ dialog::backdrop{background:#11131842}
     }
     const outcome = active ? '进行中' : last?.status === 'running' ? '连接中断' : states[last?.status];
     section.append(node('h4', last ? '独立复验 · ' + outcome +
-      (last.passed == null ? '' : ' · ' + last.passed + '/' + last.total + ' 项通过') : '验收未通过'));
+      (last.passed == null ? '' : ' · ' + last.passed + '/' + last.total + ' 项通过') :
+      recovery?.final_full ? '自动检查通过' : '验收未通过'));
+    if (!active && rounds.length) {
+      const detail = disclosure('automatic');
+      const phases = {initial:'首次检查', incremental:'增量复验', final:'最终全量检查'};
+      const stops = {stalled:'连续两轮没有新增通过项，已停止自动复验。',
+        revision_stalled:'连续两次开发返修没有新增通过项，已停止自动返修。',
+        revision_limit:'已达到开发返修次数上限。', final_failed:'最终全量检查未通过。',
+        no_action:'没有可安全执行的新检查，已停止自动复验。',
+        incomplete:'检查范围不完整，已停止自动复验。', cancelled:'验收已中断。'};
+      const saved = rounds.reduce((n, r) => n + (r.reused?.length || 0), 0);
+      detail.append(node('summary', '自动验收记录（' + rounds.length + ' 轮） · 省去 ' + saved + ' 次重复判定'));
+      for (const row of rounds) detail.append(node('p', (phases[row.stage] || '检查') +
+        ' · 运行 ' + row.executed.length + ' 项检查 · 模型判定 ' + row.judged.length +
+        ' 项 · 复用 ' + row.reused.length + ' 项' + (row.pending.length ? ' · 待解决 ' + row.pending.join('、') : '')));
+      if (recovery.environment_retries?.length) detail.append(node('p',
+        '重建沙箱后复测 ' + recovery.environment_retries.join('、')));
+      section.append(detail);
+      if (stops[recovery.stop]) section.append(node('p', stops[recovery.stop], 'review-note'));
+    }
     if (last?.repaired?.length) section.append(node('p',
       '已修正验收脚本并重跑 ' + [...new Set(last.repaired)].join('、') + '，交付文件保持不变。', 'review-note'));
     if (!active) for (const item of failures) {
