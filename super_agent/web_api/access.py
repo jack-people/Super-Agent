@@ -92,7 +92,7 @@ class Access:
             return False
         if path in ("/api/status", "/api/dependencies", "/api/route-traces", "/api/logs", "/api/events", "/api/sidebar/delete",
                     "/api/settings/tokens", "/api/settings/models", "/api/settings/model-library",
-                    "/api/settings/advanced"):
+                    "/api/settings/advanced", "/api/settings/agent-flows"):
             return True
         if path == "/api/receipts" or path.startswith("/api/receipts/"):
             return True

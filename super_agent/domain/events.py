@@ -30,6 +30,11 @@ def validate_event(data):
     if type(data.get("addressed")) is not bool:
         raise UserError("addressed must be boolean")
     result = {key: data[key] for key in ("source", "external_id", "repository", "actor", "kind", "text", "addressed")}
+    if "agent_flow_id" in data:
+        key = data["agent_flow_id"]
+        if data["source"] != "manual" or not isinstance(key, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,47}", key):
+            raise UserError("只有手动任务可以选择已保存的工作流。")
+        result["agent_flow_id"] = key
     if "executor_provider" in data:
         provider = data["executor_provider"]
         if data["source"] != "manual" or not isinstance(provider, str) or not re.fullmatch(

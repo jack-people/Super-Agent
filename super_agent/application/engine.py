@@ -104,9 +104,9 @@ class Engine:
             })
         return result
 
-    def control(self, task_id, action):
+    def control(self, task_id, action, *, confirmation=None, feedback=None):
         with self.execution_operation():
-            result = self.tickets.control(task_id, action)
+            result = self.tickets.control(task_id, action, confirmation=confirmation, feedback=feedback)
             if result.get("status") == "ready_for_review" and self.delivery:
                 self.delivery.publish_ready(task_id)
         self.wake_workers()

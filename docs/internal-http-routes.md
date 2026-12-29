@@ -85,12 +85,12 @@
 | GET | `/api/assignments` | 读 | 无 | 200 assignments | 本机客户端 |
 | GET | `/api/assignments/{assignment_id}/events` | 读 | 路径 assignment_id | 200 events，读取会推进确认游标 | Worker |
 | GET | `/api/events` | 读 | 无 | 200 events | 本机客户端 |
-| POST | `/api/events` | 本机 | source=manual、external_id、actor、repository、kind、text、addressed 及话题等可选字段，支持异步头 | 200 路由结果或 202 持久回执，400、404、409 | 网页、本机客户端 |
+| POST | `/api/events` | 本机 | source=manual、external_id、actor、repository、kind、text、addressed，可选话题与 agent_flow_id，支持异步头 | 200 路由结果或 202 持久回执，400、404、409 | 网页、本机客户端 |
 | GET | `/api/receipts` | 本机 | source、external_id 及范围 | 200 回执，400 缺少参数，404 无权或不存在 | 网页 |
 | GET | `/api/receipts/{receipt_id}` | 本机 | 路径 receipt_id 及范围 | 200 回执，404 无权或不存在 | 网页 |
 | POST | `/api/tasks/{task_id}/cancel` | 本机 | 空对象 | 200 取消结果，404 未找到 | 网页 |
 | POST | `/api/tasks/{task_id}/pause` | 本机 | 空对象 | 200 暂停结果，400 状态不符 | 网页 |
-| POST | `/api/tasks/{task_id}/resume` | 本机 | 空对象 | 200 恢复结果，400 状态不符 | 网页 |
+| POST | `/api/tasks/{task_id}/resume` | 本机 | 普通暂停用空对象，流程确认须带 confirmation，附加 feedback 表示退回 | 200 恢复结果，400 状态不符 | 网页 |
 | POST | `/api/tasks/{task_id}/retry` | 本机 | 空对象 | 200 重试结果，400 状态不符 | 网页 |
 | GET | `/api/threads/{thread_id}/jobs` | 读 | 路径 thread_id | 200 jobs，404 未找到 | 网页 |
 | POST | `/api/threads/{thread_id}/jobs` | 凭据 | command、label、cwd、timeout、simulated_steps、notify_thread、task_id | 202 作业，400 参数错误 | 本机客户端 |
@@ -107,6 +107,8 @@
 | POST | `/api/evaluator/test` | 凭据 | 事件样本，可省略字段 | 200 dry_run 与评估详情 | 本机客户端 |
 | GET | `/api/settings/advanced` | 已获访问权限且直连本机的普通控制台用户 | 无 | 200 功能管理配置目录、版本与生效范围，401 未登录，403 不可用 | 系统设置 |
 | POST | `/api/settings/advanced` | 同上 | revision、changes | 200 保存后目录，400 无效配置，409 并发冲突 | 系统设置 |
+| GET | `/api/settings/agent-flows` | 本机 | 无 | 200 [角色与顺序流程](agent-workflows.md)、版本及支持状态 | 网页 |
+| POST | `/api/settings/agent-flows` | 本机 | agents、flows、revision | 200 保存结果，400 非法设置，409 版本冲突 | 网页 |
 | GET | `/api/settings/models` | 本机 | 无 | 200 [角色、覆盖及版本](model-roles.md)，含兼容的 11 项 roles | 网页 |
 | POST | `/api/settings/models` | 本机 | groups 与 revision，兼容 roles | 200 配置，400 非法设置，409 版本冲突 | 网页 |
 | POST | `/api/settings/model-library` | 本机 | action、profile，可带 revision | 200 模型库结果，400 非法设置，409 版本冲突 | 网页 |

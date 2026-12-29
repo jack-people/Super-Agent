@@ -243,6 +243,14 @@ function mountDashboard(initialAuthed, options = {}) {
 
   async function fetch(url, fetchOptions = {}) {
     if (options.requests) options.requests.push(url);
+    if (url === '/api/settings/agent-flows' && options.flows) {
+      if (fetchOptions.body) {
+        const payload = JSON.parse(fetchOptions.body);
+        posts.push({url,payload});
+        options.flows = {...payload,revision:'two'};
+      }
+      return result({...options.flows,supported:true});
+    }
     if (url === '/api/settings/advanced') {
       if (fetchOptions.body) {
         const payload = JSON.parse(fetchOptions.body);
@@ -1782,6 +1790,46 @@ async function scenario(test, run) {
     await rows.querySelector('.model-rule-remove').click();
     assert.equal(rows.querySelector('.model-rule-picker').options.length, 2);
   });
+  await scenario('optional_agent_flows', async () => {
+    const flows = {revision:'one', agents:[{id:'reader', name:'分析', permission:'read', provider:'inherit',
+      model:'', instructions:'梳理需求'}], flows:[{id:'plan',name:'分析流程',nodes:[{agent:'reader'}],max_repairs:0}]};
+    const page = mountDashboard(true, {models:true,flows,holdReceipts:true});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    assert.equal(get('task-flow').value,'');
+    await get('nav-settings').click();
+    await page.settle();
+    await get('tab-flow').click();
+    await get('agent-list').click();
+    await get('flow-copy').click();
+    get('flow-name').value = '编辑角色';
+    await get('flow-name').fire('input');
+    get('agent-permission').value = 'write';
+    await get('agent-permission').fire('change');
+    await get('flow-save').click();
+    const added = page.posts.at(-1).payload.agents[1];
+    assert.equal(added.permission,'write');
+    assert.equal(added.instructions,'梳理需求');
+    await get('flow-list').click();
+    await get('flow-confirm').click();
+    get('flow-next').value = added.id;
+    await get('flow-add').click();
+    await get('flow-steps').children[2].children[3].click();
+    await get('flow-save').click();
+    assert.deepEqual(page.posts.at(-1).payload.flows[0].nodes,
+      [{agent:'reader'}, {agent:added.id}, {confirm:'确认上一步成果'}]);
+    await get('settings-close').click();
+    get('task-flow').value = 'plan';
+    await get('task-flow').fire('change');
+    await send(page,'使用分析流程');
+    assert.equal(page.posts.at(-1).payload.agent_flow_id,'plan');
+    assert.equal(get('task-flow').value,'');
+    const plain = mountDashboard(true,{models:true,flows,holdReceipts:true});
+    await plain.settle();
+    await send(plain,'默认流程');
+    assert.equal('agent_flow_id' in plain.posts.at(-1).payload,false);
+  });
+
   await scenario('model_management', async () => {
     const page = mountDashboard(true, {models:true, holdReceipts:true});
     const get = id => page.elements.get(id);

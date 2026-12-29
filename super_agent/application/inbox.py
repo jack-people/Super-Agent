@@ -302,6 +302,9 @@ class MessageInbox(ServiceIntake):
             raise UserError("reserved service identity or identifier")
         if any(isinstance(v, str) and "\x00" in v for v in event.values()):
             raise UserError("event contains an invalid character")
+        if "agent_flow_id" in event:
+            from ..agent_flows import available
+            available(self.engine.config)
         if "executor_provider" in event and self.engine.config.executor_mode != "direct_model":
             raise UserError("当前执行模式不支持按任务选择模型。")
         with self.store.tx() as db:

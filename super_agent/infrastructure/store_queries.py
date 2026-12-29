@@ -226,6 +226,8 @@ class StoreQueries:
                         entry["requirement_report"] = report
                         if evaluation.get("report_owner"):
                             entry["report_owner"] = evaluation["report_owner"]
+                if draft.get("agent_flow"):
+                    entry["agent_flow"] = draft["agent_flow"]
                 if draft.get("execution_model"):
                     entry["execution_model"] = draft["execution_model"]
             if plan or entry["decision"] == "answered":

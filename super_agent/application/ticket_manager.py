@@ -52,7 +52,7 @@ class TicketManager:
         store.log(db, task_id, "Human cancellation requested; future execution is blocked.", "warning")
         return True
 
-    def control(self, task_id, action, *, transaction=None):
+    def control(self, task_id, action, *, transaction=None, confirmation=None, feedback=None):
         """Pause at a safe boundary. A completed command is never rerun on release."""
         with (nullcontext(transaction) if transaction is not None else self.store.tx()) as db:
             self.store.lock_task(db, task_id)
@@ -85,6 +85,22 @@ class TicketManager:
                 if not proj_ok:
                     raise UserError("项目绑定或访问权限已变更，无法恢复。")
                 hold = db.execute("SELECT * FROM task_pauses WHERE ticket_id=?", (task_id,)).fetchone()
+                if hold and hold["outcome"] == "flow_confirmation":
+                    checkpoint = json.loads(task["result"] or "{}")
+                    expected = checkpoint.get("flow_confirmation")
+                    if not expected or confirmation != expected:
+                        raise UserError("请在任务详情核对当前步骤并确认继续。")
+                    if feedback is not None:
+                        if not checkpoint.get("remaining"):
+                            raise UserError("已达到返修上限。")
+                        if not isinstance(feedback, str) or not feedback.strip() or len(feedback) > 2000:
+                            raise UserError("请填写 1–2000 字的返修意见。")
+                        checkpoint["feedback"] = feedback.strip()
+                        db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps(checkpoint), task_id))
+                    db.execute("UPDATE task_pauses SET outcome='queued' WHERE ticket_id=?", (task_id,))
+                    hold = dict(hold, outcome="queued")
+                elif confirmation is not None or feedback is not None:
+                    raise UserError("待确认步骤已变化，请刷新任务。")
                 if not hold and task["attempt"] >= self.config.max_attempts:
                     raise UserError("执行次数已达上限，请确认后重新发起任务。")
                 if hold and hold["outcome"] != "queued":
@@ -110,7 +126,8 @@ class TicketManager:
             db.execute("UPDATE tickets SET status=?,updated_at=? WHERE id=?", (state, stamp, task_id))
             db.execute("UPDATE threads SET status=?,updated_at=? WHERE id=(SELECT thread_id FROM tickets WHERE id=?)",
                        ("active" if state == "queued" else state, stamp, task_id))
-            self.store.log(db, task_id, f"Human {action}: {state}.")
+            operation = ("rework" if feedback is not None else "confirm") if confirmation else action
+            self.store.log(db, task_id, f"Human {operation}: {state}.")
             return {"ok": True, "status": state}
 
     def retry(self, task_id):
@@ -304,13 +321,18 @@ class TicketManager:
                 if execution_lease.current() and workspace and workspace != row["workspace"]:
                     self._audit_rejected_finish(db, task_id, assignment_id, "workspace_mismatch", row["status"])
                     return
-                if execution_lease.current():
+                if execution_lease.current() or (self.config.context_management_enabled and (
+                        status == "flow_confirmation" or stage == -1)):
                     execution_lease.release_context(db, task_id, assignment_id)
             if row["cancel_requested"]:
                 status, result, error = "cancelled", None, None
             elif row["actor"].startswith("v1:") and (
                     row["actor"] not in self.config.allowed_actors or not verify_project_binding(db, dict(row))[0]):
                 status, result, error = "failed", None, "client_access_revoked"
+            elif status == "flow_confirmation":
+                db.execute("INSERT INTO task_pauses(ticket_id,outcome,cursor_seq,stage) VALUES(?,?,?,?)",
+                           (task_id, status, cursor_seq, stage))
+                status = "paused"
             elif row["status"] == "pausing":
                 # A pending amendment needs a continuation wave from the saved
                 # worktree. This branch must precede the final review checks:

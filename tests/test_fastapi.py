@@ -222,7 +222,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 70)
+        self.assertEqual(len(expected), 72)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:
@@ -260,8 +260,15 @@ class WebTests(unittest.TestCase):
                      "/api/notifications", "/api/memory", "/api/metrics/history", "/api/rsi/experiments",
                      "/api/route-traces", "/api/logs", "/api/recovery/choices/unknown"):
             compare(path, headers=self.auth)
-        for path in ("/api/route-traces", "/api/logs", "/api/receipts", "/api/settings/models", "/api/fs/dirs", "/api/dependencies"):
+        for path in ("/api/route-traces", "/api/logs", "/api/receipts", "/api/settings/models",
+                     "/api/settings/agent-flows", "/api/fs/dirs", "/api/dependencies"):
             compare(path, status=401)
+        path = "/api/settings/agent-flows"
+        data = compare(path, headers=self.auth)[1]
+        self.assertTrue(data.pop("supported"))
+        data["flows"][0]["name"] = "自定义流程"
+        self.assertEqual(compare(path, data, self.auth)[1]["flows"][0]["name"], "自定义流程")
+        compare(path, data, self.auth, 409)
         for header in ({"Origin": "https://example.org"}, {"Host": "example.org"},
                        {"Sec-Fetch-Site": "cross-site"}):
             compare("/api/events", EVENT, {**header, **self.auth}, 403)

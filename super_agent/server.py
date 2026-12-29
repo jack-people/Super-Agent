@@ -207,6 +207,11 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     peer = direct_peer(self.headers, self.client_address[0])
                     allowed = access.loopback(peer) and (self.local_dashboard(path) or self.is_authenticated())
                     self.send(*handle(app, allowed))
+                elif path == "/api/settings/agent-flows":
+                    if not self.local_dashboard(path) and not self.is_authenticated():
+                        self.send(401, {"error": "authentication required"})
+                        return
+                    self.send(200, operations.flows(app))
                 elif path == "/api/settings/models":
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})
@@ -363,7 +368,7 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     peer = direct_peer(self.headers, self.client_address[0])
                     self.send(*handle(app, access.loopback(peer), data))
                     return
-                if path in ("/api/settings/model-library", "/api/settings/models",
+                if path in ("/api/settings/model-library", "/api/settings/models", "/api/settings/agent-flows",
                             "/api/settings/tokens", "/api/settings/executor-mode"):
                     self.send(200, operations.settings(app, path.rsplit("/", 1)[1], data))
                 elif path == "/api/projects":
@@ -465,6 +470,9 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                             self.send(200, value)
                     elif action == "cancel":
                         self.send(200, app.engine.cancel(task_id))
+                    elif action == "resume" and ("confirmation" in data or "feedback" in data):
+                        self.send(200, app.engine.control(task_id, action, confirmation=data.get("confirmation"),
+                                                          feedback=data.get("feedback")))
                     elif action in ("pause", "resume"):
                         self.send(200, app.engine.control(task_id, action))
                     elif action == "retry":

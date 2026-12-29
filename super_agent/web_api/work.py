@@ -60,7 +60,8 @@ def pause(request: Request, task_id: str, data: dict) -> dict:
 
 @router.post("/tasks/{task_id}/resume")
 def resume(request: Request, task_id: str, data: dict) -> dict:
-    return request.app.state.runtime.engine.control(task_id, "resume")
+    return request.app.state.runtime.engine.control(task_id, "resume", confirmation=data.get("confirmation"),
+                                                    feedback=data.get("feedback"))
 
 
 @router.post("/tasks/{task_id}/retry")

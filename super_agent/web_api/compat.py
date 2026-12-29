@@ -46,6 +46,16 @@ def save_advanced(request: Request, response: Response, data: dict) -> dict:
     return _advanced(request, response, data)
 
 
+@router.get("/settings/agent-flows")
+def flows(request: Request) -> dict:
+    return operations.flows(request.app.state.runtime)
+
+
+@router.post("/settings/agent-flows")
+def save_flows(request: Request, data: dict) -> dict:
+    return operations.settings(request.app.state.runtime, "agent-flows", data)
+
+
 @router.get("/settings/models", response_model=schema.ModelSettings)
 def models(request: Request) -> dict:
     from ..model_management import settings

@@ -70,6 +70,7 @@ from ..ports.repositories import BudgetLedger
 from .context.config import settings_from_config
 from .context.manager import JITContextManager
 from .context import workflow
+from .agent_flow import FlowRun
 from .worker_checks import basic_checks
 from .workspace_binding import read_repo_head
 from .shared_storage import SharedCheckpointError
@@ -535,13 +536,24 @@ class DirectModelExecutor(OpenSandboxExecutor):
             limit = task_token_limit(self.model_dir, self.config.executor_task_tokens)
             if limit != self.config.executor_task_tokens:
                 budget_config = replace(self.config, executor_task_tokens=limit)
+        flow = None
+        if task.get("agent_flow"):
+            if self.config.cross_node_enabled:
+                return {"status": "blocked", "error": "工作流仅支持单机执行。"}
+            flow = FlowRun(session.directory, task)
+            # Paused time never consumes the active execution allowance.
+            session.deadline = min(session.deadline, flow.started + (self.config.task_timeout or 3600)) - flow.elapsed
+            if session.deadline <= time.monotonic():
+                return {"status": "blocked", "error": "工作流执行时间已用完。"}
+            if not budget_config.executor_task_tokens:
+                budget_config = replace(budget_config, executor_task_tokens=250000)
         choice = task.get("execution_model") or session.choose("executor")
         chat = models.worker_client(self.config, "executor", self.chat_client, worker_chat, choice)
         state = {"deadline": session.deadline, "reviews": reviews, "totals": {}, "inspected": set(),
                  "step_probes": StepProbes(),
                  "chat": chat, "review_client": models.worker_client(self.config, "context_review", chat, worker_chat),
                  "execution_model": choice,
-                 "budget_config": budget_config,
+                 "budget_config": budget_config, "flow": flow,
                  "events": list(task.get("follow_up_events") or []),
                  "sandbox_start_policy": normalize_sandbox_start_policy(
                      getattr(self.config, "direct_model_sandbox_start", "eager"))}
@@ -569,7 +581,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
         from .startup_timing import mark_timing, tool_kind
         mark_timing("round_start")
         reviews = state_for_review["reviews"]
+        flow = state_for_review.get("flow")
         perms = self._effective_permissions(task)
+        if flow and not any(n["permission"] == "write" for n in flow.nodes):
+            perms = tuple(p for p in perms if p == "workspace.read")
         v2_plan = None
         if self.config.executor_review_enabled:
             plan = approved(task.get("requirements"))
@@ -664,7 +679,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     resume_plan = {"status": "initialized"}
                 else:
                     # Interrupted before the first checkpoint: never re-initialize, take over the state.
-                    self._check_takeover(jit_manager)
+                    if not flow or not flow.yielded(jit_manager):
+                        self._check_takeover(jit_manager)
                     claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""))
                     if not claimed.get("ok"):
                         raise RuntimeError(
@@ -673,7 +689,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                    "no_checkpoint": True, "epoch": claimed["epoch"]}
             elif resume_status in ("resumed", "needs_verification"):
                 # Take over execution atomically; an active lease held by another executor blocks.
-                self._check_takeover(jit_manager)
+                if not flow or not flow.yielded(jit_manager):
+                    self._check_takeover(jit_manager)
                 claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""))
                 if not claimed.get("ok"):
                     raise RuntimeError(
@@ -691,6 +708,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if tracked:
             workflow.bind(jit_manager, task["requirements"])
         repo_worktree, branch = prepared if prepared is not None else prepare_worktree()
+        submission = None
+        if flow and not reviews and flow.data.get("submission"):
+            original = self._collect_upload_files(repo_worktree)
+            submission = flow.submission(original, writable)
+            state_for_review["baseline"] = original
+            if self._apply_sandbox_changes(repo_worktree, submission):
+                raise RuntimeError("无法完整恢复上一版送验工作区。")
         if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
             try:
                 resume_plan["checkpoint"] = self._restore_resume_state(
@@ -700,6 +724,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 if self.config.cross_node_enabled:
                     raise SharedCheckpointError("shared_workspace_restore_blocked") from exc
                 raise
+        if submission:
+            reviews.extend(submission["reviews"])
         user_prompt = self._build_prompt(task, workspace=workspace)
         if self.config.executor_review_enabled:
             (workspace / "acceptance.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2),
@@ -763,6 +789,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
                            and snapshot(upload_bundle) == reviews[-1].get("snapshot_sha256"))
         if self.config.executor_review_enabled:
             state_for_review.setdefault("baseline", upload_bundle)
+        if flow:
+            if tracked:
+                user_prompt += "\n" + render(plan)
+            if not reviews or submission:
+                upload_bundle = flow.restore(state_for_review.get("baseline", upload_bundle), writable)
         record_tests = (tracked and writable and "checks.run" in perms
                         and test_records.requested(self.config, plan, state_for_review["baseline"]))
         if tracked and not record_tests:
@@ -1787,7 +1818,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     return gate
                 current_snapshot = snapshot(files)
                 state = jit_manager.state
-                if managed and not state.finished and not state.suspended and not state.pending_completion:
+                if (managed or flow) and not state.finished and not state.suspended and not state.pending_completion:
                     # A plain answer submits the active step to the same trusted checks as step_complete.
                     request = jit_manager.step_complete(step_id=state.current_step.get("id"),
                                                         revision=state.revision, artifact_refs=[], pending_checks=[])
@@ -1850,37 +1881,73 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         pass
                 return fresh
 
+            def flow_tool(name, args):
+                if jit_manager is not None:
+                    jit_manager.sync_instructions()
+                    state = jit_manager.state
+                    if state.suspended or (state.readonly and is_side_effect_tool(name)):
+                        return '{"ok":false,"error":"PERMISSION_DENIED"}'
+                return execute_tool(name, args)
+
+            def role_client(choice):
+                if choice == state_for_review["execution_model"]:
+                    return chat
+                return models.worker_client(self.config, "executor", self.chat_client, worker_chat, choice)
+
+            def role_system(schemas, writable):
+                prompt = _build_system_prompt(schemas, writable=writable).split("- Verify your change")[0]
+                return prompt + "\nOnly the host runs checks and approves evidence. Do not claim unobserved results."
+
             if ledger is not None:
                 budget = ledger.worker(task["id"], budget_config,
                                        provider=state_for_review["execution_model"]["provider"])
             with self._command_heartbeat(heartbeat):
                 try:
                     mark_timing("model_loop_start")
-                    loop_result = run_tool_loop(
-                        client=chat, review_client=state_for_review["review_client"],
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        tools=tools,
-                        execute_tool=execute_tool,
-                        max_steps=max_steps,
-                        reserve_repair_summary=reserve_repair_summary,
-                        budget=budget,
-                        repeat_limit=self.config.executor_repeat_limit,
-                        stall_limit=self.config.executor_stall_limit,
-                        deadline=deadline,
-                        heartbeat=heartbeat,
-                        cancelled=cancelled,
-                        log=log,
-                        context_manager=jit_manager,
-                        verify_step=verify_step if jit_manager is not None else None,
-                        final_gate=gate_in_sandbox if jit_manager is not None else None,
-                        poll_inbox=deliver_inbox,
-                        verify_intent=verify_intent if jit_manager is not None else None,
-                        on_step_committed=commit_step_snapshot if jit_manager is not None else None,
-                        prepare_step_commit=prepare_step_commit if jit_manager is not None else None,
-                        progress_workspace=progress_workspace if shared else None,
-                        initial_messages=restore_initial_messages,
-                    )
+                    if flow:
+                        loop_result = flow.run(
+                            tools=tools, execute_tool=flow_tool, prompt=user_prompt,
+                            system=role_system, writable=writable, client_for=role_client,
+                            budget_for=lambda c: ledger.worker(task["id"], budget_config, provider=c["provider"]),
+                            read_files=_read_current_files, max_steps=max_steps, deadline=deadline,
+                            repeat_limit=self.config.executor_repeat_limit, stall_limit=self.config.executor_stall_limit,
+                            heartbeat=heartbeat, cancelled=cancelled, log=log, poll_inbox=deliver_inbox,
+                        )
+                        if loop_result["status"] != "completed":
+                            return dict(loop_result, workspace=str(workspace))
+                        if jit_manager is not None:
+                            # Only the host may submit approved milestones and verify the snapshot.
+                            for _ in range(max(1, len(jit_manager.state.milestones))):
+                                before = len(jit_manager.state.completed_steps)
+                                gate = gate_in_sandbox()
+                                if gate.get("ok") or len(jit_manager.state.completed_steps) <= before:
+                                    break
+                    else:
+                        loop_result = run_tool_loop(
+                            client=chat, review_client=state_for_review["review_client"],
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            tools=tools,
+                            execute_tool=execute_tool,
+                            max_steps=max_steps,
+                            reserve_repair_summary=reserve_repair_summary,
+                            budget=budget,
+                            repeat_limit=self.config.executor_repeat_limit,
+                            stall_limit=self.config.executor_stall_limit,
+                            deadline=deadline,
+                            heartbeat=heartbeat,
+                            cancelled=cancelled,
+                            log=log,
+                            context_manager=jit_manager,
+                            verify_step=verify_step if jit_manager is not None else None,
+                            final_gate=gate_in_sandbox if jit_manager is not None else None,
+                            poll_inbox=deliver_inbox,
+                            verify_intent=verify_intent if jit_manager is not None else None,
+                            on_step_committed=commit_step_snapshot if jit_manager is not None else None,
+                            prepare_step_commit=prepare_step_commit if jit_manager is not None else None,
+                            progress_workspace=progress_workspace if shared else None,
+                            initial_messages=restore_initial_messages,
+                        )
                 except (ModelWorkerError, ModelOutputTruncated) as exc:
                     loop_error = str(exc)
                 if loop_result is not None and loop_result.get("status") == "error":
@@ -2040,7 +2107,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
         totals = state_for_review["totals"]
         for field in ("steps", "tool_calls", "prompt_tokens", "completion_tokens", "pending_reviews"):
-            totals[field] = totals.get(field, 0) + int((loop_result or {}).get(field, 0))
+            totals[field] = (0 if flow else totals.get(field, 0)) + int((loop_result or {}).get(field, 0))
         review = None
         missing_changes = completion_error == "模型已运行，但本轮没有产生可验收的文件变更。"
         if self.config.executor_review_enabled and not loop_error and not sandbox_failure and (
@@ -2093,7 +2160,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
             from .review_loop import should_revise
             round_number = jit_manager.state.workflow["round"] + 1 if tracked else len(reviews) + 1
             retry = should_revise(reviews, review, round_number, self.config.verifier_max_revisions)
+            if flow and retry:
+                retry = flow.repair(review["reason"])
             reviews.append(review)
+            if flow and retry:
+                flow.remember_review(current_files, reviews)
             if review.get("plan"):
                 (workspace / "acceptance.json").write_text(json.dumps(review["plan"], ensure_ascii=False, indent=2),
                                                            encoding="utf-8")

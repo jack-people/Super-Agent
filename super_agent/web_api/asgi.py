@@ -68,7 +68,7 @@ class Boundary:
                     return error(404, "GitHub webhook disabled")
             elif path != "/api/auth/session" and not request.state.authorized:
                 return error(401, "valid session or X-Super-Agent-Token required")
-        elif (path in ("/api/settings/models", "/api/settings/advanced", "/api/fs/dirs",
+        elif (path in ("/api/settings/models", "/api/settings/agent-flows", "/api/settings/advanced", "/api/fs/dirs",
                        "/api/route-traces", "/api/logs", "/api/receipts", "/api/dependencies")
               or path.startswith(("/api/receipts/", "/api/timeline/")) or path == "/api/timeline"
               or path.endswith("/stream")) and not request.state.authorized:

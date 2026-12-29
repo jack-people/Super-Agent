@@ -6,6 +6,9 @@ data/
 .super-agent/model-keys/
 model-library.json
 model-settings.json
+agent-flows.json
+flow-versions/
+flow-runs/
 models_cache.json
 auth.json
 /out/

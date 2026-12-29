@@ -173,8 +173,16 @@ def experiment(app, data):
     return {"id": experiment_id, "status": "proposed", "automatic_rollout": False}
 
 
+def flows(app):
+    from ..agent_flows import catalog
+    return dict(catalog(app.budget_dir), supported=not app.engine.config.cross_node_enabled)
+
+
 def settings(app, name, data):
     from ..model_management import manage, save_settings
+    if name == "agent-flows":
+        from ..agent_flows import save
+        return save(app.budget_dir, app.engine.config, data)
     if name == "model-library":
         if set(data) - {"revision"} != {"action", "profile"}:
             raise UserError("请提供操作类型和模型信息。")

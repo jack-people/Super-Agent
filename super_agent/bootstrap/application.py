@@ -240,6 +240,7 @@ class Application:
 
     def with_token_usage(self, tasks):
         routes = {}
+        flows = {}
         triggers = [task["event_id"] for task in tasks if task.get("event_id")]
         if triggers:
             with self.store.tx(write=False) as db:
@@ -247,7 +248,10 @@ class Application:
                                   + ",".join("?" for _ in triggers) + ")", triggers).fetchall()
             for row in rows:
                 try:
-                    routes[row["trigger_id"]] = json.loads(row["plan_json"] or "{}").get("execution_model")
+                    plan = json.loads(row["plan_json"] or "{}")
+                    routes[row["trigger_id"]] = plan.get("execution_model")
+                    if plan.get("agent_flow"):
+                        flows[row["trigger_id"]] = plan["agent_flow"]
                 except (ValueError, TypeError, AttributeError):
                     continue
         try:
@@ -258,6 +262,9 @@ class Application:
         for task in tasks:
             task["token_usage"] = usage.get(task["id"]) if usage is not None else {"unavailable": True}
             task["execution_model"] = routes.get(task.get("event_id"))
+            if task.get("event_id") in flows:
+                from ..runtime.agent_flow import progress
+                task["agent_flow"] = progress(self.budget_dir, task["id"], flows[task["event_id"]])
         return tasks
 
     @property

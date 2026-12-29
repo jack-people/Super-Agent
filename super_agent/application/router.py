@@ -15,7 +15,8 @@ from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
 from ..infrastructure.work_items import attach
 from . import directives, feishu_reports, work_items, requirements
-from .. import model_management as models
+from .. import agent_flows, model_management as models
+from dataclasses import replace
 from .projects import bind_thread, verify_project_binding
 from .decision import decide, resolve_dispatch
 from .intent import extract_resume_extra, local_intent
@@ -320,6 +321,8 @@ class Router:
         service = service_accounts.reserved(event)
         if service and (not intake or not event["actor"].startswith(service_accounts.PREFIX)):
             raise UserError("reserved service identity or identifier")
+        if "agent_flow_id" in event:
+            agent_flows.available(self.config)
         if "executor_provider" in event and self.config.executor_mode != "direct_model":
             raise UserError("当前执行模式不支持按任务选择模型。")
         if "executor_provider" in event:
@@ -485,9 +488,23 @@ class Router:
                         prior = eff_prev if eff_prev and eff_prev.get("status") == "draft" and intent not in (
                             "fresh", "restart") else {}
                         choice = prior.get("execution_model") or state.get("execution_model")
+                        flow = prior.get("agent_flow") or state.get("agent_flow")
+                        if event.get("agent_flow_id") and (prior or state["status"] == "approved"):
+                            if not flow or flow["id"] != event["agent_flow_id"]:
+                                raise UserError("待确认的任务已锁定工作流，请新建任务切换。")
+                        if flow and choice and event.get("executor_provider") not in (None, choice["provider"]):
+                            raise UserError("工作流已锁定任务模型，请新建任务切换。")
                         if not choice or event.get("executor_provider") not in (None, choice["provider"]):
                             choice = ctx.choose("executor", event.get("executor_provider"))
                         state["execution_model"] = choice
+                        if not flow and event.get("agent_flow_id"):
+                            flow = agent_flows.freeze(ctx, event["agent_flow_id"], choice)
+                        if flow:
+                            state["agent_flow"] = flow
+                            if state["status"] == "draft":
+                                steps = " → ".join(n["name"] for n in flow["nodes"])
+                                evaluated = replace(evaluated, clarification_prompt=(
+                                    f"工作流「{flow['name']}」 · {steps}\n\n" + evaluated.clarification_prompt))
                         state["planning_usage"] = [*prior.get("planning_usage", []), *ctx.entries]
                     paths.append("worker")
                 elif recovery_decision is not None and recovery_decision.allowed_action in ("clarify", "confirm_link", "progress"):
@@ -924,6 +941,10 @@ class Router:
                 ctx = models.current()
                 plan_obj["execution_model"] = (approval.get("execution_model") or
                                                 ctx.choose("executor", event.get("executor_provider")))
+                if approval.get("agent_flow"):
+                    plan_obj["agent_flow"] = approval["agent_flow"]
+                elif event.get("agent_flow_id"):
+                    plan_obj["agent_flow"] = agent_flows.freeze(ctx, event["agent_flow_id"], plan_obj["execution_model"])
                 if "planning_usage" in approval:
                     ctx.entries = approval["planning_usage"]
             if getattr(evaluated, "requirements", None) and (
