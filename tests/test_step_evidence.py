@@ -4,6 +4,9 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 from super_agent.application import execution_book as book
@@ -11,7 +14,7 @@ from super_agent.config import Config
 from super_agent.runtime.context import workflow
 from super_agent.runtime.context.config import ContextSettings
 from super_agent.runtime.context.manager import JITContextManager
-from super_agent.runtime.step_verifier import evaluate_step_cases, verify_step_cases
+from super_agent.runtime.step_verifier import _importable_case, evaluate_step_cases, verify_step_cases
 from super_agent.tools.cli.testing import snapshot
 
 from test_execution_book_context import (
@@ -137,6 +140,43 @@ def modes_proposal():
 
 
 class StepVerifierAdapterTests(unittest.TestCase):
+    def test_entrypoint_cleanup_preserves_nested_guarded_and_custom_calls(self):
+        for source in ("if __name__ == '__main__':\n    unittest.main()",
+                       "def nested():\n    unittest.main()",
+                       "unittest.main(exit=False)", "another.main()",
+                       "example = '''\nunittest.main()\n'''",
+                       "unittest.main()\nassert False"):
+            with self.subTest(source=source):
+                self.assertEqual(_importable_case(source), source)
+
+    def test_generated_module_does_not_start_unittest_while_being_imported(self):
+        class LocalRunner(ScriptedSandboxClient):
+            def run_command(self, sandbox_id, argv, cwd, timeout):
+                with TemporaryDirectory() as root:
+                    for path, data in self.uploaded[-1][1].items():
+                        Path(root, path).write_bytes(data)
+                    proc = subprocess.run([sys.executable, *argv[1:]], cwd=root, capture_output=True,
+                                          text=True, timeout=20)
+                return dict(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+        plan = book.normalize(modes_proposal(), 1, "v2-entry")
+        step = dict(book.step_by_id(plan, "S01"), case_ids=["TC01"])
+        template = ("import unittest\nfrom app import run\nclass TestCase(unittest.TestCase):\n"
+                    "    def {name}(self): self.assertEqual(run(), {expected})\n")
+        for name, expected, status, count in (("test_run", 6, "passed", 1),
+                                               ("test_run", 7, "failed", 1),
+                                               ("helper", 6, "zero_tests", 0)):
+            with self.subTest(status=status):
+                module = template.format(name=name, expected=expected)
+                gateway = StubCaseGateway([{"code": module + "\nunittest.main()\n"}])
+                result, = verify_step_cases(
+                    verifier_config(), LocalRunner([]), gateway, files={"app.py": b"def run(): return 6\n"},
+                    baseline={}, plan=plan, step=step, permissions={"workspace.read", "checks.run"},
+                    cancelled=lambda: False)
+                self.assertEqual((result["status"], result["test_count"]), (status, count))
+                self.assertEqual(result["test_code"].strip(), module.strip())
+                self.assertEqual(len(gateway.calls), 1)
+
     def test_same_profile_cases_run_in_separate_sandboxes_with_separate_results(self):
         plan = book.normalize(same_profile_proposal(), 1, "ev-1")
         step = book.step_by_id(plan, "S02")
