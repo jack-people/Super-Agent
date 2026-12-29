@@ -107,6 +107,10 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False, br
             "or observe the actual decision process. Different settings can yield identical results on "
             "one input. Check each intended legal action against the current state and applicable rules. "
             "For engine tests require the real module. jsdom does not implement browser layout. "
+            "For coordinate-based events give the target a nonzero bounding rectangle from its viewBox "
+            "in jsdom, so the actual handler and the test use the same geometry. Never override game logic. "
+            "When an interaction is required, trigger it and observe the rendered outcome, not just a helper. "
+            "Avoid shadowing Node globals with top-level declarations in node -e. "
             "Check semantic UI values. Unless the approved criterion specifies exact presentation, "
             "do not assume two different fields use identical labels, punctuation or whitespace."
         )
@@ -116,12 +120,25 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False, br
             "with chromium.launch(executable_path='/usr/bin/chromium-headless-shell', headless=True). "
             "Open Path('index.html').resolve().as_uri(), test actual geometry, visibility, hit targets and "
             "interactions at matching desktop and touch viewport sizes with has_touch=True for touch. "
+            "Close the browser inside the sync_playwright context. Browser arrays deserialize as Python "
+            "lists, so normalize both coordinate collections before comparison. "
             "For display:contents measure the actual rendered children, not the boxless wrapper. "
             "Use jsdom for requested DOM tests. When testing delivered scripts, actually run each requested "
             "entry separately, record its name, return code and output, and independently check its behavior."
         )
         if web_baseline:
             prompt += " Original static files are under _sa_web_baseline/ for comparisons. Treat them as read-only."
+        if criterion["method"] == "inspect":
+            prompt += (
+                " This is supplemental evidence for an unresolved inspection. Load the real page in "
+                "Chromium, wait for fonts and take a full-page screenshot. Verify only the approved "
+                "visual features using actual visibility, geometry, computed styles and rendered pixels "
+                "as relevant. For icons, identify each control, account for background and opacity, "
+                "and verify disabled controls again after enabling them through normal interaction "
+                "when possible. Use compact code (aim for 7000 characters, hard limit 12000). "
+                "Print concise per-control observations, viewport and screenshot dimensions. Do not "
+                "print the image bytes, page source or private text. Do not add new acceptance criteria."
+            )
     payload = dict(report=plan, target=criterion["id"], files=previews)
     if previous_diagnostic:
         prompt += (
@@ -158,7 +175,7 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False, br
 
 
 def _checks(client, config, files, changed, removed, cancelled, plan, grants, gateway, previews, *,
-            baseline=None, workflow=None, probes=None, only=None):
+            baseline=None, workflow=None, probes=None, only=None, recheck=None):
     methods = {item["method"] for item in plan["criteria"]}
     profiles = []
     python_files = [p for p in changed if p.endswith(".py")]
@@ -199,8 +216,24 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
     # v2 cases are verified one-by-one by step_verifier below.  Keep the
     # legacy criterion-level generator only for v1 plans.
     if independent and not plan.get("cases"):
+        # Only an already authorized browser recheck may add rendered evidence for an
+        # inconclusive inspection. A repeated inconclusive measurement needs a
+        # new observation, while functional tests and known defects keep their probes.
+        supplementary = set()
+        if browser and allowed and recheck:
+            probes = dict(probes or {})
+            inspections = {ac["id"] for ac in plan["criteria"] if ac["method"] == "inspect"}
+            for item in recheck.get("items", []):
+                if (item["id"] in inspections and item["status"] == "unverified"
+                        and item.get("failure_kind") == "uncertain"):
+                    supplementary.add(item["id"])
+                    diagnostics[item["id"]] = item["actual"] + " " + item["fix"]
+                    if only is None:  # A targeted repair must run the supplied correction verbatim.
+                        probes.pop("functional_" + item["id"], None)
+            supplementary.update(key for key in inspections if "functional_" + key in probes)
         for ac in plan["criteria"]:
-            if ac["method"] != "test" or cancelled():
+            inspect = ac["method"] == "inspect" and ac["id"] in supplementary
+            if (ac["method"] != "test" and not inspect) or cancelled():
                 continue
             profile = "functional_" + ac["id"]
             required[profile] = "test"
@@ -270,9 +303,12 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
 def _recheck_probes(checks, previous, generator, plan, previews, run, cancelled):
     from .probe_repair import repair_probe
 
-    criteria = {"functional_" + ac["id"]: ac for ac in plan["criteria"] if ac["method"] == "test"}
+    criteria = {"functional_" + ac["id"]: ac for ac in plan["criteria"] if ac["method"] in ("test", "inspect")}
     hints = {i["id"]: i["actual"] + " " + i["fix"] for i in previous.get("items", [])
              if i.get("status") != "passed"}
+    incomplete = {i["id"] for i in previous.get("items", [])
+                  if i.get("status") != "passed" and i.get("failure_kind") == "test_script"}
+    prior = {c["profile"]: c for c in previous.get("checks", [])}
     history = []
     for index, record in enumerate(list(checks)):
         profile = record["profile"]
@@ -280,8 +316,13 @@ def _recheck_probes(checks, previous, generator, plan, previews, run, cancelled)
             continue
         ac = criteria[profile]
         hint = hints.get(ac["id"], "")
+        old = prior.get(profile, {})
+        # A previous probe can exit successfully while omitting a required interaction.
+        # Only act on that diagnosis for the very same probe, never on an unrelated rerun.
+        gap = (record["status"] == "passed" and old.get("test_code") == record.get("test_code")
+               and (old.get("coverage_gap") or (ac["id"] in incomplete and old.get("status") == "passed")))
         for _ in range(2):
-            if cancelled() or record["status"] != "failed" or not record.get("test_code"):
+            if cancelled() or (record["status"] != "failed" and not gap) or not record.get("test_code"):
                 break
             try:
                 patch = repair_probe(generator, plan, ac, previews, record, hint)
@@ -298,7 +339,35 @@ def _recheck_probes(checks, previous, generator, plan, previews, run, cancelled)
             history.append(dict(id=ac["id"], reason=hint, previous=record))
             record = checks[index] = fresh[0]
             record["correction"] = hint
+            gap = False
+        if gap:
+            record.update(status="unverified", coverage_gap=True, coverage_reason=excerpt(hint, 500))
     return history
+
+
+def _web_case_previews(visible, previews):
+    """Share the script allowance with inline handlers without changing the tested files."""
+    page_limit = 12000
+    remaining = 16000
+    result = dict(previews)
+    for path in sorted(visible):
+        if not path.endswith((".js", ".mjs", ".cjs")):
+            continue
+        if not remaining:
+            result.pop(path, None)
+            continue
+        source = excerpt(visible[path].decode("utf-8", "replace"), 0)[:remaining]
+        result[path] = source
+        remaining -= len(source)
+
+    # Redact before splitting, including values that cross a preview boundary.
+    page = excerpt(visible["index.html"].decode("utf-8", "replace"), 0)
+    if len(page) > page_limit + remaining:
+        marker = "\n...[truncated]...\n"
+        tail = page[-remaining:] if remaining else ""
+        page = page[:page_limit - len(marker)] + marker + tail
+    result["index.html"] = page
+    return result
 
 
 def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,
@@ -361,21 +430,12 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
     generator = models.gateway(review_config, "test_generator", HttpJsonModelGateway)
     case_previews = previews
     if "index.html" in visible and config.opensandbox_image.startswith("super-agent-web-checks:"):
-        # Selectors and setup controls often occur after long inline SVGs and
-        # the alphabetically earlier scripts can exhaust the review preview.
-        case_previews = dict(previews)
-        case_previews["index.html"] = excerpt(visible["index.html"][:12000].decode("utf-8", "replace"), 12000)
-        # Keep the actual event handlers and control flow available to the test generator.
-        remaining = 16000
-        for path in sorted(visible):
-            if remaining <= 0 or not path.endswith((".js", ".mjs", ".cjs")):
-                continue
-            source = excerpt(visible[path][:16000].decode("utf-8", "replace"), remaining)
-            case_previews[path] = source
-            remaining -= len(source)
+        case_previews = _web_case_previews(visible, previews)
+        # The final inspector needs the same markup as the generator, including inline scripts.
+        previews["index.html"] = case_previews["index.html"]
     def run(probes, only=None):
         return _checks(client, config, files, changed, removed, cancelled, plan, grants, generator, case_previews,
-                       baseline=baseline, workflow=task.get("workflow"), probes=probes, only=only)
+                       baseline=baseline, workflow=task.get("workflow"), probes=probes, only=only, recheck=recheck)
 
     probes = {}
     if recheck is not None:

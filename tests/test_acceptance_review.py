@@ -378,6 +378,97 @@ class AcceptanceTests(TestCase):
         self.assertEqual(records[0]["status"], "error")
         self.assertEqual(self.client.upload_files.call_count, 2)
 
+    def test_web_generator_shares_unused_script_space_with_inline_handlers(self):
+        from dataclasses import replace
+
+        cfg = replace(self.cfg, opensandbox_image="super-agent-web-checks:browser-1")
+        plan = dict(version="v1", criteria=[dict(criterion("test"), requirement="REQ01")],
+                    requirements=[{"id": "REQ01", "text": "web"}], allow_checks=True)
+        start = "<button id='undo'>悔棋</button>"
+        end = "<script>undo.onclick = cancelTurn;</script>"
+        for padding, external in [(14000, 0), (32000, 500), (14000, 16000)]:
+            with self.subTest(padding=padding, external=external), patch(
+                "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+                side_effect=[json.dumps({"code": "assert True"}), verdict(row(1, "case:AC01:1"))],
+            ) as gateway:
+                html = start + "松" * padding + "<!-- password=" + "x" * 20 + " -->" + end
+                files = {"index.html": html.encode()}
+                if external:
+                    files["app.js"] = b"a" * external
+                self.client.run_command.return_value = command("test_ui (T.test_ui) ... ok\nRan 1 test in 0s\nOK")
+                review_delivery(cfg, {"text": "web"}, {"changed_files": list(files), "diff_preview": ""},
+                                {}, "", files=files, baseline={}, permissions=self.permissions,
+                                client=self.client, cancelled=lambda: False, plan=plan)
+                shown = json.loads(gateway.call_args_list[0].args[1])["files"]
+                page = shown["index.html"]
+                judged = json.loads(gateway.call_args_list[1].args[1])["changed_text"]
+                self.assertEqual(judged["index.html"], page)
+                self.assertTrue(page.startswith(start))
+                self.assertEqual(shown.get("app.js", ""), "a" * external)
+                self.assertLessEqual(len(page) + external, 28000)
+                if external < 16000:
+                    self.assertTrue(page.endswith(end))
+                    self.assertNotIn("x" * 20, page)
+                    self.assertIn("[REDACTED]", page)
+                    self.assertEqual("[truncated]" in page, padding > 28000)
+                self.assertEqual(self.client.upload_files.call_args.args[1]["index.html"], html.encode())
+
+    def test_browser_recheck_collects_missing_inspection_evidence_only_when_authorized(self):
+        from dataclasses import replace
+        from super_agent.runtime.delivery_review import _checks
+
+        criteria = [criterion("test"), criterion("inspect", 2), criterion("inspect", 3)]
+        plan = dict(criteria=criteria, requirements=[{}], allow_checks=True)
+        files = {"index.html": b"<h1>Page</h1>"}
+        old = {"items": [dict(id="AC02", status="unverified", failure_kind="uncertain",
+                              actual="missing desktop evidence", fix="inspect full page"),
+                         dict(id="AC03", status="passed", failure_kind="none")]}
+        browser = "super-agent-web-checks:browser-1"
+        for image, grants, prior, expected in [(browser, self.permissions, old, True),
+                                                (browser, self.permissions, None, False),
+                                                (browser, ["workspace.read"], old, False),
+                                                ("super-agent-web-checks:1", self.permissions, old, False)]:
+            with self.subTest(image=image, grants=grants, prior=prior):
+                gateway = MagicMock()
+                gateway.complete_text.return_value = json.dumps({"code": "assert True"})
+                self.client.run_command.return_value = command("test_ui (T.test_ui) ... ok\nRan 1 test in 0s\nOK")
+                checks = _checks(self.client, replace(self.cfg, opensandbox_image=image), files, list(files), [],
+                                 lambda: False, plan, grants, gateway, {}, recheck=prior)
+                names = [r["profile"] for r in checks]
+                self.assertEqual("functional_AC02" in names, expected)
+                self.assertNotIn("functional_AC03", names)
+                if expected:
+                    prompt, data = gateway.complete_text.call_args.args
+                    self.assertIn("full-page screenshot", prompt)
+                    self.assertIn("background and opacity", prompt)
+                    self.assertIn("normal interaction", prompt)
+                    self.assertIn("missing desktop evidence", json.loads(data)["previous_diagnostic"])
+                    self.assertEqual(checks[-1]["sandbox"]["network_policy"], "deny_all")
+
+    def test_inconclusive_supplementary_inspection_gets_fresh_observations(self):
+        from dataclasses import replace
+        from super_agent.runtime.delivery_review import _checks
+
+        plan = dict(criteria=[criterion("test"), criterion("inspect", 2), criterion("inspect", 3)],
+                    requirements=[{}], allow_checks=True)
+        files = {"index.html": b"<h1>Page</h1>"}
+        cfg = replace(self.cfg, opensandbox_image="super-agent-web-checks:browser-1")
+        prior = dict(items=[dict(id="AC01", status="unverified", failure_kind="uncertain", actual="", fix=""),
+                            dict(id="AC02", status="unverified", failure_kind="uncertain",
+                                 actual="missing control names", fix="record controls"),
+                            dict(id="AC03", status="failed", failure_kind="product", actual="", fix="")])
+        probes = {"functional_AC01": "assert 1", "functional_AC02": "assert 2", "functional_AC03": "assert 3"}
+        gateway = MagicMock()
+        gateway.complete_text.return_value = json.dumps({"code": "assert 4"})
+        self.client.run_command.return_value = command("test_ui (T.test_ui) ... ok\nRan 1 test in 0s\nOK")
+        def run(only=None):
+            return _checks(self.client, cfg, files, list(files), [], lambda: False, plan, self.permissions,
+                           gateway, {}, probes=probes, recheck=prior, only=only)
+        self.assertEqual([c["test_code"] for c in run()], ["assert 1", "assert 4", "assert 3"])
+        self.assertEqual(run({"functional_AC02"})[0]["test_code"], "assert 2")
+        gateway.complete_text.assert_called_once()
+        self.assertEqual(json.loads(gateway.complete_text.call_args.args[1])["target"], "AC02")
+
     def test_codex_case_code_uses_native_schema_and_preserves_escaped_source(self):
         from super_agent.adapters.codex_cli import CodexClient
         from super_agent.runtime.delivery_review import UnsupportedCase, _functional_case

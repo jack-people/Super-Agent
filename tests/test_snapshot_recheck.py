@@ -44,7 +44,24 @@ def judge(kind):
 
 
 class ProbeTests(unittest.TestCase):
-    def review(self, kind, runs, patch_data):
+    def test_probe_repair_reports_and_enforces_remaining_space(self):
+        from super_agent.runtime.probe_repair import repair_probe
+
+        source = CODE + "#" + "a" * (12000 - len(CODE) - 4)
+        record = dict(test_code=source, output="failed")
+        gateway = Mock()
+        for n in (3, 4):
+            gateway.complete_text.return_value = json.dumps(dict(
+                kind="test_script", reason="correct fixture",
+                edits=[dict(before="'app '", after="'" + "a" * (4 + n) + "'")]))
+            result = repair_probe(gateway, {}, {"method": "inspect"}, {}, record, "")
+            prompt, payload = gateway.complete_text.call_args.args
+            self.assertIn("max_growth", prompt)
+            self.assertEqual(json.loads(payload)["max_growth"], 3)
+            self.assertEqual(result is not None, n == 3)
+        self.assertEqual(record["test_code"], source)
+
+    def review(self, kind, runs, patch_data, prior_items=()):
         cfg = Config(verifier_permissions=["workspace.read", "checks.run"])
         self.client = Mock()
         self.client.create_sandbox.side_effect = ["isolated1", "isolated2"]
@@ -55,7 +72,22 @@ class ProbeTests(unittest.TestCase):
             return review_delivery(cfg, {"text": "goal"}, dict(diff_preview="", changed_files=list(files)),
                                    [], "", files=files, baseline={}, permissions=cfg.verifier_permissions,
                                    client=self.client, cancelled=lambda: False, plan=approved,
-                                   recheck=previous(files, approved))
+                                   recheck=dict(previous(files, approved), items=prior_items))
+
+    def test_green_probe_missing_required_interaction_needs_new_evidence(self):
+        items = [dict(id="AC01", status="unverified", failure_kind="test_script",
+                      actual="only checked the first action", fix="exercise second action")]
+        edit = dict(before=": self.assertEqual(",
+                    after=":\n        self.assertTrue(Path('page.html').is_file())\n        self.assertEqual(")
+        review = self.review("none", [PASS, PASS], dict(kind="test_script", reason="missing action", edits=[edit]), items)
+        self.assertTrue(review["approved"], review["reason"])
+        self.assertEqual(self.client.run_command.call_count, 2)
+        self.assertEqual(review["probe_repairs"][0]["previous"]["status"], "passed")
+        self.assertIn("is_file", review["checks"][0]["test_code"])
+        # A successful exit and an optimistic verdict cannot replace missing coverage.
+        refused = self.review("none", [PASS], dict(kind="uncertain"), items)
+        self.assertFalse(refused["approved"])
+        self.assertEqual(self.client.run_command.call_count, 1)
 
     def test_repair_requires_new_evidence_and_never_changes_delivery(self):
         patch_data = dict(kind="test_script", reason="wrong fixture",

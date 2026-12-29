@@ -49,9 +49,9 @@ def git_temporary_directory(prefix="sa-git-"):
 def cleanup_temporary_directory(tmp: TemporaryDirectory) -> None:
     """Remove a test root strictly, with a bounded wait for transient locks.
 
-    A Windows worktree directory can briefly remain locked after git or a
-    subprocess exits. Wait for that release, but surface the first OSError if
-    the lock persists; never hide a failed cleanup.
+    Windows can briefly report a sharing violation (32) or a nonempty
+    directory (145) while the last Git handles close. Persistent errors
+    must still fail the test.
     """
     path = Path(tmp.name)
     first_error: OSError | None = None
@@ -62,7 +62,7 @@ def cleanup_temporary_directory(tmp: TemporaryDirectory) -> None:
         except OSError as exc:
             if first_error is None:
                 first_error = exc
-            if (os.name != "nt" or getattr(exc, "winerror", None) != 32
+            if (os.name != "nt" or getattr(exc, "winerror", None) not in (32, 145)
                     or attempt >= len(CLEANUP_RETRY_DELAYS)):
                 raise
             time.sleep(CLEANUP_RETRY_DELAYS[attempt])

@@ -223,8 +223,8 @@ if result.returncode:
         self.assertEqual(locked.calls, expected_calls)
         self.assertEqual(slept.call_count, expected_sleeps)
 
-    @unittest.skipUnless(os.name == "nt", "WinError 32 retry is Windows-specific")
-    def test_cleanup_retries_transient_winerror32_then_succeeds(self):
+    @unittest.skipUnless(os.name == "nt", "Windows-specific cleanup errors")
+    def test_cleanup_retries_transient_windows_errors_then_succeeds(self):
         class Flaky:
             name = str(self.root / "sa-p1-r3-flaky")
             calls = 0
@@ -234,15 +234,16 @@ if result.returncode:
                 path = Path(self.name)
                 path.mkdir(exist_ok=True)
                 if self.calls == 1:
-                    raise OSError(32, "transient lock", None, 32)
+                    raise OSError(code, "transient cleanup failure", None, code)
                 path.rmdir()
 
-        flaky = Flaky()
-        with patch.object(p1_test_paths.time, "sleep", return_value=None) as slept:
-            p1_test_paths.cleanup_temporary_directory(flaky)
-        self.assertEqual(flaky.calls, 2)
-        self.assertEqual(slept.call_count, 1)
-        self.assertFalse(Path(flaky.name).exists())
+        for code in (32, 145):
+            with self.subTest(code=code), patch.object(p1_test_paths.time, "sleep") as slept:
+                flaky = Flaky()
+                p1_test_paths.cleanup_temporary_directory(flaky)
+                self.assertEqual(flaky.calls, 2)
+                self.assertEqual(slept.call_count, 1)
+                self.assertFalse(Path(flaky.name).exists())
 
 
 if __name__ == "__main__":
