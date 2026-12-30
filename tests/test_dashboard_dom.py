@@ -177,6 +177,24 @@ class BrowserAdapterTests(TestCase):
         self.client.run_command.assert_not_called()
         self.client.delete_sandbox.assert_called_once_with("sandbox-0")
 
+    def test_scene_clicks_survive_log_chunk_boundaries_only_for_one_adjacent_receipt(self):
+        def clicks(prefix, suffix=""):
+            report = SUCCESS["stderr"].replace("DOM_OK", prefix + "DOM_OK") + suffix
+            self.client.run_command.return_value = dict(SUCCESS, stderr=report)
+            row, = verify(self.client)
+            return row["browser"].get("scene_clicks")
+
+        marker = "SCENE_OK clicks=2"
+        for gap in ("\n", "\r\n", "\n\n", "\r\n\r\n", "\n\n\n"):
+            self.assertEqual(clicks(marker + gap), 2)
+        self.assertEqual(clicks("SCENE_OK clicks=1\n\n"), 1)
+        for extra in ("unexpected output", "SCENE_OK clicks=3"):
+            self.assertIsNone(clicks(marker + "\n" + extra + "\n"))
+        self.assertIsNone(clicks(marker + "\n", "DOM_OK 320x640 events=1\n"))
+        self.client.run_command.return_value = dict(SUCCESS, stderr=marker + "\n" + SUCCESS["stderr"])
+        row, = verify(self.client)
+        self.assertNotIn("scene_clicks", row["browser"])
+
     def test_no_browser_evidence_or_no_executed_case_cannot_pass(self):
         for response, expected in [
             (dict(SUCCESS, stderr="Ran 1 test in 0.2s\nOK"), "not_verified"),

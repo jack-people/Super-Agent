@@ -108,8 +108,13 @@ def _run(client, sid, profile, argv):
             else:
                 record["browser"] = dict(engine="chromium", width=int(proof[1]), height=int(proof[2]),
                                          events=int(proof[3]))
-                scene = re.search(r"^SCENE_OK clicks=(\d+)\r?\nDOM_OK ", report, re.M)
-                if scene:
+                # The SDK joins log chunks with newlines even when a chunk
+                # already ended in one. Bind the unique scene record to this
+                # exact DOM receipt, allowing only empty lines between them.
+                prefix = report[:proof.start()].rstrip("\r\n")
+                scene = re.fullmatch(r"SCENE_OK clicks=(\d+)", prefix.rpartition("\n")[2])
+                if (scene and report.count("SCENE_OK") == 1 and report.count("DOM_OK") == 1
+                        and not report[proof.end():].strip()):
                     record["browser"]["scene_clicks"] = int(scene[1])
     if code in (124, 126, 127):
         status = "error"
