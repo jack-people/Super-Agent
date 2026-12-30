@@ -219,6 +219,53 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(UserError):
             self.start(second.run_id)
 
+    def test_blocked_step_replays_original_test_without_releasing_the_delivery(self):
+        from super_agent.application import execution_book as book
+        from tests.test_acceptance_contract import document
+        data = document(False)
+        data["cases"][0].pop("contract")
+        data["steps"][0]["artifacts"] = ["page.html"]
+        plan = book.normalize(data, 1, "request")
+        identity = snapshot(self.files)
+        report = json.loads(self.report.read_text(encoding="utf8"))
+        code = ("import unittest\nclass Case(unittest.TestCase):\n"
+                "    def test_read(self): self.assertEqual(open('page.html').read(), 'app')\n")
+        original = dict(case_id="TC01", status="failed", snapshot_sha256=identity,
+                        profile="python_unittest", repair_stop="protected_check", test_code=code)
+        report.update(acceptance_plan=plan, stop_reason="case verification blocked", evaluator_review=None,
+                      final_gate={"ok": False}, context_step_transitions=[dict(
+                          evidence=dict(step_id="S01", task_id=self.ticket, case_results=[original],
+                                        snapshot_sha256=identity), finalized=dict(step_id="S01", ok=False))])
+        raw = json.dumps(report).encode()
+        self.report.write_bytes(raw)
+        sha = hashlib.sha256(raw).hexdigest()
+        with self.app.store.tx() as db:
+            db.execute("UPDATE artifacts SET sha256=? WHERE ticket_id=? AND kind='execution-report'", (sha, self.ticket))
+            result = json.loads(db.execute("SELECT result FROM tasks WHERE id=?", (self.ticket,)).fetchone()["result"])
+            result.update(sha256=sha, block_reason=report["stop_reason"])
+            db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps(result), self.ticket))
+            state = dict(status="approved", plan=plan, reply="确认需求 " + requirements.label(plan))
+            db.execute("UPDATE evaluations SET plan_json=? WHERE trigger_id=(SELECT event_id FROM tasks WHERE id=?)",
+                       (json.dumps(dict(requirements=state)), self.ticket))
+        prior = ""
+        for _ in range(2):
+            job = self.start(prior)
+            with patch("super_agent.application.recheck._baseline", return_value={}), \
+                    patch("super_agent.application.recheck.resolve_task_binding"), \
+                    patch("super_agent.application.recheck.basic_checks", return_value=[]), \
+                    patch("super_agent.model_management.gateway") as choose:
+                self.assertEqual(job._run(), "blocked")
+                choose.return_value.complete_text.assert_not_called()
+            prior = job.run_id
+            task = self.app.store.task(self.ticket)["task"]
+            stored = json.loads(task["result"])
+            self.assertEqual((task["status"], task["attempt"]), ("blocked", 1))
+            self.assertEqual(stored["block_reason"], result["block_reason"])
+            self.assertEqual(stored["rechecks"][-1]["status"], "step_passed")
+            self.assertEqual(self.report.read_bytes(), raw)
+            self.assertEqual(self.client.upload_files.call_args.args[1]["_sa_independent_case.py"], code.encode())
+        self.assertEqual(len(stored["rechecks"]), 2)
+
     def test_tampered_report_and_revocation_fail_closed(self):
         original = self.report.read_bytes()
         self.report.write_bytes(original + b" ")

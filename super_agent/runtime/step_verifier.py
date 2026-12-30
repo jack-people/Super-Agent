@@ -189,10 +189,15 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
 
 def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                       baseline: dict[str, bytes] | None, plan: dict, step: dict,
-                      permissions, cancelled, probes=None, step_probes=None, frozen=None) -> list[dict]:
+                      permissions, cancelled, probes=None, step_probes=None, frozen=None,
+                      observation_scope=None) -> list[dict]:
     """Return one evidence record per case required by ``step``."""
     current_snapshot = snapshot(files)
     original = book.digest(plan)
+    scope = step_probes or observation_scope
+    if scope is not None:
+        scope.scripts_for(plan)
+    recipes = scope.recipes if scope is not None else {}
     if any("contract" in c for c in plan.get("cases", [])):
         # Validate before invoking any generator, including on a manual replay.
         book.validate_plan(plan)
@@ -262,16 +267,19 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
             try:
                 scripts = step_probes.scripts_for(plan) if step_probes is not None else probes
                 inputs = dom.page_previews(files, entry) if entry else previews
+                independent = frozen is None and case.get("verification") == "complete" and "contract" in case
                 if frozen is not None:
                     code = frozen["scripts"]["case:" + case_id]
                     if (entry or step_probes or not code or book.digest(code) != frozen["script_hash"]
                             or frozen["book"] != plan["version"] or frozen["argv"] != _PROBE_ARGV):
                         raise ValueError("invalid frozen probe")
+                elif independent:
+                    code = None  # Execute only the approved actions and predicates.
                 else:
                     code = (scripts or {}).get("case:" + case_id) or _case_code(
                         gateway, plan, case, criterion, inputs, entry=entry)
                     code = _importable_case(code)
-                if entry:
+                if entry and not independent:
                     dom.validate_probe(code)
             except Exception as exc:  # noqa: BLE001
                 results.append(_record(case_id, "unsupported", current_snapshot,
@@ -289,13 +297,31 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 proof = None
                 if "contract" in case:
                     proof, kind, reason = run_contract(config, client, plan, case, current_snapshot,
-                                                       bundle, entry, cancelled)
+                                                       bundle, entry, cancelled,
+                                                       gateway=_case_gateway(gateway)[1] if "mode" in case["contract"]
+                                                       and not (frozen or plan.get("frozen") or case.get("frozen")) else None,
+                                                       preview=inputs.get(entry, "") if entry else "", recipes=recipes)
+                    if original != book.digest(plan) or cancelled():
+                        kind, reason = "interrupted", "验收中断或执行书变化"
                     if kind or proof.get("cleanup_failed"):
                         failure = _record(case_id, "failed" if kind == "product" else "not_verified",
                                           current_snapshot, reason, profile=profile)
                         failure.update(contract_failure=True, failure_kind=kind, contract_evidence=proof,
                                        cleanup_failed=bool(proof.get("cleanup_failed")), repair_stop=kind)
                         return failure
+                    if independent:
+                        count = len(proof["trials"])
+                        row = _record(case_id, "passed", current_snapshot,
+                                      f"已核对 {len(case['contract']['steps'])} 项操作和观察，共 {count} 次",
+                                      profile=profile, evidence_ref=f"case:{case_id}:1", test_count=count)
+                        row.update(contract_evidence=proof, output_sha256=book.digest(proof),
+                                   observation_sha256=book.digest([t["actual"] for t in proof["trials"]]))
+                        if entry:
+                            row["entry"] = entry
+                        if not book.verified_contract(plan, case, row, current_snapshot):
+                            row.update(status="not_verified", actual="独立取证不完整", contract_failure=True,
+                                       repair_stop="uncertain", failure_kind="uncertain")
+                        return row
                 result = _run_isolated(config, client, case_id, profile, argv,
                                        {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
                                        current_snapshot, cancelled, code=source)
@@ -305,14 +331,17 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                     result.update(status="not_verified", actual="验收取消或执行书变化")
                 return result
 
-            if step_probes is not None and frozen is None:
+            if independent:
+                row = execute(None)
+                results.append(row)
+            elif step_probes is not None and frozen is None:
                 results.append(step_probes.run(execute, code, lambda: _case_gateway(gateway)[1],
                                                plan, case, criterion, inputs,
                                                dom.validate_probe if entry else _importable_case, cancelled))
             else:
                 row = execute(code)
                 if (frozen is None and isinstance(row.get("target_evidence"), dict)
-                        and row["target_evidence"].get("kind") == "role"
+                        and row["target_evidence"].get("kind") in ("role", "resource_names")
                         and row["status"] == "failed" and not plan.get("frozen") and not case.get("frozen")):
                     # Final and manual runs use the same recovery and revalidation as steps.
                     row = dom.StepProbes().run(execute, code, lambda: _case_gateway(gateway)[1],
@@ -321,6 +350,8 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                     if probes is not None and row["status"] == "passed":
                         probes["case:" + case_id] = row["test_code"]
                 results.append(row)
+            if scope is not None and "contract" in case:
+                scope.protect_counterexample("case:" + case_id, results[-1])
             continue
         results.append(_record(case_id, "unsupported", current_snapshot,
                                f"当前环境缺少 {profile} 检查适配器", profile=profile))

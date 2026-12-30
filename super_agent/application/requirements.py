@@ -90,11 +90,13 @@ PLANNER_PROMPT = """你只负责本任务的初始规划。基于用户原始目
 "cases":[{"id":"T1","criterion":"C1","preconditions":["前置条件"],"actions":["操作步骤"],"expected":"预期结果","evidence":"所需证据","profile":"python_unittest|python_compile|inspect|dashboard_dom"}],
 "steps":[{"id":"P1","objective":"本步骤工作","requires":[],"artifacts":["相对路径"],"case_ids":["T1"]}]}
 网页交互、布局或触控验收在有浏览器的环境选择 dashboard_dom 和 method=test。步骤产物明确列出 HTML 入口，写出实际操作与可见结果。
-当已有稳定的网页元素 ID 或明确的 Python 标准输入输出接口时，在对应 case 中增加 contract 供程序独立执行。不得猜测 ID、文案、次数、阈值或实现细节。无法准确表达的要求保留在用例和独立评审中。
-contract 格式为 {"repeat":1,"steps":[{"action":1,"op":"click","target":"#add"},{"action":1,"op":"text","target":"#total","cmp":"eq","value":"1"}]}。
+逐条明确操作、结果与证据。对能由程序核验的网页或 Python 行为生成 contract，即使还不知道页面 ID。用 subjects 声明含义明确的可访问角色和名称，运行时由验证器绑定。只有明确指定的 ID 才可固定。不要猜测文案、阈值、按键或改变需求。复杂动作拆成单项。
+格式为 {"mode":"complete","subjects":{"@add":{"role":"button","name":"新增"},"@total":{"role":"status","name":"总数"}},"repeat":1,"steps":[{"action":1,"op":"click","target":"@add"},{"action":1,"op":"text","target":"@total","cmp":"eq","value":"1"}]}。
+complete 仅用于所有前置条件、操作、预期和证据均可完整表达的情况，每个动作须包含真实操作和对应结果。仅能覆盖一部分时用 supplement，保留原脚本和独立评审。没有可靠条件时不填 contract，明确写出独立评审需核对的证据。不要用按钮可见替代点击和结果。无业务对象时 subjects 为 {}。
+网页可用 no_external、no_errors 检查全程无外部请求或页面错误，loaded 另带 path 如 /app.js 检查成功响应，screenshot 在指定阶段留存截图。这四种均用 cmp=eq 和 value=true，不带 target。全程观察放在最后一个动作。
 repeat 为每组 1 至 10 次，steps 最多 40 项，总计最多 120 项。action 从 1 按序覆盖 actions 数组各项，可重复，0 只用于开头的前置观察。最后一项必须为观察。
-网页 click、fill 需要 target，fill、press、down、up 需要 input 字符串，后三者是键盘操作，不带 target。观察 text、value、visible、number、count 需要 target，elapsed_ms 从最近一次真实输入开始计时。target 仅允许简单 #id。观察用 cmp 和 value，文本和布尔值精确 eq，数字支持 eq、le、ge、range（上下界数组）、delta（相对同字段上次观察的差）。
-python_unittest 示例 {"repeat":1,"steps":[{"action":1,"op":"stdout","script":"main.py","stdin":"2\\n","cmp":"eq","value":"4\\n"}]}。每次操作独立启动，标准输出须完全相等。禁止在 contract 中写代码或判定结果。
+网页 click、fill 需要 target，fill、press、down、up 需要 input 字符串，后三者是键盘操作，不带 target。观察 text、value、visible、number、count 需要 target，elapsed_ms 从最近一次真实输入开始计时。target 仅允许已声明的 @对象 或简单 #id。观察用 cmp 和 value，文本和布尔值精确 eq，数字支持 eq、le、ge、range（上下界数组）、delta（相对同字段上次观察的差）。
+python_unittest 示例 {"mode":"complete","subjects":{},"repeat":1,"steps":[{"action":1,"op":"stdout","script":"main.py","stdin":"2\\n","cmp":"eq","value":"4\\n"}]}。每次操作独立启动，标准输出须完全相等。禁止在 contract 中写代码或判定结果。
 离线浏览器可以加载交付的静态资源与模块，不能访问外部网站。若只有 inspect，不得把文件存在等同于行为通过。测试由平台启动，避免指定重复启动测试的命令。
 规则：每项需求至少一条验收标准，每条标准至少一条用例，每条用例至少归属一个步骤；requires 只能引用其他步骤且不得成环；artifacts 使用工作区相对路径；profile 只能使用 capabilities 列出的类型；不得输出 approved、version、status、permissions、evidence_results 等审批、权限、通过状态或证据字段；文档不超过 64 KiB。""" + QUESTION_FORMAT
 

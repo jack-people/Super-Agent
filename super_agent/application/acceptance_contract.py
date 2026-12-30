@@ -13,6 +13,69 @@ _READS = {"text", "value", "visible"} | _NUMERIC
 _TARGET = re.compile(r"#[A-Za-z_][A-Za-z0-9_-]{0,79}")
 _SCRIPT = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_-]*/)*[A-Za-z0-9_][A-Za-z0-9_-]*\.py")
 RUNNER = "independent-operations-v1"
+CLAUSE_RUNNER = "independent-operations-v2"
+_SUBJECT = re.compile(r"@[a-zA-Z_][a-zA-Z_0-9-]{0,63}")
+_AUDITS = {"no_external", "no_errors", "loaded", "screenshot"}
+_ACTIONS = {
+    "click": r"点击|单击|轻触|点按|\b(?:click|tap)\b",
+    "fill": r"填写|填入|键入|输入框中输入|\bfill\b",
+    "press": r"按下|按键盘|敲击|按\s*(?:回车|空格|方向键|[上下左右]键|Enter|Space|Escape|Arrow\w+|[a-z](?![a-z]))|\bpress\b",
+    "down": r"按住|长按|\bhold\b",
+    "up": r"释放按键|松开|\brelease\b",
+}
+
+
+def verification(case):
+    contract = case.get("contract")
+    return contract.get("mode", "supplement") if contract else "review"
+
+
+def check_coverage(case):
+    """Check explicit operations at proposal time. The displayed book still needs approval."""
+    contract = case.get("contract")
+    if not contract or case["profile"] != "dashboard_dom":
+        return
+    complete = verification(case) == "complete"
+    for number, action in enumerate(case["actions"], 1):
+        steps = [s for s in contract["steps"] if s["action"] == number]
+        ops = [s["op"] for s in steps]
+        if complete and re.search(r"拖拽|拖动|双击|\b(?:drag|double[- ]click)\b", action, re.I):
+            raise ValueError(f"动作 {number} 需要未支持的操作，请使用原用例与独立评审")
+        for op, pattern in _ACTIONS.items():
+            if re.search(pattern, action, re.I) and op not in ops:
+                if op == "press" and "down" in ops:
+                    continue
+                raise ValueError(f"动作 {number} 缺少真实操作 {op}")
+        inputs = [i for i, op in enumerate(ops) if op in INPUTS]
+        if complete and inputs:
+            last = steps[inputs[-1]]
+            reads = [s for s in steps[inputs[-1]+1:] if s["op"] in _READS - {"elapsed_ms"}]
+            if not reads or (last["op"] == "click" and all(
+                    s["op"] == "visible" and s["target"] == last["target"] and s["value"] is True
+                    for s in reads)):
+                raise ValueError(f"动作 {number} 缺少对应结果观察")
+    if complete:
+        kinds = {s["op"] for s in contract["steps"]}
+        text = " ".join([*case["actions"], case["expected"], case["evidence"]])
+        for pattern, op in [(r"无外部|禁止外部|无站外|no external", "no_external"),
+                            (r"无脚本错误|无页面异常|no script errors", "no_errors"),
+                            (r"截图|screenshot", "screenshot")]:
+            if re.search(pattern, text, re.I) and op not in kinds:
+                raise ValueError(f"完整检查缺少 {op}，请补充取证或选择辅助检查")
+
+
+def validate_recipe(contract, recipe):
+    """Only acquisition choices cross this boundary, never predicates or actions."""
+    if not isinstance(recipe, dict) or set(recipe) != {"bindings", "resources"}:
+        raise ValueError("仅允许 bindings 和 resources")
+    subjects = contract.get("subjects", {})
+    bindings = recipe["bindings"]
+    if (recipe["resources"] not in ("responses", "timeline")
+            or not isinstance(bindings, dict) or set(bindings) != set(subjects)
+            or not all(isinstance(v, str) and (v == "role" or _TARGET.fullmatch(v))
+                       for v in bindings.values())):
+        raise ValueError("必须覆盖原业务对象，定位仅允许 role 或简单 #id")
+    return copy.deepcopy(recipe)
 
 
 def _number(x):
@@ -25,12 +88,24 @@ def _string(x):
 
 def validate(contract, profile, actions):
     """Raise on unrepresented actions, unknown fields, or an invalid observation."""
-    if (not isinstance(contract, dict) or set(contract) != {"repeat", "steps"}
+    extended = isinstance(contract, dict) and "mode" in contract
+    fields = {"repeat", "steps"} | ({"mode", "subjects"} if extended else set())
+    if (not isinstance(contract, dict) or set(contract) != fields
             or type(contract["repeat"]) is not int or not 1 <= contract["repeat"] <= 10
             or not isinstance(contract["steps"], list) or not 1 <= len(contract["steps"]) <= 40
             or contract["repeat"] * len(contract["steps"]) > 120):
         raise ValueError("必须指定 repeat (1–10) 和非空 steps，操作总数不超过 120")
     web = profile == "dashboard_dom"
+    subjects = contract.get("subjects", {})
+    if extended and (contract["mode"] not in ("complete", "supplement")
+                     or not isinstance(subjects, dict) or len(subjects) > 20 or (subjects and not web)):
+        raise ValueError("检查范围或业务对象无效")
+    for key, obj in subjects.items():
+        if (not isinstance(key, str) or not _SUBJECT.fullmatch(key) or not isinstance(obj, dict)
+                or set(obj) != {"role", "name"} or not _string(obj["role"])
+                or not re.fullmatch("[a-z]{2,24}", obj["role"]) or not _string(obj["name"])
+                or not obj["name"].strip()):
+            raise ValueError("业务对象须有 @编号、可访问角色和非空的精确名称")
     if not web and profile != "python_unittest":
         raise ValueError("仅支持网页和 Python 行为检查")
     previous = 0
@@ -41,14 +116,16 @@ def validate(contract, profile, actions):
             raise ValueError("操作必须为对象")
         n, op = step.get("action"), step.get("op")
         if (type(n) is not int or n not in (previous, previous + 1) or n > len(actions)
-                or not isinstance(op, str) or op not in (INPUTS | _READS if web else {"stdout"})):
+                or not isinstance(op, str)
+                or op not in (INPUTS | _READS | (_AUDITS if extended else set()) if web else {"stdout"})):
             raise ValueError(f"第 {index+1} 项操作类型或顺序无效")
         previous = n
         fields = {"op", "action"}
         if op in ("click", "fill") or op in _READS - {"elapsed_ms"}:
             fields.add("target")
-            if not isinstance(step.get("target"), str) or not _TARGET.fullmatch(step["target"]):
-                raise ValueError("target 必须为确切的 #id")
+            if (not isinstance(step.get("target"), str)
+                    or not (_TARGET.fullmatch(step["target"]) or step["target"] in subjects)):
+                raise ValueError("target 必须为确切的 #id 或已声明的业务对象")
         if op in INPUTS:
             if not n:
                 raise ValueError("前置观察阶段不能发送输入")
@@ -57,6 +134,17 @@ def validate(contract, profile, actions):
                 if not _string(step.get("input")) or (op != "fill" and not step["input"].strip()):
                     raise ValueError("输入无效")
         else:
+            if op in _AUDITS:
+                if op == "loaded":
+                    fields.add("path")
+                    if (not _string(step.get("path")) or not re.fullmatch(
+                            r"/[A-Za-z0-9_/-][A-Za-z0-9_./-]*", step["path"])
+                            or ".." in step["path"] or "//" in step["path"]):
+                        raise ValueError("资源必须为站内绝对路径")
+                if step.get("value") is not True or step.get("cmp") != "eq":
+                    raise ValueError("取证检查必须为真")
+                if op in ("no_external", "no_errors") and n != len(actions):
+                    raise ValueError("全程检查必须覆盖最后一项操作")
             if op == "stdout":
                 fields.update({"script", "stdin"})
                 if (not isinstance(step.get("script"), str) or not _SCRIPT.fullmatch(step["script"])
@@ -76,13 +164,15 @@ def validate(contract, profile, actions):
                 if not valid or (cmp == "delta" and key not in reads):
                     raise ValueError("数值、区间或差值基线无效")
                 reads.add(key)
-            elif cmp != "eq" or not (type(value) is bool if op == "visible" else _string(value)):
+            elif cmp != "eq" or not (type(value) is bool if op == "visible" or op in _AUDITS else _string(value)):
                 raise ValueError("必须给出类型正确的精确预期")
             last_read = index
         if set(step) != fields:
             raise ValueError("缺少字段或出现未允许的字段")
     if previous != len(actions) or last_read != len(contract["steps"]) - 1:
         raise ValueError("必须按序覆盖所有动作并以观察结束")
+    if set(subjects) - {s.get("target") for s in contract["steps"]}:
+        raise ValueError("存在未引用的业务对象")
     return copy.deepcopy(contract)
 
 
@@ -130,6 +220,8 @@ def binding(proof, trial):
     # Bind stored observations to this exact runner and trial, not to a model's verdict.
     data = [[proof[k] for k in ("runner", "version", "case_id", "snapshot")],
             [trial.get(k) for k in ("index", "run", "actual", "events")]]
+    if proof["runner"] == CLAUSE_RUNNER:
+        data.append([trial.get("recipe"), trial.get("observations")])
     return encoded(json.dumps(data, sort_keys=True))
 
 
@@ -152,10 +244,36 @@ def _events_match(steps, events):
     return True
 
 
+def _audit_matches(steps, observations):
+    if not isinstance(observations, dict) or observations.get("complete") is not True:
+        return False
+    if steps[0]["op"] == "stdout":
+        return True
+    loaded, screens = observations.get("loaded"), observations.get("screens")
+    if not isinstance(loaded, list) or not isinstance(screens, dict):
+        return False
+    for index, step in enumerate(steps):
+        op = step["op"]
+        if op in ("no_external", "no_errors"):
+            count = observations.get(op[3:])
+            if type(count) is not int or count != 0:
+                return False
+        if op == "loaded" and step["path"] not in loaded:
+            return False
+        if op == "screenshot":
+            image = screens.get(str(index))
+            if (not isinstance(image, dict)
+                    or not re.fullmatch("[a-f0-9]{64}", str(image.get("sha256")))
+                    or not re.fullmatch(r"[a-f0-9]{32}\.jpg", str(image.get("file")))):
+                return False
+    return True
+
+
 def valid_evidence(version, case, snapshot, proof):
     if "contract" not in case:
         return True
-    if (not isinstance(proof, dict) or proof.get("runner") != RUNNER or proof.get("version") != version
+    expected = CLAUSE_RUNNER if "mode" in case["contract"] else RUNNER
+    if (not isinstance(proof, dict) or proof.get("runner") != expected or proof.get("version") != version
             or proof.get("case_id") != case["id"] or not snapshot or proof.get("snapshot") != snapshot):
         return False
     trials = proof.get("trials")
@@ -169,5 +287,12 @@ def valid_evidence(version, case, snapshot, proof):
                 or mismatch(case["contract"], trial.get("actual"))
                 or trial.get("binding") != binding(proof, trial)):
             return False
+        if expected == CLAUSE_RUNNER:
+            try:
+                validate_recipe(case["contract"], trial.get("recipe"))
+            except ValueError:
+                return False
+            if not _audit_matches(case["contract"]["steps"], trial.get("observations")):
+                return False
         seen.add(trial["run"])
     return True

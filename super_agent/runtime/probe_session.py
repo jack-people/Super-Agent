@@ -12,6 +12,7 @@ class StepProbes:
     scripts: dict = field(default_factory=dict)
     history: dict = field(default_factory=dict)
     counterexamples: set = field(default_factory=set)
+    recipes: dict = field(default_factory=dict)
     _book: str = ""
 
     def scripts_for(self, plan):
@@ -20,6 +21,7 @@ class StepProbes:
             self.scripts.clear()
             self.history.clear()
             self.counterexamples.clear()
+            self.recipes.clear()
             self._book = identity
         return self.scripts
 
@@ -41,6 +43,7 @@ class StepProbes:
 
         row = initial_result if initial_result is not None else run_fresh(code)
         stop = None
+        reconsider = False
         while row["status"] in ("failed", "zero_tests"):
             if (cancelled() or row.get("cleanup_failed") or row.get("contract_failure")
                     or plan.get("frozen") or case.get("frozen")
@@ -49,7 +52,7 @@ class StepProbes:
             identity = script_id(code)
             existing = next((d for d in history if d["snapshot_sha256"] == row["snapshot_sha256"]
                              and d["script_sha256"] == identity), None)
-            if existing:
+            if existing and not reconsider:
                 stop = existing["stop"]
                 row["failure_kind"] = existing["kind"]
                 break
@@ -73,8 +76,21 @@ class StepProbes:
                 patch = None
             history.append(diagnostic)
             if not patch:
+                # Reconsider a rejected proposal only if a safe repair domain
+                # actually exists. The original failed observation stays fixed.
+                evidence = row.get("target_evidence") or {}
+                if (diagnostic["stop"] in ("invalid_patch", "protected_check")
+                        and len(history) < MAX_DIAGNOSES and digest(plan) == self._book
+                        and (row["profile"] == "python_unittest" or
+                             isinstance(evidence, dict) and evidence.get("kind") == "missing")):
+                    diagnostic["reason"] = ("拒绝修改检查。只能修复已证明缺失的定位，保留原输入和断言。"
+                                            if row["profile"] == "dashboard_dom" else
+                                            "仅可修改准备阶段的字面量，保留输入、判断和真实结果。")
+                    reconsider = True
+                    continue
                 stop = diagnostic["stop"]
                 break
+            reconsider = False
             if cancelled() or digest(plan) != self._book:
                 stop = diagnostic["stop"] = "interrupted"
                 break
@@ -106,13 +122,32 @@ class StepProbes:
         if stop:
             row["repair_stop"] = stop
             row.setdefault("failure_kind", history[-1]["kind"] if stop not in ("limit", "interrupted") else "uncertain")
+        self.protect_counterexample(key, row)
+        return row
+
+    def protect_counterexample(self, key, row):
         scope = (key, row.get("snapshot_sha256"))
-        if row.get("contract_failure") and row.get("failure_kind") == "product":
+        if row.get("counterexample") or (row.get("contract_failure") and row.get("failure_kind") == "product"):
             self.counterexamples.add(scope)
-        elif row["status"] == "passed" and scope in self.counterexamples:
+        if scope in self.counterexamples:
+            row["counterexample"] = True
+        if row["status"] == "passed" and scope in self.counterexamples:
             row.update(status="not_verified", failure_kind="uncertain", repair_stop="conflict",
                        actual="同一交付快照已有独立检查反例，不能用后续通过覆盖")
-        return row
+
+    def restore(self, plan, row, snapshot):
+        """Carry only verified acquisition choices and negative evidence, never a pass."""
+        from ..application.acceptance_contract import CLAUSE_RUNNER
+        from ..application.execution_book import verified_contract
+        case = next((c for c in plan.get("cases", []) if c["id"] == row.get("case_id")), None)
+        if not case or row.get("snapshot_sha256") != snapshot:
+            return
+        self.scripts_for(plan)
+        self.protect_counterexample("case:" + case["id"], dict(row))
+        if ("mode" in case.get("contract", {}) and row.get("status") == "passed"
+                and verified_contract(plan, case, row, snapshot)):
+            trial = row["contract_evidence"]["trials"][-1]
+            self.recipes[(plan["version"], case["id"], snapshot, CLAUSE_RUNNER)] = trial["recipe"]
 
 
 def blocked_reason(transitions):

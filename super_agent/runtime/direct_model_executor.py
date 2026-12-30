@@ -2288,6 +2288,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if review and review.get("items"):
             from .acceptance import review_summary
             extra_meta["review_summary"] = review_summary(review)
+        elif stop_reason and report["context_step_transitions"]:
+            last = report["context_step_transitions"][-1].get("evidence", {})
+            if any(row.get("repair_stop") and row.get("status") != "passed"
+                   for row in last.get("case_results", [])):
+                extra_meta["verification_step"] = last.get("step_id")
         if "rsi" in self.config.consumer_jobs and (loop_error or completion_error):
             try:
                 from ..rsi.diagnostics import executor_signal

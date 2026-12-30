@@ -6,6 +6,52 @@ from pathlib import Path
 
 _ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 
+# The alternate collector returns exactly the same ordered native resource
+# names. Do not normalize arbitrary JS or turn requests into successful loads.
+_RESOURCE_READ = re.compile(
+    r"""(?:\(\s*\)\s*=>\s*)?(?:window\.)?performance\.getEntriesByType\(\s*['"]resource['"]\s*\)"""
+    r"""\s*\.map\(\s*\(?\s*([a-zA-Z_]\w*)\s*\)?\s*=>\s*\1\.name\s*\)\s*;?""")
+
+
+def resource_reads(source):
+    for node in ast.walk(ast.parse(source)):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "evaluate" and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "page" and len(node.args) == 1 and not node.keywords
+                and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                and _RESOURCE_READ.fullmatch(node.args[0].value.strip())):
+            yield node
+
+
+def native_resources(page):
+    session = page.context.new_cdp_session(page)
+    try:
+        frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+        world = session.send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "resource-timing"})
+        result = session.send("Runtime.evaluate", {
+            "expression": "performance.getEntriesByType('resource').map(e => e.name)",
+            "contextId": world["executionContextId"], "returnByValue": True,
+        })
+        return result["result"]["value"]
+    finally:
+        session.detach()
+
+
+def resource_channel_unavailable(context, origin):
+    """Calibrate on a known document. A product hiding its own evidence is not a tool fault."""
+    control = context.new_page()
+    try:
+        url = origin + "/calibration/"
+        control.route(url + "index.html", lambda route: route.fulfill(
+            content_type="text/html", body='<link rel="stylesheet" href="check.css">'))
+        control.route(url + "check.css", lambda route: route.fulfill(
+            content_type="text/css", body="body { color: black }"))
+        control.goto(url + "index.html", wait_until="load")
+        return (control.evaluate("performance.getEntriesByType('resource').length") == 0
+                and url + "check.css" in native_resources(control))
+    finally:
+        control.close()
+
 
 def _bindings(source):
     # A read-only observation. Never infer an input target, a nested scope,
@@ -134,7 +180,10 @@ def target_observer(page, events):
         sample()
         page.on("load", sample)
 
-    def diagnose(result):
+    def diagnose(result, *, resource_gap=False):
+        if (resource_gap and result.failures and not result.errors and not result.skipped
+                and len(list(resource_reads(source))) == 1 and native_resources(page)):
+            return dict(kind="resource_names", source=identity)
         if result.failures or not result.errors or result.skipped:
             return None
         errors = [s for _, s in result.errors]

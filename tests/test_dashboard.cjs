@@ -1366,6 +1366,28 @@ async function scenario(test, run) {
   });
 
   // 8. Review/delivery controls and pause/resume.
+  await scenario('blocked_step_snapshot', async () => {
+    const page = mountDashboard(true, {initialTasks:[{
+      id:'reviewed', actor:'local-user', project_id:'demo', thread_id:'one', title:'Review', status:'blocked',
+      result:JSON.stringify({snapshot_id:'snap-v2-example', snapshot_sha256:'snapshot-digest', mode:'direct_model',
+        block_reason:'required cases did not pass', rechecks:[{id:'first', digest:'snapshot-digest',
+          step_id:'S01', status:'step_passed', total:1, passed:1}]})
+    }]});
+    await page.settle();
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    await page.settle();
+    const body = page.elements.get('detail-body');
+    assert.ok(contains(body, '独立复验 · 本步骤通过，尚未完成交付 · 1/1 项通过'));
+    const button = body.querySelector('.delivery-actions').children[0];
+    assert.equal(button.textContent, '复验原快照');
+    page.confirm(true);
+    await button.click();
+    await page.settle();
+    assert.equal(page.posts.length, 1);
+    assert.equal(page.posts[0].payload.action, 'recheck');
+    assert.equal(page.posts[0].payload.digest, 'snapshot-digest');
+  });
+
   await scenario('snapshot_recheck', async () => {
     const page = mountDashboard(true, {initialTasks:[{
       id:'reviewed', actor:'local-user', project_id:'demo', thread_id:'one', title:'Review', status:'blocked',

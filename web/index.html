@@ -5298,7 +5298,9 @@ dialog::backdrop{background:#11131842}
   function recheckActions(container, task, result) {
     const runs = result?.rechecks || [];
     const last = runs.at(-1);
-    const eligible = task.status === 'blocked' && result?.block_reason === 'evaluator_review_failed' &&
+    const stepOnly = !!(result?.verification_step || last?.step_id ||
+      String(result?.block_reason || '').includes('required cases did not pass'));
+    const eligible = task.status === 'blocked' && (result?.block_reason === 'evaluator_review_failed' || stepOnly) &&
       result.mode === 'direct_model' && result.snapshot_id?.startsWith('snap-v2-') && task.project_id && result.snapshot_sha256;
     const failures = result?.review_summary?.failures || [];
     const recovery = result?.review_summary?.automation;
@@ -5306,7 +5308,8 @@ dialog::backdrop{background:#11131842}
     if (!last && !eligible && !failures.length && !rounds.length) return;
     const active = last?.status === 'running' && Date.now() - Date.parse(last.heartbeat) < 600000;
     const labels = {product:'产品缺陷', test_script:'验收脚本缺陷', environment:'验收环境异常', uncertain:'证据不足'};
-    const states = {approved:'通过', rejected:'未通过', unavailable:'未完成', interrupted:'已中断', running:'进行中'};
+    const states = {approved:'通过', rejected:'未通过', unavailable:'未完成', interrupted:'已中断', running:'进行中',
+      step_passed:'本步骤通过，尚未完成交付', step_failed:'本步骤未通过'};
     const section = node('section', undefined, 'result-block');
     const open = new Set(Array.from($('detail-body').querySelectorAll('.recheck-details'))
       .filter(d => d.open).map(d => d.reviewKey));
@@ -5350,15 +5353,18 @@ dialog::backdrop{background:#11131842}
       const history = disclosure('history');
       history.append(node('summary', '复验记录（' + runs.length + '）'));
       for (const run of runs.slice().reverse()) history.append(node('p', date(run.started_at) + ' · ' +
-        (run === last ? outcome : states[run.status]) + (run.passed == null ? '' : ' · ' + run.passed + '/' + run.total) +
+        (run.step_id ? run.step_id + ' · ' : '') + (run === last ? outcome : states[run.status]) +
+        (run.passed == null ? '' : ' · ' + run.passed + '/' + run.total) +
         ' · 快照 ' + run.digest.slice(0, 12), 'review-note'));
       section.append(history);
     }
     if (eligible) {
       const bar = node('div', undefined, 'delivery-actions');
-      const button = reviewButton(active ? '复验进行中…' : '重新验收', async () => {
-        if (button.disabled || state.selectedId !== task.id || !confirm(
-          '对本轮封存快照重新验收？会消耗验收模型额度，保留原文件和历史记录。通过后仍由你确认验收。')) return;
+      if (stepOnly) section.append(node('p', '仅复验被阻断的步骤，保留原执行书、文件及失败记录。通过后仍需完成其余步骤。', 'review-note'));
+      const button = reviewButton(active ? '复验进行中…' : stepOnly ? '复验原快照' : '重新验收', async () => {
+        const question = stepOnly ? '使用原执行书复验被阻断的步骤？会消耗验收模型额度，不启动开发或放行交付。' :
+          '对本轮封存快照重新验收？会消耗验收模型额度，保留原文件和历史记录。通过后仍由你确认验收。';
+        if (button.disabled || state.selectedId !== task.id || !confirm(question)) return;
         button.disabled = true;
         try {
           await deliveryRequest({id:task.id, digest:result.snapshot_sha256}, 'recheck', {previous:last?.id || ''});

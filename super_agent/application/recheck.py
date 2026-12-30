@@ -22,7 +22,62 @@ from ..runtime.worker_checks import basic_checks
 from ..runtime.workspace_binding import resolve_task_binding
 from ..runtime.workspace_snapshot import safe_relative_posix_path
 from ..tools.cli.testing import snapshot
-from . import requirements
+from . import execution_book as book, requirements
+
+
+def blocked_step(report, plan, identity):
+    """Only the failed step sealed with this report. Never authorize final delivery."""
+    transitions = report.get("context_step_transitions") or []
+    last = transitions[-1] if transitions else {}
+    gate = report.get("final_gate") or {}
+    evidence, outcome = last.get("evidence") or {}, last.get("finalized") or {}
+    step = book.step_by_id(plan, evidence.get("step_id"))
+    rows = evidence.get("case_results") or []
+    if (not step or plan.get("schema_version") != 2 or plan.get("frozen")
+            or report.get("evaluator_review") or gate.get("ok") is not False
+            or outcome.get("ok") is not False or outcome.get("step_id") != step["id"]
+            or evidence.get("task_id") != report.get("task_id")
+            or evidence.get("snapshot_sha256") != identity
+            or sorted(r.get("case_id", "") for r in rows) != sorted(step["case_ids"])
+            or any(r.get("snapshot_sha256") != identity or r.get("frozen") for r in rows)
+            or any(c.get("frozen") for c in book.cases_for(plan, step["case_ids"]))
+            or not any(r.get("profile") in ("dashboard_dom", "python_unittest")
+                       and r.get("status") != "passed" and r.get("repair_stop") for r in rows)):
+        raise UserError("仅允许复验与封存快照一致的被阻断验收步骤。")
+    return step, rows
+
+
+def replay_step(config, client, gateway, files, baseline, plan, report, cancelled, *, prior=None):
+    from ..runtime.probe_session import StepProbes
+    from ..runtime.step_verifier import verify_step_cases
+    identity = snapshot(files)
+    book.validate_plan(plan)
+    if report.get("acceptance_plan") != plan:
+        raise UserError("复验执行书不一致。")
+    step, original = blocked_step(report, plan, identity)
+    scope = StepProbes()
+    scripts = scope.scripts_for(plan)
+    previous = [r for t in report["context_step_transitions"][:-1]
+                for r in (t.get("evidence") or {}).get("case_results", [])
+                if r.get("case_id") in step["case_ids"] and r.get("snapshot_sha256") == identity]
+    for row in previous:
+        scope.restore(plan, row, identity)
+    for row in [*original, *(prior or [])]:
+        if row.get("snapshot_sha256") != identity or row.get("case_id") not in step["case_ids"]:
+            raise UserError("原用例与快照不匹配。")
+        key = "case:" + row["case_id"]
+        if row.get("test_code") and (key not in scripts or row["status"] == "passed"):
+            scripts[key] = row["test_code"]
+        scope.restore(plan, row, identity)
+    rows = verify_step_cases(config, client, gateway, files=files, baseline=baseline, plan=plan,
+                             step=step, permissions=GRANTS, cancelled=cancelled, step_probes=scope)
+    verified = book.verify_case_set(plan, step, identity, {"case_results": rows})
+    complete = bool(verified["required"] and verified["passed"] == verified["required"]
+                    and sorted(r.get("case_id", "") for r in rows) == sorted(verified["required"]))
+    return dict(approved=False, status="step_passed" if complete else "step_failed", plan=plan,
+                step_id=step["id"], snapshot_sha256=identity, checks=rows, items=[],
+                counts={"passed": len(verified["passed"])}, coverage=verified,
+                reason="仅复验被阻断步骤，不改变原任务或放行交付。")
 
 LEASE_SECONDS = 600
 GRANTS = ("workspace.read", "checks.run")
@@ -66,6 +121,12 @@ def _baseline(binding, git):
 def _approved(review, plan, identity):
     items = review.get("items", [])
     checks = review.get("checks", [])
+    if plan.get("cases"):
+        rows = [r for r in checks if r.get("case_id")]
+        ids = [c["id"] for c in plan["cases"]]
+        if (sorted(r["case_id"] for r in rows) != sorted(ids) or
+                book.verify_case_set(plan, {"case_ids": ids}, identity, {"case_results": rows})["passed"] != ids):
+            return False
     return (review.get("approved") is True and review.get("status") == "approved"
             and review.get("plan") == plan and review.get("snapshot_sha256") == identity
             and [i["id"] for i in items] == [i["id"] for i in plan["criteria"]]
@@ -91,7 +152,7 @@ class SnapshotRecheck:
         task, result, runnable = self.delivery._ticket(db, self.ticket, self.digest, recheck=True)
         if (not runnable or self.engine.config is not self.config or self.config.executor_mode != "direct_model"
                 or not self.config.executor_review_enabled or not set(GRANTS) <= set(self.config.verifier_permissions)
-                or result.get("mode") != "direct_model" or result.get("block_reason") != "evaluator_review_failed"
+                or result.get("mode") != "direct_model" or not result.get("block_reason")
                 or task["current_assignment_id"] or not task["workspace"]):
             raise UserError("仅允许对已结束开发、因验收被阻断且有检查权限的快照复验。")
         latest = db.execute(
@@ -109,8 +170,10 @@ class SnapshotRecheck:
         plan = requirements.approved(json.loads(row["plan_json"]).get("requirements")) if row else None
         if not plan or not plan.get("criteria") or not plan.get("allow_checks"):
             raise UserError("找不到可执行检查的已确认需求。")
+        self.step_only = result["block_reason"] != "evaluator_review_failed"
         key = (task["thread_id"], task["project_id"], task["binding_version"], task["base_commit"], task["attempt"],
-               result["snapshot_id"], result["snapshot_request_id"], result["sha256"], plan["version"])
+               result["snapshot_id"], result["snapshot_request_id"], result["sha256"], plan["version"],
+               result["block_reason"])
         if hasattr(self, "key") and self.key != key:
             raise UserError("复验期间任务、授权或需求已变化。")
         self.key = key
@@ -138,6 +201,14 @@ class SnapshotRecheck:
         report = json.loads(raw)
         previous = report.get("evaluator_review") or {}
         gate = report.get("final_gate") or {}
+        if self.step_only:
+            if (report.get("task_id") != self.ticket or report.get("attempt") != task["attempt"]
+                    or report.get("snapshot_id") != sid or report.get("snapshot_sha256") != self.digest
+                    or report.get("return_code") != 0 or report.get("acceptance_plan") != plan
+                    or report.get("stop_reason") != result["block_reason"]):
+                raise UserError("步骤复验的原始记录不一致。")
+            self.step, _ = blocked_step(report, plan, identity)
+            return files, identity, report
         if (report.get("task_id") != self.ticket or report.get("attempt") != task["attempt"]
                 or report.get("snapshot_id") != sid or report.get("snapshot_sha256") != self.digest
                 or report.get("return_code") != 0 or report.get("stop_reason") != "evaluator_review_failed"
@@ -149,7 +220,7 @@ class SnapshotRecheck:
 
     def _probes(self, directory, result, report):
         """Prefer previously corrected probes, but never reuse the old verdicts."""
-        original = report["evaluator_review"]
+        original = report.get("evaluator_review") or {}
         for run in reversed(result["rechecks"][:-1]):
             if not run.get("sha256") or run.get("digest") != self.digest:
                 continue
@@ -160,6 +231,15 @@ class SnapshotRecheck:
             if hashlib.sha256(raw).hexdigest() != run["sha256"]:
                 raise UserError("历史复验报告校验失败。")
             prior = json.loads(raw)
+            if self.step_only:
+                if (prior.get("task_id") != self.ticket or prior.get("run_id") != run["id"]
+                        or prior.get("original_report_sha256") != result["sha256"]
+                        or prior.get("step_id") != self.step["id"] or prior.get("plan") != report["acceptance_plan"]
+                        or prior.get("snapshot_sha256") != report["context_step_transitions"][-1]["evidence"]["snapshot_sha256"]):
+                    raise UserError("历史步骤复验不匹配。")
+                if prior.get("stage") == "startup":
+                    continue
+                return prior
             if (prior.get("task_id") == self.ticket and prior.get("run_id") == run["id"]
                     and prior.get("original_report_sha256") == result["sha256"]
                     and prior.get("plan") == original["plan"]
@@ -193,6 +273,8 @@ class SnapshotRecheck:
                 last.update(status="interrupted", finished_at=stamp)
             history.append(dict(id=self.run_id, status="running", digest=self.digest, version=plan["version"],
                                 started_at=stamp, heartbeat=stamp, total=len(plan["criteria"])))
+            if self.step_only:
+                history[-1].update(step_id=self.step["id"], total=len(self.step["case_ids"]))
             self._save(db, result)
             self.store.log(db, self.ticket, "独立复验开始，仅验收已封存快照 " + self.digest)
         try:
@@ -233,7 +315,8 @@ class SnapshotRecheck:
             logging.warning("Snapshot recheck %s stopped (%s)", self.run_id, type(exc).__name__)
             self._interrupt()
             return
-        self.engine._publish_finish(self.ticket, status)
+        if not self.step_only:
+            self.engine._publish_finish(self.ticket, status)
 
     def _run(self):
         with self.store.tx(write=False) as db:
@@ -249,7 +332,19 @@ class SnapshotRecheck:
         journal.note("verification.recheck", {"run_id": self.run_id, "snapshot_sha256": identity})
         basic = basic_checks(self.config, executor.client, files, baseline, GRANTS, self._cancelled)
         failed = [c for c in basic if c["status"] != "passed"]
-        if failed:
+        if self.step_only and failed:
+            review = dict(approved=False, status="step_failed", step_id=self.step["id"], plan=plan,
+                          snapshot_sha256=identity, items=[], checks=[], stage="startup",
+                          reason="基础检查未通过，未继续运行步骤验收。")
+        elif self.step_only:
+            from ..adapters.models import HttpJsonModelGateway
+            config = replace(self.config, executor_task_tokens=task_token_limit(directory, self.config.executor_task_tokens))
+            with models.model_session(directory, config, self.ticket, deadline=self.deadline,
+                                      ledger=executor.ledger, cancelled=self._cancelled):
+                review = replay_step(config, executor.client, models.gateway(config, "step_verifier", HttpJsonModelGateway),
+                                     files, baseline, plan, report, self._cancelled,
+                                     prior=self._probes(directory, result, report).get("checks"))
+        elif failed:
             review = dict(approved=False, status="unavailable", stage="startup", plan=plan,
                           snapshot_sha256=identity, items=[], checks=basic, reason="基础检查未通过")
         else:
@@ -286,6 +381,16 @@ class SnapshotRecheck:
             last.update(status=review["status"], finished_at=stamp, sha256=sha,
                         passed=review.get("counts", {}).get("passed", 0),
                         repaired=[p["id"] for p in review.get("probe_repairs", [])])
+            if self.step_only:
+                if approved or review.get("step_id") != self.step["id"]:
+                    raise UserError("步骤复验不得改变交付状态。")
+                last["repaired"] = [r["case_id"] for r in review["checks"] if r["status"] == "passed" and (
+                    r.get("correction") or len(r.get("contract_evidence", {}).get("attempts", [])) > 1)]
+                db.execute("INSERT INTO artifacts(id,ticket_id,assignment_id,uri,sha256,kind,created_at) "
+                           "VALUES(?,?,NULL,?,?,?,?)", (self.run_id, self.ticket, str(path), sha, "verification-report", stamp))
+                self._save(db, result)
+                self.store.log(db, self.ticket, f"原快照 {self.step['id']} 复验 {last['passed']}/{last['total']}，保持阻断。")
+                return "blocked"
             result["review_summary"] = review_summary(review)
             for check in failed:
                 product = check["status"] == "failed" and check["profile"] in ("python_compile", "node_syntax")

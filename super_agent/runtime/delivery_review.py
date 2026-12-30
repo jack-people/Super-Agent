@@ -487,6 +487,9 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         # The final inspector needs the same markup as the generator, including inline scripts.
         previews["index.html"] = case_previews["index.html"]
 
+    from .probe_session import StepProbes
+    observations = step_probes or StepProbes()
+
     def run(probes, only=None, prior=None):
         records = _checks(client, config, files, changed, removed, cancelled, plan, grants, generator,
                           case_previews, baseline=baseline, workflow=task.get("workflow"), probes=probes,
@@ -497,6 +500,8 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
             from ..application.execution_book import verified_contract
             verifier = case_verifier or verify_step_cases
             options = {} if case_verifier else {"probes": probes}
+            if not case_verifier and any("contract" in c for c in plan.get("cases", [])):
+                options["observation_scope"] = observations
             rows = verifier(config, client, gateway, files=files, baseline=baseline, plan=plan,
                             step={"id": "FINAL", "case_ids": ids, "artifacts": sorted(files)},
                             permissions=permissions, cancelled=cancelled, **options)
@@ -521,6 +526,8 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
             raise ValueError("stale review source")
         # Only verifier-owned code can travel to a revised snapshot. Never reuse a prior verdict.
         for check in source.get("checks", []):
+            if check.get("case_id") and source["snapshot_sha256"] == result["snapshot_sha256"]:
+                observations.restore(plan, check, result["snapshot_sha256"])
             if (check.get("version") == plan["version"] and check.get("snapshot_sha256") == source.get("snapshot_sha256")
                     and isinstance(check.get("test_code"), str) and len(check["test_code"]) <= 12000):
                 probes[check_key(check)] = check["test_code"]

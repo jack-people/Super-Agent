@@ -63,6 +63,9 @@ def plan_digest(plan: dict[str, Any]) -> str:
     """Digest over every normalized field except the version itself."""
     body = {key: value for key, value in plan.items() if key != "version"}
     # Older workers must reject a book that requires a runner they lack.
+    if any(isinstance(c, dict) and isinstance(c.get("contract"), dict)
+           and "mode" in c["contract"] for c in body.get("cases", [])):
+        return digest([contracts.CLAUSE_RUNNER, body])
     if any(isinstance(c, dict) and "contract" in c for c in body.get("cases", [])):
         return digest([contracts.RUNNER, body])
     return digest(body)
@@ -274,6 +277,10 @@ def normalize(data: Any, number: int, event_id: str) -> dict[str, Any]:
         })
         if "contract" in raw:
             case_entries[-1]["contract"] = _validated_contract(raw, path)
+            try:
+                contracts.check_coverage(case_entries[-1])
+            except ValueError as exc:
+                raise ExecutionBookError(f"{path}.contract: {exc}") from exc
     _unique([entry["temp"] for entry in case_entries], "cases")
     criterion_temps = {entry["temp"] for entry in criterion_entries}
     for entry in case_entries:
@@ -328,6 +335,7 @@ def normalize(data: Any, number: int, event_id: str) -> dict[str, Any]:
     plan["cases"] = [{
         "id": case_map[entry["temp"]], "criterion": criterion_map[entry["criterion"]],
         "preconditions": entry["preconditions"], "actions": entry["actions"],
+        "verification": contracts.verification(entry),
         "expected": entry["expected"], "evidence": entry["evidence"], "profile": entry["profile"],
         **({"contract": entry["contract"]} if "contract" in entry else {}),
     } for entry in case_entries]
@@ -425,6 +433,13 @@ def validate_plan(plan: Any) -> dict[str, Any]:
                 raise ExecutionBookError(f"cases.{case.get('id')}.{key}: 缺失")
         if "contract" in case:
             _validated_contract(case, f"cases.{case['id']}")
+        if "verification" in case or "mode" in case.get("contract", {}):
+            if case.get("verification") != contracts.verification(case):
+                raise ExecutionBookError("用例的取证范围与确认条件不一致")
+            try:
+                contracts.check_coverage(case)
+            except ValueError as exc:
+                raise ExecutionBookError(str(exc)) from exc
         covered_ac.add(case["criterion"])
     for ac_id in ac_ids:
         if ac_id not in covered_ac:
@@ -551,11 +566,18 @@ def render(plan: dict[str, Any]) -> str:
         lines.append(f"| {case['id']} | {case['criterion']} | {_cell(operation)} | "
                      f"{_cell(case['expected'])} | {_cell(case['evidence'])} | {case['profile']} |")
     for case in plan["cases"]:
+        if "verification" in case:
+            mode = {"review": "原用例与独立评审", "supplement": "独立检查及原用例评审",
+                    "complete": "逐项独立判定，交付时复核原文"}[case["verification"]]
+            lines.extend(["", f"**{case['id']} 取证方式**　{mode}"])
         if "contract" in case:
             contract = case["contract"]
             lines.extend(["", f"### {case['id']} 独立检查（每组重复 {contract['repeat']} 次）", ""])
+            for ref, obj in contract.get("subjects", {}).items():
+                lines.append(f"- {ref}　{_cell(obj['role'])}，可访问名称为 {_cell(obj['name'])}")
             for index, step in enumerate(contract["steps"], 1):
-                operation_name = f"动作 {step['action']}" if step["action"] else "前置观察"
+                operation_name = (f"动作 {step['action']}（{_cell(case['actions'][step['action'] - 1])}）"
+                                  if step["action"] else "前置观察")
                 fields = json.dumps({k: v for k, v in step.items() if k != "action"}, ensure_ascii=False)
                 lines.append(f"{index}. {operation_name}　{_cell(fields)}")
     lines.append("")

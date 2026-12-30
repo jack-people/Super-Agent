@@ -1,4 +1,5 @@
 """Standalone program for the offline browser image. No host-side Playwright dependency."""
+import base64
 import io
 import json
 import mimetypes
@@ -82,13 +83,57 @@ def track_assertions(test, observed):
             setattr(test, name, counted(getattr(test, name)))
 
 
-def contract_trace(page, details):
+class ObservationGap(Exception):
+    """Acquisition problem. Never use this for an observed value mismatch."""
+
+
+def contract_field(page, ref, subjects, recipe):
+    if not ref.startswith("@"):
+        return page.locator(ref)
+    spec = subjects[ref]
+    exact = page.get_by_role(spec["role"], name=spec["name"], exact=True)
+    if exact.count() != 1 or not exact.is_visible():
+        raise ObservationGap(f"{ref} has no unique visible role and name")
+    hint = recipe["bindings"][ref]
+    if hint == "role":
+        return exact
+    # A narrower binding must still denote the independently identified object.
+    candidate = page.locator(hint)
+    if candidate.count() != 1 or candidate.and_(exact).count() != 1:
+        raise ObservationGap(f"{ref} binding conflicts with approved identity")
+    return candidate.and_(exact)
+
+
+def contract_trace(page, details, audit, values):
     """Execute approved operations without importing any generated test code."""
-    values = []
+    request = json.loads(sys.argv[3])
+    extended = isinstance(request, dict)
+    steps = request["steps"] if extended else request
+    subjects = request["subjects"] if extended else {}
+    recipe = request["recipe"] if extended else {}
     started = None
-    for step in json.loads(sys.argv[3]):
+    for index, step in enumerate(steps):
         op = step["op"]
-        field = page.locator(step["target"]) if "target" in step else None
+        field = contract_field(page, step["target"], subjects, recipe) if "target" in step else None
+        if op in ("no_external", "no_errors"):
+            values.append(None)  # closed after the last operation
+            continue
+        if op == "screenshot":
+            data = page.screenshot(type="jpeg", quality=75, timeout=5000)
+            audit["screens"][str(index)] = base64.b64encode(data).decode("ascii")
+            values.append(True)
+            continue
+        if op == "loaded":
+            path = step["path"]
+            ok = path in audit["loaded"]
+            if ok and recipe["resources"] == "timeline":
+                present = page.evaluate("""path => performance.getEntriesByType('resource')
+                    .some(e => new URL(e.name).origin === location.origin &&
+                               new URL(e.name).pathname === path)""", path)
+                if not present:
+                    raise ObservationGap("Resource timeline unavailable despite successful response")
+            values.append(ok)
+            continue
         if op == "count":
             values.append(field.count())
             continue
@@ -105,6 +150,14 @@ def contract_trace(page, details):
                      field.is_visible() if op == "visible" else field.inner_text())
             values.append(float(value) if op == "number" else value)
             continue
+        address = None
+        if field is not None and step["target"].startswith("@"):
+            address = field.evaluate("""el => {
+                const path = [];
+                for (let n = el; n && n.parentNode; n = n.parentElement)
+                    path.unshift(Array.from(n.parentNode.children).indexOf(n));
+                return path.join('/');
+            }""")
         start = len(details)
         started = time.monotonic_ns()
         if op == "click":
@@ -120,12 +173,27 @@ def contract_trace(page, details):
             raise ValueError("unknown operation")
         page.evaluate("0")
         matching = [d for d in details[start:] if d[0] == event]
-        if not matching or (field is not None and step["target"][1:] not in matching[0][1]):
+        if len(matching) != 1:
             raise ValueError("missing trusted input")
+        if address is not None:
+            if address not in matching[0][5]:
+                raise ValueError("wrong input identity")
+            matching[0][1] = [step["target"][1:]]
+        elif field is not None and step["target"][1:] not in matching[0][1]:
+            raise ValueError("wrong input target")
         if field is not None and op == "fill" and field.input_value() != step["input"]:
             raise ValueError("wrong input")
-        values.append(matching[0])
-    return values
+        values.append(matching[0][:5])
+    if not extended:
+        return values
+    page.screenshot(timeout=5000)
+    for i, step in enumerate(steps):
+        if step["op"] == "no_external":
+            values[i] = not audit["external"]
+        if step["op"] == "no_errors":
+            values[i] = not audit["errors"]
+    audit["complete"] = True
+    return dict(values=values, observations=audit)
 
 
 def exercise(context, entry, mode):
@@ -134,9 +202,39 @@ def exercise(context, entry, mode):
     details = []
     scripts = set()
     context.route("**/*", serve)
-    context.route_web_socket("**/*", lambda socket: socket.close())
+    audit = dict(external=0, errors=0, loaded=[], requests=[], screens={})
+
+    def track(url):
+        parsed = urlsplit(url)
+        local = f"{parsed.scheme}://{parsed.netloc}" == ORIGIN
+        if not local:
+            audit["external"] += 1
+        if len(audit["requests"]) < 128:
+            audit["requests"].append(parsed.path[:160] if local else "<external>")
+
+    def socket_request(socket):
+        track(socket.url)
+        socket.close()
+
+    context.route_web_socket("**/*", socket_request)
+    if mode == "contract":
+        context.on("request", lambda req: track(req.url))
+        def console(msg):
+            if msg.type == "error":
+                audit["errors"] += 1
+        context.on("console", console)
     context.set_default_timeout(5000)
     context.on("weberror", lambda error: problems.append("pageerror: " + str(error.error)[:200]))
+
+    def finished(request):
+        response = request.response()
+        if response and response.ok and response.url.startswith(ORIGIN + "/"):
+            path = urlsplit(response.url).path
+            if path not in audit["loaded"] and len(audit["loaded"]) < 256 and len(path) <= 512:
+                audit["loaded"].append(path)
+
+    if mode == "contract":
+        context.on("requestfinished", finished)
 
     def check_asset(response):
         if response.status >= 400 and response.request.resource_type in ("document", "script", "stylesheet"):
@@ -162,21 +260,29 @@ def exercise(context, entry, mode):
         session.on("Runtime.bindingCalled", record)
         session.send("Page.addScriptToEvaluateOnNewDocument", {
             "worldName": "verifier",
-            "source": """for (const type of ['click','keydown','keyup','input','pointerdown','touchstart','wheel'])
+            "source": """function position(el) {
+                const path = [];
+                for (let n = el; n && n.parentNode; n = n.parentElement)
+                    path.unshift(Array.from(n.parentNode.children).indexOf(n));
+                return path.join('/');
+            }
+            for (const type of ['click','keydown','keyup','input','pointerdown','touchstart','wheel'])
                 addEventListener(type, e => { if(e.isTrusted) recordInput(JSON.stringify(
                     [type, e.composedPath().map(n => n.id).filter(Boolean), e.key || '',
-                     !!e.repeat, performance.now()])); }, true);""",
+                     !!e.repeat, performance.now(), e.composedPath().filter(n => n instanceof Element)
+                         .map(position)])); }, true);""",
         })
     def load_entry():
         page.goto(ORIGIN + "/" + quote(entry), wait_until="load", timeout=15000)
         page.evaluate("document.fonts.ready.then(() => true)")
 
     virtual_time = False
+    resource_gap = False
 
     def use_virtual_time():
         # Install before the new document schedules any timers. Keep the same
         # isolated origin, trusted input observer and error reporting.
-        nonlocal virtual_time
+        nonlocal virtual_time, resource_gap
         if virtual_time or events:
             raise RuntimeError("Choose virtual time once, before any test input")
         virtual_time = True
@@ -186,13 +292,21 @@ def exercise(context, entry, mode):
         page.clock.install(time=start)
         context.add_init_script(_RESTORE_RESOURCES)
         page.clock.pause_at(start + timedelta(seconds=5))
+        if needs_resources:
+            resource_gap = resource_channel_unavailable(context, ORIGIN)
         load_entry()
         print("Verifier clock paused before entry load", file=sys.stderr)
         return page.clock
 
     load_entry()
     if mode == "contract":
-        values = contract_trace(page, details)
+        prefix = []
+        try:
+            values = contract_trace(page, details, audit, prefix)
+        except ObservationGap as exc:
+            audit["errors"] += len(problems)
+            print(json.dumps(dict(gap=str(exc), prefix=prefix, observations=audit), allow_nan=False))
+            return 0
         if problems:
             return 1
         print(json.dumps(values, allow_nan=False))
@@ -204,7 +318,14 @@ def exercise(context, entry, mode):
         return 0
 
     import runpy
+    source = Path("_sa_independent_case.py").read_text(encoding="utf-8")
+    needs_resources = bool(list(resource_reads(source))) or "self.resource_names(" in source
     diagnose, bind_role, pending_reads = target_observer(page, events)
+    def names():
+        native = native_resources(page)
+        if not resource_gap and native != page.evaluate("performance.getEntriesByType('resource').map(e => e.name)"):
+            raise RuntimeError("Unverified observation identity: resource records disagree")
+        return native
     definitions = runpy.run_path("_sa_independent_case.py")
     suite = unittest.TestSuite()
     observed = set()
@@ -214,6 +335,7 @@ def exercise(context, entry, mode):
                 test.page = page
                 test.use_virtual_time = use_virtual_time
                 test.observed_role = bind_role
+                test.resource_names = names
                 track_assertions(test, observed)
                 suite.addTest(test)
     report = io.StringIO()
@@ -222,7 +344,7 @@ def exercise(context, entry, mode):
     print(report.getvalue(), file=sys.stderr)
     if not result.wasSuccessful() and not problems:
         try:
-            proof = diagnose(result)
+            proof = diagnose(result, resource_gap=resource_gap)
             if proof:
                 print("SA_TARGET " + json.dumps(proof), file=sys.stderr)
         except Exception:

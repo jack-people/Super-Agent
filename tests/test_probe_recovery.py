@@ -54,6 +54,17 @@ class ProbeRecoveryTests(TestCase):
         self.assertEqual(history[0]["replacement_sha256"], history[1]["script_sha256"])
         self.assertNotIn("test_code", str(history))
 
+    def test_rejected_verdict_edit_can_be_followed_by_a_proven_binding(self):
+        source = CODE.replace("#up", "#old", 1)
+        self.gateway.complete_text.side_effect = [
+            json.dumps(dict(code=source)), change("110", "1"), change("#old", "#up")]
+        self.client.run_command.side_effect = [missing_id(source, "old"), SUCCESS]
+        row = self.check()
+        self.assertEqual(row["status"], "passed", row)
+        self.assertEqual(row["test_code"], CODE)
+        self.assertEqual(len(row["diagnostics"]), 2)
+        self.assertEqual(self.client.run_command.call_count, 2)
+
     def test_python_step_repair_and_product_attribution(self):
         self.plan["cases"][0]["profile"] = "python_unittest"
         source = ("import unittest\nclass Test(unittest.TestCase):\n"

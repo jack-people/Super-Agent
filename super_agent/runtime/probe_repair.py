@@ -148,9 +148,16 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
     if browser and record.get("status") == "failed":
         fixed = observed_repair(record)
         if fixed and len(fixed) <= _MAX_CODE and script_id(fixed) not in previous:
+            if record["target_evidence"]["kind"] == "resource_names" and re.search(
+                    r"getEntriesBy(?:Type|Name)|resource\s*timing|资源计时|资源时间线",
+                    json.dumps(criterion, ensure_ascii=False), re.I):
+                info.update(kind="environment", stop="environment", reason="原条款指定了资源计时接口，不能换源。")
+                return None
             reason = ("初始化后只有同名目标发生变化，复测须在同页真实输入后再次核实该目标。"
                       if record["target_evidence"].get("before_input") else
                       "运行器已验证同名观察目标唯一且独立变化，复测时逐次核实身份。")
+            if record["target_evidence"]["kind"] == "resource_names":
+                reason = "独立校准确认资源查询不可用，在隔离环境读取同一文档的原生资源时间线。"
             info.update(kind="test_script", stop="repaired", reason=reason)
             return fixed, info["reason"]
         if ("strict mode violation" in record.get("exception", "")
@@ -195,6 +202,7 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
                    "product result is a product failure. Never patch the page, skip an action, or launch a browser."
                    + TIMING_GUIDANCE)
     body = json.dumps(dict(criterion=criterion, report=plan, files=previews,
+                           observation=record.get("target_evidence"),
                            max_growth=_MAX_CODE - len(record["test_code"]),
                            code=excerpt(record["test_code"], _MAX_CODE), output=record["output"],
                            previous_diagnostic=excerpt(history, 1200)), ensure_ascii=False)

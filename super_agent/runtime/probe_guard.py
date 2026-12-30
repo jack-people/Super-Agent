@@ -26,11 +26,18 @@ def _name(node):
 
 def observed_repair(record):
     """The host constructs this single replacement. No model code is spliced in."""
-    from .browser_targets import _bindings
+    from .browser_targets import _bindings, resource_reads
     proof = record.get("target_evidence")
     source = record["test_code"]
-    if (not isinstance(proof, dict) or proof.get("kind") != "role"
+    if (not isinstance(proof, dict) or proof.get("kind") not in ("role", "resource_names")
             or proof.get("source") != hashlib.sha256(source.encode()).hexdigest()):
+        return None
+    if proof["kind"] == "resource_names":
+        reads = list(resource_reads(source))
+        if len(reads) == 1:
+            original = ast.get_source_segment(source, reads[0])
+            if original and source.count(original) == 1:
+                return source.replace(original, "self.resource_names()", 1)
         return None
     for name, role, _, call in _bindings(source):
         if name != proof.get("name") or role != proof.get("role"):
