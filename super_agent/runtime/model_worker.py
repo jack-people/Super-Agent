@@ -468,7 +468,11 @@ def run_tool_loop(
             if live_state and live_state() != authority:
                 continue
             mark_timing("model_request")
-            reply = capture.invoke('executor', client.complete, request_messages, request_tools, **({"budget": budget} if budget else {}))
+            turn = prior_calls + steps + 1
+            step = (str((context_manager.state.current_step or {}).get("id") or "S1")
+                    if context_manager and not summary_only else None)
+            reply = capture.invoke('executor', client.complete, request_messages, request_tools,
+                                   worker_turn=(turn, step, summary_only), **({"budget": budget} if budget else {}))
             mark_timing("model_response")
         except (ModelOutputTruncated, InvalidToolArguments) as exc:
             malformed = isinstance(exc, InvalidToolArguments)

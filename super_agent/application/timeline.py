@@ -14,6 +14,10 @@ from ..infrastructure.journal import label
 from .router import Router
 
 
+def is_step_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"(?:S|repair-)[0-9]{1,4}(?:\.[0-9]{1,4}){0,4}", value))
+
+
 @dataclass(frozen=True)
 class Viewer:
     actor: str
@@ -149,6 +153,31 @@ def _filter(viewer, project, field, target):
     return where, params
 
 
+def _focus(db, where, params, field, target, identity):
+    # A trace can contain many executor and verifier calls. Follow only the
+    # selected root, its own tools, their attempts/dispatches and results.
+    root = db.execute(
+        "SELECT e.trace_id,e.source FROM interaction_events e WHERE " + where +
+        f" AND e.{field}=? AND e.interaction_id=? AND e.kind IN ('model.started','tool.proposed')",
+        [*params, target, identity]).fetchone()
+    if not root:
+        raise KeyError
+    where += f""" AND e.{field}=? AND e.trace_id=? AND e.source=? AND e.interaction_id IN (
+        WITH roots AS (
+            SELECT interaction_id FROM interaction_events WHERE interaction_id=?
+            UNION ALL
+            SELECT t.interaction_id FROM interaction_events x JOIN tool_calls t ON t.interaction_id=x.interaction_id
+            JOIN model_calls m ON m.call_id=t.call_id WHERE m.interaction_id=? AND x.trace_id=?
+        ), children AS (
+            SELECT r.origin_id AS interaction_id FROM event_relations r JOIN roots p ON p.interaction_id=r.target_id
+            WHERE r.relation IN ('attempt','execution','dispatch','result')
+        )
+        SELECT interaction_id FROM roots UNION ALL SELECT interaction_id FROM children
+        UNION ALL SELECT r.origin_id FROM event_relations r JOIN children c ON c.interaction_id=r.target_id
+        WHERE r.relation='result')"""
+    return where, [*params, target, root["trace_id"], root["source"], identity, identity, root["trace_id"]]
+
+
 def _usage(db, where, params):
     rows = db.execute(
         "SELECT c.model_role,c.legacy_role,c.operation,COUNT(DISTINCT c.call_id) AS requests,COUNT(a.attempt_id) AS attempts,"
@@ -223,8 +252,78 @@ def _body(db, where, params, identity):
     return {"interaction_id": identity, "content_state": state, "body": data}
 
 
+def worker_metadata(db, rows):
+    """Project only bounded, machine-generated counters from authorized journal rows."""
+    ids = {r["interaction_id"] for r in rows if r["kind"] in ("model.started", "step.passed", "step.rejected")}
+    result = {}
+    if not ids:
+        return result
+    for row in db.execute(
+            "SELECT c.interaction_id,c.digest,b.body FROM interaction_contents c JOIN interaction_bodies b "
+            "ON b.content_ref=c.content_ref AND b.version=c.version WHERE c.visibility='restricted' "
+            "AND c.retention_class='interaction' AND c.redaction_state='clean' AND c.size_bytes<=2048 "
+            "AND (c.expires_at IS NULL OR c.expires_at>?) AND c.version=(SELECT MAX(v.version) "
+            "FROM interaction_contents v WHERE v.interaction_id=c.interaction_id) "
+            "AND c.interaction_id IN (" + ",".join("?" for _ in ids) + ")", [now(), *ids]):
+        if hashlib.sha256(row["body"].encode()).hexdigest() != row["digest"]:
+            continue
+        try:
+            data = json.loads(row["body"])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        entry = result[row["interaction_id"]] = {}
+        if type(data.get("turn")) is int and 1 <= data["turn"] <= 10**7:
+            entry["turn"] = data["turn"]
+        if data.get("summary_only") is True:
+            entry["summary_only"] = True
+        if is_step_id(data.get("step_id")):
+            entry["step_id"] = data["step_id"]
+    return result
+
+
+def _actions(db, items):
+    # Resolve child events on this page only. A transport result and a registry
+    # return are two edges away from the model request / tool proposal.
+    ids = [key for key, item in items.items() if item["kind"].startswith(("model.", "attempt.", "tool."))]
+    if not ids:
+        return
+    for row in db.execute("""
+        SELECT e.interaction_id,m.model_role,m.legacy_role,m.operation,t.tool_name,t.step_id,
+               a.attempt_no,a.elapsed_ms,u.input_tokens,u.output_tokens
+        FROM interaction_events e
+        LEFT JOIN event_relations r ON r.origin_id=e.interaction_id
+            AND r.relation IN ('attempt','execution','dispatch','result')
+        LEFT JOIN event_relations p ON p.origin_id=r.target_id AND p.relation IN ('attempt','dispatch')
+        JOIN interaction_events root ON root.interaction_id=COALESCE(p.target_id,r.target_id,e.interaction_id)
+            AND root.trace_id=e.trace_id AND root.source=e.source AND root.owner_id=e.owner_id
+            AND root.repository=e.repository AND COALESCE(root.project_id,'')=COALESCE(e.project_id,'')
+            AND COALESCE(root.task_id,'')=COALESCE(e.task_id,'')
+            AND (root.principal_id IS NULL OR root.principal_id=e.owner_id)
+        LEFT JOIN model_calls m ON m.interaction_id=root.interaction_id
+        LEFT JOIN tool_calls t ON t.interaction_id=root.interaction_id
+        LEFT JOIN model_call_attempts a ON a.call_id=m.call_id AND substr(e.kind,1,8)='attempt.'
+            AND a.attempt_id=substr(e.source_key,length(e.kind)+2)
+        LEFT JOIN model_usage u ON u.attempt_id=a.attempt_id
+        WHERE e.interaction_id IN (""" + ",".join("?" for _ in ids) + ")", ids):
+        entry = items[row["interaction_id"]]
+        if row["model_role"]:
+            entry.update(model_role=label(row["model_role"]), role=label(row["legacy_role"] or row["model_role"]),
+                         operation=label(row["operation"]))
+        if row["tool_name"]:
+            entry["tool"] = label(row["tool_name"])
+            if is_step_id(row["step_id"]):
+                entry["step_id"] = row["step_id"]
+        if row["attempt_no"]:
+            entry["attempt"] = row["attempt_no"]
+            if entry["kind"] != "attempt.started":
+                entry.update(elapsed_ms=row["elapsed_ms"], inputs=row["input_tokens"], outputs=row["output_tokens"])
+
+
 def _items(db, rows, viewer, project):
     items = {}
+    worker = worker_metadata(db, rows)
     for row in rows:
         identity = row["interaction_id"]
         items[identity] = {
@@ -233,9 +332,11 @@ def _items(db, rows, viewer, project):
             "model_role": label(row["model_role"]),
             "operation": label(row["operation"]), "tool": label(row["tool_name"]),
             "status": label(row["model_status"] or row["tool_status"]), "memories": [],
+            **worker.get(identity, {}),
             **{name: row[name] for name in ("task_id", "receipt_id", "thread_id") if row[name]},
         }
     if items:
+        _actions(db, items)
         marks = ",".join("?" for _ in items)
         for evidence in db.execute(
                 "SELECT me.interaction_id,me.entry_id,me.status,me.revision,m.status AS current_status "
@@ -249,16 +350,19 @@ def _items(db, rows, viewer, project):
     return list(items.values())
 
 
-def _page(db, viewer, projection, sign, field, target, limit, cursor, identity):
+def _page(db, viewer, projection, sign, field, target, limit, cursor, identity, focus):
     project, status, decision = _scope(db, viewer, field, target)
     where, params = _filter(viewer, project, field, target)
+    if focus:
+        where, params = _focus(db, where, params, field, target, focus)
     if identity:
         result = _body(db, where, params, identity)
         viewer.project(db, project)
         return result
 
     def tag(key):
-        return sign([viewer.actor, viewer.channel, viewer.repository, project, field, target, key])
+        scope = [viewer.actor, viewer.channel, viewer.repository, project, field, target, key]
+        return sign(scope + [focus] if focus else scope)
 
     window = where
     values = list(params)
@@ -282,11 +386,11 @@ def _page(db, viewer, projection, sign, field, target, limit, cursor, identity):
         key = items[-1]["interaction_id"]
         next_cursor = key + "." + tag(key)
     applied = False
-    if field in ("receipt_id", "task_id"):
+    if not focus and field in ("receipt_id", "task_id"):
         applied = bool(db.execute(f"SELECT 1 FROM task_directives WHERE {field}=? AND applied_at IS NOT NULL LIMIT 1",
                                   (target,)).fetchone())
     evidence = []
-    if field == "task_id":
+    if not focus and field == "task_id":
         evidence = [dict(row) for row in db.execute(
             "SELECT checked_at,exit_code FROM delivery_checks WHERE ticket_id=?", (target,))]
     usage = _usage(db, where, params)
@@ -304,11 +408,14 @@ def read(app, params, *, sign, authenticated, operation="list", identity=None):
     viewer = Viewer.from_config(config)
     fields = {"receipt_id", "task_id", "thread_id", "memory_id"}
     keys = fields.intersection(params)
-    if (len(keys) != 1 or set(params) - fields - ({"limit", "cursor"} if not identity else set())
+    if (len(keys) != 1 or set(params) - fields - {"focus_id"} - ({"limit", "cursor"} if not identity else set())
             or any(len(values) != 1 for values in params.values())):
         raise UserError("请指定唯一的回执、话题、任务或记忆。")
     field = keys.pop()
     target = params[field][0]
+    focus = params.get("focus_id", [None])[0]
+    if focus is not None and (field not in ("task_id", "receipt_id") or not re.fullmatch("[a-f0-9]{32}", focus)):
+        raise UserError("请在任务或回执范围内指定有效的调用记录。")
     limit = params.get("limit", ["25"])[0]
     cursor = params.get("cursor", [""])[0]
     if (not re.fullmatch("[a-zA-Z0-9_-]{1,128}", target)
@@ -323,11 +430,11 @@ def read(app, params, *, sign, authenticated, operation="list", identity=None):
             if (operation == "body" and not capabilities["can_read_body"]
                     or operation == "export" and not capabilities["can_export"]):
                 raise Denied("此操作需要登录并启用对应的时间线权限。")
-            result = _page(db, viewer, capabilities, sign, field, target, int(limit), cursor, identity)
+            result = _page(db, viewer, capabilities, sign, field, target, int(limit), cursor, identity, focus)
         except (KeyError, Denied) as exc:
             failure = exc
         # Commit denials too. No query string, body, credentials or interaction payload.
-        digest = hashlib.sha256(json.dumps([target, identity, cursor]).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps([target, identity, cursor, focus]).encode()).hexdigest()
         db.execute("INSERT INTO interaction_access_audit VALUES(?,?,?,?,?,?,?,?,?)",
                    (uuid.uuid4().hex, now(), viewer.actor, viewer.channel, operation, field, digest,
                     "denied" if failure else "ok", len(result.get("items", [1])) if result else 0))

@@ -95,6 +95,22 @@ class LogCenter(unittest.TestCase):
         with self.assertRaises(UserError):
             self.logs(actor="local-user")
 
+    def test_inline_tool_preview_is_bounded_and_never_exposes_arguments_or_unknown_names(self):
+        with journal.bind(self.scope):
+            self.scope.task = uuid.uuid4().hex
+            capture.invoke("executor", lambda: {})
+            for index in range(8):
+                tool = capture.Tool("hidden-name" if not index else "read_file", {"path": "hidden-path"})
+                tool.start()
+                tool.finish({"ok": True})
+            self.scope.channel = "other"
+            capture.Tool("write_file", {}).finish({})
+        row = self.logs(category="model")["items"][0]
+        self.assertEqual(row["action_count"], 8)
+        self.assertEqual(len(row["actions"]), 6)
+        self.assertEqual(row["actions"][0]["tool"], "unknown")
+        self.assertNotIn("hidden", str(row))
+
     def test_delivery_failure_shows_diagnosis_without_file_names_or_raw_errors(self):
         with journal.bind(self.scope):
             journal.note("execution.blocked", {"result": {"block_reason": "evaluator_review_failed",

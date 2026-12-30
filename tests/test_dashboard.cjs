@@ -62,6 +62,8 @@ function mountDashboard(initialAuthed, options = {}) {
   document.createElement = tag => new Element(tag);
   document.createDocumentFragment = () => new Element('fragment');
   const window = new Element('window');
+  window.navigator = {clipboard:options.clipboard};
+  window.getSelection = () => options.selection;
   window.innerWidth = options.width || 1280;
   const matchMedia = query => ({
     matches: query.includes('max-width') ? window.innerWidth <= 900 : false,
@@ -378,6 +380,7 @@ function mountDashboard(initialAuthed, options = {}) {
       return result({ ok: true });
     }
     if (url.startsWith('/api/logs?')) {
+      if (options.logData) return result(options.logData);
       const q = new URLSearchParams(url.split('?')[1]);
       const route = {category:'route', at:'2026-01-02', status:'recorded', intent:'progress', decision:'answered',
         trace_id:'a'.repeat(32), candidates:['gate', 'interaction'], proposed:'progress', decision_ms:3};
@@ -389,6 +392,7 @@ function mountDashboard(initialAuthed, options = {}) {
     }
     if (url.startsWith('/api/timeline/row-1/body?')) return result({ content_state:'available', body:'<synthetic example>' });
     if (url.startsWith('/api/timeline?')) {
+      if (options.timelineData) return result(options.timelineData);
       const earlier = url.includes('cursor=');
       return result({
         status:'running', decision:null, directive_applied:true, can_read_body:true, can_export:false,
@@ -481,7 +485,7 @@ function mountDashboard(initialAuthed, options = {}) {
   if (options.EventSource) sandbox.EventSource = options.EventSource;
   vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
   return {
-    elements, posts, settle, advance, refresh,
+    elements, posts, settle, advance, refresh, document,
     // Server-side conversation updates are visible independently of receipt polling.
     publish(payload, outcome) {
       const thread = ensureThread(payload.thread_key, payload.text, 'awaiting_clarification');
@@ -523,6 +527,88 @@ async function scenario(test, run) {
 }
 
 (async () => {
+  await scenario('copy_messages_during_live_updates', async () => {
+    const copied = [];
+    const selection = {isCollapsed:true, rangeCount:1, getRangeAt:() => ({intersectsNode:() => true})};
+    const page = mountDashboard(true, {selection, clipboard:{writeText:async s => copied.push(s)}});
+    const get = id => page.elements.get(id);
+    const body = get('detail-body');
+    await page.settle();
+    const prompt = '检查复制\n保留换行';
+    await send(page, prompt);
+    await body.querySelector('.copy-message').click();
+    assert.equal(copied[0], prompt);
+    await complete(page);
+    const row = body.querySelector('.user');
+    selection.isCollapsed = false;
+    await page.refresh();
+    assert.equal(body.querySelector('.user'), row);
+    selection.isCollapsed = true;
+    await page.document.fire('selectionchange');
+    assert.notEqual(body.querySelector('.user'), row);
+    get('task-text').value = '未发送的草稿';
+    const button = body.querySelector('.copy-message');
+    await button.click();
+    assert.equal(button.textContent, '已复制');
+    assert.equal(copied[1], prompt);
+    assert.equal(get('task-text').value, '未发送的草稿');
+    await page.advance(2000);
+    assert.equal(button.textContent, '复制');
+    get('task-text').value = '';
+    await send(page, '查看进度');
+    await complete(page);
+    await body.querySelectorAll('.copy-message').at(-1).click();
+    assert.equal(copied.at(-1), '当前进度：已完成 2/3。');
+  });
+
+  await scenario('log_call_process_refresh_and_body_scope', async () => {
+    const requests = [];
+    const task = 'b'.repeat(32), focus = 'c'.repeat(32);
+    const item = {title:'任务执行', status:'started', category:'model', turn:3, step_id:'S02',
+      task_id:task, focus_id:focus, attempt:1, at:'2026-01-01'};
+    const logData = {fresh:true, identity_bound:true, active:[], projects:[], items:[item]};
+    const timelineData = {status:'running', can_export:true, can_read_body:false,
+      usage:[], checks:[], items:[{interaction_id:focus, kind:'model.started', status:'started',
+        at:item.at, memories:[], content_state:'available'}]};
+    const page = mountDashboard(true, {requests,logData,timelineData});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('nav-logs').click();
+    assert.ok(contains(get('logs-list'), '执行第 3 轮'));
+    assert.ok(contains(get('logs-list'), '步骤 S02'));
+    await get('logs-list').querySelector('.log-call').click();
+    const scope = '?task_id=' + task + '&focus_id=' + focus;
+    assert.equal(requests.at(-1), '/api/timeline' + scope);
+    assert.equal(get('timeline-export').href, '/api/timeline/export' + scope);
+    assert.ok(contains(get('timeline-summary'), '模型请求已开始，尚未记录最终响应。'));
+    assert.equal(get('timeline-list').querySelector('.timeline-body'), null);
+    timelineData.can_read_body = true;
+    timelineData.items = [{interaction_id:'row-1', kind:'tool.succeeded', at:item.at,
+      tool:'read_file', memories:[], content_state:'redacted'}];
+    timelineData.next_cursor = 'older';
+    await page.advance(4000);
+    assert.ok(contains(get('timeline-list'), '读取文件 · 工具调用 · 成功'));
+    await get('timeline-list').querySelector('.timeline-body').click();
+    assert.equal(requests.at(-1), '/api/timeline/row-1/body' + scope);
+    await page.advance(4000);
+    assert.ok(contains(get('timeline-list'), '"<synthetic example>"'));
+    await get('timeline-next').onclick();
+    assert.equal(requests.at(-1), '/api/timeline' + scope + '&cursor=older');
+    await get('timeline-close').click();
+    item.status = 'succeeded';
+    item.actions = [{tool:'read_file',status:'succeeded'}, {tool:'write_file',status:'failed'}];
+    await page.advance(4000);
+    assert.ok(contains(get('logs-list'), '成功'));
+    assert.ok(contains(get('logs-list'), '读取文件（成功） → 写入文件（失败）'));
+    await get('logs-list').querySelector('.log-process').click();
+    assert.equal(requests.at(-1), '/api/timeline?task_id=' + task);
+    await get('timeline-close').click();
+    await get('logs-close').click();
+    const count = requests.length;
+    await page.advance(5000);
+    assert.equal(requests.length, count);
+  });
+
   await scenario('conversation_updates_before_receipt', async () => {
     const label = 'V2-0123456789';
     const report = {decision:'clarify', clarification_prompt:'通过请回复「确认需求 ' + label + '」。',
@@ -1046,13 +1132,16 @@ async function scenario(test, run) {
 
   // 4. Clarification flow: clarify, answer, task created, history preserved.
   await scenario('clarification', async () => {
-    const page = mountDashboard(true, { clarifyFirst: true });
+    const copied = [];
+    const page = mountDashboard(true, { clarifyFirst: true, clipboard:{writeText:async s => copied.push(s)} });
     await page.settle();
     await send(page, '测试');
     await complete(page, 2500);
     assert.equal(page.elements.get('chat-status').textContent, '待补充');
     assert.ok(contains(page.elements.get('detail-body'), '请补充需要测试的功能和预期结果。'));
     assert.match(page.elements.get('submit-feedback').textContent, /等待你补充信息/);
+    await page.elements.get('detail-body').querySelector('.assistant').querySelector('.copy-message').click();
+    assert.equal(copied[0], '请补充需要测试的功能和预期结果。');
     await send(page, '请测试 CSV 导出。');
     assert.equal(page.posts[1].payload.kind, 'comment');
     assert.equal(page.posts[1].payload.thread_key, page.posts[0].payload.thread_key);

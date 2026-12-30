@@ -30,6 +30,13 @@ class Item(StrictModel):
     operation: str
     tool: str
     status: str
+    turn: int | None = None
+    step_id: str | None = None
+    summary_only: bool = False
+    attempt: int | None = None
+    elapsed_ms: int | None = None
+    inputs: int | None = None
+    outputs: int | None = None
     memories: list[Evidence]
 
 
@@ -66,7 +73,7 @@ class Content(StrictModel):
     body: Any
 
 
-def scope(request: Request, *, task_id: str | None = None, receipt_id: str | None = None,
+def scope(request: Request, *, task_id: str | None = None, receipt_id: str | None = None, focus_id: str | None = None,
           thread_id: str | None = None, memory_id: str | None = None):
     """Specify exactly one scope. Preserve duplicate and blank parameters for rejection."""
     return {key: request.query_params.getlist(key) for key in request.query_params}

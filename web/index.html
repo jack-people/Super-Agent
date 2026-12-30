@@ -184,6 +184,8 @@ option{background:var(--surface);color:var(--text)}
 #timeline-summary small,#timeline-list small{font-size:12px;color:var(--muted)}
 #timeline-list article{position:relative;margin-left:5px;padding:0 0 18px 18px;border-left:1px solid var(--line)}
 #timeline-list article:last-child{border-color:transparent;padding-bottom:0}
+#timeline-list .issue strong{color:var(--danger)}
+#timeline-list .ok strong{color:var(--success)}
 #timeline-list article::before{content:"";position:absolute;left:-4px;top:7px;width:7px;height:7px;border-radius:50%;background:var(--muted)}
 #timeline-list small{display:block;margin:3px 0}
 #timeline-list .btn{margin:4px 6px 0 0;padding:4px 8px}
@@ -234,6 +236,11 @@ option{background:var(--surface);color:var(--text)}
 }
 .msg-row.user{align-items:flex-end}
 .msg-row.assistant{align-items:flex-start}
+.msg-bubble,.report-panel,.report-history,#timeline-list pre{-webkit-user-select:text;user-select:text;cursor:text}
+.msg-meta .copy-message{border:0;background:none;padding:3px 6px;font-size:12px;color:var(--muted);font-weight:400;cursor:pointer}
+.msg-meta .copy-message:hover,.msg-meta .copy-message:focus-visible{color:var(--accent);background:var(--surface-muted)}
+#copy-manual textarea{width:100%;height:36vh;resize:vertical}
+.copy-buffer{position:fixed;left:-10000px;top:0}
 .msg-meta{
   display:flex;
   align-items:center;
@@ -1607,6 +1614,14 @@ dialog::backdrop{background:#11131842}
     <button class="btn" id="logs-next" disabled>下一页</button>
   </footer>
 </dialog>
+<dialog id="copy-manual" aria-labelledby="copy-heading">
+  <div class="review-bar"><strong id="copy-heading">请手动复制选中的文字</strong>
+    <button type="button" class="btn" id="copy-close">关闭</button></div>
+  <div class="dialog-body">
+    <p>浏览器未允许自动复制。请按 Ctrl+C、⌘C，或长按选区后选择复制。</p>
+    <textarea id="copy-text" aria-label="消息正文" readonly></textarea>
+  </div>
+</dialog>
 <dialog id="timeline-panel" aria-labelledby="timeline-title">
   <div class="review-bar">
     <strong id="timeline-title">交互记录</strong>
@@ -1676,6 +1691,7 @@ dialog::backdrop{background:#11131842}
     $('jump-latest').hidden = nearLatest() || !transcript.clientHeight;
   }
   function jumpToLatest() {
+    if (hasSelection($('detail-body'))) return;
     transcript.scrollTop = transcript.scrollHeight;
     updateJump();
   }
@@ -1743,11 +1759,92 @@ dialog::backdrop{background:#11131842}
     return state.pending.filter(item => item.projectId === state.projectId &&
       (item.threadKey === key || (item.threadId && item.threadId === thread.id)));
   }
+  function hasSelection(container) {
+    const selection = window.getSelection?.();
+    return Boolean(selection && !selection.isCollapsed && selection.rangeCount &&
+      selection.getRangeAt(0).intersectsNode(container));
+  }
+  // Polling and SSE update state normally while a range is selected. Only
+  // postpone replacing the current transcript, never a navigation or logout.
+  let renderedChat, deferredChat, selectingText = false;
+  function holdTranscript() {
+    const key = JSON.stringify([state.sequence, currentContextKey(), currentActor(), isAuthed()]);
+    if (renderedChat === key && (selectingText || hasSelection($('detail-body')))) {
+      deferredChat = key;
+      return true;
+    }
+    renderedChat = key;
+    deferredChat = null;
+    return false;
+  }
+  function resumeTranscript() {
+    if (deferredChat && !selectingText && !hasSelection($('detail-body'))) {
+      deferredChat = null;
+      rerenderCurrent();
+    }
+  }
+  $('detail-body').addEventListener('pointerdown', event => {
+    selectingText = event.button === 0 && !event.target.closest('button,input,textarea,select,a,summary');
+  });
+  for (const name of ['pointerup','pointercancel','blur']) window.addEventListener(name, () => {
+    selectingText = false;
+    resumeTranscript();
+  });
+  document.addEventListener('selectionchange', resumeTranscript);
+
+  const manualCopy = $('copy-manual');
+  $('copy-close').addEventListener('click', () => manualCopy.close());
+  manualCopy.addEventListener('close', () => { $('copy-text').value = ''; });
+  async function copyMessage(value) {
+    try {
+      if (window.navigator?.clipboard?.writeText) {
+        await window.navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch (_) { /* A browser may reject clipboard permission even on HTTPS. */ }
+    // Plain HTTP on a LAN may have no Clipboard API.
+    const buffer = node('textarea', undefined, 'copy-buffer');
+    const active = document.activeElement;
+    buffer.value = value;
+    buffer.readOnly = true;
+    document.body.append(buffer);
+    try {
+      buffer.select();
+      if (document.execCommand?.('copy')) return true;
+    } catch (_) { /* Leave an explicit manual selection below. */ }
+    finally {
+      buffer.remove();
+      active?.focus({preventScroll:true});
+    }
+    $('copy-text').value = value;
+    manualCopy.showModal();
+    $('copy-text').select();
+    return false;
+  }
+  function addCopy(meta, source) {
+    let timer;
+    const button = reviewButton('复制', async () => {
+      const value = typeof source === 'function' ? source() : source;
+      clearTimeout(timer);
+      const copied = value && await copyMessage(value);
+      button.textContent = copied ? '已复制' : value ? '手动复制' : '暂无正文';
+      timer = setTimeout(() => { button.textContent = '复制'; }, 1800);
+    }, 'copy-message');
+    button.title = '复制消息正文';
+    button.setAttribute('aria-live', 'polite');
+    meta.append(button);
+  }
+  function taskText(element) {
+    if (element.hidden || element.matches?.('button, input, select, textarea, a, nav, summary, details:not([open])')) return '';
+    if (!element.children.length) return element.textContent;
+    return Array.from(element.children, taskText).filter(Boolean).join('\n');
+  }
   function pendingRows(container, items, fallbackActor) {
     for (const item of items) {
       const userRow = node('div', undefined, 'msg-row user');
       const userMeta = node('div', undefined, 'msg-meta');
       userMeta.append(node('span', item.actor || fallbackActor || 'user'), node('span', date(item.createdAt), 'msg-time'));
+      if (!item.restored) addCopy(userMeta, item.text);
       userRow.append(userMeta, node('div', item.restored ? '正在核对此前发送的消息…' : item.text, 'msg-bubble'));
       container.append(userRow);
       const replyRow = node('div', undefined, 'msg-row assistant');
@@ -1755,7 +1852,9 @@ dialog::backdrop{background:#11131842}
       const failed = item.status === 'failed';
       replyMeta.append(node('span', 'Super-Agent'), node('span', failed ? '处理失败' : '已收到', 'badge ' + (failed ? 'failed' : 'running')));
       if (item.receiptId && isAuthed()) replyMeta.append(reviewButton('查看回执', () => openTimeline('receipt_id', item.receiptId)));
-      replyRow.append(replyMeta, node('div', failed ? (item.error || '处理失败，请稍后重试。') : item.notice || '已收到，正在处理…', 'msg-bubble'));
+      const notice = failed ? (item.error || '处理失败，请稍后重试。') : item.notice || '已收到，正在处理…';
+      addCopy(replyMeta, notice);
+      replyRow.append(replyMeta, node('div', notice, 'msg-bubble'));
       container.append(replyRow);
     }
   }
@@ -1770,6 +1869,7 @@ dialog::backdrop{background:#11131842}
     $('open-timeline').hidden = true;
     const items = draftPending();
     if (!items.length) { renderWelcome(); return; }
+    if (holdTranscript()) { controls(); return; }
     const first = items[0];
     $('round-picker').hidden = true;
     $('chat-title').textContent = pendingTitle(first);
@@ -4213,7 +4313,11 @@ dialog::backdrop{background:#11131842}
     invalid_response:'模型输出无效', unavailable:'模型不可用', ambiguous:'回退后意图不明', rules_fallback:'模型不可用，采用规则'
   }));
   const toolLabels = new Map(Object.entries({tasks:'查找任务', status:'核对状态', files:'列出文件',
-    read:'读取文件', run:'沙箱试运行', unknown:'未提供的工具'}));
+    read:'读取文件', run:'沙箱试运行', unknown:'未提供的工具', list_files:'列出文件', read_file:'读取文件',
+    write_file:'写入文件', edit_file:'编辑文件', apply_patch:'应用补丁', search_text:'搜索文本',
+    run_command:'执行命令', run_check:'运行检查', read_artifact:'读取产物', get_diff:'查看变更',
+    plan_read:'读取计划', memory_load:'加载记忆', update_task_state:'更新任务状态',
+    step_complete:'提交步骤验收', 'verification.run':'运行验收脚本'}));
   const traceLabel = code => {
     if (typeof code === 'string' && code.startsWith('tool.')) {
       const [, name, outcome] = code.split('.');
@@ -4226,7 +4330,7 @@ dialog::backdrop{background:#11131842}
   const logStates = {...labels, blocked:'已拦截', started:'已启动', succeeded:'成功', recorded:'已记录', unknown:'结果待核实',
     open:'触发告警', resolved:'已解除', stopped:'已关闭', received:'已接收', completed:'已完成', fallback:'已回退',
     rejected:'已拒绝', needs_review:'待核实', timed_out:'超时', dead:'投递失败', proposed:'已提议', deduplicated:'重复调用'};
-  let logRevision = 0, logQuery = {}, logPages = [], nextLogPage, previousLogQuery;
+  let logRevision = 0, logQuery = {}, logPages = [], nextLogPage, previousLogQuery, logTimer;
   const logTabs = new Map();
   for (const [key, name] of Object.entries(logGroups)) {
     const button = reviewButton(name, () => filterLogs(key));
@@ -4234,6 +4338,18 @@ dialog::backdrop{background:#11131842}
     logTabs.set(key, button);
   }
 
+  function actionFacts(item) {
+    const facts = [];
+    if (item.turn) facts.push('执行第 ' + item.turn + ' 轮');
+    if (item.step_id) facts.push('步骤 ' + item.step_id);
+    if (item.summary_only) facts.push('汇总结果');
+    if (item.model) facts.push(item.model);
+    if (item.attempt) facts.push('第 ' + item.attempt + ' 次尝试');
+    if (item.elapsed_ms != null) facts.push(item.elapsed_ms + ' ms');
+    if (item.inputs != null || item.outputs != null)
+      facts.push('Token 输入 ' + (item.inputs ?? '未知') + ' / 输出 ' + (item.outputs ?? '未知'));
+    return facts;
+  }
   function logEntry(item, projects) {
     const row = node('article');
     const head = node('div', undefined, 'log-head');
@@ -4249,7 +4365,12 @@ dialog::backdrop{background:#11131842}
     row.append(head);
     if (item.reason) row.append(node('div', item.reason, 'log-reason'));
     if (item.advice) row.append(node('div', '建议 · ' + item.advice));
-    const facts = [];
+    if (item.actions?.length) {
+      const actions = item.actions.map(a => (toolLabels.get(a.tool) || a.tool) + '（' + (logStates[a.status] || '已记录') + '）');
+      if (item.action_count > actions.length) actions.push('另有 ' + (item.action_count - actions.length) + ' 次');
+      row.append(node('div', actions.join(' → '), 'log-path'));
+    }
+    const facts = actionFacts(item);
     if (item.category === 'route') {
       if (item.candidates?.length) row.append(node('div', item.candidates.map(traceLabel).join(' → '), 'log-path'));
       if (item.proposed && item.proposed !== item.decision) facts.push('初判为' + traceLabel(item.proposed));
@@ -4259,17 +4380,15 @@ dialog::backdrop{background:#11131842}
       if (item.model_calls) facts.push('模型评估 ' + item.model_calls + ' 次（可合批）');
       if (item.decision_ms != null) facts.push(item.decision_ms + ' ms');
     }
-    if (item.category === 'model') {
-      if (item.model) facts.push(item.model);
-      if (item.attempt) facts.push('第 ' + item.attempt + ' 次尝试');
-      if (item.elapsed_ms != null) facts.push(item.elapsed_ms + ' ms');
-      if (item.inputs != null || item.outputs != null)
-        facts.push('Token 输入 ' + (item.inputs ?? '未知') + ' / 输出 ' + (item.outputs ?? '未知'));
-    }
     if (item.role) facts.push(item.role);
     if (item.project_id) facts.push(projects.get(item.project_id) || item.project_id);
     const info = node('div', undefined, 'log-info');
     for (const fact of facts) info.append(node('span', fact));
+    const field = item.task_id ? 'task_id' : 'receipt_id';
+    if (item.focus_id && item[field])
+      info.append(reviewButton('本次调用', () => openTimeline(field, item[field], '', item.focus_id), 'log-call'));
+    if (item.task_id)
+      info.append(reviewButton('执行过程', () => openTimeline('task_id', item.task_id), 'log-process'));
     if (item.task_id) info.append(reviewButton('任务 ' + item.task_id.slice(0, 8), () => relatedLogs({task_id:item.task_id})));
     if (item.trace_id && !logQuery.trace_id && !logQuery.event_id) {
       info.append(node('span', '请求 ' + item.trace_id.slice(0, 8)),
@@ -4293,19 +4412,34 @@ dialog::backdrop{background:#11131842}
     }
   }
 
-  async function loadLogs() {
+  function readingLog(panel) {
+    return document.hidden || hasSelection(panel) || panel.contains?.(document.activeElement) &&
+      document.activeElement?.matches?.('article button:focus-visible, input, select');
+  }
+  function followLogs() {
+    clearTimeout(logTimer);
+    logTimer = setTimeout(() => {
+      if (!logDialog.open || !isAuthed()) return;
+      if (timelineDialog.open || readingLog(logDialog) || $('logs-body').scrollTop > 20) return followLogs();
+      loadLogs(true);
+    }, 4000);
+  }
+  async function loadLogs(background = false) {
+    clearTimeout(logTimer);
     const revision = ++logRevision;
     const list = $('logs-list'), scope = $('logs-scope'), status = $('logs-status');
-    $('logs-body').scrollTop = 0;
-    $('logs-notes').replaceChildren();
-    list.replaceChildren();
-    status.textContent = '正在读取日志…';
-    $('logs-next').disabled = true;
-    $('logs-prev').disabled = !logPages.length;
-    for (const [key, button] of logTabs) button.setAttribute('aria-pressed', String(key === logQuery.category));
-    scope.hidden = !logQuery.trace_id && !logQuery.event_id && !previousLogQuery;
-    scope.replaceChildren();
-    if (!scope.hidden) {
+    if (!background) {
+      $('logs-body').scrollTop = 0;
+      $('logs-notes').replaceChildren();
+      list.replaceChildren();
+      status.textContent = '正在读取日志…';
+      $('logs-next').disabled = true;
+      $('logs-prev').disabled = !logPages.length;
+      for (const [key, button] of logTabs) button.setAttribute('aria-pressed', String(key === logQuery.category));
+      scope.hidden = !logQuery.trace_id && !logQuery.event_id && !previousLogQuery;
+      scope.replaceChildren();
+    }
+    if (!background && !scope.hidden) {
       scope.append(node('span', (logQuery.task_id ? '关联任务 ' + logQuery.task_id : '当前请求的关联记录') + '　'),
         reviewButton(previousLogQuery ? '返回原列表' : '查看全部日志', () => {
           const saved = previousLogQuery;
@@ -4322,6 +4456,9 @@ dialog::backdrop{background:#11131842}
     try {
       const data = await api('/api/logs?' + query);
       if (revision !== logRevision || !logDialog.open || !isAuthed()) return;
+      if (background && (timelineDialog.open || readingLog(logDialog) || $('logs-body').scrollTop > 20)) return followLogs();
+      $('logs-notes').replaceChildren();
+      list.replaceChildren();
       logNotes(data);
       if (data.unavailable) {
         status.textContent = '历史日志暂不可用，请检查数据库连接后刷新。';
@@ -4345,7 +4482,11 @@ dialog::backdrop{background:#11131842}
       for (const item of data.items) list.append(logEntry(item, projects));
       nextLogPage = data.next_cursor;
       $('logs-next').disabled = !nextLogPage;
-      status.textContent = '第 ' + (logPages.length + 1) + ' 页 · 本页 ' + data.items.length + ' 条';
+      const live = !logPages.length && data.items.some(item =>
+        ['model','tool'].includes(item.category) && (['started','proposed'].includes(item.status) ||
+          item.actions?.some(a => ['started','proposed'].includes(a.status))));
+      status.textContent = '第 ' + (logPages.length + 1) + ' 页 · 本页 ' + data.items.length + ' 条' + (live ? ' · 自动刷新' : '');
+      if (live) followLogs();
     } catch (error) {
       if (revision === logRevision) status.textContent = '读取失败，请检查连接和筛选条件后刷新。';
     }
@@ -4392,6 +4533,7 @@ dialog::backdrop{background:#11131842}
   $('logs-next').addEventListener('click', () => { logPages.push(nextLogPage); return loadLogs(); });
   $('logs-close').addEventListener('click', () => logDialog.close());
   logDialog.addEventListener('close', () => {
+    clearTimeout(logTimer);
     ++logRevision;
     previousLogQuery = nextLogPage = null;
     logQuery = {};
@@ -4406,15 +4548,31 @@ dialog::backdrop{background:#11131842}
     'message.received':'消息已受理', 'message.completed':'消息处理完成', 'message.failed':'处理失败',
     'message.needs_review':'处理结果待核实', 'router.input':'路由收到消息', 'router.decision':'路由决策',
     'router.answer':'答复或澄清', 'model.started':'模型请求', 'model.succeeded':'模型返回',
-    'attempt.started':'调用尝试', 'attempt.succeeded':'调用成功', 'attempt.failed':'调用失败',
+    'attempt.started':'发送模型请求', 'attempt.succeeded':'收到模型响应', 'attempt.failed':'模型调用失败',
     'tool.proposed':'提出工具调用', 'tool.authorized':'工具授权', 'tool.started':'工具执行',
-    'verification.delivery':'交付验证', 'verification.steps':'步骤验证', 'outbox.queued':'通知已排队'
+    'tool.returned':'工具返回', 'step.passed':'步骤验收通过', 'step.rejected':'步骤验收未通过',
+    'verification.delivery':'交付验证', 'verification.steps':'步骤验证', 'outbox.queued':'通知已排队',
+    'outbox.published':'通知已发布', 'assistant_note':'助手记录', 'file_observation':'文件观察记录',
+    'tool_output':'工具输出记录', 'user_context':'用户上下文'
   };
+  const bodyCaptions = {
+    'model.started':'查看调用信息', 'model.succeeded':'查看模型输出', 'attempt.started':'查看请求输入',
+    'attempt.succeeded':'查看响应内容', 'tool.proposed':'查看工具参数', 'tool.authorized':'查看授权参数',
+    'tool.returned':'查看返回值', 'tool.succeeded':'查看工具结果', 'tool.failed':'查看失败结果',
+    'verification.steps':'查看验收记录', 'verification.delivery':'查看验收记录'
+  };
+  function timelineHeading(item) {
+    const [type, result] = item.kind.split('.');
+    const subject = {model:'模型调用', attempt:'调用尝试', tool:'工具调用', execution:'任务执行', delivery:'通知投递'}[type];
+    const title = timelineNames[item.kind] || (subject ? subject + ' · ' + (logStates[result] || result) : item.kind);
+    return item.tool ? (toolLabels.get(item.tool) || item.tool) + ' · ' + title : title;
+  }
   const contentLabels = {not_recorded:'仅有事件记录', reference_only:'仅存来源引用', expired:'正文已过期',
     missing:'正文不可用', oversize:'正文超过保存上限', restricted:'正文受限'};
   const timelineStack = [];
-  let timelineRevision = 0;
+  let timelineRevision = 0, timelineTimer;
   function clearTimeline() {
+    clearTimeout(timelineTimer);
     ++timelineRevision;
     $('timeline-list').replaceChildren();
     $('timeline-summary').replaceChildren();
@@ -4422,35 +4580,61 @@ dialog::backdrop{background:#11131842}
     $('timeline-thread').onclick = $('timeline-next').onclick = null;
     for (const name of ['export','next','thread']) $('timeline-' + name).hidden = true;
   }
-  function openTimeline(field, id, cursor = '') {
+  function openTimeline(field, id, cursor = '', focus = '') {
     if (!id || !isAuthed()) return;
     if (!timelineDialog.open) {
       timelineStack.length = 0;
       timelineDialog.showModal();
     }
-    timelineStack.push({field, id, cursor});
+    timelineStack.push({field, id, cursor, focus});
     return loadTimeline();
   }
-  async function loadTimeline() {
-    clearTimeline();
-    const version = timelineRevision;
-    const {field,id,cursor} = timelineStack[timelineStack.length - 1];
-    const scope = field + '=' + encodeURIComponent(id);
+  function readingTimeline() {
+    return readingLog(timelineDialog) || timelineDialog.querySelector('.dialog-body')?.scrollTop > 20 ||
+      Array.from($('timeline-list').querySelectorAll('.timeline-body')).some(b => b.disabled || b.textContent === '收起正文');
+  }
+  function followTimeline() {
+    clearTimeout(timelineTimer);
+    timelineTimer = setTimeout(() => {
+      if (!timelineDialog.open || !isAuthed()) return;
+      if (readingTimeline()) return followTimeline();
+      loadTimeline(true);
+    }, 4000);
+  }
+  async function loadTimeline(background = false) {
+    if (!background) clearTimeline();
+    let version = timelineRevision;
+    const {field,id,cursor,focus} = timelineStack[timelineStack.length - 1];
+    const scope = field + '=' + encodeURIComponent(id) + (focus ? '&focus_id=' + encodeURIComponent(focus) : '');
     const params = scope + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
     const summary = $('timeline-summary');
     const list = $('timeline-list');
-    $('timeline-title').textContent = timelineScopes[field] + ' · 交互记录';
+    $('timeline-title').textContent = (focus ? '本次调用' : timelineScopes[field]) + ' · ' + id.slice(0, 8);
     $('timeline-back').hidden = timelineStack.length < 2;
-    summary.replaceChildren(node('small', '正在读取交互记录…'));
+    if (!background) summary.replaceChildren(node('small', '正在读取交互记录…'));
     try {
       const data = await api('/api/timeline?' + params);
-      if (version !== timelineRevision || !timelineDialog.open) return;
+      if (version !== timelineRevision || !timelineDialog.open || !isAuthed()) return;
+      if (background) {
+        if (readingTimeline()) return followTimeline();
+        clearTimeline();
+        version = timelineRevision;
+      }
       const stages = {processing:'已受理', queued:field === 'receipt_id' ? '已受理' : '已分派',
         running:'执行中', answered:'已答复', awaiting_clarification:'待确认', ready_for_review:'验收中', awaiting_review:'验收中',
         accepted:'交付完成', completed:'处理完成', failed:'处理失败', needs_review:'待核实，请勿重复提交'};
       const decisions = {answered:'已答复', clarify:'待确认', accepted:'已分派', continued:'已补充指令', rejected:'已拒绝'};
       const stage = decisions[data.decision] || stages[data.status] || labels[data.status] || data.status;
-      summary.replaceChildren(node('strong', stage + (data.directive_applied ? ' · 指令已应用' : '')));
+      summary.replaceChildren(node('strong', (focus ? timelineScopes[field] + ' · ' : '') +
+        stage + (data.directive_applied ? ' · 指令已应用' : '')));
+      const live = !cursor && ['queued','running','processing','pausing'].includes(data.status);
+      if (live) followTimeline();
+      summary.append(node('small', '最新记录在前' + (live ? ' · 自动刷新，阅读正文时暂停' : '')));
+      if (data.items.some(i => i.kind === 'model.started' && i.status === 'started'))
+        summary.append(node('small', '模型请求已开始，尚未记录最终响应。'));
+      if (!data.can_read_body)
+        summary.append(node('small', '当前仅显示操作记录。查看脱敏输入、输出和工具参数需登录并启用“允许读取交互正文”。'));
+      if (focus) summary.append(reviewButton('查看完整' + timelineScopes[field], () => openTimeline(field, id)));
       if (data.status === 'failed') summary.append(node('small', '请核对本轮失败原因，再使用任务详情中的重试操作。'));
       if (data.status === 'needs_review') summary.append(node('small', '请先刷新回执并核实执行结果，避免重复执行。'));
       for (const u of data.usage) summary.append(node('small', (u.model_role || u.role) + ' / ' + u.operation + ' · ' +
@@ -4459,14 +4643,20 @@ dialog::backdrop{background:#11131842}
       if (!data.items.length) list.append(node('small', '暂无可查看的交互记录。'));
       for (const item of data.items) {
         const row = node('article');
-        row.append(node('strong', timelineNames[item.kind] || item.kind),
-          node('small', [date(item.at), item.model_role || item.role, item.operation, item.tool, item.status].filter(Boolean).join(' · ')));
+        const result = item.kind.split('.')[1];
+        if (['failed','rejected','blocked','unknown','timed_out'].includes(result)) row.className = 'issue';
+        if (['succeeded','passed','accepted','completed'].includes(result)) row.className = 'ok';
+        const status = item.status && (logStates[item.status] || item.status);
+        row.append(node('strong', timelineHeading(item)),
+          node('small', [date(item.at), ...actionFacts(item), item.model_role || item.role,
+            item.operation, item.tool, status].filter(Boolean).join(' · ')));
+        if (!focus && ['model.started','tool.proposed'].includes(item.kind) && item.task_id)
+          row.append(reviewButton('本次调用', () => openTimeline('task_id', item.task_id, '', item.interaction_id)));
         if (contentLabels[item.content_state]) row.append(node('small', contentLabels[item.content_state]));
-        else if (!data.can_read_body) row.append(node('small', '正文需要单独授权'));
-        else {
+        else if (data.can_read_body) {
           const details = node('pre');
           details.hidden = true;
-          const caption = item.content_state === 'fragment' ? '查看来源片段' : '查看脱敏正文';
+          const caption = item.content_state === 'fragment' ? '查看来源片段' : bodyCaptions[item.kind] || '查看脱敏正文';
           const view = reviewButton(caption, async () => {
             if (!details.hidden) {
               details.textContent = ''; details.hidden = true; view.textContent = caption; return;
@@ -4498,20 +4688,23 @@ dialog::backdrop{background:#11131842}
       $('timeline-thread').hidden = field !== 'task_id' || !thread || id !== state.detail?.id;
       $('timeline-thread').onclick = () => openTimeline('thread_id', thread);
       $('timeline-next').hidden = !data.next_cursor;
-      $('timeline-next').onclick = () => openTimeline(field, id, data.next_cursor);
+      $('timeline-next').onclick = () => openTimeline(field, id, data.next_cursor, focus);
       if (data.can_export) {
         $('timeline-export').href = '/api/timeline/export?' + params;
         $('timeline-export').hidden = false;
       }
-      summary.scrollIntoView({block:'nearest'});
+      if (!background) summary.scrollIntoView({block:'nearest'});
     } catch (err) {
-      if (version === timelineRevision) summary.replaceChildren(node('small', '无法读取交互记录。' + err.message));
+      if (version === timelineRevision) {
+        clearTimeline();
+        summary.replaceChildren(node('small', '无法读取交互记录。' + err.message));
+      }
     }
   }
   $('open-timeline').addEventListener('click', () => state.detail?.id
     ? openTimeline('task_id', state.detail.id) : openTimeline('thread_id', state.detailBundle?.thread?.id));
   $('timeline-close').addEventListener('click', () => timelineDialog.close());
-  $('timeline-refresh').addEventListener('click', loadTimeline);
+  $('timeline-refresh').addEventListener('click', () => loadTimeline());
   $('timeline-back').addEventListener('click', () => { timelineStack.pop(); return loadTimeline(); });
   timelineDialog.addEventListener('close', () => { clearTimeline(); timelineStack.length = 0; });
 
@@ -5827,6 +6020,7 @@ dialog::backdrop{background:#11131842}
 
   const reportDrafts = new Map();
   function renderDetail(task, logs, bundle) {
+    if (holdTranscript()) { controls(); return; }
     $('open-timeline').hidden = !isAuthed() || !(task?.id || bundle?.thread?.id);
     const body = $('detail-body');
     const previousLogs = body.querySelector('.logs');
@@ -5888,6 +6082,7 @@ dialog::backdrop{background:#11131842}
           const ciRow = node('div', undefined, 'msg-row assistant');
           const ciMeta = node('div', undefined, 'msg-meta');
           ciMeta.append(node('span', '后台事件 / CI'), node('span', date(ev.received_at), 'msg-time'));
+          addCopy(ciMeta, ev.text);
           const ciBubble = node('div', undefined, 'msg-bubble');
           ciBubble.append(node('div', ev.text || '', 'pre'));
           ciRow.append(ciMeta, ciBubble);
@@ -5902,6 +6097,7 @@ dialog::backdrop{background:#11131842}
           else if (ev.decision === 'reopened') userMeta.append(node('span', '迭代追问', 'badge queued'));
           userMeta.append(node('span', date(ev.received_at), 'msg-time'));
           const userBubble = node('div', readableRequest(ev.text), 'msg-bubble');
+          addCopy(userMeta, userBubble.textContent);
           userRow.append(userMeta, userBubble);
           fragment.append(userRow);
         }
@@ -5916,6 +6112,7 @@ dialog::backdrop{background:#11131842}
           const report = !ev.analysis_failed && ev.requirement_report;
           meta.append(node('span', 'Super-Agent'), report && !latest
             ? node('span', '历史版本', 'badge') : badge(clarificationStatus(ev)));
+          addCopy(meta, ev.clarification_prompt || ev.reason);
           if (report) {
             const key = [ev.event_id || ev.id, report.label].join(':');
             const reportOwner = ev.report_owner || ev.actor;
@@ -5970,7 +6167,9 @@ dialog::backdrop{background:#11131842}
         if (ev.final_answer) {
           const answer = node('div', undefined, 'msg-row assistant');
           const code = ev.final_answer.includes('```') ? ' with-code' : '';
-          answer.append(node('div', 'Super-Agent', 'msg-meta'), node('div', ev.final_answer, 'msg-bubble reply-text' + code));
+          const meta = node('div', 'Super-Agent', 'msg-meta');
+          addCopy(meta, ev.final_answer);
+          answer.append(meta, node('div', ev.final_answer, 'msg-bubble reply-text' + code));
           fragment.append(answer);
         }
         if (ev === trigger) fragment.append(agentRow);
@@ -5980,6 +6179,7 @@ dialog::backdrop{background:#11131842}
       const userMeta = node('div', undefined, 'msg-meta');
       userMeta.append(node('span', task.actor || 'user'), node('span', date(task.created_at), 'msg-time'));
       const userBubble = node('div', readableRequest(task.text || task.title), 'msg-bubble');
+      addCopy(userMeta, userBubble.textContent);
       userRow.append(userMeta, userBubble);
       fragment.append(userRow, agentRow);
     }
@@ -6121,6 +6321,7 @@ dialog::backdrop{background:#11131842}
     execDetails.append(execBody);
     agentBubble.append(execDetails);
 
+    addCopy(agentMeta, () => taskText(agentBubble) || task.error || labels[task.status] || task.status);
     agentRow.append(agentMeta, agentBubble);
     commitRows();
     logContainer.scrollTop = atBottom ? logContainer.scrollHeight : previousScroll;
@@ -6384,6 +6585,8 @@ dialog::backdrop{background:#11131842}
       }
       renderStatus(); renderTasks();
       if (!isAuthed() && logDialog.open) logDialog.close();
+      if (!isAuthed() && timelineDialog.open) timelineDialog.close();
+      if (!isAuthed() && manualCopy.open) manualCopy.close();
       restorePending();
       if (state.selectedId) await loadDetail(state.selectedId, state.sequence, restoredFocus);
       else if (isAuthed() && draftPending().some(p => !p.review && p.actor === currentActor())) {

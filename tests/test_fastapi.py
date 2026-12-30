@@ -1,5 +1,6 @@
 """Real loopback HTTP checks. Each adapter gets its own state and consumers."""
 import base64
+from dataclasses import replace
 import hashlib
 import hmac
 import http.client
@@ -229,9 +230,13 @@ class WebTests(unittest.TestCase):
         self.assertTrue(Path(project["root_ref"]).is_dir())
 
     def test_logs_local_metadata_on_both_listeners(self):
+        from super_agent.infrastructure import capture, journal
+
         for kind in ("fastapi", "legacy"):
             server, runtime = self.launch(kind, local=True)
-            runtime.engine.receive(EVENT)
+            task = runtime.engine.receive(EVENT)["task_id"]
+            with journal.for_task(runtime.store, task):
+                capture.invoke("executor", lambda: {"content": "sensitive reply"})
             status, data, _ = self.request(server, "/api/logs?category=route")
             self.assertEqual(status, 200)
             self.assertEqual(data["items"][0]["category"], "route")
@@ -240,6 +245,23 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.request(server, "/api/logs?days=1&days=7")[0], 400)
             self.assertEqual(self.request(server, "/api/logs", headers={"Forwarded": "for=127.0.0.1"})[0], 401)
             self.assertEqual(self.request(server, "/api/alerts")[0], 401)
+            focus = self.request(server, "/api/logs?category=model")[1]["items"][0]["focus_id"]
+            params = "?task_id=" + task + "&focus_id=" + focus
+            status, page, _ = self.request(server, "/api/timeline" + params)
+            self.assertEqual(status, 200)
+            self.assertFalse(page["can_read_body"])
+            self.assertNotIn("sensitive reply", str(page))
+            result = next(i for i in page["items"] if i["kind"] == "model.succeeded")
+            path = "/api/timeline/" + result["interaction_id"] + "/body" + params
+            self.assertEqual(self.request(server, path, headers=self.auth)[0], 403)
+            self.assertEqual(self.request(server, "/api/timeline/export" + params)[0], 403)
+            self.assertEqual(self.request(server, path, headers={"Forwarded": "for=127.0.0.1"})[0], 401)
+            runtime.engine.config = replace(runtime.engine.config, timeline_body_access=True, timeline_export_access=True)
+            self.assertEqual(self.request(server, path)[0], 403)
+            self.assertIn("sensitive reply", str(self.request(server, path, headers=self.auth)[1]))
+            export = self.request(server, "/api/timeline/export" + params, headers=self.auth)
+            self.assertEqual(export[0], 200)
+            self.assertNotIn("sensitive reply", str(export[1]))
 
     def test_openapi_inventory_and_auth(self):
         server, _ = self.launch(local=True)

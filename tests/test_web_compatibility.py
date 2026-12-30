@@ -78,6 +78,73 @@ class ServerCase:
 
 
 class JournalContract(ServerCase):
+    def test_log_call_scope_includes_own_attempts_and_tool_results_only(self):
+        from types import SimpleNamespace
+
+        self.project()
+        rid, _, task = self.submit(project_id=self.tag)
+        _, _, other = self.submit()
+        with journal.for_task(self.app.store, task):
+            capture.invoke("executor", lambda: {"content": "private output", "reasoning_content": self.secret,
+                                                "usage": {"input_tokens": 8, "output_tokens": 3}},
+                           worker_turn=(4, "S02", False))
+            tool = capture.Tool("read_file", {"path": "private path"}, step="S02")
+            tool.start()
+            with tool.dispatch():
+                dispatch = capture.authorized("read_file", {}, ())
+                capture.returned(dispatch, SimpleNamespace(ok=True, data="private return", code="OK",
+                                                           artifact_id=None, duration_ms=1))
+            tool.finish({"ok": True, "value": "private result"})
+            check = capture.Tool("verification.run", {}, model=False)
+            check.start()
+            check.finish({"ok": False})
+            journal.note("step.rejected", {"turn": 4, "step_id": "S02", "reason": "private reason"})
+            capture.invoke("executor", lambda: {}, worker_turn=(5, "private step", True))
+        logs = self.request("/api/logs?task_id=" + task)["items"]
+        self.assertNotIn("private", str(logs))
+        self.assertTrue(any(i["title"] == "步骤验收未通过" and i["problem"] for i in logs))
+        self.assertTrue(any(i.get("tool") == "verification.run" for i in logs))
+        calls = {i["turn"]: i for i in logs if i["category"] == "model" and "turn" in i}
+        self.assertTrue(calls[5]["summary_only"])
+        self.assertEqual(calls[4]["step_id"], "S02")
+        self.assertEqual(calls[4]["actions"], [{"tool": "read_file", "status": "succeeded"}])
+        self.assertNotIn("actions", calls[5])
+        scope = "?task_id=" + task + "&focus_id=" + calls[4]["focus_id"]
+        page = self.request("/api/timeline" + scope)
+        self.assertNotIn("private", str(page))
+        self.assertEqual(page["usage"][0]["requests"], 1)
+        self.assertEqual(page["usage"][0]["tokens"], 11)
+        events = {i["kind"]: i for i in page["items"]}
+        self.assertEqual(len(page["items"]), 9)
+        self.assertEqual(set(events), {"model.started", "attempt.started", "attempt.succeeded", "model.succeeded",
+                                       "tool.proposed", "tool.started", "tool.authorized", "tool.returned", "tool.succeeded"})
+        self.assertEqual(events["attempt.succeeded"]["attempt"], 1)
+        self.assertEqual(events["attempt.succeeded"]["outputs"], 3)
+        self.assertEqual(events["model.started"]["turn"], 4)
+        self.assertEqual(events["tool.returned"]["step_id"], "S02")
+        self.assertEqual(events["tool.succeeded"]["tool"], "read_file")
+        self.assertEqual(page["items"], self.request("/api/timeline/export" + scope)["items"])
+        self.assertEqual(page["items"], self.request("/api/timeline?receipt_id=" + rid +
+                                                     "&focus_id=" + calls[4]["focus_id"])["items"])
+        only_tool = self.request("/api/timeline?task_id=" + task + "&focus_id=" + tool.event)
+        self.assertEqual(len(only_tool["items"]), 5)
+        self.assertEqual(only_tool["usage"], [])
+        fetch = "/api/timeline/" + events["tool.returned"]["interaction_id"] + "/body"
+        self.assertEqual(self.request(fetch + scope)["body"]["data"], "private return")
+        self.assertNotIn("reasoning_content", str(self.request(
+            "/api/timeline/" + events["model.succeeded"]["interaction_id"] + "/body" + scope)))
+        cursor = self.request("/api/timeline" + scope + "&limit=2")["next_cursor"]
+        self.assertEqual(len(self.request("/api/timeline" + scope + "&cursor=" + cursor)["items"]), 7)
+        later = scope.replace(calls[4]["focus_id"], calls[5]["focus_id"])
+        self.request("/api/timeline" + later + "&cursor=" + cursor, code=404)
+        self.request("/api/timeline" + scope.replace(task, other), code=404)
+        self.request("/api/timeline" + scope + "&focus_id=", code=400)
+        self.request(fetch + later, code=404)
+        self.request("/api/timeline/" + check.event + "/body" + scope, code=404)
+        self.revoke()
+        self.request(fetch + scope, code=404)
+        self.request("/api/timeline" + scope, code=404)
+
     def test_log_scope_filters_and_revocation(self):
         self.project()
         rid, _, task = self.submit(project_id=self.tag)

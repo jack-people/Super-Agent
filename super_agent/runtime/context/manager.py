@@ -11,6 +11,7 @@ from typing import Any, Callable
 from ...application import execution_book as book
 from ...application.context_builder import estimate_tokens, redact_sensitive_text
 from ...domain.clock import now
+from ...infrastructure import journal
 from .checkpoint import CheckpointManager, LeaseConflict
 from .config import ContextSettings
 from .dependencies import DependencyGraph
@@ -1411,6 +1412,19 @@ class JITContextManager:
     def finalize_step(self, *, verification: dict[str, Any] | None,
                       snapshot_sha256: str, snapshot_ref: str = "") -> dict[str, Any]:
         """Run program-side acceptance on the latest snapshot and commit only when valid."""
+        result = self._finalize_step(verification=verification, snapshot_sha256=snapshot_sha256,
+                                     snapshot_ref=snapshot_ref)
+        # A plain final answer and an explicit step_complete both reach this boundary.
+        if result.get("status") != "no_pending_request":
+            journal.note("step.passed" if result.get("ok") else "step.rejected", {
+                "turn": self.calls_used, "step_id": result.get("step_id"),
+                "status": result.get("status"), "reason_code": result.get("reason_code"),
+                "reason": result.get("reason"),
+            })
+        return result
+
+    def _finalize_step(self, *, verification: dict[str, Any] | None,
+                       snapshot_sha256: str, snapshot_ref: str) -> dict[str, Any]:
         # A new instruction arriving before verification must invalidate the pending request.
         try:
             self.sync_instructions()

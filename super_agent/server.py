@@ -169,7 +169,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 self.capacity.close()
 
         def get_request(self, path):
-            if ((path.endswith("/stream") or path in ("/api/dependencies", "/api/settings/advanced", "/api/logs"))
+            timeline_path = path == "/api/timeline" or path.startswith("/api/timeline/")
+            if ((timeline_path or path.endswith("/stream") or path in ("/api/dependencies", "/api/settings/advanced", "/api/logs"))
                     and not self.local_dashboard(path) and not self.is_authenticated()):
                 self.send(401, {"error": "authentication required"})
                 return
@@ -197,6 +198,24 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     from .application.log_center import read
                     params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     self.send(200, read(app, params, sign=access.cursor_tag))
+                elif timeline_path:
+                    from .application import timeline
+                    parts = path.split("/")
+                    operation, identity, headers = "list", None, []
+                    if path == "/api/timeline/export":
+                        operation = "export"
+                        headers.append(("Content-Disposition", "attachment; filename=timeline.json"))
+                    elif len(parts) == 5 and parts[4] == "body" and parts[3]:
+                        operation, identity = "body", parts[3]
+                    elif path != "/api/timeline":
+                        return self.send(404, {"error": "timeline not found"})
+                    params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    try:
+                        data = timeline.read(app, params, sign=access.cursor_tag, authenticated=self.is_authenticated(),
+                                             operation=operation, identity=identity)
+                    except timeline.Denied as exc:
+                        return self.send(403, {"error": access.error_message(exc)})
+                    self.send(200, data, extra_headers=headers)
                 elif path == "/api/route-traces":
                     if not self.local_dashboard(path) and not self.is_authenticated():
                         self.send(401, {"error": "authentication required"})

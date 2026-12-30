@@ -207,7 +207,7 @@ def _send(call, result, client, payload, budget, request_bytes):
         journal.after(scope, finish)
 
 
-def invoke(role, method, *args, members=None, operation=None, **kwargs):
+def invoke(role, method, *args, members=None, operation=None, worker_turn=None, **kwargs):
     """One call per operation. A merged request has a private parent and per-member views."""
     scope = journal.current()
     if not scope:
@@ -224,7 +224,10 @@ def invoke(role, method, *args, members=None, operation=None, **kwargs):
         if session and session.follows_worker():
             group = "worker"
     with scope.store.tx() as db:
-        event, _ = scope.event(db, "model.started", key, {"role": role, "model_role": group, "operation": operation})
+        metadata = {"role": role, "model_role": group, "operation": operation}
+        if worker_turn is not None:
+            metadata.update(turn=worker_turn[0], step_id=worker_turn[1], summary_only=worker_turn[2])
+        event, _ = scope.event(db, "model.started", key, metadata)
         db.execute("INSERT INTO model_calls(call_id,interaction_id,model_role,operation,legacy_role,"
                    "template_version,status) VALUES(?,?,?,?,?,'manifest-v1','started')",
                    (key, event, group, operation, role))

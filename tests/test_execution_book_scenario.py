@@ -152,6 +152,13 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             workflow = report["context"]["state"]["workflow"]
             self.assertEqual(workflow["phase"], "ready_for_review")
             self.assertEqual(workflow["steps"], {"S01": "done"})
+            with run["app"].store.tx(write=False) as db:
+                recorded = db.execute(
+                    "SELECT b.body FROM interaction_events e JOIN interaction_contents c "
+                    "ON c.interaction_id=e.interaction_id JOIN interaction_bodies b "
+                    "ON b.content_ref=c.content_ref AND b.version=c.version "
+                    "WHERE e.task_id=? AND e.kind='step.passed'", (details["task"]["id"],)).fetchall()
+            self.assertEqual([json.loads(row["body"])["step_id"] for row in recorded], ["S01"])
             self.assertEqual(workflow["cases"], {"TC01": "passed"})
             verification = report["verification"]
             self.assertEqual(verification["cases"], {"TC01": "passed"})

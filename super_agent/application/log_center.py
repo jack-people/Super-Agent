@@ -10,7 +10,7 @@ from ..domain.clock import now
 from ..domain.errors import DatabaseUnavailable, UserError
 from ..infrastructure.journal import label
 from . import log_diagnostics as diagnostics
-from .timeline import Viewer
+from .timeline import Viewer, is_step_id, worker_metadata
 
 
 CATEGORIES = {
@@ -18,7 +18,7 @@ CATEGORIES = {
     "tool": "e.kind='tool.proposed'",
     "route": "e.kind IN ('router.decision','router.rejected')",
     "task": ("substr(e.kind,1,10)='execution.' OR substr(e.kind,1,13)='verification.' "
-             "OR e.kind IN ('watchdog.action','watchdog.nudge','message.received','message.completed',"
+             "OR e.kind IN ('step.passed','step.rejected','watchdog.action','watchdog.nudge','message.received','message.completed',"
              "'message.failed','message.needs_review','batch.failed','batch.result')"),
     "alert": "substr(e.kind,1,6)='alert.'",
     "service": "substr(e.kind,1,8)='service.' OR substr(e.kind,1,9)='delivery.'",
@@ -96,6 +96,7 @@ def _rows(db, where, args, postgres, filters, limit):
     status = f"""CASE
         WHEN m.call_id IS NOT NULL THEN COALESCE(a.status,m.status)
         WHEN t.tool_call_id IS NOT NULL THEN t.status
+        WHEN e.kind='step.passed' THEN 'succeeded'
         WHEN e.kind='router.rejected' THEN 'rejected'
         WHEN e.kind='router.decision' THEN CASE
             WHEN {field('requirements.status')}='invalid' THEN 'blocked'
@@ -116,11 +117,11 @@ def _rows(db, where, args, postgres, filters, limit):
         args.extend(PROBLEMS)
     # Logical records group all the journal's input/output fragments, one row per transport attempt.
     return db.execute(f"""
-        SELECT e.interaction_id,e.recorded_at,e.trace_id,e.task_id,e.project_id,e.kind,
+        SELECT e.interaction_id,e.recorded_at,e.trace_id,e.task_id,e.receipt_id,e.project_id,e.kind,
                {category} AS category,{status} AS status,v.decision,v.plan_json,
                m.legacy_role,m.call_id,m.output_ref AS call_ref,a.attempt_id,a.attempt_no,a.model_version,
                a.elapsed_ms,a.output_ref AS attempt_ref,u.input_tokens,u.output_tokens,
-               t.tool_call_id,t.tool_name,t.result_ref
+               t.tool_call_id,t.tool_name,t.result_ref,t.step_id
         FROM interaction_events e
         LEFT JOIN model_calls m ON e.kind='model.started' AND m.interaction_id=e.interaction_id
         LEFT JOIN model_call_attempts a ON a.call_id=m.call_id
@@ -184,6 +185,34 @@ def _failure_details(db, rows):
     return details
 
 
+def _tool_summaries(db, rows):
+    # One bounded preview per successful model response. Keep retries and
+    # independently dispatched checks out of the model's action list.
+    calls = {r["call_id"] for r in rows if r["call_id"] and r["status"] == "succeeded"}
+    summaries = {}
+    if not calls:
+        return summaries
+    for row in db.execute("""
+        SELECT * FROM (
+            SELECT t.call_id,t.tool_name,t.status,
+                   ROW_NUMBER() OVER (PARTITION BY t.call_id ORDER BY e.recorded_at,e.interaction_id) AS position,
+                   COUNT(*) OVER (PARTITION BY t.call_id) AS total
+            FROM model_calls m JOIN interaction_events root ON root.interaction_id=m.interaction_id
+            JOIN interaction_events e ON e.trace_id=root.trace_id AND e.kind='tool.proposed'
+                AND e.source=root.source AND e.owner_id=root.owner_id AND e.repository=root.repository
+                AND (e.principal_id IS NULL OR e.principal_id=e.owner_id)
+                AND COALESCE(e.project_id,'')=COALESCE(root.project_id,'')
+                AND COALESCE(e.task_id,'')=COALESCE(root.task_id,'')
+                AND COALESCE(e.receipt_id,'')=COALESCE(root.receipt_id,'')
+            JOIN tool_calls t ON t.interaction_id=e.interaction_id AND t.call_id=m.call_id
+            WHERE m.call_id IN (""" + ",".join("?" for _ in calls) + """)
+        ) actions WHERE position<=6 ORDER BY call_id,position""", list(calls)):
+        entry = summaries.setdefault(row["call_id"], {"actions": [], "action_count": row["total"]})
+        entry["actions"].append({"tool": row["tool_name"] if row["tool_name"] in diagnostics.TOOLS else "unknown",
+                                 "status": row["status"] if row["status"] in STATUSES else "recorded"})
+    return summaries
+
+
 def _item(row, details):
     group, status, kind = row["category"], row["status"], row["kind"]
     item = dict(at=row["recorded_at"], category=group, status=status if status in STATUSES else "recorded",
@@ -191,6 +220,13 @@ def _item(row, details):
     for key in ("task_id", "trace_id"):
         if group != "alert" and not kind.startswith("service.") and re.fullmatch("[0-9a-f]{32}", row[key] or ""):
             item[key] = row[key]
+    if group in ("model", "tool"):
+        if "task_id" not in item and re.fullmatch("[0-9a-f]{32}", row["receipt_id"] or ""):
+            item["receipt_id"] = row["receipt_id"]
+        if "task_id" in item or "receipt_id" in item:
+            item["focus_id"] = row["interaction_id"]
+        if is_step_id(row["step_id"]):
+            item["step_id"] = row["step_id"]
     if group == "route":
         diagnostics.route(item, row)
     elif group == "model":
@@ -232,7 +268,16 @@ def _page(db, viewer, filters, sign, postgres):
     projects = db.execute("SELECT p.id,p.display_name FROM projects p JOIN project_access a ON a.project_id=p.id "
                           "WHERE p.repository=? AND p.status='active' AND a.source=? AND a.principal=? "
                           "ORDER BY p.display_name,p.id", (viewer.repository, viewer.channel, viewer.actor or None))
-    return dict(items=[_item(r, details) for r in rows], next_cursor=cursor,
+    worker = worker_metadata(db, rows)
+    summaries = _tool_summaries(db, rows)
+    items = []
+    for row in rows:
+        item = _item(row, details)
+        item.update(worker.get(row["interaction_id"], {}))
+        if row["status"] == "succeeded":
+            item.update(summaries.get(row["call_id"], {}))
+        items.append(item)
+    return dict(items=items, next_cursor=cursor,
                 projects=[dict(id=p["id"], name=label(p["display_name"])) for p in projects.fetchall()])
 
 

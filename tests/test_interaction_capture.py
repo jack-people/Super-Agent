@@ -172,6 +172,9 @@ class Contract(intake.ReceiptFixture):
             lost = capture.Tool("write", {"path": "demo"}, permission=7, step="S1")
             lost.start("intent")
         self.assertEqual(execute.call_count, 2)
+        starts = [e["body"] for e in self.history() if e["kind"] == "model.started"]
+        self.assertEqual([e["turn"] for e in starts], [1, 2])
+        self.assertFalse(any(e["summary_only"] for e in starts))
         with self.store.tx() as db:
             db.execute("UPDATE interaction_events SET recorded_at='2000' WHERE interaction_id=?", (lost.event,))
         feed.recover(self.store)

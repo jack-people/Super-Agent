@@ -53,7 +53,8 @@ HTTP = {
     429: ("模型请求过于频繁", "降低并发或等待限流解除后重试。"),
 }
 TOOLS = set(("tasks status files read run list_files read_file write_file read_artifact get_diff edit_file "
-             "apply_patch search_text run_command run_check plan_read memory_load update_task_state").split())
+             "apply_patch search_text run_command run_check plan_read memory_load update_task_state "
+             "step_complete verification.run").split())
 ROUTE_CODES = set(("gate interaction subscription rules model custom duplicate recovery worker control "
                    "work fresh inspect progress mixed update question pause release resume restart cancel manage "
                    "answered accepted rejected ignored clarify continued reopened invalid_response unavailable "
@@ -175,6 +176,9 @@ def tool(item, name, details):
 
 def task(item, kind, details):
     stage = kind.partition(".")[0]
+    if stage == "step":
+        item["title"] = "步骤验收通过" if kind == "step.passed" else "步骤验收未通过"
+        return
     item["title"] = {"message": "消息处理", "verification": "任务验证", "watchdog": "运行状态检查",
                      "delivery": "通知投递", "batch": "批量模型请求"}.get(stage, "任务执行")
     if item["problem"]:
