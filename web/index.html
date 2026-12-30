@@ -3511,7 +3511,7 @@ dialog::backdrop{background:#11131842}
     const row = node('div', undefined, 'config-row');
     const label = node('label', field.title);
     label.htmlFor = 'cfg-' + key;
-    const scope = field.override ? '启动参数优先' : field.live ? '即时' : '重启';
+    const scope = field.governed ? 'P4 双人审批 · 只读' : field.override ? '启动参数优先' : field.live ? '即时' : '重启';
     label.append(node('small',scope + (field.differs ? ' · 与当前值不同' : ''), field.live ? 'hot' : ''));
     const controls = node('div',undefined,'field-controls');
     const structured = kind === 'list' || kind === 'dict';
@@ -3536,7 +3536,9 @@ dialog::backdrop{background:#11131842}
     }
     if (nullable && !select) input.placeholder = '留空为 null';
     label.append(node('code',key));
-    if (field.private) {
+    if (field.private && field.governed) {
+      input.placeholder = field.configured ? '已设置 · 已隐藏' : '默认值';
+    } else if (field.private) {
       input.placeholder = (field.configured ? '已设置' : '默认值') + ' · 输入新值替换' + (structured ? ' (JSON)' : '');
       if (!structured) input.type = 'password';
       label.append(node('small','仅写入，请勿填入密钥'));
@@ -3566,6 +3568,10 @@ dialog::backdrop{background:#11131842}
       else input.value = edits.get(key).raw;
     } else display(field.value);
     mark();
+    if (field.governed) {
+      input.disabled = true;
+      reset.hidden = true;
+    }
     input.addEventListener('input', () => {
       const raw = input.value;
       if (toggle) return record(input.checked);
@@ -3926,10 +3932,11 @@ dialog::backdrop{background:#11131842}
     $('token-feedback').className = invalid ? 'invalid' : '';
   }
   function tokenControls() {
-    const disabled = !isAuthed() || state.status?.executor_task_tokens === undefined || savingLimit;
+    const governed = state.status?.budget_requires_approval;
+    const disabled = !!governed || !isAuthed() || state.status?.executor_task_tokens === undefined || savingLimit;
     for (const id of ['token-unlimited', 'token-limited', 'token-apply']) $(id).disabled = disabled;
     $('token-limit').disabled = disabled || $('token-field').hidden;
-    $('token-apply').textContent = savingLimit ? '保存中…' : '保存设置';
+    $('token-apply').textContent = governed ? '需双人审批' : savingLimit ? '保存中…' : '保存设置';
   }
   function setLimitMode(limited) {
     $('token-unlimited').setAttribute('aria-pressed', String(!limited));
@@ -3946,6 +3953,8 @@ dialog::backdrop{background:#11131842}
     if (!state.status) tokenFeedback('正在读取设置…');
     else if (!isAuthed()) tokenFeedback('请使用服务启动链接打开页面后修改。', true);
     else if (limit === undefined) tokenFeedback('当前服务尚未加载 Token 管理，请重启服务并刷新页面。', true);
+    else if (state.status.budget_requires_approval) tokenFeedback(limit === null
+      ? '无法读取额度，请联系运维核对。' : '此处只读。调整预算须通过 P4 双人审批并核验生效结果。', limit === null);
     else if (limit === null) tokenFeedback('无法读取当前额度，请重新设置。', true);
   }
   $('nav-settings').addEventListener('click', () => openSettings('general'));

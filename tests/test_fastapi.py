@@ -31,10 +31,10 @@ class WebTests(unittest.TestCase):
         self.secret = secrets.token_hex(16)
         self.auth = {"X-Super-Agent-Token": self.token}
 
-    def launch(self, backend="fastapi", local=False):
+    def launch(self, backend="fastapi", local=False, **settings):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        runtime = Application(Path(temp.name), Config(local_dashboard_access=local))
+        runtime = Application(Path(temp.name), Config(local_dashboard_access=local, **settings))
         self.addCleanup(runtime.close)
         server = make_server(runtime, 0, self.token, self.secret, backend=backend)
         self.addCleanup(server.server_close)
@@ -64,6 +64,33 @@ class WebTests(unittest.TestCase):
             return response.status, body, response.headers
         finally:
             conn.close()
+
+    def test_governance_cannot_be_bypassed_by_local_access_or_advanced_settings(self):
+        from super_agent.web_api.advanced import AdvancedSettings
+
+        for kind in ("fastapi", "legacy"):
+            server, app = self.launch(kind, local=True, consumer_jobs=("rsi",), executor_task_tokens=800)
+            path = app.state_dir / "config.local.json"
+            original = {"consumer_jobs": ["rsi"], "executor_task_tokens": 800}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            app.advanced = AdvancedSettings(path, original)
+            self.assertTrue(self.request(server, "/api/status")[1]["budget_requires_approval"])
+            for headers in ({}, self.auth):
+                for value in (0, 300, 900):
+                    self.assertEqual(self.request(server, "/api/settings/tokens",
+                                                  {"executor_task_tokens": value}, headers)[0], 400)
+            route = "/api/settings/advanced"
+            view = self.request(server, route)[1]
+            for key, value in (("executor_task_tokens", 0), ("executor_daily_usd", 1),
+                               ("verifier_permissions", ["workspace.read", "checks.run"]),
+                               ("mandate_permissions", ["simulation.execute", "commands.run"]),
+                               ("consumer_jobs", ["cleanup"]), ("auto_accept", True)):
+                payload = dict(revision=view["revision"], changes={key: value, "workers": 3})
+                self.assertEqual(self.request(server, route, payload, self.auth)[0], 400)
+            self.assertEqual(app.get_task_token_limit(), 800)
+            self.assertEqual(json.loads(path.read_text("utf-8")), original)
+            self.assertFalse((app.state_dir / "task-token-limit").exists())
+            self.assertEqual(app.engine.config.consumer_jobs, ("rsi",))
 
     def test_dashboard_config_scope_and_revision_on_both_listeners(self):
         from dataclasses import fields

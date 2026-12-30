@@ -10,6 +10,7 @@ from typing import get_args, get_origin, get_type_hints
 
 from ..config import Config, DIRECT_MODEL_SANDBOX_START_POLICIES
 from ..domain.errors import SettingsConflict, UserError
+from ..governance.boundary import PROTECTED, check_settings
 from ..infrastructure.process_lock import StateLock
 from ..roles import ROLES
 from .config_labels import GROUPS
@@ -118,6 +119,7 @@ class AdvancedSettings:
             else:
                 active = self.startup.get(key, default)
             rows.append(dict(key=key, title=title, group=group, kind=kind.__name__, nullable=nullable,
+                             governed=key in PROTECTED,
                              options=OPTIONS.get(key), default=default, private=key in PRIVATE,
                              value=None if key in PRIVATE else value, configured=key in values,
                              differs=value != active, override=key in self.overrides, live=key in LIVE))
@@ -141,6 +143,7 @@ class AdvancedSettings:
             values, revision = self._read()
             if data["revision"] != revision:
                 raise SettingsConflict("文件已更新，请重新加载后核对改动。")
+            check_settings(changes, values, DEFAULTS, app.engine.config)
             values.update(changes)
             # Validate exactly the configuration the next start will consume.
             Config(**values)

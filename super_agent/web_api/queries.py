@@ -135,6 +135,7 @@ def status(app, authenticated, webhook_enabled):
         "mode": config.executor_mode, "runtime_role": getattr(config, "runtime_role", "all"), "database_backend": app.store.backend, "repository": config.repository,
         "executor_modes": list(app.executor_modes),
         "executor_task_tokens": app.get_task_token_limit(),
+        "budget_requires_approval": app.budget_requires_approval,
         "model_management": True,
         "dashboard_actor": Viewer.from_config(config).actor if authenticated else "",
         "allowed_actors": [a for a in config.allowed_actors if not a.startswith("v1:")], "workers": config.workers,

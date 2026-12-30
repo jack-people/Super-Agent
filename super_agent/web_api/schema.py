@@ -34,6 +34,7 @@ class Status(Session):
     repository: str
     executor_modes: list[str]
     executor_task_tokens: int | None
+    budget_requires_approval: bool
     model_management: bool
     dashboard_actor: str
     allowed_actors: list[str]

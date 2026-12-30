@@ -17,6 +17,7 @@ from ..application.projects import ProjectService
 from ..application.thread_manager import ThreadManager
 from ..config import Config
 from ..domain.errors import UserError
+from ..governance.boundary import DENIED, protected_budget
 from ..infrastructure.dependency_probe import DependencyProbe
 from ..infrastructure.process_lock import StateLock
 from ..infrastructure.store_factory import create_store
@@ -233,9 +234,13 @@ class Application:
             # A broken override must not hide the dashboard or silently lift the limit.
             return None
 
+    @property
+    def budget_requires_approval(self):
+        return protected_budget(self._executor_configs.values())
+
     def set_task_token_limit(self, value):
-        if self.ledger.postgres:
-            return self.ledger.set_limit(value)
+        if self.budget_requires_approval or self.ledger.postgres:
+            raise UserError(DENIED)
         return save_task_token_limit(self.budget_dir, value)
 
     def with_token_usage(self, tasks):
@@ -279,6 +284,8 @@ class Application:
         with self.engine.execution_mode_change():
             if mode == self.engine.config.executor_mode:
                 return mode
+            if mode != "simulation" and "rsi" in self.engine.config.consumer_jobs:
+                raise UserError(DENIED)
             with self.store.tx(write=False) as db:
                 active_task = db.execute("SELECT 1 FROM tasks WHERE status IN ('queued','running','pausing','paused') LIMIT 1").fetchone()
                 active_job = db.execute(

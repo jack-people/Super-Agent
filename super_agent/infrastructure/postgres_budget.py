@@ -90,6 +90,9 @@ class PostgresLedger:
         return task_token_limit(self.directory, self.config.executor_task_tokens)
 
     def set_limit(self, value):
+        if "rsi" in self.config.consumer_jobs:
+            from ..governance.boundary import DENIED
+            raise UserError(DENIED)
         # Shared settings remain authoritative. A crash between file replacement
         # and DB commit fails closed until the operator restores the matching limit.
         with self.store.independent_tx() as db:

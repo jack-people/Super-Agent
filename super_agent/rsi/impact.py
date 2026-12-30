@@ -2,12 +2,13 @@
 from pathlib import PurePosixPath
 
 from ..domain.errors import UserError
+from ..governance.boundary import PROTECTED as GOVERNED_SETTINGS
 
 TARGET = "examples/rsi/batching-candidate.json"
 REPOSITORY = "rsi/isolated"
 POLICY = "offline-v1"
 PERMISSIONS = ("workspace.read", "workspace.write", "checks.run")
-PROTECTED = ("rsi/", "mandates", "permissions", "auth", "verif", "review", "approval", "probe",
+PROTECTED = ("rsi/", "governance/", "mandates", "permissions", "auth", "verif", "review", "approval", "probe",
              "execution_book", "budget", "ledger", "migrat", "sandbox", "audit", "credential", "secret",
              "lease", "publish", "release", "schema", "dispatch", "execution_binding", "evidence")
 DEPENDENTS = {
@@ -49,7 +50,8 @@ def assess(paths=(), *, keys=(), isolated=False, predicted=0, previous=0, local=
     for key in keys:
         if key not in DEPENDENTS:
             unknown.append(key)
-        level = max(level, 4 if any(term in key.casefold() for term in PROTECTED) else 3)
+        governed = key.casefold() in GOVERNED_SETTINGS or any(term in key.casefold() for term in PROTECTED)
+        level = max(level, 4 if governed else 3)
         queue = [[key]]
         seen = set()
         while queue:

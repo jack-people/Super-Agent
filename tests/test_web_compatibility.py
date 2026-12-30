@@ -256,7 +256,10 @@ class SQLiteTimeline(JournalContract, unittest.TestCase):
         path = "/api/settings/models"
         before = self.request(path)
         groups = before["groups"]
-        self.assertEqual(len(before["roles"]), 11)
+        self.assertEqual(set(before["roles"]), {
+            "executor", "planner", "rsi_planner", "experiment_evaluator", "router", "tool_planner",
+            "context_review", "step_verifier", "test_generator", "verifier", "summary", "memory", "watchdog",
+        })
         self.assertEqual(before["schema_version"], 2)
         groups["core"]["router"]["deepseek"] = "new-router"
         groups["overrides"]["summary"] = dict(before["roles"]["summary"], deepseek="only-summary")

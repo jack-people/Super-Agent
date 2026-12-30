@@ -77,6 +77,7 @@ function mountDashboard(initialAuthed, options = {}) {
     project_selection_enabled: Boolean(options.projects)
   };
   if (options.oldServer) delete status.executor_task_tokens;
+  if (options.governed) status.budget_requires_approval = true;
   if (options.models) {
     status.mode = 'direct_model';
     status.model_management = true;
@@ -1629,6 +1630,18 @@ async function scenario(test, run) {
     await get('settings-close').click();
     assert.equal(rows().length,0);
     assert.equal(get('config-editor').hidden,true);
+  });
+  await scenario('governed_settings', async () => {
+    const page = mountDashboard(true, {governed:true});
+    await page.settle();
+    const get = id => page.elements.get(id);
+    await get('nav-settings').click();
+    assert.match(get('token-feedback').textContent, /双人审批/);
+    for (const id of ['token-apply','token-unlimited','token-limited','token-limit']) {
+      assert.equal(get(id).disabled, true);
+    }
+    await get('token-form').requestSubmit();
+    assert.equal(page.posts.length, 0);
   });
   await scenario('legacy_settings', async () => {
     const page = mountDashboard(true, {oldServer:true});
