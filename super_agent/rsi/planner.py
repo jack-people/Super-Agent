@@ -8,12 +8,31 @@ from ..application import execution_book as book
 from ..domain.errors import UserError
 from ..infrastructure import capture
 from .impact import TARGET, assess
+from .incidents import DUPLICATE, INTERRUPTION, LOOP
+
+
+INVESTIGATIONS = {
+    INTERRUPTION: (
+        "super_agent/infrastructure/execution_lease.py",
+        "核对最后心跳、进程存活和终态回执，外部效果不明时暂停重试。",
+        ("模拟执行中断且没有终态，保留调查证据", "正常取消、暂停和迟到回执不触发重派")),
+    DUPLICATE: (
+        "super_agent/runtime/context/manager.py",
+        "按同一意图核对各次启动与外部回执，确认是否发生重复副作用。",
+        ("成功或回执未知后再次启动应告警", "去重命中、仅有提案和明确失败后的重试不告警")),
+    LOOP: (
+        "super_agent/runtime/model_worker.py",
+        "核对同一步骤的输入、结果和进展，评估是否应提前提示执行者。",
+        ("相同读取或交替读取连续三轮应告警", "翻页、结果改变、跨步骤和有效写入中断计数")),
+}
 
 
 def propose(rows, *, session=None):
     groups = defaultdict(list)
     for row in rows:
-        groups[row["category"]].append(row)
+        categories = row["evidence"].get("incidents") or [row["category"]]
+        for category in categories:
+            groups[category].append(row)
     proposals = []
     for category, group in sorted(groups.items()):
         count = len({r["task_id"] for r in group})
@@ -21,9 +40,17 @@ def propose(rows, *, session=None):
             continue
         facts = dict(category=category, independent_tasks=count,
                      signals=sorted({k for r in group for k in r["evidence"]["signals"]}))
-        route = "investigate" if count >= 3 or category == "investigate_interruption" else "insufficient"
+        route = "investigate" if count >= 3 or category in (INTERRUPTION, DUPLICATE) else "insufficient"
         result = dict(facts, route=route, evidence=[r["evidence"]["refs"] for r in group],
                       impact=assess(), automatic_rollout=False)
+        if category in INVESTIGATIONS:
+            path, check, tests = INVESTIGATIONS[category]
+            incidents = [r["evidence"].get("incidents", {}).get(category) for r in group]
+            result["evidence"] = [issue["refs"] if issue else row["evidence"]["refs"]
+                                  for issue, row in zip(incidents, group)]
+            facts["reasons"] = sorted({k for issue in incidents if issue for k in issue["reasons"]})
+            result.update(reasons=facts["reasons"], investigation=check, regression_cases=list(tests),
+                          potential=assess([path]))
         if session and route == "investigate":
             if not session.ledger or not session.deadline or not session.task_id:
                 raise UserError("复盘须绑定预算与截止时间")
@@ -39,7 +66,8 @@ def propose(rows, *, session=None):
                     or not isinstance(suggestion.get("paths"), list)):
                 raise UserError("方案缺少复现、反例或测试信息")
             result.update(route=suggestion["route"], suggestion=suggestion,
-                          impact=assess(suggestion["paths"], predicted=suggestion["level"]))
+                          impact=assess(suggestion["paths"], predicted=suggestion["level"],
+                                        previous=result.get("potential", {}).get("level", 0)))
         proposals.append(result)
     return proposals
 
