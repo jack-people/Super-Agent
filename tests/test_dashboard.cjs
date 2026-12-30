@@ -127,6 +127,7 @@ function mountDashboard(initialAuthed, options = {}) {
       source: payload.source, external_id: payload.external_id, repository: payload.repository,
       decision: outcome.decision, task_id: outcome.task_id || null, thread_id: outcome.thread_id || null,
       analysis_failed: outcome.analysis_failed,
+      requirement_report: outcome.requirement_report,
       clarification_prompt: outcome.clarification_prompt || '', final_answer: outcome.final_answer || '',
       received_at: nowIso()
     });
@@ -218,13 +219,13 @@ function mountDashboard(initialAuthed, options = {}) {
     return receipt;
   }
   function eventView(entry) {
-    const { thread_id, external_id, repository, ...rest } = entry;
+    const { thread_id, external_id, repository, payload, ...rest } = entry;
     return { ...rest, event_id: 'ev-' + entry.seq };
   }
   function threadDetail(thread) {
     return {
       thread,
-      events: processed.filter(e => e.thread_id === thread.id).map(eventView),
+      events: processed.filter(e => e.thread_id === thread.id).map(e => ({...e, id:'ev-' + e.seq})),
       tickets: tasks.filter(t => t.thread_id === thread.id)
     };
   }
@@ -442,7 +443,12 @@ function mountDashboard(initialAuthed, options = {}) {
       const id = decodeURIComponent(url.split('/').pop());
       const thread = threads.find(t => t.id === id);
       if (!thread) return result({ error: 'task not found' }, 404);
-      return result(threadDetail(thread));
+      const snapshot = threadDetail(thread);
+      if (options.delayThread) {
+        const reply = result(JSON.parse(JSON.stringify(snapshot)));
+        return new Promise(resolve => { options.delayThread = null; options.resumeThread = () => resolve(reply); });
+      }
+      return result(snapshot);
     }
     throw new Error('Unexpected API path: ' + url);
   }
@@ -469,12 +475,19 @@ function mountDashboard(initialAuthed, options = {}) {
     now = target;
     await settle();
   }
-  const sandbox = { document, window, matchMedia, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval: () => 0, console };
+  let refresh;
+  const sandbox = { document, window, matchMedia, fetch, AbortController, crypto: { randomUUID: () => 'random-' + (++randomId) }, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval: fn => { refresh = fn; }, console };
   if (options.history) sandbox.history = options.history;
   if (options.EventSource) sandbox.EventSource = options.EventSource;
   vm.runInNewContext(script, sandbox, { filename: 'web/index.html' });
   return {
-    elements, posts, settle, advance,
+    elements, posts, settle, advance, refresh,
+    // Server-side conversation updates are visible independently of receipt polling.
+    publish(payload, outcome) {
+      const thread = ensureThread(payload.thread_key, payload.text, 'awaiting_clarification');
+      thread.project_id = payload.project_id;
+      recordEvent(payload, {thread_id:thread.id, ...outcome});
+    },
     release: () => { holdReceipts = false; },
     beforeUnload: () => {
       let prevented = false;
@@ -510,6 +523,142 @@ async function scenario(test, run) {
 }
 
 (async () => {
+  await scenario('conversation_updates_before_receipt', async () => {
+    const label = 'V2-0123456789';
+    const report = {decision:'clarify', clarification_prompt:'通过请回复「确认需求 ' + label + '」。',
+      requirement_report:{title:'需求分析报告', label, goal:'导出数据', questions:[],
+        requirements:[{id:'REQ01',text:'包含摘要'}], criteria:[]}};
+    const history = {state:{}, replaceState(s){ this.state = s; }};
+    let feed;
+    class Feed extends Element {
+      constructor() { super(); feed = this; }
+      close() {}
+    }
+    const page = mountDashboard(true, {history, EventSource:Feed, holdReceipts:true,
+      projects:[{id:'p', status:'active', display_name:'项目'}]});
+    const body = page.elements.get('detail-body');
+    await page.settle();
+    const picker = page.elements.get('project-select');
+    picker.value = 'p';
+    await picker.fire('change');
+    await send(page, '导出数据');
+    const first = page.posts[0].payload;
+    page.publish(first, {decision:'clarify', clarification_prompt:'需要摘要吗？',
+      requirement_report:{...report.requirement_report, label:'V1-0123456789', questions:['需要摘要吗？']}});
+    await page.refresh();
+    assert.ok(contains(body, '需要摘要吗？'), 'show the first question without a receipt or a sidebar click');
+    assert.equal(history.state.conversation, 'thread:th-1');
+    await send(page, '包含摘要');
+    const second = page.posts[1].payload;
+    page.publish(second, report);
+    feed.events['thread.event']({lastEventId:'1', data:JSON.stringify({thread_id:'th-1'})});
+    await page.advance(150);
+    assert.equal(body.querySelectorAll('.report-panel').length, 1, 'newest report is actionable');
+    assert.equal(body.querySelectorAll('.report-history').length, 1, 'only V1 is historical');
+    assert.equal(body.querySelectorAll('.msg-bubble').filter(e => e.textContent === second.text).length, 1);
+    assert.ok(!contains(body, '已收到，正在处理…'));
+    assert.equal(history.state.receipts, undefined);
+    await body.querySelector('.report-submit').click();
+    await page.settle();
+    assert.equal(page.posts.length, 3);
+    const confirm = page.posts[2].payload;
+    assert.equal(confirm.text, '确认需求 ' + label);
+    assert.equal(confirm.thread_key, first.thread_key);
+    assert.equal(confirm.kind, 'comment');
+    assert.equal(confirm.project_id, 'p');
+  });
+
+  await scenario('task_updates_before_receipt', async () => {
+    const history = {state:{conversation:'task-1'}, replaceState(s){ this.state=s; }};
+    const page = mountDashboard(true, {history, holdReceipts:true,
+      initialTasks:[{id:'task-1', thread_id:'th-1', title:'Test', status:'running'}],
+      initialThreads:[{id:'th-1', external_key:'web:x', title:'Test', status:'active', has_tasks:true}]});
+    await page.settle();
+    await send(page, '查看说明');
+    await send(page, '继续说明');
+    const [first, second] = page.posts.map(p => p.payload);
+    const answer = {decision:'answered', final_answer:'说明内容'};
+    for (const mismatch of [{actor:'other'}, {external_id:'manual-other'}, {project_id:'other'}, {repository:'other'}]) {
+      page.publish({...first, ...mismatch}, answer);
+      await page.refresh();
+      assert.equal(history.state.receipts.length, 2);
+    }
+    page.publish(first, answer);
+    await page.refresh();
+    assert.equal(history.state.receipts.length, 1);
+    assert.equal(history.state.receipts[0].external, second.external_id);
+    page.publish(second, {decision:'clarify', clarification_prompt:'需要补充吗？'});
+    await page.refresh();
+    assert.equal(history.state.receipts, undefined);
+    assert.ok(contains(page.elements.get('detail-body'), '需要补充吗？'));
+    assert.ok(!contains(page.elements.get('detail-body'), '已收到，正在处理…'));
+    assert.equal(history.state.conversation, 'task-1');
+  });
+
+  await scenario('stale_conversation_refresh', async () => {
+    const history = {state:{conversation:'thread:th-1'}, replaceState(s){ this.state=s; }};
+    const options = {history, initialThreads:[
+      {id:'th-1', external_key:'web:x', title:'说明', status:'awaiting_clarification', has_tasks:false}]};
+    const page = mountDashboard(true, options);
+    await page.settle();
+    await send(page, '查询进度');
+    options.delayThread = true;
+    const earlier = page.refresh();
+    await page.settle();
+    await complete(page);
+    const body = page.elements.get('detail-body');
+    assert.ok(contains(body, '当前进度：已完成 2/3。'));
+    options.resumeThread();
+    await earlier;
+    assert.ok(contains(body, '当前进度：已完成 2/3。'), 'older poll cannot erase a reply loaded via receipt');
+  });
+
+  await scenario('background_question_keeps_current_draft', async () => {
+    const history = {state:{}, replaceState(s){ this.state=s; }};
+    const page = mountDashboard(true, {history, holdReceipts:true});
+    await page.settle();
+    await send(page, '同名需求');
+    await page.elements.get('new-chat-btn').click();
+    await send(page, '同名需求');
+    const [first, second] = page.posts.map(p => p.payload);
+    page.publish(first, {decision:'clarify', clarification_prompt:'第一个问题'});
+    await page.refresh();
+    assert.equal(history.state.conversation, 'draft:' + second.thread_key);
+    assert.ok(!contains(page.elements.get('detail-body'), '第一个问题'));
+    page.publish(second, {decision:'clarify', clarification_prompt:'第二个问题'});
+    await page.refresh();
+    assert.ok(contains(page.elements.get('detail-body'), '第二个问题'));
+    assert.equal(history.state.receipts.length, 1);
+    assert.equal(history.state.receipts[0].external, first.external_id);
+  });
+
+  await scenario('published_question_after_reload', async () => {
+    for (const review of [false, true]) {
+      const history = {state:{}, replaceState(s){ this.state=s; }};
+      const options = {history, review, receipts:new Map(), holdReceipts:true};
+      const page = mountDashboard(true, options);
+      await page.settle();
+      await send(page, '恢复对话');
+      await page.advance(500);
+      const {payload} = page.posts[0];
+      const restored = mountDashboard(true, {...options,
+        initialThreads:[{id:'th-1', external_key:payload.thread_key, title:'恢复对话',
+          status:'awaiting_clarification', has_tasks:false}],
+        initialEvents:[{...payload, payload:JSON.stringify(payload), thread_id:'th-1', seq:1,
+          decision:'clarify', clarification_prompt:'请确认范围'}]});
+      await restored.settle();
+      await restored.advance(500);
+      assert.equal(restored.posts.length, 0);
+      if (review) {
+        assert.equal(history.state.receipts?.length, 1);
+        assert.match(restored.elements.get('submit-feedback').textContent, /待核实/);
+      } else {
+        assert.equal(history.state.receipts, undefined);
+        assert.ok(contains(restored.elements.get('detail-body'), '请确认范围'));
+      }
+    }
+  });
+
   await scenario('stream_recovery', async () => {
     const sources = [];
     class Feed extends Element {

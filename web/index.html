@@ -1855,9 +1855,9 @@ dialog::backdrop{background:#11131842}
       ? crypto.randomUUID()
       : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
   }
-  async function finishPending(item, data) {
+  function removePending(item, data) {
     const index = state.pending.indexOf(item);
-    if (index < 0) return;
+    if (index < 0) return false;
     state.pending.splice(index, 1);
     if (data?.thread_id && (data.project_id || '') === item.projectId) {
       // Later messages may have been queued before the first reply assigned a thread ID.
@@ -1868,6 +1868,14 @@ dialog::backdrop{background:#11131842}
       const last = projectChats.get(item.projectId);
       if (last?.key === item.threadKey && last.actor === item.actor) last.threadId = data.thread_id;
     }
+    return true;
+  }
+  function replyFeedback(data) {
+    $('submit-feedback').textContent = data.decision === 'answered' ? '已答复。'
+      : data.analysis_failed ? '分析受阻，请查看对话中的原因。' : '已发送，等待你补充信息。';
+  }
+  async function finishPending(item, data) {
+    if (!removePending(item, data)) return;
     savePending();
     renderTasks();
     const decision = data && data.decision;
@@ -1894,8 +1902,7 @@ dialog::backdrop{background:#11131842}
       if (state.selectedId === data.task_id) await loadDetail(data.task_id, state.sequence);
       else await selectConversation(data.task_id);
     } else if (['clarify', 'answered'].includes(decision)) {
-      $('submit-feedback').textContent = decision === 'answered' ? '已答复。'
-        : data.analysis_failed ? '分析受阻，请查看对话中的原因。' : '已发送，等待你补充信息。';
+      replyFeedback(data);
       if (data.thread_id) {
         if (currentThread && currentThread.id === data.thread_id) await loadDetail(state.selectedId, state.sequence);
         else await selectConversation('thread:' + data.thread_id, item.payload);
@@ -1916,14 +1923,15 @@ dialog::backdrop{background:#11131842}
     updatePendingFeedback();
     controls();
   }
-  // Keep only scoped lookup keys in the current navigation entry. Never
+  const reviewNotice = '处理结果待核实，请勿重复发送。';
+  // Keep only scoped lookup keys and the review flag in this entry. Never
   // serialize drafts, message bodies, authentication data or server errors.
   function savePending() {
     if (typeof history === 'undefined') return;
     const receipts = state.pending.map(item => ({
       external: item.payload.external_id, receipt: item.receiptId || '',
       repository: item.payload.repository, actor: item.actor, project: item.projectId,
-      thread: item.threadKey, threadId: item.threadId || ''
+      thread: item.threadKey, threadId: item.threadId || '', ...(item.review ? {review:true} : {})
     }));
     try {
       const entry = {...history.state};
@@ -1956,7 +1964,8 @@ dialog::backdrop{background:#11131842}
         payload: {source:'manual', external_id:row.external, repository:row.repository, actor:row.actor},
         actor:row.actor, projectId:row.project, threadKey:row.thread, threadId:row.threadId,
         contextKey:(row.project ? 'project:' + row.project + '|' : '') + 'draft:' + row.thread,
-        receiptId:row.receipt, text:'', restored:true, status:'processing'
+        receiptId:row.receipt, text:'', restored:true, status:'processing',
+        review:row.review === true, notice:row.review === true ? reviewNotice : ''
       };
       state.pending.push(item);
     }
@@ -2003,16 +2012,16 @@ dialog::backdrop{background:#11131842}
   }
   function observeReceipt(item, data) {
     if (!state.pending.includes(item)) return;
-    const previous = item.receiptId;
-    if (data.receipt_id && data.receipt_id !== item.receiptId) {
-      item.receiptId = data.receipt_id;
-      savePending();
-    }
+    const changed = Boolean(data.needs_review) !== Boolean(item.review) ||
+      (data.receipt_id && data.receipt_id !== item.receiptId);
+    item.review = Boolean(data.needs_review);
+    if (data.receipt_id) item.receiptId = data.receipt_id;
+    if (changed) savePending();
     const control = data.directives?.find(d => d.applied_at);
-    item.notice = data.needs_review ? '处理结果待核实，请勿重复发送。'
+    item.notice = item.review ? reviewNotice
       : control ? '限制指令已生效，正在等待对话处理。'
       : data.retry_at ? '已收到，正在等待重试。' : '';
-    if (item.notice || previous !== item.receiptId) rerenderCurrent();
+    if (item.notice || changed) rerenderCurrent();
     updatePendingFeedback();
   }
   function schedulePendingPoll(delay = 600) {
@@ -2025,8 +2034,7 @@ dialog::backdrop{background:#11131842}
         try {
           const data = await lookupReceipt(item);
           item.misses = 0;
-          item.review = Boolean(data.needs_review);
-          if (!item.review && ['completed','failed'].includes(data.status)) await finishPending(item, data);
+          if (!data.needs_review && ['completed','failed'].includes(data.status)) await finishPending(item, data);
           else observeReceipt(item, data);
         } catch (_) {
           item.misses = (item.misses || 0) + 1;
@@ -4652,15 +4660,15 @@ dialog::backdrop{background:#11131842}
       state.projects.some(p => p.id === row.project_id && p.status !== 'blocked') ? row.project_id : '';
     renderProjectBar();
   }
+  function eventRequest(event) {
+    try { return typeof event.payload === 'string' ? JSON.parse(event.payload) : event.payload; }
+    catch (_) { return null; }
+  }
   function restoreThreadProject(events) {
     // Threads without a task have no project column in the sidebar response.
     // The last explicitly scoped request is available on the thread endpoint.
     for (let i = events.length - 1; i >= 0; i--) {
-      const payload = events[i].payload;
-      if (!payload) continue;
-      let request;
-      try { request = typeof payload === 'string' ? JSON.parse(payload) : payload; }
-      catch (_) { continue; }
+      const request = eventRequest(events[i]);
       if (typeof request?.project_id !== 'string' || !request.project_id) continue;
       restoreProject(request);
       return;
@@ -6210,11 +6218,38 @@ dialog::backdrop{background:#11131842}
     };
   }
 
+  // A committed reply can reach the open chat before its receipt. Only retire
+  // the matching local placeholder, never a later message or a review notice.
+  function reconcileReplies(thread, events) {
+    if (!isAuthed() || !thread || !events?.length) return;
+    const pending = pendingForThread(thread);
+    if (!pending.length) return;
+    let latest;
+    for (const ev of events) {
+      if (ev.source !== 'manual' || !['answered','clarify'].includes(ev.decision)) continue;
+      const item = pending.find(p => !p.review && p.actor === currentActor() && p.actor === ev.actor &&
+        p.payload.external_id === ev.external_id && p.payload.repository === ev.repository &&
+        p.threadKey === threadKeyOf(thread) && (!p.threadId || p.threadId === thread.id));
+      if (!item) continue;
+      const request = eventRequest(ev);
+      if (!request || (request.project_id || '') !== item.projectId) continue;
+      if (removePending(item, {thread_id:thread.id, project_id:item.projectId})) latest = ev;
+    }
+    if (latest) {
+      savePending();
+      renderTasks();
+      replyFeedback(latest);
+    }
+  }
+  let detailRequest = 0, appliedDetail = 0;
   async function loadDetail(id, sequence, focus = null) {
+    const request = ++detailRequest;
+    const stale = () => state.selectedId !== id || state.sequence !== sequence || request < appliedDetail;
     const threadOnly = id.startsWith('thread:');
     const endpoint = threadOnly ? '/api/threads/' + encodeURIComponent(id.slice(7)) : '/api/tasks/' + encodeURIComponent(id);
     const data = await api(endpoint);
-    if (state.selectedId !== id || state.sequence !== sequence) return;
+    if (stale()) return;
+    let replies = data.events;
     if (threadOnly) {
       if (!data.thread || !Array.isArray(data.events) || !Array.isArray(data.tickets)) throw new Error('对话详情响应格式不正确。');
       if (!state.detailBundle && !state.projectId && isAuthed()) restoreThreadProject(data.events);
@@ -6230,11 +6265,29 @@ dialog::backdrop{background:#11131842}
       data.thread_events = data.events;
     } else if (!data.task || !Array.isArray(data.logs)) {
       throw new Error('任务详情响应格式不正确。');
+    } else if (isAuthed() && state.pending.length) {
+      // Task summaries omit request IDs. Look them up only for new replies
+      // already present in this snapshot. Receipt polling remains the fallback.
+      const pending = pendingForThread(data.thread);
+      const ids = new Set((data.thread_events || []).filter(ev =>
+        ['answered','clarify'].includes(ev.decision) && ev.event_id &&
+        pending.some(p => !p.review && p.actor === ev.actor && ev.seq > (p.afterSeq || 0))
+      ).map(ev => ev.event_id));
+      if (ids.size) {
+        try {
+          const detail = await api('/api/threads/' + encodeURIComponent(data.thread.id), undefined, {timeoutMs:3000});
+          if (detail.thread?.id === data.thread.id) replies = detail.events.filter(ev => ids.has(ev.id));
+        } catch (_) {}
+        if (stale()) return;
+      }
     }
+    appliedDetail = request;
     const following = focus === 'latest' || (state.detailBundle && nearLatest());
     const priorReport = $('detail-body').querySelector('.report-panel');
     state.detail = data.task || null;
     state.detailBundle = data;
+    reconcileReplies(data.thread, replies);
+    updatePendingFeedback();
     renderDetail(state.detail, data.logs || [], data);
     if (focus === 'latest') {
       const last = data.thread_events?.at(-1);
@@ -6331,8 +6384,13 @@ dialog::backdrop{background:#11131842}
       }
       renderStatus(); renderTasks();
       if (!isAuthed() && logDialog.open) logDialog.close();
-      if (state.selectedId) await loadDetail(state.selectedId, state.sequence, restoredFocus);
       restorePending();
+      if (state.selectedId) await loadDetail(state.selectedId, state.sequence, restoredFocus);
+      else if (isAuthed() && draftPending().some(p => !p.review && p.actor === currentActor())) {
+        const match = awaiting.find(t => t.external_key === state.draftKey &&
+          (t.project_id || '') === state.projectId && (!t.actor || t.actor === currentActor()));
+        if (match) await selectConversation(match.id);
+      }
       error('poll-error', '');
       $('connection').textContent = '已连接';
       $('connection').className = 'badge connected';
@@ -6407,6 +6465,7 @@ dialog::backdrop{background:#11131842}
       createdAt: new Date().toISOString(),
       contextKey: projectScope() + (state.selectedId ? state.selectedId : 'draft:' + threadKey),
       threadId: activeThread?.id || null,
+      afterSeq: state.detailBundle?.thread_events?.at(-1)?.seq || 0,
     };
     state.pending.push(item);
     savePending();
