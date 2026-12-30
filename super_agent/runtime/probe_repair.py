@@ -148,10 +148,13 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
     if browser and record.get("status") == "failed":
         fixed = observed_repair(record)
         if fixed and len(fixed) <= _MAX_CODE and script_id(fixed) not in previous:
-            info.update(kind="test_script", stop="repaired",
-                        reason="运行器已验证同名观察目标唯一且独立变化，复测时逐次核实身份。")
+            reason = ("初始化后只有同名目标发生变化，复测须在同页真实输入后再次核实该目标。"
+                      if record["target_evidence"].get("before_input") else
+                      "运行器已验证同名观察目标唯一且独立变化，复测时逐次核实身份。")
+            info.update(kind="test_script", stop="repaired", reason=reason)
             return fixed, info["reason"]
-        if "strict mode violation" in record.get("exception", ""):
+        if ("strict mode violation" in record.get("exception", "")
+                or "Unverified observation identity" in record.get("output", "")):
             info.update(kind="uncertain", stop="ambiguous_target", reason="无法唯一核实观察对象")
             return None
     if re.search(r"actual:\s*-0,|\+ -0\s+- 0", record.get("output") or ""):

@@ -176,7 +176,7 @@ def exercise(context, entry, mode):
         return 0
 
     import runpy
-    diagnose, bind_role = target_observer(page, events)
+    diagnose, bind_role, pending_reads = target_observer(page, events)
     definitions = runpy.run_path("_sa_independent_case.py")
     suite = unittest.TestSuite()
     observed = set()
@@ -211,6 +211,8 @@ def exercise(context, entry, mode):
     size = page.viewport_size
     if mode == "interaction" and not events:
         problems.append("No real user input was observed during the interaction case")
+    if pending_reads:
+        problems.append("Unverified observation identity: missing same-document read after real input")
     if not observed:
         problems.append("The browser test did not run any assertions")
     if problems:

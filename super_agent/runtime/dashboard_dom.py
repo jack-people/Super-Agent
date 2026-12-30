@@ -15,6 +15,8 @@ This is a dashboard_dom case. The host starts Playwright Chromium in a fresh off
 Write one unittest.TestCase class with exactly one test_ method. self.page is a ready synchronous
 Playwright Page on the delivered entry at https://project.invalid/<entry>, touch enabled, 1280x800.
 Use page = self.page, real locators and Playwright user input (click, fill, press, tap, etc.).
+Check explicit and implicit roles in the supplied markup. For a shared role use the intended
+element's stable unique ID or accessible name. Never choose by ordinal or by the expected result.
 Use page.set_viewport_size and reload for other viewports. Use locator.bounding_box() and real
 pointer input for canvas or SVG. Assert the approved observable results with self.assert* methods.
 Wait for asynchronous changes via locators, not sleeps. Print concise observed values, no source,
@@ -76,6 +78,8 @@ def page_previews(files, entry):
 
 def interaction(case):
     return bool(re.search(r"点击|单击|双击|轻触|点按|按下|键入|输入框中输入|拖动|拖拽|敲击|"
+                          r"长按|按住|按\s*(?:[上下左右、，,]*方向键|回车|空格|[上下左右]键|"
+                          r"(?:[a-z0-9]|F\d{1,2}|Enter|Esc(?:ape)?|Space|Tab|Arrow(?:Up|Down|Left|Right))(?![a-z0-9]))|"
                           r"\b(click|tap|fill|type into|drag|press)\b", " ".join(case.get("actions", [])), re.I))
 
 

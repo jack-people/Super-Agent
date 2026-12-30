@@ -60,29 +60,36 @@ def _unique_change(before, after, role, name):
 class ObservedRole:
     """Revalidate the target on replay, including after a page reload."""
 
-    def __init__(self, page, role, name, events):
+    def __init__(self, page, role, name, events, originals, pending):
         self.page, self.role, self.name, self.events = page, role, name, events
-        self.initial = _candidates(page, role)
-        self.inputs = len(events)
+        self.originals, self.pending = originals, pending
         self.locator = page.get_by_role(role).and_(page.locator("#" + name))
-
-        def reset():
-            self.initial = _candidates(page, role)
-            self.inputs = len(events)
-
-        page.on("load", reset)
 
     def get_by_text(self, *args, **kwargs):
         return self.locator.get_by_text(*args, **kwargs)
 
     def inner_text(self, *args, **kwargs):
+        # A load callback can still be collecting the new baseline when
+        # Playwright returns control to the test. Never reuse an earlier one.
+        if self.role not in self.originals:
+            raise RuntimeError("Unverified observation identity: document baseline unavailable")
+        initial, inputs, document = self.originals[self.role]
+        # A fixture can change the display before the first input. This read
+        # stays provisional until the same binding is read after a trusted
+        # input in this document. A reload must not clear a pending read.
+        key = (self, document)
+        self.pending.add(key)
+        interacted = len(self.events) > inputs
         current = _candidates(self.page, self.role)
-        if (len(self.events) <= self.inputs or not _unique_change(self.initial, current, self.role, self.name)
+        if (not _unique_change(initial, current, self.role, self.name)
                 or self.locator.count() != 1 or not self.locator.is_visible()):
             raise RuntimeError("Unverified observation identity")
         value = self.locator.inner_text(*args, **kwargs)
-        if value != current[self.name][2]:
-            raise RuntimeError("Observation changed during read")
+        if (self.role not in self.originals or self.originals[self.role][2] is not document
+                or value != current[self.name][2]):
+            raise RuntimeError("Unverified observation identity: target changed during read")
+        if interacted:
+            self.pending.discard(key)
         return value
 
 
@@ -98,19 +105,30 @@ def target_observer(page, events):
                 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
             roles.add(node.args[0].value)
     originals = {}
+    document = None
+    pending = set()
     ids = re.findall(r"""page\.locator\(['"]#([A-Za-z_]\w*)['"]\)""", source)
     initial_ids = set()
 
     def sample():
+        nonlocal document
         originals.clear()
         initial_ids.clear()
+        document = loading = object()
+        inputs = len(events)
         if ids:
-            initial_ids.update(page.locator("[id]").evaluate_all("els => els.map(e => e.id)"))
+            found = page.locator("[id]").evaluate_all("els => els.map(e => e.id)")
+            if loading is not document:
+                return
+            initial_ids.update(found)
         for role in roles:
             try:
-                originals[role] = _candidates(page, role), len(events)
+                candidates = _candidates(page, role)
             except Exception:
-                originals[role] = {}, len(events)
+                candidates = {}
+            if loading is not document:
+                return
+            originals[role] = candidates, inputs, document
 
     if roles or ids:
         sample()
@@ -121,15 +139,18 @@ def target_observer(page, events):
             return None
         errors = [s for _, s in result.errors]
         for name, role, lines, _ in targets:
-            before, count = originals[role]
-            if (len(events) > count and all("strict mode violation" in s and
-                               'get_by_role("' + role + '") resolved to ' in s and
-                               any(f'_sa_independent_case.py", line {line},' in s for line in lines)
-                               for s in errors)):
+            if role not in originals:
+                continue
+            before, count, loaded = originals[role]
+            if all("strict mode violation" in s and
+                   'get_by_role("' + role + '") resolved to ' in s and
+                   any(f'_sa_independent_case.py", line {line},' in s for line in lines)
+                   for s in errors):
                 current = _candidates(page, role)
                 for candidate in (name, role):
-                    if _unique_change(before, current, role, candidate):
-                        return dict(kind="role", name=name, role=role, target=candidate, source=identity)
+                    if loaded is document and _unique_change(before, current, role, candidate):
+                        return dict(kind="role", name=name, role=role, target=candidate, source=identity,
+                                    before_input=len(events) == count)
         # A stale ID can be restored only to a target already independently
         # addressed by this same test. Never redirect an existing target.
         for name in ids:
@@ -142,9 +163,6 @@ def target_observer(page, events):
         return None
 
     def bind(role, name):
-        observation = ObservedRole(page, role, name, events)
-        if role in originals:
-            observation.initial, observation.inputs = originals[role]
-        return observation
+        return ObservedRole(page, role, name, events, originals, pending)
 
-    return diagnose, bind
+    return diagnose, bind, pending

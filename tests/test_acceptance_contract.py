@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from super_agent.application import execution_book as book
 from super_agent.application import acceptance_contract as rules
 from super_agent.runtime import dashboard_dom as dom
-from super_agent.runtime.browser_targets import _unique_change
+from super_agent.runtime.browser_targets import _unique_change, target_observer
 from super_agent.runtime.delivery_review import review_delivery
 from super_agent.runtime.probe_guard import preserves_checks
 from super_agent.runtime.probe_repair import repair_probe
@@ -212,6 +212,46 @@ def role_failure(code=ROLE_CODE):
 
 
 class TargetTests(unittest.TestCase):
+    @patch("super_agent.runtime.browser_targets._candidates")
+    def test_initial_read_requires_same_binding_after_trusted_input(self, candidates):
+        before = dict(notice=["p", "status", "Idle"], total=["output", None, "1"])
+        after = dict(before, notice=["p", "status", "Editing"])
+        page, events = Mock(), []
+        page.locator.return_value.evaluate_all.return_value = ["apply", "notice", "total"]
+        candidates.return_value = before
+        with patch.object(Path, "read_text", return_value=ROLE_CODE):
+            _, bind, pending = target_observer(page, events)
+        reload_page = page.on.call_args.args[1]
+        field = bind("status", "notice")
+        field.locator.count.return_value = 1
+        field.locator.inner_text.return_value = "Editing"
+        candidates.return_value = after
+        self.assertEqual(field.inner_text(), "Editing")
+        self.assertTrue(pending)
+        events.append("keydown")
+        bind("status", "notice").inner_text()
+        self.assertTrue(pending)
+        field.inner_text()
+        self.assertFalse(pending)
+
+        # An input from a previous document cannot confirm a fresh read.
+        candidates.return_value = before
+        reload_page()
+        candidates.return_value = after
+        field.inner_text()
+        self.assertTrue(pending)
+        # Reloading cannot discharge the still-provisional read.
+        candidates.return_value = before
+        reload_page()
+        candidates.return_value = after
+        events.append("keydown")
+        field.inner_text()
+        self.assertTrue(pending)
+        candidates.return_value = dict(after, total=["output", None, "2"])
+        with self.assertRaisesRegex(RuntimeError, "Unverified observation"):
+            field.inner_text()
+        self.assertTrue(pending)
+
     def test_python_helper_cannot_replace_the_observed_value(self):
         code = ("import unittest\ndef observe():\n    return subject()\n"
                 "class Case(unittest.TestCase):\n"

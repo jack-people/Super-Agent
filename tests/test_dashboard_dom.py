@@ -94,6 +94,12 @@ def missing_id(code, name):
 
 
 class BrowserAdapterTests(TestCase):
+    def test_keyboard_actions_require_trusted_input(self):
+        for action in ("依次按上、下方向键", "快速按上方向键", "依次按 T、R", "长按 Enter", "按住空格", "按 F12"):
+            self.assertTrue(dom.interaction({"actions": [action]}), action)
+        for action in ("文字按比例缩放", "按 ID 排序", "显示按键提示", "检查列表顺序"):
+            self.assertFalse(dom.interaction({"actions": [action]}), action)
+
     def setUp(self):
         self.client = Mock()
         self.client.create_sandbox.side_effect = [f"sandbox-{i}" for i in range(10)]
@@ -284,6 +290,52 @@ document.querySelector('#notice').textContent='Saved'}</script>"""
                     self.assertIn("AssertionError", row["output"])
                 else:
                     self.assertEqual(row["repair_stop"], "ambiguous_target")
+
+    def test_role_read_before_input_needs_same_page_confirmation(self):
+        html = b"""<output id="amount">1</output><p role="status" id="notice">Idle</p>
+<script>const notice=document.getElementById('notice');
+window.prepare=()=>notice.textContent='Editing';
+document.onkeydown=()=>notice.textContent='Saved';</script>"""
+        source = """import unittest
+class Form(unittest.TestCase):
+    def test_submit(self):
+        page = self.page
+        notice = page.get_by_role('status')
+        page.evaluate('prepare()')
+        self.assertEqual(notice.inner_text(), 'Editing')
+        page.keyboard.press('Enter')
+        self.assertEqual(notice.inner_text(), 'Saved')
+"""
+        action = "page.keyboard.press('Enter')"
+        for variant, code in [
+                ("real", source),
+                ("synthetic", source.replace(action, "page.dispatch_event('body', 'keydown')")),
+                ("no reread", source.split("        self.assertEqual(notice.inner_text(), 'Saved')")[0]),
+                ("reload", source.replace(action, "page.reload()\n        " + action))]:
+            with self.subTest(variant=variant):
+                plan, scope = book(), dom.StepProbes()
+                # Even without an interaction keyword, a provisional read
+                # cannot be confirmed by a synthetic event or another document.
+                plan["cases"][0]["actions"] = ["submit the form"]
+                scope.scripts_for(plan)["case:TC01"] = code
+                gateway = Mock()
+                row, = verify(self.client, files={"web/index.html": html}, plan=plan,
+                              gateway=gateway, step_probes=scope)
+                gateway.complete_text.assert_not_called()
+                self.assertIn("strict mode violation", row["diagnostics"][0]["actual"])
+                self.assertEqual(row["previous_status"], "failed")
+                if variant == "real":
+                    self.assertEqual(row["status"], "passed", row)
+                    self.assertEqual(row["test_code"], code.replace(
+                        "page.get_by_role('status')", "self.observed_role('status', 'notice')"))
+                    self.assertGreater(row["browser"]["events"], 0)
+                else:
+                    self.assertEqual(row["status"], "failed", row)
+                    self.assertIn("Unverified observation identity", row["output"])
+                    if variant != "reload":
+                        self.assertIn("missing same-document read", row["output"])
+                    self.assertEqual(row["repair_stop"], "ambiguous_target")
+                    self.assertEqual(scope.scripts["case:TC01"], code)
 
     def test_approved_delta_overrides_a_misleading_probe(self):
         from tests.test_acceptance_contract import approved
