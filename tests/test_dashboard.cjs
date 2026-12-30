@@ -390,6 +390,11 @@ function mountDashboard(initialAuthed, options = {}) {
         projects:[{id:'proj-a', name:'项目 A'}], next_cursor:q.has('cursor') ? null : 'older',
         items:[q.has('event_id') || q.has('cursor') || q.has('problems') || q.get('category') === 'model' ? failure : route]});
     }
+    if (options.callBodies && url.includes('/body?')) {
+      const key = url.split('/')[3];
+      assert.ok(Object.hasOwn(options.callBodies, key));
+      return result({content_state:'available', body:options.callBodies[key]});
+    }
     if (url.startsWith('/api/timeline/row-1/body?')) return result({ content_state:'available', body:'<synthetic example>' });
     if (url.startsWith('/api/timeline?')) {
       if (options.timelineData) return result(options.timelineData);
@@ -588,12 +593,17 @@ async function scenario(test, run) {
     timelineData.next_cursor = 'older';
     await page.advance(4000);
     assert.ok(contains(get('timeline-list'), '读取文件 · 工具调用 · 成功'));
-    await get('timeline-list').querySelector('.timeline-body').click();
     assert.equal(requests.at(-1), '/api/timeline/row-1/body' + scope);
+    assert.ok(contains(get('timeline-list'), '"<synthetic example>"'));
     await page.advance(4000);
+    assert.equal(requests.filter(url => url.includes('/body?')).length, 1, 'unchanged metadata reuses the open view');
+    await get('timeline-list').querySelector('.timeline-body').click();
+    assert.ok(!contains(get('timeline-list'), '"<synthetic example>"'));
+    await get('timeline-list').querySelector('.timeline-body').click();
     assert.ok(contains(get('timeline-list'), '"<synthetic example>"'));
     await get('timeline-next').onclick();
-    assert.equal(requests.at(-1), '/api/timeline' + scope + '&cursor=older');
+    assert.equal(requests.at(-2), '/api/timeline' + scope + '&cursor=older');
+    assert.equal(requests.at(-1), '/api/timeline/row-1/body' + scope);
     await get('timeline-close').click();
     item.status = 'succeeded';
     item.actions = [{tool:'read_file',status:'succeeded'}, {tool:'write_file',status:'failed'}];
@@ -607,6 +617,42 @@ async function scenario(test, run) {
     const count = requests.length;
     await page.advance(5000);
     assert.equal(requests.length, count);
+  });
+
+  await scenario('automatic_call_inputs_and_outputs', async () => {
+    const requests = [], focus = 'd'.repeat(32);
+    const item = {title:'任务执行', status:'succeeded', category:'model', focus_id:focus, attempt:2, at:'2026-01-01'};
+    const logData = {fresh:true, identity_bound:true, active:[], projects:[], items:[item]};
+    const callBodies = {
+      first:{messages:['first input']}, error:{error_type:'TimeoutError'}, retry:{messages:['new input']},
+      response:{response:{content:'second reply'}}, output:{output:{content:'answer'}},
+      args:{arguments:{path:'example.txt'}}, result:{result:'<div>file text</div>'}
+    };
+    const event = (interaction_id, kind, extra = {}) => ({interaction_id, kind, at:item.at,
+      memories:[],content_state:'available',...extra});
+    const tool = {tool:'read_file',tool_event_id:'tool1234'};
+    const timelineData = {status:'recorded', can_export:false, can_read_body:true, usage:[], checks:[], items:[
+      event('result','tool.succeeded',tool), event('args','tool.proposed',tool),
+      event('output','model.succeeded'), event('response','attempt.succeeded',{attempt:2}),
+      event('retry','attempt.started',{attempt:2}), event('error','attempt.unknown',{attempt:1}),
+      event('first','attempt.started',{attempt:1}), event(focus,'model.started')
+    ]};
+    const page = mountDashboard(true,{requests,logData,timelineData,callBodies});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('nav-logs').click();
+    assert.equal(requests.filter(url => url.includes('/body?')).length,0);
+    await get('logs-list').querySelector('.log-call').click();
+    const list = get('timeline-list');
+    assert.deepEqual(list.querySelectorAll('.call-payload').map(pre => JSON.parse(pre.textContent)),Object.values(callBodies));
+    assert.ok(contains(list,'所选尝试 · 模型输入'));
+    assert.ok(contains(list,'工具 tool1234 · 工具参数'));
+    assert.ok(contains(list,'工具 tool1234 · 工具返回结果'));
+    assert.ok(requests.filter(url => url.includes('/body?')).every(url => url.endsWith('?focus_id=' + focus)));
+    assert.equal(requests.filter(url => url.includes('/body?')).length,7);
+    await get('timeline-close').click();
+    assert.equal(list.children.length,0);
+    await get('logs-close').click();
   });
 
   await scenario('conversation_updates_before_receipt', async () => {

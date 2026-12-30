@@ -229,14 +229,19 @@ class WebTests(unittest.TestCase):
         self.assertEqual(runtime.projects.get_project(project["id"], "local-user")["status"], "active")
         self.assertTrue(Path(project["root_ref"]).is_dir())
 
-    def test_logs_local_metadata_on_both_listeners(self):
+    def test_logs_default_call_bodies_on_both_listeners(self):
         from super_agent.infrastructure import capture, journal
 
         for kind in ("fastapi", "legacy"):
             server, runtime = self.launch(kind, local=True)
             task = runtime.engine.receive(EVENT)["task_id"]
             with journal.for_task(runtime.store, task):
-                capture.invoke("executor", lambda: {"content": "sensitive reply"})
+                capture.invoke("executor", lambda prompt: {"content": "sensitive reply",
+                                                           "reasoning_content": self.secret}, "test prompt")
+                tool = capture.Tool("read_file", {"path": "demo.py", "api_key": self.secret})
+                tool.start()
+                tool.finish({"ok": True, "content": "sample file", "password": self.secret})
+                journal.note("verification.steps", {"other": "outside this call"})
             status, data, _ = self.request(server, "/api/logs?category=route")
             self.assertEqual(status, 200)
             self.assertEqual(data["items"][0]["category"], "route")
@@ -249,16 +254,33 @@ class WebTests(unittest.TestCase):
             params = "?task_id=" + task + "&focus_id=" + focus
             status, page, _ = self.request(server, "/api/timeline" + params)
             self.assertEqual(status, 200)
-            self.assertFalse(page["can_read_body"])
+            self.assertTrue(page["can_read_body"])
             self.assertNotIn("sensitive reply", str(page))
+            self.assertNotIn("test prompt", str(page))
+            bodies = {}
+            for entry in page["items"]:
+                if entry["content_state"] in ("available", "redacted"):
+                    url = "/api/timeline/" + entry["interaction_id"] + "/body" + params
+                    status, data, _ = self.request(server, url)
+                    self.assertEqual(status, 200)
+                    self.assertNotIn(self.secret, str(data))
+                    bodies[entry["kind"]] = data["body"]
+            self.assertEqual(bodies["attempt.started"]["input"], ["test prompt"])
+            self.assertEqual(bodies["attempt.succeeded"]["response"], {"content": "sensitive reply"})
+            self.assertEqual(bodies["model.succeeded"]["output"], {"content": "sensitive reply"})
+            self.assertEqual(bodies["tool.proposed"]["arguments"], {"path": "demo.py"})
+            self.assertEqual(bodies["tool.succeeded"]["result"], {"ok": True, "content": "sample file"})
             result = next(i for i in page["items"] if i["kind"] == "model.succeeded")
             path = "/api/timeline/" + result["interaction_id"] + "/body" + params
-            self.assertEqual(self.request(server, path, headers=self.auth)[0], 403)
+            self.assertEqual(self.request(server, path, headers=self.auth)[0], 200)
+            self.assertEqual(self.request(server, path.split("&focus_id=")[0])[0], 403)
             self.assertEqual(self.request(server, "/api/timeline/export" + params)[0], 403)
+            self.assertEqual(self.request(server, "/api/timeline/export" + params, headers=self.auth)[0], 403)
             self.assertEqual(self.request(server, path, headers={"Forwarded": "for=127.0.0.1"})[0], 401)
-            runtime.engine.config = replace(runtime.engine.config, timeline_body_access=True, timeline_export_access=True)
+            runtime.engine.config = replace(runtime.engine.config, timeline_body_access=False, timeline_export_access=True)
             self.assertEqual(self.request(server, path)[0], 403)
-            self.assertIn("sensitive reply", str(self.request(server, path, headers=self.auth)[1]))
+            self.assertEqual(self.request(server, path, headers=self.auth)[0], 403)
+            self.assertFalse(self.request(server, "/api/timeline" + params)[1]["can_read_body"])
             export = self.request(server, "/api/timeline/export" + params, headers=self.auth)
             self.assertEqual(export[0], 200)
             self.assertNotIn("sensitive reply", str(export[1]))

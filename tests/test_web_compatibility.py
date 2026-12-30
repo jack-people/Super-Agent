@@ -78,6 +78,68 @@ class ServerCase:
 
 
 class JournalContract(ServerCase):
+    def test_planning_call_keeps_preapproval_attempts_without_including_other_calls(self):
+        self.project()
+        _, _, task = self.submit(project_id=self.tag)
+        original_receipt, _, _ = self.submit(project_id=self.tag)
+
+        @capture.transport
+        def request_model(client):
+            with self.assertRaises(ValueError), capture.send(client, {"prompt": "first"}) as attempt:
+                raise ValueError("retry")
+            with capture.send(client, {"prompt": "second"}) as attempt:
+                attempt.data = {"content": "answer"}
+            return attempt.data
+
+        with journal.for_task(self.app.store, task) as scope:
+            scope.task = None
+            scope.receipt = scope.trace = original_receipt
+            capture.invoke("planner", request_model, None)
+            capture.invoke("planner", lambda: "other output")
+        with self.app.store.tx() as db:
+            # A later approval attaches only the logical model call, not its original children.
+            model = db.execute("SELECT m.interaction_id FROM model_calls m JOIN interaction_events e "
+                               "ON m.interaction_id=e.interaction_id JOIN model_call_attempts a ON a.call_id=m.call_id "
+                               "WHERE e.trace_id=? AND a.attempt_no=2", (original_receipt,)).fetchone()["interaction_id"]
+            db.execute("UPDATE interaction_events SET task_id=? WHERE interaction_id=?", (task, model))
+        params = "?task_id=" + task + "&focus_id=" + model
+        page = self.request("/api/timeline" + params)
+        self.assertEqual(len(page["items"]), 6)
+        bodies = {}
+        for entry in page["items"]:
+            data = self.request("/api/timeline/" + entry["interaction_id"] + "/body" + params)
+            bodies[entry["kind"], entry.get("attempt")] = data["body"]
+        self.assertEqual(bodies["attempt.started", 1], {"prompt": "first"})
+        self.assertEqual(bodies["attempt.failed", 1]["error_type"], "ValueError")
+        self.assertEqual(bodies["attempt.started", 2], {"prompt": "second"})
+        self.assertEqual(bodies["attempt.succeeded", 2]["response"]["content"], "answer")
+        self.assertEqual(bodies["model.succeeded", None]["output"]["content"], "answer")
+        self.assertNotIn("other output", str(bodies))
+        self.request("/api/timeline?focus_id=" + model, code=404)
+        self.revoke()
+        self.request("/api/timeline" + params, code=404)
+
+    def test_standalone_call_requires_its_own_current_project_grant(self):
+        self.project()
+        scope = journal.Scope(self.app.store, uuid.uuid4().hex, "manual", self.config.repository, self.actor, self.tag)
+        with journal.bind(scope):
+            capture.invoke("executor", lambda: "standalone output")
+            tool = capture.Tool("list_files", {})
+            tool.start()
+            tool.finish({"ok": True})
+        logs = self.request("/api/logs?category=model&trace_id=" + scope.trace)["items"]
+        params = "?focus_id=" + logs[0]["focus_id"]
+        self.request("/api/timeline" + params, auth=False, code=401)
+        page = self.request("/api/timeline" + params)
+        self.assertEqual(len(page["items"]), 7)
+        self.assertNotIn("standalone output", str(page))
+        row = next(i for i in page["items"] if i["kind"] == "model.succeeded")
+        path = "/api/timeline/" + row["interaction_id"] + "/body" + params
+        self.assertEqual(self.request(path)["body"]["output"], "standalone output")
+        self.request(path.replace(logs[0]["focus_id"], tool.event), code=404)
+        self.revoke()
+        self.request(path, code=404)
+
     def test_log_call_scope_includes_own_attempts_and_tool_results_only(self):
         from types import SimpleNamespace
 
@@ -122,6 +184,7 @@ class JournalContract(ServerCase):
         self.assertEqual(events["attempt.succeeded"]["outputs"], 3)
         self.assertEqual(events["model.started"]["turn"], 4)
         self.assertEqual(events["tool.returned"]["step_id"], "S02")
+        self.assertEqual({v["tool_event_id"] for k, v in events.items() if k.startswith("tool.")}, {tool.event})
         self.assertEqual(events["tool.succeeded"]["tool"], "read_file")
         self.assertEqual(page["items"], self.request("/api/timeline/export" + scope)["items"])
         self.assertEqual(page["items"], self.request("/api/timeline?receipt_id=" + rid +

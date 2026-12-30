@@ -94,6 +94,19 @@ def check_stream(app, thread_id, *, db=None):
 
 
 def _scope(db, viewer, field, target):
+    if field == "focus_id":
+        # A standalone call has no task or inbox receipt. Never accept this
+        # shorter lookup as a substitute for either of their access checks.
+        row = db.execute(
+            "SELECT project_id,thread_id FROM interaction_events WHERE interaction_id=? AND task_id IS NULL "
+            "AND receipt_id IS NULL AND owner_id=? AND repository=? AND source=? "
+            "AND (principal_id IS NULL OR principal_id=?) AND kind IN ('model.started','tool.proposed')",
+            (target, viewer.actor, viewer.repository, "journal:" + viewer.channel, viewer.actor)).fetchone()
+        if not row:
+            raise KeyError
+        if row["thread_id"] and viewer.thread(db, row["thread_id"])["project_id"] != row["project_id"]:
+            raise KeyError
+        return viewer.project(db, row["project_id"]), "recorded", None
     if field == "task_id":
         row = viewer.task(db, target)
         return row["project_id"], row["status"], None
@@ -117,7 +130,7 @@ def _scope(db, viewer, field, target):
     raise KeyError
 
 
-def _filter(viewer, project, field, target):
+def _authorized_events(viewer, project):
     # Include pre-routing attempts via the receipt or original trace. Reapply ownership,
     # repository, source and project on the outer event, including on every body read.
     where = ("e.owner_id=? AND e.repository=? AND COALESCE(e.project_id,'')=? "
@@ -129,6 +142,11 @@ def _filter(viewer, project, field, target):
               "SELECT 1 FROM tasks t JOIN events v ON v.id=t.event_id WHERE t.id=e.task_id "
               "AND t.actor=e.owner_id AND v.source=?))) AND ")
     params.append(viewer.channel)
+    return where, params
+
+
+def _filter(viewer, project, field, target):
+    where, params = _authorized_events(viewer, project)
     if field == "receipt_id":
         where += "e.receipt_id=?"
         params.append(target)
@@ -153,16 +171,23 @@ def _filter(viewer, project, field, target):
     return where, params
 
 
-def _focus(db, where, params, field, target, identity):
+def _focus(db, viewer, project, field, target, identity):
     # A trace can contain many executor and verifier calls. Follow only the
     # selected root, its own tools, their attempts/dispatches and results.
+    where, params = _authorized_events(viewer, project)
+    scope = "e.task_id IS NULL AND e.receipt_id IS NULL" if field == "focus_id" else f"e.{field}=?"
     root = db.execute(
-        "SELECT e.trace_id,e.source FROM interaction_events e WHERE " + where +
-        f" AND e.{field}=? AND e.interaction_id=? AND e.kind IN ('model.started','tool.proposed')",
-        [*params, target, identity]).fetchone()
+        "SELECT e.trace_id,e.source,e.task_id,e.receipt_id FROM interaction_events e WHERE " + where +
+        scope + " AND e.interaction_id=? AND e.kind IN ('model.started','tool.proposed')",
+        [*params, *([] if field == "focus_id" else [target]), identity]).fetchone()
     if not root:
         raise KeyError
-    where += f""" AND e.{field}=? AND e.trace_id=? AND e.source=? AND e.interaction_id IN (
+    # Approval can attach only model.started to a task. The original request
+    # and response still have their original trace and receipt, but no task ID.
+    where += """e.trace_id=? AND e.source=? AND COALESCE(e.receipt_id,'')=?
+        AND (e.task_id IS NULL OR e.task_id=?)
+        AND (substr(e.kind,1,6)='model.' OR substr(e.kind,1,8)='attempt.' OR substr(e.kind,1,5)='tool.')
+        AND e.interaction_id IN (
         WITH roots AS (
             SELECT interaction_id FROM interaction_events WHERE interaction_id=?
             UNION ALL
@@ -175,7 +200,8 @@ def _focus(db, where, params, field, target, identity):
         SELECT interaction_id FROM roots UNION ALL SELECT interaction_id FROM children
         UNION ALL SELECT r.origin_id FROM event_relations r JOIN children c ON c.interaction_id=r.target_id
         WHERE r.relation='result')"""
-    return where, [*params, target, root["trace_id"], root["source"], identity, identity, root["trace_id"]]
+    return where, [*params, root["trace_id"], root["source"], root["receipt_id"] or "", root["task_id"],
+                   identity, identity, root["trace_id"]]
 
 
 def _usage(db, where, params):
@@ -291,6 +317,7 @@ def _actions(db, items):
         return
     for row in db.execute("""
         SELECT e.interaction_id,m.model_role,m.legacy_role,m.operation,t.tool_name,t.step_id,
+               t.interaction_id AS tool_event_id,
                a.attempt_no,a.elapsed_ms,u.input_tokens,u.output_tokens
         FROM interaction_events e
         LEFT JOIN event_relations r ON r.origin_id=e.interaction_id
@@ -299,7 +326,8 @@ def _actions(db, items):
         JOIN interaction_events root ON root.interaction_id=COALESCE(p.target_id,r.target_id,e.interaction_id)
             AND root.trace_id=e.trace_id AND root.source=e.source AND root.owner_id=e.owner_id
             AND root.repository=e.repository AND COALESCE(root.project_id,'')=COALESCE(e.project_id,'')
-            AND COALESCE(root.task_id,'')=COALESCE(e.task_id,'')
+            AND (e.task_id IS NULL OR root.task_id=e.task_id)
+            AND COALESCE(root.receipt_id,'')=COALESCE(e.receipt_id,'')
             AND (root.principal_id IS NULL OR root.principal_id=e.owner_id)
         LEFT JOIN model_calls m ON m.interaction_id=root.interaction_id
         LEFT JOIN tool_calls t ON t.interaction_id=root.interaction_id
@@ -313,6 +341,7 @@ def _actions(db, items):
                          operation=label(row["operation"]))
         if row["tool_name"]:
             entry["tool"] = label(row["tool_name"])
+            entry["tool_event_id"] = row["tool_event_id"]
             if is_step_id(row["step_id"]):
                 entry["step_id"] = row["step_id"]
         if row["attempt_no"]:
@@ -352,9 +381,10 @@ def _items(db, rows, viewer, project):
 
 def _page(db, viewer, projection, sign, field, target, limit, cursor, identity, focus):
     project, status, decision = _scope(db, viewer, field, target)
-    where, params = _filter(viewer, project, field, target)
     if focus:
-        where, params = _focus(db, where, params, field, target, focus)
+        where, params = _focus(db, viewer, project, field, target, focus)
+    else:
+        where, params = _filter(viewer, project, field, target)
     if identity:
         result = _body(db, where, params, identity)
         viewer.project(db, project)
@@ -403,26 +433,29 @@ class Denied(UserError):
     pass
 
 
-def read(app, params, *, sign, authenticated, operation="list", identity=None):
+def read(app, params, *, sign, authenticated, local_dashboard=False, operation="list", identity=None):
     config = app.engine.config
     viewer = Viewer.from_config(config)
     fields = {"receipt_id", "task_id", "thread_id", "memory_id"}
     keys = fields.intersection(params)
+    if not keys and "focus_id" in params:
+        keys.add("focus_id")
     if (len(keys) != 1 or set(params) - fields - {"focus_id"} - ({"limit", "cursor"} if not identity else set())
             or any(len(values) != 1 for values in params.values())):
         raise UserError("请指定唯一的回执、话题、任务或记忆。")
     field = keys.pop()
     target = params[field][0]
     focus = params.get("focus_id", [None])[0]
-    if focus is not None and (field not in ("task_id", "receipt_id") or not re.fullmatch("[a-f0-9]{32}", focus)):
-        raise UserError("请在任务或回执范围内指定有效的调用记录。")
+    if focus is not None and (field not in ("task_id", "receipt_id", "focus_id") or not re.fullmatch("[a-f0-9]{32}", focus)):
+        raise UserError("请指定有效的调用记录及其所属任务或回执。")
     limit = params.get("limit", ["25"])[0]
     cursor = params.get("cursor", [""])[0]
     if (not re.fullmatch("[a-zA-Z0-9_-]{1,128}", target)
             or (identity is not None and not re.fullmatch("[a-zA-Z0-9_-]{1,128}", identity))
             or not re.fullmatch("[0-9]{1,2}", limit) or not 1 <= int(limit) <= 50 or len(cursor) > 120):
         raise UserError("时间线查询参数无效，每页允许 1 到 50 条。")
-    capabilities = {"can_read_body": authenticated and config.timeline_body_access,
+    local_call = bool(focus and local_dashboard and config.local_dashboard_access)
+    capabilities = {"can_read_body": config.timeline_body_access and (authenticated or local_call),
                     "can_export": authenticated and config.timeline_export_access}
     result, failure = None, None
     with app.store.tx() as db:

@@ -29,6 +29,7 @@ class Item(StrictModel):
     model_role: str
     operation: str
     tool: str
+    tool_event_id: str | None = None
     status: str
     turn: int | None = None
     step_id: str | None = None
@@ -87,7 +88,9 @@ def read(request, params, operation, identity=None):
     state = request.app.state
     try:
         return timeline.read(state.runtime, params, sign=state.access.cursor_tag,
-                             authenticated=request.state.credentials, operation=operation, identity=identity)
+                             authenticated=request.state.credentials,
+                             local_dashboard=request.state.loopback and request.state.authorized,
+                             operation=operation, identity=identity)
     except timeline.Denied as exc:
         return JSONResponse({"error": str(exc)}, status_code=403)
     except KeyError:

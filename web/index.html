@@ -190,6 +190,8 @@ option{background:var(--surface);color:var(--text)}
 #timeline-list small{display:block;margin:3px 0}
 #timeline-list .btn{margin:4px 6px 0 0;padding:4px 8px}
 #timeline-list pre{white-space:pre-wrap;overflow:auto;max-height:34dvh;font-size:12px;padding:10px;border:1px solid var(--line);border-radius:8px}
+#timeline-list .call-payload{background:var(--surface-muted);line-height:1.6;tab-size:2;margin:6px 0 0}
+#timeline-list .call-field{color:var(--accent);font-weight:600;margin-top:6px}
 
 /* Workbench */
 .chat-main{
@@ -4384,9 +4386,8 @@ dialog::backdrop{background:#11131842}
     if (item.project_id) facts.push(projects.get(item.project_id) || item.project_id);
     const info = node('div', undefined, 'log-info');
     for (const fact of facts) info.append(node('span', fact));
-    const field = item.task_id ? 'task_id' : 'receipt_id';
-    if (item.focus_id && item[field])
-      info.append(reviewButton('本次调用', () => openTimeline(field, item[field], '', item.focus_id), 'log-call'));
+    if (item.focus_id)
+      info.append(reviewButton('本次调用', () => openCall(item, item.focus_id), 'log-call'));
     if (item.task_id)
       info.append(reviewButton('执行过程', () => openTimeline('task_id', item.task_id), 'log-process'));
     if (item.task_id) info.append(reviewButton('任务 ' + item.task_id.slice(0, 8), () => relatedLogs({task_id:item.task_id})));
@@ -4543,7 +4544,8 @@ dialog::backdrop{background:#11131842}
   });
 
   const timelineDialog = $('timeline-panel');
-  const timelineScopes = {receipt_id:'消息回执', task_id:'本轮任务', thread_id:'整个话题', memory_id:'记忆来源'};
+  const timelineScopes = {receipt_id:'消息回执', task_id:'本轮任务', thread_id:'整个话题', memory_id:'记忆来源',
+    focus_id:'独立调用'};
   const timelineNames = {
     'message.received':'消息已受理', 'message.completed':'消息处理完成', 'message.failed':'处理失败',
     'message.needs_review':'处理结果待核实', 'router.input':'路由收到消息', 'router.decision':'路由决策',
@@ -4570,9 +4572,10 @@ dialog::backdrop{background:#11131842}
   const contentLabels = {not_recorded:'仅有事件记录', reference_only:'仅存来源引用', expired:'正文已过期',
     missing:'正文不可用', oversize:'正文超过保存上限', restricted:'正文受限'};
   const timelineStack = [];
-  let timelineRevision = 0, timelineTimer;
+  let timelineRevision = 0, timelineTimer, timelineSnapshot = '';
   function clearTimeline() {
     clearTimeout(timelineTimer);
+    timelineSnapshot = '';
     ++timelineRevision;
     $('timeline-list').replaceChildren();
     $('timeline-summary').replaceChildren();
@@ -4580,18 +4583,23 @@ dialog::backdrop{background:#11131842}
     $('timeline-thread').onclick = $('timeline-next').onclick = null;
     for (const name of ['export','next','thread']) $('timeline-' + name).hidden = true;
   }
-  function openTimeline(field, id, cursor = '', focus = '') {
+  function openCall(item, focus) {
+    const field = item.task_id ? 'task_id' : item.receipt_id ? 'receipt_id' : 'focus_id';
+    return openTimeline(field, item[field] || focus, '', focus, item.attempt);
+  }
+  function openTimeline(field, id, cursor = '', focus = '', attempt = null) {
     if (!id || !isAuthed()) return;
     if (!timelineDialog.open) {
       timelineStack.length = 0;
       timelineDialog.showModal();
     }
-    timelineStack.push({field, id, cursor, focus});
+    timelineStack.push({field, id, cursor, focus, attempt});
     return loadTimeline();
   }
   function readingTimeline() {
     return readingLog(timelineDialog) || timelineDialog.querySelector('.dialog-body')?.scrollTop > 20 ||
-      Array.from($('timeline-list').querySelectorAll('.timeline-body')).some(b => b.disabled || b.textContent === '收起正文');
+      Array.from($('timeline-list').querySelectorAll('.call-payload')).some(pre => !pre.hidden && pre.scrollTop > 0) ||
+      Array.from($('timeline-list').querySelectorAll('.timeline-body')).some(b => b.disabled || b.reading);
   }
   function followTimeline() {
     clearTimeout(timelineTimer);
@@ -4601,47 +4609,94 @@ dialog::backdrop{background:#11131842}
       loadTimeline(true);
     }, 4000);
   }
+  function callField(item) {
+    const [type, stage] = item.kind.split('.');
+    if (type === 'attempt') return stage === 'started' ? '模型输入' : '模型响应';
+    if (type === 'model' && stage !== 'started') return '模型输出';
+    if (type !== 'tool' || stage === 'started') return '';
+    return {proposed:'工具参数', authorized:'授权后的参数', returned:'工具原始返回值'}[stage] || '工具返回结果';
+  }
+  function timelineBody(row, item, scope, version, field, pending) {
+    const details = node('pre', undefined, field ? 'call-payload' : '');
+    details.hidden = true;
+    const caption = item.content_state === 'fragment' ? '查看来源片段' : bodyCaptions[item.kind] || '查看脱敏正文';
+    const view = reviewButton(caption, () => show(false), 'timeline-body');
+    const current = () => version === timelineRevision && timelineDialog.open && isAuthed();
+    async function show(automatic) {
+      if (!current()) return;
+      if (!details.hidden) {
+        details.textContent = ''; details.hidden = true; view.textContent = caption; view.reading = false;
+        return;
+      }
+      view.disabled = true;
+      view.textContent = '正在读取…';
+      try {
+        const entry = await api('/api/timeline/' + encodeURIComponent(item.interaction_id) + '/body?' + scope);
+        if (!current()) return;
+        details.textContent = contentLabels[entry.content_state] || JSON.stringify(entry.body, null, 2);
+        details.hidden = false;
+        view.textContent = '收起正文';
+        view.reading = !automatic;
+      } catch (err) {
+        if (current()) { view.textContent = '读取失败，点击重试'; view.title = err.message; }
+      } finally { view.disabled = false; }
+    }
+    if (field) {
+      row.append(node('small', field + (item.content_state === 'redacted' ? ' · 已脱敏' : ''), 'call-field'));
+      view.disabled = true;
+      view.textContent = '等待读取…';
+      pending.push(() => show(true));
+    }
+    row.append(view, details);
+  }
   async function loadTimeline(background = false) {
     if (!background) clearTimeline();
     let version = timelineRevision;
-    const {field,id,cursor,focus} = timelineStack[timelineStack.length - 1];
-    const scope = field + '=' + encodeURIComponent(id) + (focus ? '&focus_id=' + encodeURIComponent(focus) : '');
+    const {field,id,cursor,focus,attempt} = timelineStack[timelineStack.length - 1];
+    const scope = field + '=' + encodeURIComponent(id) +
+      (focus && field !== 'focus_id' ? '&focus_id=' + encodeURIComponent(focus) : '');
     const params = scope + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
     const summary = $('timeline-summary');
     const list = $('timeline-list');
-    $('timeline-title').textContent = (focus ? '本次调用' : timelineScopes[field]) + ' · ' + id.slice(0, 8);
+    $('timeline-title').textContent = (focus ? '本次调用' : timelineScopes[field]) + ' · ' + (focus || id).slice(0, 8);
     $('timeline-back').hidden = timelineStack.length < 2;
     if (!background) summary.replaceChildren(node('small', '正在读取交互记录…'));
     try {
       const data = await api('/api/timeline?' + params);
       if (version !== timelineRevision || !timelineDialog.open || !isAuthed()) return;
+      const snapshot = JSON.stringify(data);
       if (background) {
-        if (readingTimeline()) return followTimeline();
+        if (readingTimeline() || snapshot === timelineSnapshot) return followTimeline();
         clearTimeline();
         version = timelineRevision;
       }
+      timelineSnapshot = snapshot;
       const stages = {processing:'已受理', queued:field === 'receipt_id' ? '已受理' : '已分派',
         running:'执行中', answered:'已答复', awaiting_clarification:'待确认', ready_for_review:'验收中', awaiting_review:'验收中',
         accepted:'交付完成', completed:'处理完成', failed:'处理失败', needs_review:'待核实，请勿重复提交'};
       const decisions = {answered:'已答复', clarify:'待确认', accepted:'已分派', continued:'已补充指令', rejected:'已拒绝'};
-      const stage = decisions[data.decision] || stages[data.status] || labels[data.status] || data.status;
+      const stage = decisions[data.decision] || stages[data.status] || logStates[data.status] || data.status;
       summary.replaceChildren(node('strong', (focus ? timelineScopes[field] + ' · ' : '') +
         stage + (data.directive_applied ? ' · 指令已应用' : '')));
-      const live = !cursor && ['queued','running','processing','pausing'].includes(data.status);
+      const live = !cursor && (['queued','running','processing','pausing'].includes(data.status) ||
+        (focus && field === 'focus_id' && data.items.some(i => ['started','proposed'].includes(i.status))));
       if (live) followTimeline();
-      summary.append(node('small', '最新记录在前' + (live ? ' · 自动刷新，阅读正文时暂停' : '')));
+      const chronological = focus && !cursor && !data.next_cursor;
+      summary.append(node('small', (chronological ? '按调用顺序显示' : '最新记录在前') + (live ? ' · 自动刷新，阅读正文时暂停' : '')));
       if (data.items.some(i => i.kind === 'model.started' && i.status === 'started'))
         summary.append(node('small', '模型请求已开始，尚未记录最终响应。'));
       if (!data.can_read_body)
-        summary.append(node('small', '当前仅显示操作记录。查看脱敏输入、输出和工具参数需登录并启用“允许读取交互正文”。'));
-      if (focus) summary.append(reviewButton('查看完整' + timelineScopes[field], () => openTimeline(field, id)));
+        summary.append(node('small', focus ? '未开启调用正文读取权限，请检查“允许读取交互正文”设置。' :
+          '选择“本次调用”查看模型和工具明细。其他正文需要登录并启用“允许读取交互正文”。'));
+      if (focus && field !== 'focus_id') summary.append(reviewButton('查看完整' + timelineScopes[field], () => openTimeline(field, id)));
       if (data.status === 'failed') summary.append(node('small', '请核对本轮失败原因，再使用任务详情中的重试操作。'));
       if (data.status === 'needs_review') summary.append(node('small', '请先刷新回执并核实执行结果，避免重复执行。'));
       for (const u of data.usage) summary.append(node('small', (u.model_role || u.role) + ' / ' + u.operation + ' · ' +
         u.requests + ' 次请求 · ' + u.attempts + ' 次尝试 · 已确认 ' + u.tokens + ' Token · ' + u.unknown + ' 次用量未知'));
       for (const c of data.checks) summary.append(node('small', '交付测试' + (c.exit_code === 0 ? '通过' : '未通过') + ' · ' + date(c.checked_at)));
       if (!data.items.length) list.append(node('small', '暂无可查看的交互记录。'));
-      for (const item of data.items) {
+      const pending = [];
+      for (const item of chronological ? [...data.items].reverse() : data.items) {
         const row = node('article');
         const result = item.kind.split('.')[1];
         if (['failed','rejected','blocked','unknown','timed_out'].includes(result)) row.className = 'issue';
@@ -4650,28 +4705,13 @@ dialog::backdrop{background:#11131842}
         row.append(node('strong', timelineHeading(item)),
           node('small', [date(item.at), ...actionFacts(item), item.model_role || item.role,
             item.operation, item.tool, status].filter(Boolean).join(' · ')));
-        if (!focus && ['model.started','tool.proposed'].includes(item.kind) && item.task_id)
-          row.append(reviewButton('本次调用', () => openTimeline('task_id', item.task_id, '', item.interaction_id)));
+        if (!focus && ['model.started','tool.proposed'].includes(item.kind))
+          row.append(reviewButton('本次调用', () => openCall(item, item.interaction_id)));
+        const heading = focus && callField(item);
+        const prefix = item.tool_event_id ? '工具 ' + item.tool_event_id.slice(0, 8) + ' · ' :
+          item.attempt && item.attempt === attempt ? '所选尝试 · ' : '';
         if (contentLabels[item.content_state]) row.append(node('small', contentLabels[item.content_state]));
-        else if (data.can_read_body) {
-          const details = node('pre');
-          details.hidden = true;
-          const caption = item.content_state === 'fragment' ? '查看来源片段' : bodyCaptions[item.kind] || '查看脱敏正文';
-          const view = reviewButton(caption, async () => {
-            if (!details.hidden) {
-              details.textContent = ''; details.hidden = true; view.textContent = caption; return;
-            }
-            view.disabled = true;
-            try {
-              const entry = await api('/api/timeline/' + encodeURIComponent(item.interaction_id) + '/body?' + scope);
-              if (version !== timelineRevision) return;
-              details.textContent = contentLabels[entry.content_state] || JSON.stringify(entry.body, null, 2);
-            } catch (err) { details.textContent = err.message; }
-            finally { view.disabled = false; }
-            details.hidden = false; view.textContent = '收起正文';
-          }, 'timeline-body');
-          row.append(view, details);
-        }
+        else if (data.can_read_body) timelineBody(row, item, scope, version, heading && prefix + heading, pending);
         if (item.receipt_id && field !== 'receipt_id' && item.kind === 'message.received')
           row.append(reviewButton('查看回执', () => openTimeline('receipt_id', item.receipt_id)));
         if (item.task_id && field !== 'task_id' && item.kind === 'router.decision')
@@ -4688,12 +4728,17 @@ dialog::backdrop{background:#11131842}
       $('timeline-thread').hidden = field !== 'task_id' || !thread || id !== state.detail?.id;
       $('timeline-thread').onclick = () => openTimeline('thread_id', thread);
       $('timeline-next').hidden = !data.next_cursor;
-      $('timeline-next').onclick = () => openTimeline(field, id, data.next_cursor, focus);
+      $('timeline-next').onclick = () => openTimeline(field, id, data.next_cursor, focus, attempt);
       if (data.can_export) {
         $('timeline-export').href = '/api/timeline/export?' + params;
         $('timeline-export').hidden = false;
       }
       if (!background) summary.scrollIntoView({block:'nearest'});
+      // Fetch only this call page. Limit concurrent audited reads, and stop
+      // scheduling old requests when the user closes or changes the scope.
+      await Promise.all(Array.from({length:Math.min(3, pending.length)}, async () => {
+        while (pending.length && version === timelineRevision && timelineDialog.open) await pending.shift()();
+      }));
     } catch (err) {
       if (version === timelineRevision) {
         clearTimeline();

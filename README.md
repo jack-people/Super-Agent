@@ -15,7 +15,7 @@ Super-Agent is a self-hosted assistant for engineering tasks. Send a request in 
 
 Choose a project in the sidebar. Press `Alt N` to start a chat or `Ctrl K` / `⌘ K` to find a previous task. Review files, diffs, previews and test results before accepting a delivery. The pulse icon opens the service overview.
 
-To investigate a failed request, select **查看错误原因** beside the message. For issues across chats, open **日志中心** in the sidebar, enable **仅看异常**, and filter by time, project, task ID or failure type. **模型调用** distinguishes provider errors from requests blocked before sending. Choose **查看关联请求** to compare the routing decision, model attempts and tool results. The chat's **交互记录** button still opens the task or thread timeline.
+To investigate a failed request, select **查看错误原因** beside the message. For issues across chats, open **日志中心** in the sidebar, enable **仅看异常**, and filter by time, project, task ID or failure type. **模型调用** distinguishes provider errors from requests blocked before sending. Select **本次调用** on a model or tool entry to see the redacted input and response for each attempt, the model output, and tool arguments and results. Choose **查看关联请求** to compare related calls. The chat's **交互记录** button still opens the task or thread timeline.
 
 To remove an owned project, open **… → 删除项目** in its sidebar row and confirm the name. The dashboard uses its configured manual-channel owner. Removal retires the binding for all users and keeps local files, history and deliverables. Resolve pending messages, jobs and active or paused tasks first. Reopening the local folder creates a new project.
 
@@ -173,7 +173,7 @@ Use the printed login link. The dashboard defaults to `http://127.0.0.1:8765/`. 
 
 **Sandbox networking.** With `allow_llm_only`, the current SDK adapter sends a default-allow policy with an empty egress list. Both sandbox modes flag this in the banner. Verify deployment-level controls before relying on restricted egress.
 
-**Shared dashboards use one operating identity.** With multiple allowed users, set `dashboard_actor` to an authorized user and `dashboard_source` to the intended channel, such as `manual`. A mismatch can cause a `404` for timelines, streams, and downloads. Timeline body access and export are separate, disabled permissions. Only enable `local_dashboard_access` on a trusted single-user machine. Other local processes can control tasks. Keep the port private.
+**Shared dashboards use one operating identity.** With multiple allowed users, set `dashboard_actor` to an authorized user and `dashboard_source` to the intended channel, such as `manual`. A mismatch can cause a `404` for timelines, streams, and downloads. Timeline body access is enabled by default. Set `"timeline_body_access": false` to disable it. Metadata export remains off by default. Only enable `local_dashboard_access` on a trusted single-user machine. Other local processes can control tasks and read redacted details of individual calls. Keep the port private.
 
 ## Context and memory
 

@@ -213,7 +213,7 @@ class Config:
     channel_project_mappings: dict[str, str] = field(default_factory=dict)
     dashboard_actor: str = ""
     dashboard_source: str = "manual"
-    timeline_body_access: bool = False
+    timeline_body_access: bool = True
     timeline_export_access: bool = False
     journal_export_enabled: bool = False
     journal_export_destination: str = "local"

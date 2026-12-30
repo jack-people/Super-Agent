@@ -223,8 +223,7 @@ def _item(row, details):
     if group in ("model", "tool"):
         if "task_id" not in item and re.fullmatch("[0-9a-f]{32}", row["receipt_id"] or ""):
             item["receipt_id"] = row["receipt_id"]
-        if "task_id" in item or "receipt_id" in item:
-            item["focus_id"] = row["interaction_id"]
+        item["focus_id"] = row["interaction_id"]
         if is_step_id(row["step_id"]):
             item["step_id"] = row["step_id"]
     if group == "route":

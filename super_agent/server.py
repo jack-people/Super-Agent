@@ -212,7 +212,8 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                     params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     try:
                         data = timeline.read(app, params, sign=access.cursor_tag, authenticated=self.is_authenticated(),
-                                             operation=operation, identity=identity)
+                                             local_dashboard=self.local_dashboard(path), operation=operation,
+                                             identity=identity)
                     except timeline.Denied as exc:
                         return self.send(403, {"error": access.error_message(exc)})
                     self.send(200, data, extra_headers=headers)
