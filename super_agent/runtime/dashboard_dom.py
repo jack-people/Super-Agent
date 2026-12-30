@@ -20,8 +20,10 @@ element's stable unique ID or accessible name. Never choose by ordinal or by the
 Use page.set_viewport_size and reload for other viewports. Use locator.bounding_box() and real
 pointer input for canvas or SVG. Assert the approved observable results with self.assert* methods.
 Wait for asynchronous changes via locators, not sleeps. Print concise observed values, no source,
-secrets or image bytes. The runner records loaded modules. Check module requests via performance
-resource entries or response.status after load, never call response.finished() on routed resources.
+secrets or image bytes. The runner records loaded modules. Resource Timing entries come from
+Chromium even under virtual time. Use them to inspect URLs, and response.status or observable
+behavior to verify success. A request alone cannot prove success. Never compare resource timings
+to the virtual clock or call response.finished() on routed resources.
 Do not launch or close browsers, start servers, navigate off origin, patch
 handlers, change DOM to simulate success, read source or skip assertions. Only if the case requires
 an API fixture, use page.route for that precise same-origin endpoint before reload. The delivered

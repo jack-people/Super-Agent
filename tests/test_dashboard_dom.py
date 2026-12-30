@@ -268,6 +268,45 @@ class ChromiumIntegrationTests(TestCase):
         self.assertEqual(row["status"], "passed", row["output"])
         self.assertGreaterEqual(row["browser"]["events"], 2)
 
+    def test_virtual_clock_keeps_live_resource_entries_per_document(self):
+        probe = """import unittest
+class Resources(unittest.TestCase):
+    def test_timeline(self):
+        page = self.page
+        clock = self.use_virtual_time()
+        origin = 'https://project.invalid/web/'
+        for turn in range(2):
+            if turn:
+                page.reload()
+            page.locator('#up').tap()
+            self.assertEqual(page.locator('#count').inner_text(), '1')
+            start = page.evaluate('performance.now()')
+            clock.run_for(150)
+            self.assertEqual(page.evaluate('performance.now()') - start, 150)
+            urls = page.evaluate("performance.getEntriesByType('resource').map(e => e.name)")
+            for path in ('ui.css', 'app.js', 'logic.js'):
+                url = origin + path
+                self.assertIn(url, urls)
+                self.assertTrue(page.evaluate('url => performance.getEntriesByName(url, "resource")'
+                                              '.some(e => e instanceof PerformanceResourceTiming)', url))
+                self.assertTrue(page.evaluate('url => performance.getEntriesByName(url).length > 0', url))
+            self.assertNotIn(origin + 'unused.js', urls)
+            self.assertNotIn(origin + 'late.json', urls)
+            self.assertEqual(page.evaluate("performance.getEntries().filter(e => e.entryType === 'resource')"
+                                           ".map(e => e.name)"), urls)
+            page.evaluate("performance.clearResourceTimings()")
+            self.assertEqual(page.evaluate("performance.getEntriesByType('resource')"), [])
+            # Headers alone can arrive before the browser publishes the entry.
+            self.assertEqual(page.evaluate("fetch('late.json').then(r => r.json())"), {})
+            page.wait_for_function("url => performance.getEntriesByName(url, 'resource').length > 0",
+                                   arg=origin + 'late.json')
+            self.assertEqual(page.evaluate("performance.getEntriesByType('resource').map(e => e.name)"),
+                             [origin + 'late.json'])
+"""
+        files = {**FILES, "web/unused.js": b"", "web/late.json": b"{}"}
+        row, = verify(self.client, files=files, probes={"case:TC01": probe})
+        self.assertEqual(row["status"], "passed", row["output"])
+
     def test_recover_a_read_only_role_without_selecting_by_result(self):
         from tests.test_acceptance_contract import ROLE_CODE
         html = """<button id="apply">Apply</button><output id="amount">1</output>

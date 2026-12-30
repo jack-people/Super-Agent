@@ -11,6 +11,32 @@ import unittest
 from urllib.parse import quote, unquote, urlsplit
 
 ORIGIN = "https://project.invalid"
+# Playwright's virtual clock supplies an empty Performance timeline. Bracket
+# its init script on every navigation, before application code runs. Only
+# resource queries use Chromium's live buffer. Keep virtual time and marks.
+_SAVE_TIMELINE = "window.__saNativeTimeline = window.performance;"
+_RESTORE_RESOURCES = """(() => {
+    const native = window.__saNativeTimeline;
+    delete window.__saNativeTimeline;
+    const clock = window.performance;
+    if (!(native instanceof Performance) || native === clock)
+        throw new Error('Unable to isolate the browser resource timeline');
+    const byType = clock.getEntriesByType.bind(clock);
+    const byName = clock.getEntriesByName.bind(clock);
+    const all = clock.getEntries.bind(clock);
+    const merge = (entries, resources) => entries.filter(e => e.entryType !== 'resource')
+        .concat(resources).sort((a, b) => a.startTime - b.startTime);
+    clock.getEntriesByType = type => type === 'resource' ? native.getEntriesByType(type) : byType(type);
+    clock.getEntriesByName = (name, type) => {
+        if (type === 'resource') return native.getEntriesByName(name, type);
+        if (type !== undefined) return byName(name, type);
+        return merge(byName(name), native.getEntriesByName(name, 'resource'));
+    };
+    clock.getEntries = () => merge(all(), native.getEntriesByType('resource'));
+    clock.clearResourceTimings = native.clearResourceTimings.bind(native);
+    clock.setResourceTimingBufferSize = native.setResourceTimingBufferSize.bind(native);
+})();"""
+
 STATIC_TYPES = frozenset("""
     .html .htm .js .mjs .cjs .css .json .webmanifest .png .jpg .jpeg .webp .avif
     .gif .svg .ico .bmp .woff .woff2 .ttf .otf .wasm .mp3 .wav .ogg .mp4 .webm .txt
@@ -156,7 +182,9 @@ def exercise(context, entry, mode):
         virtual_time = True
         page.goto("about:blank")
         start = datetime.now(timezone.utc)
+        context.add_init_script(_SAVE_TIMELINE)
         page.clock.install(time=start)
+        context.add_init_script(_RESTORE_RESOURCES)
         page.clock.pause_at(start + timedelta(seconds=5))
         load_entry()
         print("Verifier clock paused before entry load", file=sys.stderr)
