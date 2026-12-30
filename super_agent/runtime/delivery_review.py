@@ -108,6 +108,9 @@ def _run(client, sid, profile, argv):
             else:
                 record["browser"] = dict(engine="chromium", width=int(proof[1]), height=int(proof[2]),
                                          events=int(proof[3]))
+                scene = re.search(r"^SCENE_OK clicks=(\d+)\r?\nDOM_OK ", report, re.M)
+                if scene:
+                    record["browser"]["scene_clicks"] = int(scene[1])
     if code in (124, 126, 127):
         status = "error"
     record["status"] = status

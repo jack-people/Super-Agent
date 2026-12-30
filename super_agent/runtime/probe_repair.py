@@ -5,6 +5,7 @@ import re
 
 from ..infrastructure import capture
 from .acceptance import excerpt, parse_model_json
+from . import probe_setup
 from .probe_guard import fixture_edit_only, missing_target_repair, observed_repair, preserves_checks, script_id
 
 
@@ -201,6 +202,17 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
                    "original expected results and observable assertions. A working selector with a wrong "
                    "product result is a product failure. Never patch the page, skip an action, or launch a browser."
                    + TIMING_GUIDANCE)
+    supplemental = browser and probe_setup.eligible(plan, criterion, record)
+    if supplemental:
+        prompt += (
+            " This supplemental script runs in addition to a passing, locked machine contract. "
+            "For an unrequired is_disabled/is_enabled assertion return test_script, reason and empty edits. "
+            "For stale exact text only extend the same text literal with the missing suffix. "
+            "For unstable setup pass deterministic literal object data in an existing empty fixture call. "
+            "For missing samples adjust only numeric data in existing fixture comprehensions, extend calls "
+            "and corresponding coordinate keys. Keep every input, observation, assertion and test loop. "
+            "Independently work through the adjusted data for all required samples before proposing edits. "
+            "Only repair the first observed error. Never bundle changes for hypothetical future problems.")
     body = json.dumps(dict(criterion=criterion, report=plan, files=previews,
                            observation=record.get("target_evidence"),
                            max_growth=_MAX_CODE - len(record["test_code"]),
@@ -220,6 +232,17 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
         return None
     if not isinstance(diagnosis.get("reason"), str) or not diagnosis["reason"].strip():
         return None
+    if supplemental:
+        source = record["test_code"]
+        candidate = probe_setup.control_observation(source, record["output"], plan)
+        if candidate:
+            info["stop"] = "protected_check"
+            if (len(candidate) <= _MAX_CODE and script_id(candidate) not in previous
+                    and probe_setup.audit_setup(gateway, plan, criterion["case"], source, candidate,
+                                                info, observation=True)):
+                info["stop"] = "repaired"
+                return candidate, info["setup_review"]["reason"]
+            return None
     edits = diagnosis.get("edits")
     if not isinstance(edits, list) or not 1 <= len(edits) <= 12:
         return None
@@ -242,6 +265,8 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             info["stop"] = "cycle"
             return None
         permitted = (missing_target_repair(record, code) if browser else preserves_checks(original, code))
+        if not permitted and supplemental and probe_setup.setup_only(original, code):
+            permitted = probe_setup.audit_setup(gateway, plan, criterion["case"], original, code, info)
         if record.get("profile") == "python_unittest" and criterion.get("case"):
             permitted = permitted and fixture_edit_only(original, code)
         if not permitted:

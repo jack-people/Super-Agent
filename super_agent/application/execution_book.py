@@ -788,7 +788,11 @@ def verified_contract(plan, case, row, snapshot):
             and row.get("executor") == "independent_verifier"
             and row.get("profile") == case["profile"]
             and not row.get("contract_failure")
-            and contracts.valid_evidence(plan["version"], case, snapshot, row.get("contract_evidence")))
+            and contracts.valid_evidence(plan["version"], case, snapshot, row.get("contract_evidence"), plan=plan)
+            and (not contracts.prepared(row["contract_evidence"]) or (
+                row.get("test_count") == 1 and isinstance(row.get("browser"), dict)
+                and type(row["browser"].get("scene_clicks")) is int
+                and row["browser"]["scene_clicks"] >= case["contract"]["repeat"])))
 
 
 def verify_plan_coverage(plan: dict[str, Any],

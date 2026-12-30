@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from ..application.execution_book import digest
 from .acceptance import excerpt
 from .probe_guard import script_id
+from . import probe_setup
 from .probe_repair import MAX_DIAGNOSES, repair_probe
 
 
@@ -79,13 +80,19 @@ class StepProbes:
                 # Reconsider a rejected proposal only if a safe repair domain
                 # actually exists. The original failed observation stays fixed.
                 evidence = row.get("target_evidence") or {}
+                supplemental = probe_setup.eligible(plan, {"case": case}, row)
                 if (diagnostic["stop"] in ("invalid_patch", "protected_check")
+                        and not diagnostic.get("review_rejected")
                         and len(history) < MAX_DIAGNOSES and digest(plan) == self._book
-                        and (row["profile"] == "python_unittest" or
+                        and (supplemental or row["profile"] == "python_unittest" or
                              isinstance(evidence, dict) and evidence.get("kind") == "missing")):
-                    diagnostic["reason"] = ("拒绝修改检查。只能修复已证明缺失的定位，保留原输入和断言。"
-                                            if row["profile"] == "dashboard_dom" else
-                                            "仅可修改准备阶段的字面量，保留输入、判断和真实结果。")
+                    if supplemental:
+                        diagnostic["reason"] = ("上轮方案未通过审查。只修复当前首个已证实的错误，禁止顺带修改"
+                                                "其他潜在问题。只改准备数据或同一元素的同类读数，保留断言和操作。")
+                    elif row["profile"] == "dashboard_dom":
+                        diagnostic["reason"] = "拒绝修改检查。只能修复已证明缺失的定位，保留原输入和断言。"
+                    else:
+                        diagnostic["reason"] = "仅可修改准备阶段的字面量，保留输入、判断和真实结果。"
                     reconsider = True
                     continue
                 stop = diagnostic["stop"]
@@ -137,13 +144,15 @@ class StepProbes:
 
     def restore(self, plan, row, snapshot):
         """Carry only verified acquisition choices and negative evidence, never a pass."""
-        from ..application.acceptance_contract import CLAUSE_RUNNER
+        from ..application.acceptance_contract import CLAUSE_RUNNER, incomplete_scene
         from ..application.execution_book import verified_contract
         case = next((c for c in plan.get("cases", []) if c["id"] == row.get("case_id")), None)
         if not case or row.get("snapshot_sha256") != snapshot:
             return
         self.scripts_for(plan)
-        self.protect_counterexample("case:" + case["id"], dict(row))
+        if not (row.get("contract_failure") and row.get("failure_kind") == "product"
+                and incomplete_scene(plan, case, snapshot, row.get("contract_evidence"))):
+            self.protect_counterexample("case:" + case["id"], dict(row))
         if ("mode" in case.get("contract", {}) and row.get("status") == "passed"
                 and verified_contract(plan, case, row, snapshot)):
             trial = row["contract_evidence"]["trials"][-1]
@@ -156,10 +165,12 @@ def blocked_reason(transitions):
     rows = [r for r in current.get("case_results", []) if r.get("profile") in ("dashboard_dom", "python_unittest")]
     if any(r.get("cleanup_failed") or r["status"] in ("denied", "dependency_missing") for r in rows):
         return "独立验收缺少授权、依赖或未完成沙箱清理"
-    # A rejected test edit is not evidence of a product defect. Keep it out of
-    # the worker's code revision loop and report why verification stopped.
+    # A separate, verified product defect still needs a worker revision.
+    actionable = any(r.get("failure_kind") == "product" and r["status"] == "failed" for r in rows)
     for row in rows:
         stop = row.get("repair_stop")
+        if actionable and stop in ("protected_check", "invalid_patch", "uncertain", "ambiguous_target"):
+            continue
         if stop and row["status"] != "passed" and row.get("failure_kind") != "product":
             message = {"limit": "验收脚本已达诊断上限", "cycle": "验收脚本修复重复",
                        "protected_check": "修复会改变受保护的检查", "environment": "验收环境异常",

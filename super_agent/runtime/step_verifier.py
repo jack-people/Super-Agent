@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 
 from ..infrastructure import journal
 from ..application import execution_book as book
+from ..application import acceptance_contract as rules
 from .. import model_management as models
 from ..adapters.models import HttpJsonModelGateway
 from ..domain.clock import now
@@ -342,11 +343,20 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                             row.update(status="not_verified", actual="独立取证不完整", contract_failure=True,
                                        repair_stop="uncertain", failure_kind="uncertain")
                         return row
-                result = _run_isolated(config, client, case_id, profile, argv,
+                command = argv
+                if entry and proof and rules.prepared(proof):
+                    contract = case["contract"]
+                    target = contract["steps"][rules.phase_target(contract)]["target"]
+                    command = dom.command(entry, "interaction", scene=dict(
+                        subject=contract["subjects"][target], repeat=contract["repeat"]))
+                result = _run_isolated(config, client, case_id, profile, command,
                                        {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
                                        current_snapshot, cancelled, code=source)
                 if proof:
                     result["contract_evidence"] = proof
+                    if result["status"] == "passed" and not book.verified_contract(plan, case, result, current_snapshot):
+                        result.update(status="not_verified", actual="独立取证或场景输入不完整",
+                                      contract_failure=True, repair_stop="uncertain", failure_kind="uncertain")
                 if cancelled() or original != book.digest(plan):
                     result.update(status="not_verified", actual="验收取消或执行书变化")
                 return result
@@ -360,13 +370,16 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                                                dom.validate_probe if entry else _importable_case, cancelled))
             else:
                 row = execute(code)
-                if (frozen is None and isinstance(row.get("target_evidence"), dict)
-                        and row["target_evidence"].get("kind") in ("role", "resource_names")
+                proven_target = (isinstance(row.get("target_evidence"), dict)
+                                 and row["target_evidence"].get("kind") in ("role", "resource_names"))
+                supplement = entry and case.get("contract", {}).get("mode") == "supplement"
+                if (frozen is None and (proven_target or supplement and observation_scope is not None)
                         and row["status"] == "failed" and not plan.get("frozen") and not case.get("frozen")):
                     # Final and manual runs use the same recovery and revalidation as steps.
-                    row = dom.StepProbes().run(execute, code, lambda: _case_gateway(gateway)[1],
-                                               plan, case, criterion, inputs, dom.validate_probe,
-                                               cancelled, initial_result=row)
+                    repairs = observation_scope or dom.StepProbes()
+                    row = repairs.run(execute, code, lambda: _case_gateway(gateway)[1],
+                                      plan, case, criterion, inputs, dom.validate_probe,
+                                      cancelled, initial_result=row)
                     if probes is not None and row["status"] == "passed":
                         probes["case:" + case_id] = row["test_code"]
                 results.append(row)

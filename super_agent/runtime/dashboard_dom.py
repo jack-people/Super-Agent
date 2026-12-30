@@ -15,6 +15,14 @@ This is a dashboard_dom case. The host starts Playwright Chromium in a fresh off
 Write one unittest.TestCase class with exactly one test_ method. self.page is a ready synchronous
 Playwright Page on the delivered entry at https://project.invalid/<entry>, touch enabled, 1280x800.
 Use page = self.page, real locators and Playwright user input (click, fill, press, tap, etc.).
+Establish every stated precondition in this same page before checking its outcome. Use the
+delivered test helpers when authorized. Confirm the actual rendered outcome independently.
+Assertions must follow from the approved case, its criterion or a necessary precondition.
+Log incidental implementation details as diagnostics. Never assert optional UI states,
+exact labels, pixel equality, timings or intermediate transitions the book does not require.
+Use the exact approved accessible identities at the stage where they are required.
+When a case calls for consecutive rounds, exercise all of them within one test. Use Locator.click()
+or Locator.tap() for every specified button action in each round.
 Check explicit and implicit roles in the supplied markup. For a shared role use the intended
 element's stable unique ID or accessible name. Never choose by ordinal or by the expected result.
 Use page.set_viewport_size and reload for other viewports. Use locator.bounding_box() and real
@@ -85,10 +93,12 @@ def interaction(case):
                           r"\b(click|tap|fill|type into|drag|press)\b", " ".join(case.get("actions", [])), re.I))
 
 
-def command(entry, mode):
+def command(entry, mode, *, scene=None):
     # Isolated Python excludes the submitted working tree from module resolution.
     source = "\n".join(Path(__file__).with_name(name).read_text(encoding="utf-8")
                        for name in ("browser_targets.py", "browser_runner.py"))
+    if scene:
+        source = "REQUIRED_SCENE = " + repr(scene) + "\n" + source
     return ["python", "-I", "-B", "-c", source, entry, mode]
 
 

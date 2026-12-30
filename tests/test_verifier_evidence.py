@@ -68,6 +68,126 @@ def gap(prefix=None, external=0):
                          observations=dict(screens={}, errors=0, external=external)))
 
 
+def two_stage():
+    data = draft()
+    case = copy.deepcopy(data["cases"][0])
+    case.update(id="T2", actions=["Inspect submitted document", "Click Recall"],
+                preconditions=["Already submitted"], expected="Draft",
+                contract=dict(mode="supplement", repeat=2, subjects={
+                    "@recall": dict(role="button", name="Recall"),
+                    "@receipt": dict(role="status", name="Delivery"),
+                }, steps=[dict(action=1, op="screenshot", cmp="eq", value=True),
+                          dict(action=2, op="click", target="@recall"),
+                          dict(action=2, op="text", target="@receipt", cmp="eq", value="Draft"),
+                          dict(action=2, op="no_errors", cmp="eq", value=True)]))
+    data["cases"].append(case)
+    data["steps"].append(dict(id="Q", requires=["P"], case_ids=["T2"], artifacts=["web/index.html"],
+                              objective="Recall the submitted document"))
+    return book.normalize(data, 1, "review")
+
+
+OBSERVE = """import unittest
+class Case(unittest.TestCase):
+    def test_submit(self):
+        page = self.page
+        button = page.locator('#publish')
+        self.assertTrue(button.is_disabled())
+        self.assertTrue(button.is_visible())
+        button.click()
+        self.assertEqual(page.locator('p').inner_text(), 'Sent')
+        self.assertTrue(page.screenshot())
+"""
+
+
+class SetupTests(unittest.TestCase):
+    def test_only_unambiguous_approved_same_page_entry(self):
+        plan = two_stage()
+        case = plan["cases"][1]
+        self.assertEqual(rules.entry_action(plan, case)["source"], "TC01")
+        plan["steps"][0]["artifacts"] = ["other.html"]
+        self.assertIsNone(rules.entry_action(plan, case))
+        plan["steps"][0]["artifacts"] = ["web/index.html"]
+        alternative = copy.deepcopy(plan["cases"][0])
+        alternative["id"] = "TC03"
+        alternative["contract"]["subjects"]["@send"]["name"] = "Archive"
+        plan["cases"].insert(1, alternative)
+        plan["steps"][0]["case_ids"].append("TC03")
+        self.assertIsNone(rules.entry_action(plan, case))
+        for op in ("text", "visible", "click", "fill", "down"):
+            trial = copy.deepcopy(case["contract"])
+            trial["steps"][0]["op"] = op
+            self.assertIsNone(rules.phase_target(trial))
+
+    def test_observation_needs_real_failure_and_separate_blind_approval(self):
+        from tests.test_dashboard_dom import SUCCESS, FAILURE
+        source_error = 'File "_sa_independent_case.py", line 6, in test_submit\nAssertionError: False is not true'
+        failure = dict(FAILURE, stderr=FAILURE["stderr"].replace("AssertionError: 0 != 1", source_error))
+        for requirement, vote, expected in [
+            ("Sent", "equivalent", "passed"), ("Sent", "reject", "failed"),
+            ("Sent", "unknown", "failed"), ("Sent and disabled", "equivalent", "failed"),
+            ("发送按钮必须禁用", "equivalent", "failed"),
+        ]:
+            with self.subTest(requirement=requirement, vote=vote):
+                data = draft()
+                data["cases"][0]["contract"]["mode"] = "supplement"
+                data["cases"][0]["expected"] = requirement
+                plan = book.normalize(data, 1, "form")
+                original = copy.deepcopy(plan)
+                gateway = Mock()
+                gateway.complete_text.side_effect = [
+                    json.dumps(ROLE), json.dumps(dict(code=OBSERVE)),
+                    json.dumps(dict(kind="test_script", edits=[], reason="incidental")),
+                    json.dumps(dict(decision=vote, reason="independent review"))]
+                row, = verify(client_for(observation(), failure, observation(), SUCCESS),
+                              plan=plan, files=FORM, gateway=gateway, step_probes=dom.StepProbes())
+                self.assertEqual(row["status"], expected, row)
+                self.assertEqual(plan, original)
+                if expected == "passed":
+                    audit = json.loads(gateway.complete_text.call_args.args[1])
+                    self.assertEqual(set(audit), {"book", "case_id", "original", "diff"})
+                    self.assertIn("button.is_disabled()", row["test_code"])
+                    self.assertIn("self.assertEqual", row["test_code"])
+                    self.assertTrue(row["diagnostics"][0]["setup_review"]["observation"])
+                else:
+                    self.assertEqual(row["test_code"], OBSERVE)
+
+    def test_setup_changes_cannot_edit_verdict_or_input(self):
+        from super_agent.runtime.probe_setup import control_observation, setup_only
+        self.assertIsNone(control_observation(OBSERVE, "AssertionError: False", {}))
+        self.assertIsNone(control_observation(OBSERVE, 'File "_sa_independent_case.py", line 9, in test\nAssertionError:', {}))
+        code = ("data = [(x, True) for x in range(1, 6)]\n"
+                "data.extend((x, True) for x in range(7, 9))\n"
+                "state = page.evaluate('() => fixtures.prepare()')\n"
+                "for item in data:\n    page.keyboard.press('Enter')\n    self.assertEqual(state, 42)")
+        for old, new in [("7, 9", "7, 12"), ("prepare()", "prepare({seed: 7})")]:
+            self.assertTrue(setup_only(code, code.replace(old, new)))
+        pair = code + "\nrestored = page.evaluate('() => fixtures.prepare()')\nself.assertEqual(restored, state)"
+        self.assertTrue(setup_only(pair, pair.replace("prepare()", "prepare({point:{x:0,y:2}})")))
+        self.assertFalse(setup_only(pair, pair.replace("prepare()", "prepare({point:3})")
+                                   .replace("point:3", "point:2", 1)))
+        for old, new in [("42", "41"), ("Enter", "Escape"), ("in data:", "in []:"),
+                         ("7, 9", "7, 8"), ("1, 6", "1, 1"), ("1, 6", "0, 10000000"),
+                         ("7, 9", "7, read()"), ("prepare()", "prepare({seed: run()})"),
+                         ("prepare()", "prepare(); return true"), ("assertEqual", "assertNotEqual")]:
+            self.assertFalse(setup_only(code, code.replace(old, new)), new)
+
+    def test_cannot_exchange_distinct_visual_properties(self):
+        from super_agent.runtime.probe_setup import setup_only
+        code = "v = page.evaluate('el => getComputedStyle(el).borderLeftWidth')"
+        self.assertFalse(setup_only(code, code.replace("borderLeftWidth", "outlineWidth")))
+
+    def test_real_product_defect_can_be_fixed_in_mixed_batch(self):
+        stopped = dict(case_id="A", status="failed", profile="dashboard_dom",
+                       failure_kind="test_script", repair_stop="protected_check")
+        defect = dict(stopped, case_id="B", failure_kind="product", repair_stop="product")
+        def check(*rows):
+            return dom.blocked_reason([dict(evidence=dict(case_results=rows))])
+        self.assertFalse(check(stopped, defect))
+        self.assertTrue(check(stopped))
+        self.assertTrue(check(stopped, dict(defect, cleanup_failed=True)))
+        self.assertTrue(check(defect, dict(stopped, repair_stop="conflict")))
+
+
 class EvidenceTests(unittest.TestCase):
     def test_approved_operations_reach_worker_and_repair_briefs(self):
         from tests.test_execution_book_context import make_v2_context, brief_of
@@ -355,6 +475,70 @@ class EvidenceBrowserTests(unittest.TestCase):
         for code, expected in [(b"print(int(input())*2)", "passed"), (b"print('OK')", "failed")]:
             row, = verify(self.client, files={"main.py": code}, plan=plan)
             self.assertEqual(row["status"], expected, row)
+
+    def test_later_target_needs_independent_action_and_real_scenario(self):
+        plan = two_stage()
+        case = plan["cases"][1]
+        script = """import unittest
+class Case(unittest.TestCase):
+    def test_recall(self):
+        page = self.page
+        for _ in range(2):
+            page.get_by_role('button', name='Submit').click()
+            self.assertEqual(page.locator('p').inner_text(), 'Sent')
+            page.get_by_role('button', name='Recall').click()
+            self.assertEqual(page.locator('p').inner_text(), 'Draft')
+"""
+        js = b"""const send = document.querySelector('#publish'), status = document.querySelector('p')
+            send.onclick = () => {
+                const pending = send.textContent === 'Submit'
+                send.textContent = pending ? 'Recall' : 'Submit'
+                status.textContent = pending ? 'Sent' : 'Draft'
+            }"""
+        files = {**FORM, "web/send.js": js}
+
+        def run(code, bundle):
+            gateway = Mock()
+            gateway.complete_text.side_effect = [
+                json.dumps(dict(bindings={"@recall": "role", "@receipt": "role"}, resources="responses")),
+                json.dumps(dict(code=code))]
+            row, = verify(self.client, files=bundle, plan=plan, gateway=gateway, step=plan["steps"][1])
+            return row
+
+        with tempfile.TemporaryDirectory() as directory, patch("super_agent.model_management.current") as current:
+            current.return_value.directory = directory
+            current.return_value.groups = {"overrides": {}}
+            row = run(script, files)
+            self.assertEqual(row["status"], "passed", row.get("actual"))
+            self.assertEqual(row["browser"]["scene_clicks"], 2)
+            self.assertTrue(book.verified_contract(plan, case, row, snapshot(files)))
+            self.assertFalse(book.verified_contract(plan, case, dict(row, browser={}), snapshot(files)))
+            proof = row["contract_evidence"]
+            for trial in proof["trials"]:
+                self.assertEqual(len(trial["events"]), 1)
+                self.assertEqual(trial["observations"]["preparation"]["source"], "TC01")
+            initial = dict(proof, trials=proof["attempts"][0]["incomplete_trials"])
+            self.assertTrue(rules.incomplete_scene(plan, case, snapshot(files), initial))
+            self.assertFalse(rules.incomplete_scene(plan, case, "other", initial))
+            scope = dom.StepProbes()
+            prior = dict(row, status="failed", contract_evidence=initial, failure_kind="product",
+                         contract_failure=True, counterexample=True)
+            scope.restore(plan, prior, snapshot(files))
+            self.assertFalse(scope.counterexamples)
+            initial["trials"][0]["observations"]["errors"] = 1
+            scope.restore(plan, prior, snapshot(files))
+            self.assertTrue(scope.counterexamples)
+            trial["observations"]["preparation"]["source"] = "TC02"
+            trial["binding"] = rules.binding(proof, trial)
+            self.assertFalse(book.verified_contract(plan, case, row, snapshot(files)))
+            weak = run(script.replace("range(2)", "range(1)"), files)
+            self.assertEqual(weak["status"], "failed")
+            self.assertIn("Missing real Locator", weak["output"])
+            broken = run(script, {**files, "web/send.js": js.replace(b"'Draft'", b"'Lost'")})
+            self.assertEqual(broken["failure_kind"], "product")
+            never = run(script, {**files, "web/send.js": js.replace(b"'Recall'", b"'Review'")})
+            self.assertEqual(never["status"], "not_verified")
+            self.assertIn("前置场景", never["actual"])
 
     def test_screenshot_is_saved_at_the_approved_stage(self):
         data = draft()

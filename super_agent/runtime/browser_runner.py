@@ -139,6 +139,36 @@ def contract_field(page, ref, subjects, recipe, audit, index):
     return candidate.and_(exact)
 
 
+def element_address(field):
+    return field.evaluate("""el => {
+        const path = [];
+        for (let n = el; n && n.parentNode; n = n.parentElement)
+            path.unshift(Array.from(n.parentNode.children).indexOf(n));
+        return path.join('/');
+    }""")
+
+
+def witnessed_click(page, details, start, address):
+    page.evaluate("0")
+    clicks = [d for d in details[start:] if d[0] == "click"]
+    return len(clicks) == 1 and address in clicks[0][5]
+
+
+def prepare_scene(page, details, audit, action, target):
+    if page.get_by_role(target["role"], name=target["name"], exact=True).count():
+        return
+    spec = action["subject"]
+    entry = page.get_by_role(spec["role"], name=spec["name"], exact=True)
+    if entry.count() != 1 or not entry.is_visible() or not entry.is_enabled():
+        return  # The actual steps might still reach the target unaided.
+    address = element_address(entry)
+    start = len(details)
+    entry.click(timeout=3000)
+    if not witnessed_click(page, details, start, address):
+        raise ObservationGap("unverified entry action")
+    audit["preparation"] = dict(action, event="click", missing_before=True)
+
+
 def contract_trace(page, details, audit, values):
     """Execute approved operations without importing any generated test code."""
     request = json.loads(sys.argv[3])
@@ -146,6 +176,8 @@ def contract_trace(page, details, audit, values):
     steps = request["steps"] if extended else request
     subjects = request["subjects"] if extended else {}
     recipe = request["recipe"] if extended else {}
+    if extended and (action := request.get("preparation")):
+        prepare_scene(page, details, audit, action, subjects[steps[action["index"]]["target"]])
     started = None
     for index, step in enumerate(steps):
         op = step["op"]
@@ -187,12 +219,7 @@ def contract_trace(page, details, audit, values):
             continue
         address = None
         if field is not None and step["target"].startswith("@"):
-            address = field.evaluate("""el => {
-                const path = [];
-                for (let n = el; n && n.parentNode; n = n.parentElement)
-                    path.unshift(Array.from(n.parentNode.children).indexOf(n));
-                return path.join('/');
-            }""")
+            address = element_address(field)
         start = len(details)
         started = time.monotonic_ns()
         if op == "click":
@@ -229,6 +256,30 @@ def contract_trace(page, details, audit, values):
             values[i] = not audit["errors"]
     audit["complete"] = True
     return dict(values=values, observations=audit)
+
+
+def observe_scene_clicks(page, details, subject):
+    """Count the approved target in the supplemental scenario, separately from setup."""
+    from playwright.sync_api import Locator
+    target = page.get_by_role(subject["role"], name=subject["name"], exact=True)
+    witnessed = []
+
+    def wrap(method):
+        @wraps(method)
+        def click(locator, *args, **kwargs):
+            address = None
+            if locator.page == page and target.count() == 1 and target.is_visible():
+                address = element_address(target)
+            start = len(details)
+            result = method(locator, *args, **kwargs)
+            if address is not None and witnessed_click(page, details, start, address):
+                witnessed.append(start)
+            return result
+        return click
+
+    Locator.click = wrap(Locator.click)
+    Locator.tap = wrap(Locator.tap)
+    return witnessed
 
 
 def exercise(context, entry, mode):
@@ -353,6 +404,9 @@ def exercise(context, entry, mode):
         return 0
 
     import runpy
+    scene = globals().get("REQUIRED_SCENE")
+    if scene:
+        witnessed = observe_scene_clicks(page, details, scene["subject"])
     adapt_listeners(page)
     adapt_listeners(context)
     source = Path("_sa_independent_case.py").read_text(encoding="utf-8")
@@ -402,10 +456,14 @@ def exercise(context, entry, mode):
         problems.append("Unverified observation identity: missing same-document read after real input")
     if not observed:
         problems.append("The browser test did not run any assertions")
+    if scene and len(witnessed) < scene["repeat"]:
+        problems.append("Missing real Locator.click or tap on the approved target in the supplemental scenario")
     if problems:
         print(*problems[:3], sep="\n", file=sys.stderr)
         return 1
     print("Loaded scripts:", sorted(scripts)[:10], "Input types:", sorted(set(events)), file=sys.stderr)
+    if scene:
+        print(f"SCENE_OK clicks={len(witnessed)}", file=sys.stderr)
     print(f"DOM_OK {size['width']}x{size['height']} events={len(events)}", file=sys.stderr)
     return 0
 

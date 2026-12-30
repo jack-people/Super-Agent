@@ -269,7 +269,81 @@ def _audit_matches(steps, observations):
     return True
 
 
-def valid_evidence(version, case, snapshot, proof):
+def phase_target(contract):
+    """A screenshot records a state, it cannot implement the transition into it."""
+    if contract.get("mode") != "supplement":
+        return None
+    captured = None
+    for index, step in enumerate(contract["steps"]):
+        op = step["op"]
+        if (op == "click" and captured is not None and 0 < captured < step["action"]
+                and contract["subjects"].get(step["target"], {}).get("role") == "button"):
+            return index
+        if op not in ("screenshot", "press", "no_external", "no_errors"):
+            break
+        if op == "screenshot" and captured is None:
+            captured = step["action"]
+    return None
+
+
+def entry_action(plan, case):
+    """Only a unique, previously approved entry action for this very page.
+
+    No selectors, state writes or setup code are accepted from a model.
+    """
+    index = phase_target(case["contract"])
+    if index is None or not plan:
+        return None
+
+    def pages(item):
+        owner = next((s for s in plan["steps"] if item["id"] in s["case_ids"]), {})
+        return [path for path in owner.get("artifacts", []) if path.lower().endswith((".htm", ".html"))]
+
+    target = case["contract"]["subjects"][case["contract"]["steps"][index]["target"]]
+    page = pages(case)
+    if len(page) != 1:
+        return None
+    options = {}
+    for other in plan["cases"]:
+        if other["id"] == case["id"]:
+            break
+        approved = other.get("contract", {})
+        if other.get("profile") != "dashboard_dom" or pages(other) != page:
+            continue
+        first = next((s for s in approved.get("steps", []) if s["op"] in INPUTS), {})
+        subject = approved.get("subjects", {}).get(first.get("target"))
+        if first.get("op") == "click" and subject and subject != target and subject["role"] == "button":
+            options.setdefault(subject["name"], dict(source=other["id"], subject=subject, index=index))
+    return next(iter(options.values())) if len(options) == 1 else None
+
+
+def prepared(proof):
+    return any("preparation" in t.get("observations", {}) for t in proof["trials"])
+
+
+def incomplete_scene(plan, case, snapshot, proof):
+    """Recognize only the old initial-page lookup, never a failed predicate."""
+    if not isinstance(proof, dict) or not isinstance(proof.get("trials"), list):
+        return False
+    trials = proof["trials"]
+    if (not case.get("contract") or not entry_action(plan, case) or len(trials) != 1
+            or proof.get("runner") != CLAUSE_RUNNER or proof.get("case_id") != case["id"]
+            or proof.get("version") != plan["version"] or proof.get("snapshot") != snapshot):
+        return False
+    trial = trials[0]
+    if not isinstance(trial, dict) or not isinstance(trial.get("observations"), dict):
+        return False
+    audit = trial.get("observations", {})
+    index = phase_target(case["contract"])
+    prefix = case["contract"]["steps"][:index]
+    return (trial.get("binding") == binding(proof, trial) and "preparation" not in audit
+            and audit.get("identity_gap") == dict(index=index, matches=0)
+            and audit.get("errors") == audit.get("external") == 0
+            and _events_match(prefix, trial.get("events"))
+            and not mismatch({"steps": prefix}, trial.get("actual")))
+
+
+def valid_evidence(version, case, snapshot, proof, *, plan=None):
     if "contract" not in case:
         return True
     expected = CLAUSE_RUNNER if "mode" in case["contract"] else RUNNER
@@ -292,7 +366,12 @@ def valid_evidence(version, case, snapshot, proof):
                 validate_recipe(case["contract"], trial.get("recipe"))
             except ValueError:
                 return False
-            if not _audit_matches(case["contract"]["steps"], trial.get("observations")):
+            observations = trial.get("observations")
+            if not _audit_matches(case["contract"]["steps"], observations):
                 return False
+            if "preparation" in observations:
+                action = entry_action(plan, case)
+                if not action or observations["preparation"] != dict(action, event="click", missing_before=True):
+                    return False
         seen.add(trial["run"])
     return True

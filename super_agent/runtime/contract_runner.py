@@ -75,7 +75,7 @@ def _capture(client, sid, argv):
     return json.loads(output)
 
 
-def _trial(client, sid, entry, contract, cancelled, recipe):
+def _trial(client, sid, entry, contract, cancelled, recipe, preparation=None):
     steps = contract["steps"]
     gap = ""
     observations = {"complete": True, "screens": {}}
@@ -83,6 +83,8 @@ def _trial(client, sid, entry, contract, cancelled, recipe):
     if entry:
         request = (dict(steps=operations, subjects=contract["subjects"], recipe=recipe)
                    if recipe is not None else operations)
+        if preparation:
+            request["preparation"] = preparation
         values = _capture(client, sid, [*dom.command(entry, "contract"), json.dumps(request)])
         if recipe is not None:
             observations = values["observations"]
@@ -147,6 +149,8 @@ def _identity_failure(contract, index, finding):
     if not subject:
         return "uncertain", "无法核实原界面对象"
     count = finding["matches"]
+    if count <= 1 and index == rules.phase_target(contract):
+        return "uncertain", f"第 {index + 1} 项 {target} 的前置场景尚未核实，不能据此要求初始页面显示后续目标"
     detail = "匹配到的对象不可见" if count == 1 else f"精确匹配到 {count} 个对象"
     reason = (f"第 {index + 1} 项 {target} 要求唯一可见的 {subject['role']}，"
               f"可访问名称为「{subject['name']}」，{detail}。请修正交付页面的角色或标签后重新提交。")
@@ -154,7 +158,7 @@ def _identity_failure(contract, index, finding):
     return ("ambiguous_target" if count > 1 else "product"), reason
 
 
-def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe):
+def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe, preparation=None):
     """Never reuse an observation across repeated trials, revisions or rechecks."""
     version = plan["version"]
     runner = rules.CLAUSE_RUNNER if recipe is not None else rules.RUNNER
@@ -172,7 +176,7 @@ def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe)
             client.upload_files(sid, bundle)
             if cancelled():
                 raise InterruptedError
-            actual, events, observations, gap = _trial(client, sid, entry, contract, cancelled, recipe)
+            actual, events, observations, gap = _trial(client, sid, entry, contract, cancelled, recipe, preparation)
             receipt = dict(index=trial, run=uuid.uuid4().hex, actual=actual, events=events)
             if recipe is not None:
                 receipt.update(recipe=recipe, observations=observations)
@@ -236,6 +240,14 @@ def run_contract(config, client, plan, case, snapshot, bundle, entry, cancelled,
             break
         seen.add(identity)
         proof, kind, reason = _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe)
+        # Try the approved sequence first. Only its initial, otherwise clean
+        # missing-target trace can authorize one separate setup action.
+        if (flexible and kind == "uncertain" and not proof.get("cleanup_failed")
+                and rules.incomplete_scene(plan, case, snapshot, proof)):
+            history.append(dict(round=attempt+1, recipe=recipe, reason=reason,
+                                outcome="incomplete_scene", incomplete_trials=proof["trials"]))
+            proof, kind, reason = _run(config, client, plan, case, snapshot, bundle, entry,
+                                       cancelled, recipe, rules.entry_action(plan, case))
         record = dict(round=attempt+1, recipe=recipe, reason=reason, outcome=kind or "passed")
         if kind == "acquisition":
             record["incomplete_trials"] = proof["trials"]
