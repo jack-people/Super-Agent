@@ -16,7 +16,6 @@ def script_id(source):
 
 _INPUTS = frozenset("click dblclick tap fill press type check uncheck select_option drag_to "
                     "hover insert_text press_sequentially down up move wheel".split())
-_SELECTORS = frozenset("locator get_by_test_id query_selector".split())
 _INDIRECT = frozenset("eval exec compile setattr delattr __import__ patch Mock MagicMock "
                       "skipTest expectedFailure dispatch_event set_content add_init_script".split())
 
@@ -25,15 +24,93 @@ def _name(node):
     return getattr(node, "attr", getattr(node, "id", ""))
 
 
-class _Selectors(ast.NodeTransformer):
-    """Permit locator fixes without permitting edits to the measured result."""
-    def visit_Call(self, node):
-        self.generic_visit(node)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in _SELECTORS:
-            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+def observed_repair(record):
+    """The host constructs this single replacement. No model code is spliced in."""
+    from .browser_targets import _bindings
+    proof = record.get("target_evidence")
+    source = record["test_code"]
+    if (not isinstance(proof, dict) or proof.get("kind") != "role"
+            or proof.get("source") != hashlib.sha256(source.encode()).hexdigest()):
+        return None
+    for name, role, _, call in _bindings(source):
+        if name != proof.get("name") or role != proof.get("role"):
+            continue
+        original = ast.get_source_segment(source, call)
+        target = proof.get("target", name)
+        if original and source.count(original) == 1 and target in (name, role):
+            return source.replace(original, f"self.observed_role({role!r}, {target!r})", 1)
+    return None
+
+
+def missing_target_repair(record, revised):
+    """Permit only a failed, absent ID and a corroborating, live script target."""
+    proof = record.get("target_evidence")
+    src = record["test_code"]
+    if (not isinstance(proof, dict) or proof.get("kind") != "missing"
+            or not isinstance(proof.get("name"), str) or not isinstance(proof.get("visible"), list)
+            or not all(isinstance(k, str) for k in proof["visible"])
+            or proof["name"] in proof["visible"]
+            or proof.get("source") != hashlib.sha256(src.encode()).hexdigest()):
+        return False
+    tree = ast.parse(src)
+
+    def references(target):
+        return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute) and n.func.attr == "locator"
+                and isinstance(n.func.value, ast.Name) and n.func.value.id == "page"
+                and len(n.args) == 1 and isinstance(n.args[0], ast.Constant)
+                and n.args[0].value == "#" + target and not n.keywords]
+    failed = references(proof["name"])
+    if len(failed) != 1:
+        return False
+    call = failed[0]
+
+    def purpose(node):
+        for attr in ast.walk(tree):
+            if isinstance(attr, ast.Attribute) and attr.value is node:
+                if attr.attr in ("bounding_box", "click", "tap", "hover"):
+                    return "pointer"
+                return attr.attr
+        return None
+
+    usage = purpose(call)
+    valid = [name for name in proof["visible"] if usage and
+             any(purpose(node) == usage for node in references(name))]
+    if len(valid) != 1:
+        return False
+    call.args[0].value = "#" + valid[0]
+    return ast.dump(tree) == ast.dump(ast.parse(revised))
+
+
+def fixture_edit_only(original, revised):
+    """For V2 Python cases only allow literal setup arguments to change in place.
+
+    Existing checks, control flow and reads are separately locked by preserves_checks.
+    New code, patched helpers, masked returns and changed data flow are never setup.
+    """
+    def shape(source):
+        tree = ast.parse(source)
+        for stmt in ast.walk(tree):
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                continue
+            call = stmt.value
+            # A setup lookup on an inline literal container cannot consult or
+            # change the product. Its return value must be discarded.
+            if (isinstance(call.func, ast.Attribute) and call.func.attr == "index"
+                    and isinstance(call.func.value, (ast.List, ast.Tuple))
+                    and all(isinstance(v, ast.Constant) for v in call.func.value.elts)
+                    and len(call.args) == 1 and isinstance(call.args[0], ast.Constant)
+                    and not call.keywords):
+                call.args[0].value = "<fixture lookup>"
+                continue
+            if not isinstance(call.func, ast.Name) or call.func.id in _INDIRECT | _INPUTS:
+                continue
+            for arg in [*call.args, *(kw.value for kw in call.keywords)]:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    arg.value = "<selector>"
-        return node
+                    arg.value = "<fixture>"
+        return ast.dump(tree)
+
+    return shape(original) == shape(revised)
 
 
 @dataclass
@@ -46,7 +123,7 @@ class _Contract:
 
 
 def _contract(source):
-    tree = _Selectors().visit(ast.parse(source))
+    tree = ast.parse(source)
     result = _Contract()
 
     def protect(node, context):
@@ -73,7 +150,8 @@ def _contract(source):
             result.bindings.append((names, context, node))
         if isinstance(node, ast.Call):
             name = _name(node.func)
-            if name.startswith("assert") or name in _INPUTS or name == "fail":
+            if name.startswith("assert") or name in _INPUTS or name in (
+                    "fail", "run_for", "resume", "pause_at", "advance", "send"):
                 protect(node, context)
             if name in _INDIRECT or name in ("evaluate", "evaluate_handle", "route", "add_script_tag"):
                 result.sensitive[ast.dump(node)] += 1

@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from .context_builder import redact_sensitive_text
+from . import acceptance_contract as contracts
 
 SCHEMA_VERSION = 2
 MAX_DOCUMENT_BYTES = 64 * 1024
@@ -60,7 +61,18 @@ def digest(value: Any) -> str:
 
 def plan_digest(plan: dict[str, Any]) -> str:
     """Digest over every normalized field except the version itself."""
-    return digest({key: value for key, value in plan.items() if key != "version"})
+    body = {key: value for key, value in plan.items() if key != "version"}
+    # Older workers must reject a book that requires a runner they lack.
+    if any(isinstance(c, dict) and "contract" in c for c in body.get("cases", [])):
+        return digest([contracts.RUNNER, body])
+    return digest(body)
+
+
+def _validated_contract(case, path):
+    try:
+        return contracts.validate(case["contract"], case["profile"], case["actions"])
+    except ValueError as exc:
+        raise ExecutionBookError(f"{path}.contract: {exc}") from exc
 
 
 def label(plan: dict[str, Any]) -> str:
@@ -260,6 +272,8 @@ def normalize(data: Any, number: int, event_id: str) -> dict[str, Any]:
             "evidence": _text(raw.get("evidence"), _LONG_TEXT, f"{path}.evidence"),
             "profile": profile,
         })
+        if "contract" in raw:
+            case_entries[-1]["contract"] = _validated_contract(raw, path)
     _unique([entry["temp"] for entry in case_entries], "cases")
     criterion_temps = {entry["temp"] for entry in criterion_entries}
     for entry in case_entries:
@@ -315,6 +329,7 @@ def normalize(data: Any, number: int, event_id: str) -> dict[str, Any]:
         "id": case_map[entry["temp"]], "criterion": criterion_map[entry["criterion"]],
         "preconditions": entry["preconditions"], "actions": entry["actions"],
         "expected": entry["expected"], "evidence": entry["evidence"], "profile": entry["profile"],
+        **({"contract": entry["contract"]} if "contract" in entry else {}),
     } for entry in case_entries]
     plan["steps"] = [{
         "id": step_map[entry["temp"]], "objective": entry["objective"],
@@ -408,6 +423,8 @@ def validate_plan(plan: Any) -> dict[str, Any]:
         for key in ("expected", "evidence"):
             if not isinstance(case.get(key), str) or not case[key].strip():
                 raise ExecutionBookError(f"cases.{case.get('id')}.{key}: 缺失")
+        if "contract" in case:
+            _validated_contract(case, f"cases.{case['id']}")
         covered_ac.add(case["criterion"])
     for ac_id in ac_ids:
         if ac_id not in covered_ac:
@@ -533,6 +550,14 @@ def render(plan: dict[str, Any]) -> str:
         ])
         lines.append(f"| {case['id']} | {case['criterion']} | {_cell(operation)} | "
                      f"{_cell(case['expected'])} | {_cell(case['evidence'])} | {case['profile']} |")
+    for case in plan["cases"]:
+        if "contract" in case:
+            contract = case["contract"]
+            lines.extend(["", f"### {case['id']} 独立检查（每组重复 {contract['repeat']} 次）", ""])
+            for index, step in enumerate(contract["steps"], 1):
+                operation_name = f"动作 {step['action']}" if step["action"] else "前置观察"
+                fields = json.dumps({k: v for k, v in step.items() if k != "action"}, ensure_ascii=False)
+                lines.append(f"{index}. {operation_name}　{_cell(fields)}")
     lines.append("")
     if plan.get("questions"):
         lines.append("请先补充以下信息：")
@@ -668,7 +693,11 @@ def _result_index(evidence: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for key in ("case_results", "checks"):
         for item in evidence.get(key) or []:
             if isinstance(item, dict) and isinstance(item.get("case_id"), str) and item["case_id"]:
-                rows[item["case_id"]] = item
+                key_id = item["case_id"]
+                if key_id in rows:
+                    rows[key_id] = dict(item, status="not_verified", actual="重复用例证据")
+                else:
+                    rows[key_id] = item
     return rows
 
 
@@ -694,6 +723,8 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
             continue
         row_snapshot = str(row.get("snapshot_sha256") or "")
         status = str(row.get("status") or "not_verified")
+        if status == "passed" and not verified_contract(plan, case, row, snapshot_sha256):
+            status = "not_verified"
         normalized = {
             "case_id": case_id, "criterion": case["criterion"], "profile": case["profile"],
             "status": status, "snapshot_sha256": row_snapshot,
@@ -703,7 +734,8 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
         }
         if case["profile"] in ("dashboard_dom", "python_unittest"):
             for key in ("entry", "test_count", "exit_code", "browser", "observation_sha256", "correction",
-                        "diagnostics", "repair_stop", "failure_kind", "sandbox_retry"):
+                        "diagnostics", "repair_stop", "failure_kind", "sandbox_retry",
+                        "contract_evidence", "contract_failure"):
                 if key in row:
                     normalized[key] = row[key]
         records.append(normalized)
@@ -715,6 +747,16 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
             failed[case_id] = _CASE_FAILURE_CODES.get(status, "CASE_FAILED")
     return {"required": wanted, "missing": missing, "failed": failed, "stale": stale,
             "passed": passed, "records": records}
+
+
+def verified_contract(plan, case, row, snapshot):
+    if "contract" not in case:
+        return True
+    return (plan.get("version") == plan_digest(plan)
+            and row.get("executor") == "independent_verifier"
+            and row.get("profile") == case["profile"]
+            and not row.get("contract_failure")
+            and contracts.valid_evidence(plan["version"], case, snapshot, row.get("contract_evidence")))
 
 
 def verify_plan_coverage(plan: dict[str, Any],
@@ -742,6 +784,8 @@ def verify_plan_coverage(plan: dict[str, Any],
         row, snapshot = entry["row"], entry["snapshot_sha256"]
         row_snapshot = str(row.get("snapshot_sha256") or "")
         status = str(row.get("status") or "not_verified")
+        if status == "passed" and not verified_contract(plan, case, row, snapshot):
+            status = "not_verified"
         if not snapshot or row_snapshot != snapshot:
             stale.append(case_id)
         elif status == "passed":

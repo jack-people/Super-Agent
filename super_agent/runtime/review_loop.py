@@ -198,7 +198,8 @@ def _recover(items, records, plan, generator, previews, browser, cancelled, hist
             if (case and case["criterion"] != key) or (not case and record["profile"] != profile):
                 continue
             name = check_key(record)
-            if (record.get("frozen") or not record.get("test_code") or attempts[name] >= MAX_DIAGNOSES or record.get("coverage_gap")
+            if (record.get("frozen") or record.get("contract_failure") or record.get("repair_stop")
+                    or not record.get("test_code") or attempts[name] >= MAX_DIAGNOSES or record.get("coverage_gap")
                     or record["status"] not in ("failed", "passed", "zero_tests", "all_skipped")):
                 continue
             if case and record["status"] == "passed" and any(

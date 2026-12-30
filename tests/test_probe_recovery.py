@@ -11,7 +11,7 @@ from unittest.mock import Mock
 from super_agent.application.execution_book import verify_case_set
 from super_agent.runtime import dashboard_dom as dom
 from super_agent.runtime.probe_repair import repair_probe
-from tests.test_dashboard_dom import CODE, FAILURE, SUCCESS, book, verify
+from tests.test_dashboard_dom import CODE, FAILURE, SUCCESS, book, missing_id, verify
 
 
 def change(before, after, **extra):
@@ -36,7 +36,9 @@ class ProbeRecoveryTests(TestCase):
         source = CODE.replace("#up", "#old", 1).replace("#count", "#stale", 1)
         self.gateway.complete_text.side_effect = [
             json.dumps(dict(code=source)), change("#old", "#up"), change("#stale", "#count")]
-        self.client.run_command.side_effect = [FAILURE, dict(FAILURE, stdout="second error"), SUCCESS]
+        self.client.run_command.side_effect = [
+            missing_id(source, "old"),
+            dict(missing_id(source.replace("#old", "#up"), "stale"), stdout="second error"), SUCCESS]
         row = self.check()
         self.assertEqual(row["status"], "passed")
         self.assertEqual(self.plan, original)
@@ -107,6 +109,11 @@ def count():
         self.assertEqual(row["test_count"], 1)
 
     def test_cycle_and_budget_stop_without_replaying_old_patches(self):
+        # A live browser target may no longer be exchanged for an arbitrary ID.
+        # Exercise the shared retry policy with editable Python fixture setup.
+        self.plan["cases"][0]["profile"] = "python_unittest"
+        source = ("import unittest\nclass Test(unittest.TestCase):\n"
+                  "    def test_value(self):\n        configure('#up')\n        self.assertEqual(read(), 1)\n")
         self.client.run_command.return_value = FAILURE
         for edits, runs in [([("#up", "#x"), ("#x", "#up")], 2),
                             ([("#up", "#x"), ("#x", "#y"), ("#y", "#z")], 4)]:
@@ -114,7 +121,7 @@ def count():
                 self.probes = dom.StepProbes()
                 self.client.run_command.reset_mock()
                 self.gateway.complete_text.reset_mock()
-                self.gateway.complete_text.side_effect = [json.dumps(dict(code=CODE.replace("#up", "#button", 1)))] + [
+                self.gateway.complete_text.side_effect = [json.dumps(dict(code=source))] + [
                     change(a, b) for a,b in edits]
                 row = self.check()
                 self.assertEqual(row["status"], "failed")
@@ -134,7 +141,7 @@ def count():
     def test_cancellation_after_diagnosis_never_runs_or_remembers_replacement(self):
         source = CODE.replace("#up", "#old", 1)
         self.gateway.complete_text.side_effect = [json.dumps(dict(code=source)), change("#old", "#up")]
-        self.client.run_command.return_value = FAILURE
+        self.client.run_command.return_value = missing_id(source, "old")
         row = self.check(cancelled=lambda: self.gateway.complete_text.call_count == 2)
         self.assertEqual(row["status"], "not_verified")
         self.assertEqual(self.client.run_command.call_count, 1)
@@ -153,7 +160,7 @@ def count():
         source = CODE.replace("#up", "#old", 1)
         self.gateway.complete_text.side_effect = [json.dumps(dict(code=source)), change("#old", "#up"),
                                                   change("'1')", "'0')")]
-        self.client.run_command.return_value = FAILURE
+        self.client.run_command.side_effect = [missing_id(source, "old"), FAILURE]
         row = self.check()
         self.assertEqual(row["repair_stop"], "protected_check")
         self.assertEqual(row["status"], "failed")

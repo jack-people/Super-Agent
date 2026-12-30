@@ -2,6 +2,7 @@
 from ..infrastructure import capture, journal
 from dataclasses import replace
 import hashlib
+import json
 from pathlib import PurePosixPath
 import re
 
@@ -71,6 +72,19 @@ def _run(client, sid, profile, argv):
         stable = re.sub(r"(?m)^(Ran \d+ tests? in )[\d.]+s$", r"\1<s>", output)
         record["observation_sha256"] = hashlib.sha256(stable.encode()).hexdigest()
         report = output.rpartition(_REPORT_MARK)[2] if profile == "dashboard_dom" or argv == _PROBE_ARGV else output
+        if profile == "dashboard_dom" and code == 1:
+            markers = re.findall(r"^SA_TARGET (.{1,1500})$", report, re.M)
+            if len(markers) == 1 and report.rstrip().endswith("SA_TARGET " + markers[0]):
+                try:
+                    record["target_evidence"] = json.loads(markers[0])
+                except ValueError:
+                    pass
+            errors = [line for line in report.splitlines() if "strict mode violation" in line
+                      or line.startswith("AssertionError") or "pageerror:" in line]
+            if errors:
+                record["exception"] = excerpt(errors[0], 260)
+            if "pageerror:" in report and "pageerror:" not in diagnostic:
+                record["output"] += "\npageerror: browser exception"
         counts = re.findall(r"^Ran (\d+) tests? in ", report, re.M)
         skipped = re.findall(r"skipped=(\d+)", report)
         count = int(counts[-1]) if counts else 0
@@ -480,6 +494,7 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
         ids = [c["id"] for c in plan.get("cases", []) if only is None or "case:" + c["id"] in only]
         if ids and not cancelled():
             from .step_verifier import verify_step_cases
+            from ..application.execution_book import verified_contract
             verifier = case_verifier or verify_step_cases
             options = {} if case_verifier else {"probes": probes}
             rows = verifier(config, client, gateway, files=files, baseline=baseline, plan=plan,
@@ -489,6 +504,12 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
                     or any(r.get("snapshot_sha256") != result["snapshot_sha256"] for r in rows)):
                 records.append(dict(profile="case_evidence", status="error", output="用例缺失、重复或快照不符"))
             else:
+                bound = {c["id"]: c for c in plan["cases"]}
+                for row in rows:
+                    if row["status"] == "passed" and not verified_contract(
+                            plan, bound[row["case_id"]], row, result["snapshot_sha256"]):
+                        row.update(status="not_verified", contract_failure=True,
+                                   actual="缺少本次独立检查证据", output="缺少本次独立检查证据")
                 records.extend(rows)
         return records
 

@@ -11,6 +11,7 @@ from .probe_repair import MAX_DIAGNOSES, repair_probe
 class StepProbes:
     scripts: dict = field(default_factory=dict)
     history: dict = field(default_factory=dict)
+    counterexamples: set = field(default_factory=set)
     _book: str = ""
 
     def scripts_for(self, plan):
@@ -18,10 +19,12 @@ class StepProbes:
         if identity != self._book:
             self.scripts.clear()
             self.history.clear()
+            self.counterexamples.clear()
             self._book = identity
         return self.scripts
 
-    def run(self, execute, code, generator, plan, case, criterion, previews, validate, cancelled):
+    def run(self, execute, code, generator, plan, case, criterion, previews, validate, cancelled,
+            *, initial_result=None):
         key = "case:" + case["id"]
         self.scripts_for(plan)[key] = code
         history = self.history.setdefault(key, [])
@@ -36,10 +39,11 @@ class StepProbes:
                 result = execute(source)
             return result
 
-        row = run_fresh(code)
+        row = initial_result if initial_result is not None else run_fresh(code)
         stop = None
         while row["status"] in ("failed", "zero_tests"):
-            if (cancelled() or row.get("cleanup_failed") or plan.get("frozen") or case.get("frozen")
+            if (cancelled() or row.get("cleanup_failed") or row.get("contract_failure")
+                    or plan.get("frozen") or case.get("frozen")
                     or "pageerror:" in row["output"]):
                 break
             identity = script_id(code)
@@ -53,6 +57,7 @@ class StepProbes:
                 stop = "limit"
                 break
             diagnostic = dict(round=len(history) + 1, script_sha256=identity,
+                              plan_digest=self._book, case_id=case["id"],
                               snapshot_sha256=row["snapshot_sha256"], status=row["status"],
                               output_sha256=row.get("output_sha256", ""), actual=excerpt(row["actual"], 300))
             hints = [f"{d['round']}: {d.get('reason', '')} -> {d.get('result', d['status'])}"
@@ -75,6 +80,10 @@ class StepProbes:
                 break
             fixed, reason = patch
             revised = run_fresh(fixed)
+            if revised.get("snapshot_sha256") != row["snapshot_sha256"]:
+                stop = diagnostic["stop"] = "interrupted"
+                row.update(status="not_verified", actual="复测快照与原始失败不一致")
+                break
             diagnostic.update(replacement_sha256=script_id(fixed), result=revised["status"],
                               result_sha256=revised.get("output_sha256", ""))
             revised.update(correction=reason, previous_status=row["status"])
@@ -84,7 +93,9 @@ class StepProbes:
                 break
             if row.get("cleanup_failed") or row["status"] not in ("passed", "failed", "zero_tests"):
                 break
-            self.scripts[key] = code = fixed
+            code = fixed
+            if row["status"] == "passed":
+                self.scripts[key] = fixed
         if cancelled() or digest(plan) != self._book:
             row.update(status="not_verified", actual="验收中断或执行书已变化")
             stop = "interrupted"
@@ -95,6 +106,12 @@ class StepProbes:
         if stop:
             row["repair_stop"] = stop
             row.setdefault("failure_kind", history[-1]["kind"] if stop not in ("limit", "interrupted") else "uncertain")
+        scope = (key, row.get("snapshot_sha256"))
+        if row.get("contract_failure") and row.get("failure_kind") == "product":
+            self.counterexamples.add(scope)
+        elif row["status"] == "passed" and scope in self.counterexamples:
+            row.update(status="not_verified", failure_kind="uncertain", repair_stop="conflict",
+                       actual="同一交付快照已有独立检查反例，不能用后续通过覆盖")
         return row
 
 
@@ -111,6 +128,8 @@ def blocked_reason(transitions):
         if stop and row["status"] != "passed" and row.get("failure_kind") != "product":
             message = {"limit": "验收脚本已达诊断上限", "cycle": "验收脚本修复重复",
                        "protected_check": "修复会改变受保护的检查", "environment": "验收环境异常",
+                       "ambiguous_target": "多个候选元素的身份无法核实",
+                       "conflict": "同一交付快照存在相互矛盾的独立证据",
                        "uncertain": "证据不足，无法判断失败原因", "interrupted": "验收中断"}.get(
                            stop, "未获得有效的验收脚本修复")
             return f"用例 {row['case_id']} {message}，保留失败证据"

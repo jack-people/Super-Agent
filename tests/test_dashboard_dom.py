@@ -1,4 +1,5 @@
 """V2 browser cases. Opt in to real isolated Chromium with SA_TEST_DASHBOARD_DOM=1."""
+import hashlib
 import json
 import os
 from unittest import TestCase, skipUnless
@@ -81,6 +82,15 @@ SUCCESS = dict(exit_code=0, stdout="", stderr=(
 FAILURE = dict(exit_code=1, stdout="", stderr=(
     "=== Super-Agent outer unittest report ===\n"
     "test_counter (UI.test_counter) ... FAIL\nAssertionError: 0 != 1\nRan 1 test in 0.1s\nFAILED\n"))
+
+
+def missing_id(code, name):
+    proof = dict(kind="missing", name=name, visible=["up", "count"],
+                 source=hashlib.sha256(code.encode()).hexdigest())
+    return dict(exit_code=1, stdout="", stderr=(
+        "=== Super-Agent outer unittest report ===\n"
+        f'TimeoutError: waiting for locator("#{name}")\nRan 1 test in 5.0s\nFAILED\n'
+        "SA_TARGET " + json.dumps(proof) + "\n"))
 
 
 class BrowserAdapterTests(TestCase):
@@ -206,7 +216,8 @@ class BrowserAdapterTests(TestCase):
             json.dumps(dict(kind="test_script", reason="selector", edits=[dict(before="#old", after="#up")])),
             json.dumps(dict(items=[dict(id="AC01", status="passed", failure_kind="none",
                                         evidence=["case:TC01:1"], fix="", actual="1")]))]
-        self.client.run_command.side_effect = [FAILURE, SUCCESS, SUCCESS]
+        self.client.run_command.side_effect = [missing_id(CODE.replace("#up", "#old", 1), "old"),
+                                               SUCCESS, SUCCESS]
         row, = verify(self.client, gateway=self.gateway, step_probes=probes)
         self.assertEqual(row["status"], "passed")
         self.assertEqual(row["correction"], "selector")
@@ -250,6 +261,40 @@ class ChromiumIntegrationTests(TestCase):
                       probes={"case:TC01":TIMER_CASE})
         self.assertEqual(row["status"], "passed", row["output"])
         self.assertGreaterEqual(row["browser"]["events"], 2)
+
+    def test_recover_a_read_only_role_without_selecting_by_result(self):
+        from tests.test_acceptance_contract import ROLE_CODE
+        html = """<button id="apply">Apply</button><output id="amount">1</output>
+<div role="status" id="notice">Ready</div>
+<script>document.querySelector('#apply').onclick=()=>{
+document.querySelector('#notice').textContent='Saved'}</script>"""
+        for page, expected in [(html, True), (html.replace("Saved", "Wrong"), False),
+                               (html + '<div role="status" id="other">Saved</div>', False)]:
+            with self.subTest(expected=expected):
+                plan, scope = book(), dom.StepProbes()
+                scope.scripts_for(plan)["case:TC01"] = ROLE_CODE
+                row, = verify(self.client, files={"web/index.html": page.encode()}, plan=plan,
+                              gateway=Mock(complete_text=Mock(side_effect=AssertionError)),
+                              step_probes=scope)
+                self.assertEqual(row["status"], "passed" if expected else "failed", row)
+                if expected:
+                    self.assertEqual(row["previous_status"], "failed")
+                    self.assertIn("observed_role", row["test_code"])
+                elif "Wrong" in page:
+                    self.assertIn("AssertionError", row["output"])
+                else:
+                    self.assertEqual(row["repair_stop"], "ambiguous_target")
+
+    def test_approved_delta_overrides_a_misleading_probe(self):
+        from tests.test_acceptance_contract import approved
+        for value in [1, 2]:
+            plan = approved()
+            files = {**FILES, "web/logic.js": f"export function next(){{return {value};}}".encode()}
+            row, = verify(self.client, files=files, plan=plan,
+                          probes={"case:TC01": CODE.replace("'1'", repr(str(value)))})
+            self.assertEqual(row["status"], "passed" if value == 1 else "failed", row)
+            if value == 2:
+                self.assertTrue(row["contract_failure"])
 
     def test_module_startup_and_mobile_tap(self):
         cfg = Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS)

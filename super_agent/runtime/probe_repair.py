@@ -5,7 +5,7 @@ import re
 
 from ..infrastructure import capture
 from .acceptance import excerpt, parse_model_json
-from .probe_guard import preserves_checks, script_id
+from .probe_guard import fixture_edit_only, missing_target_repair, observed_repair, preserves_checks, script_id
 
 
 _MAX_CODE = 12000
@@ -139,10 +139,21 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
     info = diagnostic if diagnostic is not None else {}
     info.update(kind="uncertain", stop="invalid_patch")
     if (record.get("frozen") or plan.get("frozen") or criterion.get("frozen")
+            or (criterion.get("case") or {}).get("frozen") or record.get("contract_failure")
             or record.get("cleanup_failed") or record.get("status") in
             ("error", "timeout", "denied", "dependency_missing", "unsupported", "not_verified")
             or "pageerror:" in (record.get("output") or "")):
         return None
+    browser = record.get("profile") == "dashboard_dom"
+    if browser and record.get("status") == "failed":
+        fixed = observed_repair(record)
+        if fixed and len(fixed) <= _MAX_CODE and script_id(fixed) not in previous:
+            info.update(kind="test_script", stop="repaired",
+                        reason="运行器已验证同名观察目标唯一且独立变化，复测时逐次核实身份。")
+            return fixed, info["reason"]
+        if "strict mode violation" in record.get("exception", ""):
+            info.update(kind="uncertain", stop="ambiguous_target", reason="无法唯一核实观察对象")
+            return None
     if re.search(r"actual:\s*-0,|\+ -0\s+- 0", record.get("output") or ""):
         patch = _direction_fix(plan, criterion, record)
         if patch:
@@ -219,7 +230,10 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
         if identity == script_id(original) or identity in previous:
             info["stop"] = "cycle"
             return None
-        if not preserves_checks(original, code):
+        permitted = (missing_target_repair(record, code) if browser else preserves_checks(original, code))
+        if record.get("profile") == "python_unittest" and criterion.get("case"):
+            permitted = permitted and fixture_edit_only(original, code)
+        if not permitted:
             info["stop"] = "protected_check"
             return None
     except (SyntaxError, ValueError, RecursionError):

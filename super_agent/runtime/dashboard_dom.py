@@ -81,7 +81,8 @@ def interaction(case):
 
 def command(entry, mode):
     # Isolated Python excludes the submitted working tree from module resolution.
-    source = Path(__file__).with_name("browser_runner.py").read_text(encoding="utf-8")
+    source = "\n".join(Path(__file__).with_name(name).read_text(encoding="utf-8")
+                       for name in ("browser_targets.py", "browser_runner.py"))
     return ["python", "-I", "-B", "-c", source, entry, mode]
 
 

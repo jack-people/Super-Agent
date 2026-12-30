@@ -18,6 +18,7 @@ from ..tools.cli.testing import snapshot
 from .acceptance import excerpt, generate_test_case
 from .delivery_review import _COMPILE, _PROBE_ARGV, _run
 from . import dashboard_dom as dom
+from .contract_runner import run_contract
 
 _MAX_PREVIEW_CHARS = 12000
 
@@ -158,13 +159,13 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
             evidence_ref=f"case:{case_id}:1", test_count=record.get("test_count"),
             sandbox=sandbox,
         )
-        for field in ("exit_code", "output_sha256", "observation_sha256"):
+        for field in ("exit_code", "output_sha256", "observation_sha256", "target_evidence", "exception"):
             if field in record:
                 result[field] = record[field]
         if code:
             result.update(test_code=code, output=output)
             if status != "passed":
-                result["actual"] = output.strip()[-300:]
+                result["actual"] = record.get("exception") or output.strip()[-300:]
         if profile == "dashboard_dom":
             result.update(entry=argv[-2], browser=record.get("browser", {}))
     except InterruptedError:
@@ -191,6 +192,10 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                       permissions, cancelled, probes=None, step_probes=None, frozen=None) -> list[dict]:
     """Return one evidence record per case required by ``step``."""
     current_snapshot = snapshot(files)
+    original = book.digest(plan)
+    if any("contract" in c for c in plan.get("cases", [])):
+        # Validate before invoking any generator, including on a manual replay.
+        book.validate_plan(plan)
     cases = {case["id"]: case for case in plan.get("cases") or []}
     criteria = {ac["id"]: ac for ac in plan.get("criteria") or []}
     changed, previews = _previews(files, baseline)
@@ -279,16 +284,43 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 bundle = {p: data for p, data in files.items() if dom.static_path(p) and _shareable(p)}
 
             def execute(source):
-                return _run_isolated(config, client, case_id, profile, argv,
-                                     {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
-                                     current_snapshot, cancelled, code=source)
+                if original != book.digest(plan):
+                    return _record(case_id, "not_verified", current_snapshot, "执行书已变化", profile=profile)
+                proof = None
+                if "contract" in case:
+                    proof, kind, reason = run_contract(config, client, plan, case, current_snapshot,
+                                                       bundle, entry, cancelled)
+                    if kind or proof.get("cleanup_failed"):
+                        failure = _record(case_id, "failed" if kind == "product" else "not_verified",
+                                          current_snapshot, reason, profile=profile)
+                        failure.update(contract_failure=True, failure_kind=kind, contract_evidence=proof,
+                                       cleanup_failed=bool(proof.get("cleanup_failed")), repair_stop=kind)
+                        return failure
+                result = _run_isolated(config, client, case_id, profile, argv,
+                                       {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
+                                       current_snapshot, cancelled, code=source)
+                if proof:
+                    result["contract_evidence"] = proof
+                if cancelled() or original != book.digest(plan):
+                    result.update(status="not_verified", actual="验收取消或执行书变化")
+                return result
 
             if step_probes is not None and frozen is None:
                 results.append(step_probes.run(execute, code, lambda: _case_gateway(gateway)[1],
                                                plan, case, criterion, inputs,
                                                dom.validate_probe if entry else _importable_case, cancelled))
             else:
-                results.append(execute(code))
+                row = execute(code)
+                if (frozen is None and isinstance(row.get("target_evidence"), dict)
+                        and row["target_evidence"].get("kind") == "role"
+                        and row["status"] == "failed" and not plan.get("frozen") and not case.get("frozen")):
+                    # Final and manual runs use the same recovery and revalidation as steps.
+                    row = dom.StepProbes().run(execute, code, lambda: _case_gateway(gateway)[1],
+                                               plan, case, criterion, inputs, dom.validate_probe,
+                                               cancelled, initial_result=row)
+                    if probes is not None and row["status"] == "passed":
+                        probes["case:" + case_id] = row["test_code"]
+                results.append(row)
             continue
         results.append(_record(case_id, "unsupported", current_snapshot,
                                f"当前环境缺少 {profile} 检查适配器", profile=profile))

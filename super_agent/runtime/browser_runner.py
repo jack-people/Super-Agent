@@ -1,6 +1,8 @@
 """Standalone program for the offline browser image. No host-side Playwright dependency."""
 import io
+import json
 import mimetypes
+import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -54,9 +56,56 @@ def track_assertions(test, observed):
             setattr(test, name, counted(getattr(test, name)))
 
 
+def contract_trace(page, details):
+    """Execute approved operations without importing any generated test code."""
+    values = []
+    started = None
+    for step in json.loads(sys.argv[3]):
+        op = step["op"]
+        field = page.locator(step["target"]) if "target" in step else None
+        if op == "count":
+            values.append(field.count())
+            continue
+        if op == "elapsed_ms":
+            values.append((time.monotonic_ns() - started) / 1_000_000)
+            continue
+        if field is not None:
+            if field.count() != 1:
+                raise ValueError("ambiguous or missing field")
+            if op != "visible" and not field.is_visible():
+                raise ValueError("hidden field")
+        if op in ("text", "number", "visible", "value"):
+            value = (field.input_value() if op == "value" else
+                     field.is_visible() if op == "visible" else field.inner_text())
+            values.append(float(value) if op == "number" else value)
+            continue
+        start = len(details)
+        started = time.monotonic_ns()
+        if op == "click":
+            field.click()
+            event = "click"
+        elif op == "fill":
+            field.fill(step["input"])
+            event = "input"
+        elif op in ("press", "down", "up"):
+            getattr(page.keyboard, op)(step["input"])
+            event = "keyup" if op == "up" else "keydown"
+        else:
+            raise ValueError("unknown operation")
+        page.evaluate("0")
+        matching = [d for d in details[start:] if d[0] == event]
+        if not matching or (field is not None and step["target"][1:] not in matching[0][1]):
+            raise ValueError("missing trusted input")
+        if field is not None and op == "fill" and field.input_value() != step["input"]:
+            raise ValueError("wrong input")
+        values.append(matching[0])
+    return values
+
+
 def exercise(context, entry, mode):
     problems = []
     events = []
+    details = []
     scripts = set()
     context.route("**/*", serve)
     context.route_web_socket("**/*", lambda socket: socket.close())
@@ -78,12 +127,19 @@ def exercise(context, entry, mode):
         session.send("Page.enable")
         session.send("Runtime.enable")
         session.send("Runtime.addBinding", {"name": "recordInput", "executionContextName": "verifier"})
-        session.on("Runtime.bindingCalled", lambda event: events.append(event["payload"])
-                   if event["name"] == "recordInput" and len(events) < 500 else None)
+        def record(event):
+            if event["name"] == "recordInput" and len(events) < 500:
+                data = json.loads(event["payload"])
+                details.append(data)
+                events.append(data[0])
+
+        session.on("Runtime.bindingCalled", record)
         session.send("Page.addScriptToEvaluateOnNewDocument", {
             "worldName": "verifier",
-            "source": """for (const type of ['click','keydown','input','pointerdown','touchstart','wheel'])
-                addEventListener(type, e => { if(e.isTrusted) recordInput(type); }, true);""",
+            "source": """for (const type of ['click','keydown','keyup','input','pointerdown','touchstart','wheel'])
+                addEventListener(type, e => { if(e.isTrusted) recordInput(JSON.stringify(
+                    [type, e.composedPath().map(n => n.id).filter(Boolean), e.key || '',
+                     !!e.repeat, performance.now()])); }, true);""",
         })
     def load_entry():
         page.goto(ORIGIN + "/" + quote(entry), wait_until="load", timeout=15000)
@@ -107,6 +163,12 @@ def exercise(context, entry, mode):
         return page.clock
 
     load_entry()
+    if mode == "contract":
+        values = contract_trace(page, details)
+        if problems:
+            return 1
+        print(json.dumps(values, allow_nan=False))
+        return 0
     if mode == "startup":
         if problems:
             print(*problems[:3], sep="\n", file=sys.stderr)
@@ -114,6 +176,7 @@ def exercise(context, entry, mode):
         return 0
 
     import runpy
+    diagnose, bind_role = target_observer(page, events)
     definitions = runpy.run_path("_sa_independent_case.py")
     suite = unittest.TestSuite()
     observed = set()
@@ -122,12 +185,24 @@ def exercise(context, entry, mode):
             for test in unittest.defaultTestLoader.loadTestsFromTestCase(item):
                 test.page = page
                 test.use_virtual_time = use_virtual_time
+                test.observed_role = bind_role
                 track_assertions(test, observed)
                 suite.addTest(test)
     report = io.StringIO()
     result = unittest.TextTestRunner(stream=report, verbosity=2).run(suite)
     print("\n=== Super-Agent outer unittest report ===", file=sys.stderr)
     print(report.getvalue(), file=sys.stderr)
+    if not result.wasSuccessful() and not problems:
+        try:
+            proof = diagnose(result)
+            if proof:
+                print("SA_TARGET " + json.dumps(proof), file=sys.stderr)
+        except Exception:
+            # Diagnosis must never replace the original exception.
+            pass
+    if problems:
+        print(*problems[:3], sep="\n", file=sys.stderr)
+        return 1
     if not result.wasSuccessful() or not result.testsRun or result.skipped:
         return 1 if not result.wasSuccessful() else 0
 
