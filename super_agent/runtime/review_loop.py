@@ -2,7 +2,8 @@
 from collections import Counter
 
 from .acceptance import assess, excerpt, finish_review, judge_batch, judgement_problem
-from .probe_repair import direction_assertion, repair_probe
+from .probe_guard import script_id
+from .probe_repair import MAX_DIAGNOSES, direction_assertion, repair_probe
 
 
 def _cleanup_failed(checks):
@@ -197,7 +198,7 @@ def _recover(items, records, plan, generator, previews, browser, cancelled, hist
             if (case and case["criterion"] != key) or (not case and record["profile"] != profile):
                 continue
             name = check_key(record)
-            if (record.get("frozen") or not record.get("test_code") or attempts[name] >= 2 or record.get("coverage_gap")
+            if (record.get("frozen") or not record.get("test_code") or attempts[name] >= MAX_DIAGNOSES or record.get("coverage_gap")
                     or record["status"] not in ("failed", "passed", "zero_tests", "all_skipped")):
                 continue
             if case and record["status"] == "passed" and any(
@@ -209,7 +210,10 @@ def _recover(items, records, plan, generator, previews, browser, cancelled, hist
             attempts[name] += 1
             hint = item["actual"] + " " + item["fix"]
             try:
-                patch = repair_probe(generator, plan, dict(ac, case=case) if case else ac, previews, record, hint)
+                prior = [h for h in history if check_key(h["previous"]) == name]
+                hint = "\n".join([hint, *(h["reason"] for h in prior)])
+                patch = repair_probe(generator, plan, dict(ac, case=case) if case else ac, previews, record, hint,
+                                     previous={script_id(h["previous"]["test_code"]) for h in prior})
             except Exception:
                 patch = None
             if not patch:
@@ -229,7 +233,7 @@ def complete_review(result, evidence, visible, previews, run, gateway, generator
     records = result["checks"]
     common_refs = list(evidence["evidence_ids"])
     history = result.setdefault("probe_repairs", [])
-    attempts = Counter("functional_" + h["id"] for h in history)
+    attempts = Counter(check_key(h["previous"]) for h in history)
     result["judge_diagnostics"] = []
     trace = result["automation"] = dict(rounds=[], stop="", final_full=False)
     active = bool(plan.get("requirements") and allowed and not plan.get("frozen"))

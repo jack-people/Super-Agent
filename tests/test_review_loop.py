@@ -16,8 +16,10 @@ from super_agent.runtime.probe_repair import repair_probe
 from super_agent.runtime.worker_checks import basic_checks
 
 
-CODE = ("import unittest\nclass Test(unittest.TestCase):\n"
-        "    def test_result(self): self.assertEqual(thing(), 41)\n")
+# Repairs correct setup, never the value required by the assertion.
+CODE = ("import unittest\nfrom pathlib import Path\nclass Test(unittest.TestCase):\n"
+        "    def setUp(self): [42, 43].index(41)\n"
+        "    def test_result(self): self.assertIn('OK', Path('index.html').read_text())\n")
 PASS = dict(exit_code=0, stdout="test_result (Test) ... ok\nRan 1 test in 0.3s\nOK", stderr="")
 FAIL = dict(exit_code=1, stdout="test_result (Test) ... FAIL\nRan 1 test in 0.3s\nFAILED", stderr="")
 
@@ -31,8 +33,8 @@ def verdict(n, kind="none", *, method="test"):
 
 
 def edit(before=41, after=42):
-    return dict(kind="test_script", reason="wrong constant",
-                edits=[dict(before=str(before), after=str(after))])
+    return dict(kind="test_script", reason="wrong fixture",
+                edits=[dict(before=f"index({before})", after=f"index({after})")])
 
 
 class ReviewLoopTests(TestCase):

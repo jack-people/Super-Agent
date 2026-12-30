@@ -161,12 +161,12 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
         for field in ("exit_code", "output_sha256", "observation_sha256"):
             if field in record:
                 result[field] = record[field]
-        if profile == "dashboard_dom":
-            result.update(entry=argv[-2], output=output, browser=record.get("browser", {}))
+        if code:
+            result.update(test_code=code, output=output)
             if status != "passed":
                 result["actual"] = output.strip()[-300:]
-        if code:
-            result["test_code"] = code
+        if profile == "dashboard_dom":
+            result.update(entry=argv[-2], browser=record.get("browser", {}))
     except InterruptedError:
         result = _record(case_id, "not_verified", current_snapshot, "cancelled", profile=profile)
     except Exception as exc:  # noqa: BLE001 - surfaced as evidence, never as a pass
@@ -255,7 +255,8 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                                        "test name collision", profile=profile))
                 continue
             try:
-                scripts = step_probes.scripts if entry and step_probes is not None else probes
+                scripts = step_probes.scripts_for(plan) if step_probes is not None else probes
+                inputs = dom.page_previews(files, entry) if entry else previews
                 if frozen is not None:
                     code = frozen["scripts"]["case:" + case_id]
                     if (entry or step_probes or not code or book.digest(code) != frozen["script_hash"]
@@ -263,7 +264,7 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                         raise ValueError("invalid frozen probe")
                 else:
                     code = (scripts or {}).get("case:" + case_id) or _case_code(
-                        gateway, plan, case, criterion, dom.page_previews(files, entry) if entry else previews, entry=entry)
+                        gateway, plan, case, criterion, inputs, entry=entry)
                     code = _importable_case(code)
                 if entry:
                     dom.validate_probe(code)
@@ -282,9 +283,10 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                                      {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
                                      current_snapshot, cancelled, code=source)
 
-            if entry and step_probes is not None:
+            if step_probes is not None and frozen is None:
                 results.append(step_probes.run(execute, code, lambda: _case_gateway(gateway)[1],
-                                               plan, case, criterion, files, entry, cancelled))
+                                               plan, case, criterion, inputs,
+                                               dom.validate_probe if entry else _importable_case, cancelled))
             else:
                 results.append(execute(code))
             continue

@@ -5,9 +5,20 @@ import re
 
 from ..infrastructure import capture
 from .acceptance import excerpt, parse_model_json
+from .probe_guard import preserves_checks, script_id
 
 
 _MAX_CODE = 12000
+MAX_DIAGNOSES = 3
+
+TIMING_GUIDANCE = """
+Wait for an observable UI condition via locators or page.wait_for_function instead of sleeping.
+For deterministic timer-driven setup, call clock = self.use_virtual_time() ONCE before any inputs.
+This reloads the entry with time paused. Send real inputs, then clock.run_for(milliseconds) to
+advance callbacks one interval at a time and inspect the rendered state. Resume with clock.resume()
+before measuring real latency or speed. Never replace real-time requirements with simulated timings.
+When diagnosing timing failures compare observed timestamps with the input and update cadence.
+"""
 
 
 def _shape(code):
@@ -123,12 +134,20 @@ def _direction_fix(plan, criterion, record):
     return revised, "方向点积的正负零等价，仅规范化探针前置条件，保留严格断言与后续交互。"
 
 
-def repair_probe(gateway, plan, criterion, previews, record, history):
+def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnostic=None, previous=()):
     """Only accept small, unambiguous replacements within one generated unittest."""
-    if record.get("frozen") or plan.get("frozen"):
+    info = diagnostic if diagnostic is not None else {}
+    info.update(kind="uncertain", stop="invalid_patch")
+    if (record.get("frozen") or plan.get("frozen") or criterion.get("frozen")
+            or record.get("cleanup_failed") or record.get("status") in
+            ("error", "timeout", "denied", "dependency_missing", "unsupported", "not_verified")
+            or "pageerror:" in (record.get("output") or "")):
         return None
     if re.search(r"actual:\s*-0,|\+ -0\s+- 0", record.get("output") or ""):
-        return _direction_fix(plan, criterion, record)
+        patch = _direction_fix(plan, criterion, record)
+        if patch:
+            info.update(kind="test_script", stop="repaired", reason=patch[1])
+        return patch
     prompt = (
         "Independently diagnose this verifier test against its approved criterion. A test can exit "
         "successfully but omit a required interaction. In that case keep all existing assertions "
@@ -147,6 +166,10 @@ def repair_probe(gateway, plan, criterion, previews, record, history):
         "Use short unique anchors. At most 12 edits, each before plus after at most 3200 characters. "
         "Total net added characters across all edits must not exceed max_growth. When space is tight "
         "reuse the existing measurement code and keep all assertions. "
+        "The approved book, cases, criteria and evidence are immutable. Only edit test setup, "
+        "selectors, timing or add missing coverage. Preserve existing assertion expressions, "
+        "their expected values, real actions, control conditions and repetition counts. "
+        "Do not introduce early returns or override the runner. "
         "Check fixture counts, turn order and preconditions independently; historical diagnoses and "
         "proposed examples may be wrong. Return JSON only with a concise Chinese reason: "
         '{"kind":"product|test_script|environment|uncertain","reason":"...",'
@@ -155,31 +178,51 @@ def repair_probe(gateway, plan, criterion, previews, record, history):
     if (criterion.get("case") or {}).get("profile") == "dashboard_dom":
         prompt += (" self.page is the host's preloaded Playwright Chromium page. Preserve real user inputs, "
                    "original expected results and observable assertions. A working selector with a wrong "
-                   "product result is a product failure. Never patch the page, skip an action, or launch a browser.")
+                   "product result is a product failure. Never patch the page, skip an action, or launch a browser."
+                   + TIMING_GUIDANCE)
     body = json.dumps(dict(criterion=criterion, report=plan, files=previews,
                            max_growth=_MAX_CODE - len(record["test_code"]),
                            code=excerpt(record["test_code"], _MAX_CODE), output=record["output"],
-                           previous_diagnostic=excerpt(history, 800)), ensure_ascii=False)
+                           previous_diagnostic=excerpt(history, 1200)), ensure_ascii=False)
     raw = capture.invoke("test_generator", gateway.complete_text, prompt, body,
                          operation="generate_test_case", max_tokens=2000)
     diagnosis = parse_model_json(raw)
-    if diagnosis.get("kind") != "test_script" or not str(diagnosis.get("reason") or "").strip():
+    if not isinstance(diagnosis, dict) or diagnosis.keys() - {"kind", "reason", "edits"}:
+        return None
+    kind = diagnosis.get("kind")
+    if kind not in ("product", "test_script", "environment", "uncertain"):
+        return None
+    info.update(kind=kind, reason=excerpt(diagnosis.get("reason"), 500))
+    if kind != "test_script":
+        info["stop"] = kind
+        return None
+    if not isinstance(diagnosis.get("reason"), str) or not diagnosis["reason"].strip():
         return None
     edits = diagnosis.get("edits")
     if not isinstance(edits, list) or not 1 <= len(edits) <= 12:
         return None
     original = code = record["test_code"]
     for edit in edits:
+        if not isinstance(edit, dict) or edit.keys() != {"before", "after"}:
+            return None
         before, after = edit["before"], edit["after"]
         if not isinstance(before, str) or not isinstance(after, str) or not before.strip() or not after.strip():
             return None
         if code.count(before) != 1 or len(before) + len(after) > 3200:
             return None
         code = code.replace(before, after, 1)
-    tests, assertions = _shape(original)
-    revised, count = _shape(code)
-    if (code == original or len(code) > _MAX_CODE or tests != revised or count < assertions
-            or re.search(r"\b(skip\w*|SkipTest|expectedFailure)\b", code)):
+    if len(code) > _MAX_CODE or re.search(r"\b(skip\w*|SkipTest|expectedFailure)\b", code):
         return None
-    compile(code, "<verifier>", "exec")
-    return code, excerpt(diagnosis["reason"], 500)
+    try:
+        compile(code, "<verifier>", "exec")
+        identity = script_id(code)
+        if identity == script_id(original) or identity in previous:
+            info["stop"] = "cycle"
+            return None
+        if not preserves_checks(original, code):
+            info["stop"] = "protected_check"
+            return None
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    info["stop"] = "repaired"
+    return code, info["reason"]

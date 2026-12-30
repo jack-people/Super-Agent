@@ -1,0 +1,132 @@
+"""Bounded verifier script recovery for one execution book. Never cache verdicts."""
+from dataclasses import dataclass, field
+
+from ..application.execution_book import digest
+from .acceptance import excerpt
+from .probe_guard import script_id
+from .probe_repair import MAX_DIAGNOSES, repair_probe
+
+
+@dataclass
+class StepProbes:
+    scripts: dict = field(default_factory=dict)
+    history: dict = field(default_factory=dict)
+    _book: str = ""
+
+    def scripts_for(self, plan):
+        identity = digest(plan)
+        if identity != self._book:
+            self.scripts.clear()
+            self.history.clear()
+            self._book = identity
+        return self.scripts
+
+    def run(self, execute, code, generator, plan, case, criterion, previews, validate, cancelled):
+        key = "case:" + case["id"]
+        self.scripts_for(plan)[key] = code
+        history = self.history.setdefault(key, [])
+        retried = False
+
+        def run_fresh(source):
+            nonlocal retried
+            result = execute(source)
+            if (not retried and result["status"] in ("error", "timeout")
+                    and not result.get("cleanup_failed") and not cancelled()):
+                retried = True
+                result = execute(source)
+            return result
+
+        row = run_fresh(code)
+        stop = None
+        while row["status"] in ("failed", "zero_tests"):
+            if (cancelled() or row.get("cleanup_failed") or plan.get("frozen") or case.get("frozen")
+                    or "pageerror:" in row["output"]):
+                break
+            identity = script_id(code)
+            existing = next((d for d in history if d["snapshot_sha256"] == row["snapshot_sha256"]
+                             and d["script_sha256"] == identity), None)
+            if existing:
+                stop = existing["stop"]
+                row["failure_kind"] = existing["kind"]
+                break
+            if len(history) >= MAX_DIAGNOSES:
+                stop = "limit"
+                break
+            diagnostic = dict(round=len(history) + 1, script_sha256=identity,
+                              snapshot_sha256=row["snapshot_sha256"], status=row["status"],
+                              output_sha256=row.get("output_sha256", ""), actual=excerpt(row["actual"], 300))
+            hints = [f"{d['round']}: {d.get('reason', '')} -> {d.get('result', d['status'])}"
+                     for d in history]
+            try:
+                patch = repair_probe(generator(), plan, dict(criterion, case=case), previews, row,
+                                     "\n".join(hints + [diagnostic["actual"]]), diagnostic=diagnostic,
+                                     previous={d["script_sha256"] for d in history})
+                if patch:
+                    validate(patch[0])
+            except Exception:
+                diagnostic.update(kind="uncertain", stop="diagnosis_error")
+                patch = None
+            history.append(diagnostic)
+            if not patch:
+                stop = diagnostic["stop"]
+                break
+            if cancelled() or digest(plan) != self._book:
+                stop = diagnostic["stop"] = "interrupted"
+                break
+            fixed, reason = patch
+            revised = run_fresh(fixed)
+            diagnostic.update(replacement_sha256=script_id(fixed), result=revised["status"],
+                              result_sha256=revised.get("output_sha256", ""))
+            revised.update(correction=reason, previous_status=row["status"])
+            row = revised
+            if cancelled() or digest(plan) != self._book:
+                stop = diagnostic["stop"] = "interrupted"
+                break
+            if row.get("cleanup_failed") or row["status"] not in ("passed", "failed", "zero_tests"):
+                break
+            self.scripts[key] = code = fixed
+        if cancelled() or digest(plan) != self._book:
+            row.update(status="not_verified", actual="验收中断或执行书已变化")
+            stop = "interrupted"
+        if retried:
+            row["sandbox_retry"] = True
+        if history:
+            row["diagnostics"] = [dict(d) for d in history]
+        if stop:
+            row["repair_stop"] = stop
+            row.setdefault("failure_kind", history[-1]["kind"] if stop not in ("limit", "interrupted") else "uncertain")
+        return row
+
+
+def blocked_reason(transitions):
+    """Stop resubmissions that the worker cannot resolve by repeating an identical step."""
+    current = transitions[-1]["evidence"]
+    rows = [r for r in current.get("case_results", []) if r.get("profile") in ("dashboard_dom", "python_unittest")]
+    if any(r.get("cleanup_failed") or r["status"] in ("denied", "dependency_missing") for r in rows):
+        return "独立验收缺少授权、依赖或未完成沙箱清理"
+    # A rejected test edit is not evidence of a product defect. Keep it out of
+    # the worker's code revision loop and report why verification stopped.
+    for row in rows:
+        stop = row.get("repair_stop")
+        if stop and row["status"] != "passed" and row.get("failure_kind") != "product":
+            message = {"limit": "验收脚本已达诊断上限", "cycle": "验收脚本修复重复",
+                       "protected_check": "修复会改变受保护的检查", "environment": "验收环境异常",
+                       "uncertain": "证据不足，无法判断失败原因", "interrupted": "验收中断"}.get(
+                           stop, "未获得有效的验收脚本修复")
+            return f"用例 {row['case_id']} {message}，保留失败证据"
+    if not rows or len(transitions) < 2 or not current.get("snapshot_sha256"):
+        return ""
+    prior = transitions[-2]
+    if prior["finalized"].get("ok"):
+        return ""
+    previous = prior["evidence"]
+    if any(current.get(k) != previous.get(k) for k in ("step_id", "instruction_version", "snapshot_sha256")):
+        return ""
+    def failures(evidence):
+        return {r["case_id"]: r["status"] for r in evidence.get("case_results", [])
+                if r.get("profile") in ("dashboard_dom", "python_unittest") and r["status"] != "passed"}
+
+    failed = failures(current)
+    if failed and failed == failures(previous):
+        return "用例 " + "、".join(sorted(failed)) + " 在相同快照上连续两次未通过，已停止重复提交"
+    return ""

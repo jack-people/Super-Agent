@@ -1,6 +1,7 @@
 """Standalone program for the offline browser image. No host-side Playwright dependency."""
 import io
 import mimetypes
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 import sys
@@ -84,8 +85,28 @@ def exercise(context, entry, mode):
             "source": """for (const type of ['click','keydown','input','pointerdown','touchstart','wheel'])
                 addEventListener(type, e => { if(e.isTrusted) recordInput(type); }, true);""",
         })
-    page.goto(ORIGIN + "/" + quote(entry), wait_until="load", timeout=15000)
-    page.evaluate("document.fonts.ready.then(() => true)")
+    def load_entry():
+        page.goto(ORIGIN + "/" + quote(entry), wait_until="load", timeout=15000)
+        page.evaluate("document.fonts.ready.then(() => true)")
+
+    virtual_time = False
+
+    def use_virtual_time():
+        # Install before the new document schedules any timers. Keep the same
+        # isolated origin, trusted input observer and error reporting.
+        nonlocal virtual_time
+        if virtual_time or events:
+            raise RuntimeError("Choose virtual time once, before any test input")
+        virtual_time = True
+        page.goto("about:blank")
+        start = datetime.now(timezone.utc)
+        page.clock.install(time=start)
+        page.clock.pause_at(start + timedelta(seconds=5))
+        load_entry()
+        print("Verifier clock paused before entry load", file=sys.stderr)
+        return page.clock
+
+    load_entry()
     if mode == "startup":
         if problems:
             print(*problems[:3], sep="\n", file=sys.stderr)
@@ -100,6 +121,7 @@ def exercise(context, entry, mode):
         if isinstance(item, type) and issubclass(item, unittest.TestCase) and item is not unittest.TestCase:
             for test in unittest.defaultTestLoader.loadTestsFromTestCase(item):
                 test.page = page
+                test.use_virtual_time = use_virtual_time
                 track_assertions(test, observed)
                 suite.addTest(test)
     report = io.StringIO()

@@ -701,8 +701,9 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
             "evidence_ref": str(row.get("evidence_ref") or row.get("profile") or ""),
             "executor": str(row.get("executor") or ""), "at": str(row.get("at") or ""),
         }
-        if case["profile"] == "dashboard_dom":
-            for key in ("entry", "test_count", "exit_code", "browser", "observation_sha256", "correction"):
+        if case["profile"] in ("dashboard_dom", "python_unittest"):
+            for key in ("entry", "test_count", "exit_code", "browser", "observation_sha256", "correction",
+                        "diagnostics", "repair_stop", "failure_kind", "sandbox_retry"):
                 if key in row:
                     normalized[key] = row[key]
         records.append(normalized)

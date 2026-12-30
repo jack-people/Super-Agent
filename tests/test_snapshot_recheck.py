@@ -25,7 +25,8 @@ def plan():
 
 
 CODE = ("import unittest\nfrom pathlib import Path\nclass Probe(unittest.TestCase):\n"
-        "    def test_output(self): self.assertEqual(Path('page.html').read_text(), 'app ')\n")
+        "    def setUp(self): Path('page.html').read_text().index('app ')\n"
+        "    def test_output(self): self.assertEqual(Path('page.html').read_text(), 'app')\n")
 PASS = dict(stdout="", stderr="test_output (Probe) ... ok\nRan 1 test in 1s\nOK", exit_code=0)
 FAIL = dict(stdout="", stderr="test_output (Probe) ... FAIL\nRan 1 test in 1s\nFAILED", exit_code=1)
 
@@ -106,7 +107,7 @@ class ProbeTests(unittest.TestCase):
         for kind in ("product", "test_script", "environment", "uncertain", "none"):
             with self.subTest(kind=kind):
                 review = self.review(kind, [FAIL], dict(kind=kind, reason="bad assumption", edits=[
-                    dict(before="self.assertEqual(Path('page.html').read_text(), 'app ')", after="pass")]))
+                    dict(before="self.assertEqual(Path('page.html').read_text(), 'app')", after="pass")]))
                 self.assertFalse(review["approved"])
                 self.assertEqual(review["status"], "rejected" if kind == "product" else "unavailable")
                 self.assertEqual(self.client.run_command.call_count, 1)

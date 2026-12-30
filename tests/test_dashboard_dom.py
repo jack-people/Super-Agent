@@ -30,6 +30,31 @@ class UI(unittest.TestCase):
 """
 GRANTS = ["workspace.read", "checks.run"]
 
+TIMER_PAGE = b"""<output>idle</output><script>
+document.addEventListener('keydown', () => {
+    const field = document.querySelector('output');
+    field.textContent = 'pending';
+    setTimeout(() => { field.textContent = 'ready'; }, 200);
+});
+</script>"""
+TIMER_CASE = """import unittest
+class UI(unittest.TestCase):
+    def test_debounce(self):
+        clock = self.use_virtual_time()
+        page = self.page
+        field = page.locator('output')
+        page.keyboard.press('Enter')
+        clock.run_for(199)
+        self.assertEqual(field.inner_text(), 'pending')
+        clock.run_for(1)
+        self.assertEqual(field.inner_text(), 'ready')
+        clock.resume()
+        page.keyboard.press('Enter')
+        self.assertEqual(field.inner_text(), 'pending')
+        page.wait_for_function("document.querySelector('output').textContent === 'ready'")
+        self.assertEqual(field.inner_text(), 'ready')
+"""
+
 
 def book():
     return dict(schema_version=2, version="v", goal="use the counter", scope="local", delivery="web",
@@ -216,6 +241,15 @@ class ChromiumIntegrationTests(TestCase):
         self.client = OpenSandboxSdkClient(domain=os.environ["SA_TEST_DOM_DOMAIN"],
                                            api_key=os.environ.get("SA_TEST_DOM_KEY", ""))
         self.addCleanup(self.client.close)
+
+    def test_clock_controls_setup_and_real_time_still_runs(self):
+        plan = book()
+        plan["cases"][0]["actions"] = ["press Enter"]
+        plan["criteria"][0].update(verify="press Enter", expected="ready after 200 ms")
+        row, = verify(self.client, plan=plan, files={"web/index.html": TIMER_PAGE},
+                      probes={"case:TC01":TIMER_CASE})
+        self.assertEqual(row["status"], "passed", row["output"])
+        self.assertGreaterEqual(row["browser"]["events"], 2)
 
     def test_module_startup_and_mobile_tap(self):
         cfg = Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS)

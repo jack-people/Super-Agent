@@ -530,7 +530,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
     def _execute_task(self, task, workspace, heartbeat, cancelled, stopping, poll_inbox, ack_inbox, session):
         # Keep the original assignment, deadline, budget ledger and worktree across corrections.
-        from .dashboard_dom import StepProbes
+        from .probe_session import StepProbes
         reviews = []
         budget_config = self.config
         if hasattr(self, "model_dir"):

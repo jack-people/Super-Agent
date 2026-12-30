@@ -873,7 +873,7 @@ def run_tool_loop(
                 "turn": steps, "request": request, "evidence": evidence, "finalized": finalized,
             })
             if not finalized.get("ok") and evidence.get("case_results"):
-                from .dashboard_dom import blocked_reason
+                from .probe_session import blocked_reason
                 reason = blocked_reason(step_transitions)
                 if reason:
                     status, error = "blocked", reason + "。 " + str(finalized.get("reason", ""))[:500]

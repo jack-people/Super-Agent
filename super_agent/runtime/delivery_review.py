@@ -332,7 +332,8 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
 
 
 def _recheck_probes(checks, previous, generator, plan, previews, run, cancelled):
-    from .probe_repair import repair_probe
+    from .probe_guard import script_id
+    from .probe_repair import MAX_DIAGNOSES, repair_probe
 
     criteria = {"functional_" + ac["id"]: ac for ac in plan["criteria"] if ac["method"] in ("test", "inspect")}
     hints = {i["id"]: i["actual"] + " " + i["fix"] for i in previous.get("items", [])
@@ -355,11 +356,13 @@ def _recheck_probes(checks, previous, generator, plan, previews, run, cancelled)
         # Only act on that diagnosis for the very same probe, never on an unrelated rerun.
         gap = (record["status"] == "passed" and old.get("test_code") == record.get("test_code")
                and (old.get("coverage_gap") or (ac["id"] in incomplete and old.get("status") == "passed")))
-        for _ in range(2):
+        previous_scripts = set()
+        for _ in range(MAX_DIAGNOSES):
             if cancelled() or (record["status"] != "failed" and not gap) or not record.get("test_code"):
                 break
             try:
-                patch = repair_probe(generator, plan, ac, previews, record, hint)
+                patch = repair_probe(generator, plan, ac, previews, record, hint, previous=previous_scripts)
+                previous_scripts.add(script_id(record["test_code"]))
             except Exception:
                 # No usable correction. Keep the failed evidence for the final judge.
                 break
@@ -501,7 +504,7 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
                     and isinstance(check.get("test_code"), str) and len(check["test_code"]) <= 12000):
                 probes[check_key(check)] = check["test_code"]
     if step_probes is not None:
-        probes.update(step_probes.scripts)
+        probes.update(step_probes.scripts_for(plan))
     checks = run(probes, prior=revision)
     if recheck is not None:
         result["probe_repairs"] = _recheck_probes(checks, recheck, generator, plan, case_previews, run, cancelled)

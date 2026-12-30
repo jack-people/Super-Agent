@@ -1,12 +1,13 @@
 """Prepare a fixed snapshot and Playwright unittest for a V2 dashboard_dom case."""
 import ast
-from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 import re
 
 from .acceptance import excerpt
 from .browser_runner import static_path
-from .probe_repair import repair_probe
+from .probe_repair import TIMING_GUIDANCE
+from .probe_session import StepProbes as StepProbes
+from .probe_session import blocked_reason as blocked_reason
 
 BROWSER_IMAGE = "super-agent-web-checks:browser-1"
 PROMPT = """
@@ -23,7 +24,7 @@ Do not launch or close browsers, start servers, navigate off origin, patch
 handlers, change DOM to simulate success, read source or skip assertions. Only if the case requires
 an API fixture, use page.route for that precise same-origin endpoint before reload. The delivered
 UI must always execute. External network is disabled. Do not require unspecified text or styling.
-"""
+""" + TIMING_GUIDANCE
 
 
 def entry_for(files, artifacts=()):
@@ -101,63 +102,3 @@ def validate_probe(code):
                and node.func.attr.startswith("assert") and any(isinstance(v, (ast.Name, ast.Call))
                for a in node.args for v in ast.walk(a)) for node in nodes):
         raise ValueError("browser test requires an observable assertion")
-
-
-@dataclass
-class StepProbes:
-    """Verifier-owned scripts for one approved task. No page state or verdicts cross runs."""
-
-    scripts: dict = field(default_factory=dict)
-    diagnosed: set = field(default_factory=set)
-
-    def run(self, execute, code, generator, plan, case, criterion, files, entry, cancelled):
-        key = "case:" + case["id"]
-        self.scripts[key] = code
-        row = execute(code)
-        if cancelled() or row.get("cleanup_failed"):
-            return row
-        if row["status"] in ("error", "timeout"):
-            row = execute(code)
-            row["sandbox_retry"] = True
-        if (cancelled() or key in self.diagnosed or row["status"] not in ("failed", "zero_tests")
-                or row.get("cleanup_failed") or "pageerror:" in row["output"]):
-            return row
-        self.diagnosed.add(key)
-        try:
-            patch = repair_probe(generator(), plan, dict(criterion, case=case), page_previews(files, entry),
-                                 row, row["actual"])
-            if not patch or cancelled():
-                return row
-            fixed, reason = patch
-            validate_probe(fixed)
-        except Exception:
-            return row
-        self.scripts[key] = fixed
-        revised = execute(fixed)
-        revised["correction"] = reason
-        revised["previous_status"] = row["status"]
-        return revised
-
-
-def blocked_reason(transitions):
-    """Stop resubmissions that the worker cannot resolve by repeating an identical step."""
-    current = transitions[-1]["evidence"]
-    rows = [r for r in current.get("case_results", []) if r.get("profile") == "dashboard_dom"]
-    if any(r.get("cleanup_failed") or r["status"] in ("denied", "dependency_missing") for r in rows):
-        return "网页验收缺少授权、依赖或未完成沙箱清理"
-    if not rows or len(transitions) < 2 or not current.get("snapshot_sha256"):
-        return ""
-    prior = transitions[-2]
-    if prior["finalized"].get("ok"):
-        return ""
-    previous = prior["evidence"]
-    if any(current.get(k) != previous.get(k) for k in ("step_id", "instruction_version", "snapshot_sha256")):
-        return ""
-    def failures(evidence):
-        return {r["case_id"]: r["status"] for r in evidence.get("case_results", [])
-                if r.get("profile") == "dashboard_dom" and r["status"] != "passed"}
-
-    failed = failures(current)
-    if failed and failed == failures(previous):
-        return "网页用例 " + "、".join(sorted(failed)) + " 在相同快照上连续两次未通过，已停止重复提交"
-    return ""
