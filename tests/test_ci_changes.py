@@ -58,6 +58,11 @@ class ChangeTests(unittest.TestCase):
 
     def test_related_modules_are_scoped_existing_and_unique(self):
         for prefix in ("", "Super-Agent/"):
+            for source in ("application/step_resume", "application/recheck", "application/dispatcher",
+                           "runtime/direct_model_executor", "runtime/context/manager"):
+                related = plan("push", [prefix + "super_agent/" + source + ".py"], prefix)[3]
+                self.assertIn("test_step_continuation", related)
+                self.assertIn("test_snapshot_recheck", related)
             names = ["web/index.html", "tests/test_delivery.py", "tests/test_limits.py",
                      "tests/test_moved_away.py", "super_agent/model_management.py"]
             checks, _, _, modules = plan("pull_request", [prefix + name for name in names], prefix)

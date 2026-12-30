@@ -5298,6 +5298,11 @@ dialog::backdrop{background:#11131842}
   function recheckActions(container, task, result) {
     const runs = result?.rechecks || [];
     const last = runs.at(-1);
+    if (result?.resumed_from?.step_id) {
+      const resumed = result.resumed_from;
+      const action = resumed.next_step ? '从 ' + resumed.next_step + ' 继续执行' : '进入最终验收';
+      container.append(node('p', resumed.step_id + ' 原快照复验通过，已沿用原执行书' + action + '。', 'review-note'));
+    }
     const stepOnly = !!(result?.verification_step || last?.step_id ||
       String(result?.block_reason || '').includes('required cases did not pass'));
     const eligible = task.status === 'blocked' && (result?.block_reason === 'evaluator_review_failed' || stepOnly) &&
@@ -5319,10 +5324,13 @@ dialog::backdrop{background:#11131842}
       detail.open = open.has(detail.reviewKey);
       return detail;
     }
-    const outcome = active ? '进行中' : last?.status === 'running' ? '连接中断' : states[last?.status];
+    const continuing = last?.continuation === 'queued' && ['queued', 'running'].includes(task.status);
+    const outcome = continuing ? (task.status === 'queued' ? '本步骤通过，已排队续跑' : '本步骤通过，正在续跑') :
+      active ? '进行中' : last?.status === 'running' ? '连接中断' : states[last?.status];
     section.append(node('h4', last ? '独立复验 · ' + outcome +
       (last.passed == null ? '' : ' · ' + last.passed + '/' + last.total + ' 项通过') :
       recovery?.final_full ? '自动检查通过' : '验收未通过'));
+    if (last?.continuation_error) section.append(node('p', last.continuation_error, 'review-note'));
     if (!active && rounds.length) {
       const detail = disclosure('automatic');
       const phases = {initial:'首次检查', incremental:'增量复验', final:'最终全量检查'};
@@ -5366,9 +5374,9 @@ dialog::backdrop{background:#11131842}
     }
     if (eligible) {
       const bar = node('div', undefined, 'delivery-actions');
-      if (stepOnly) section.append(node('p', '仅复验被阻断的步骤，保留原执行书、文件及失败记录。通过后仍需完成其余步骤。', 'review-note'));
+      if (stepOnly) section.append(node('p', '复验通过后自动继续剩余步骤并进行最终验收。保留原执行书、已完成的工作和失败记录。', 'review-note'));
       const button = reviewButton(active ? '复验进行中…' : stepOnly ? '复验原快照' : '重新验收', async () => {
-        const question = stepOnly ? '使用原执行书复验被阻断的步骤？会消耗验收模型额度，不启动开发或放行交付。' :
+        const question = stepOnly ? '复验原快照并在通过后自动继续任务？将沿用原执行书，消耗验收和后续执行的模型额度，最终交付仍由你确认。' :
           '对本轮封存快照重新验收？会消耗验收模型额度，保留原文件和历史记录。通过后仍由你确认验收。';
         if (button.disabled || state.selectedId !== task.id || !confirm(question)) return;
         button.disabled = true;
@@ -5382,7 +5390,8 @@ dialog::backdrop{background:#11131842}
         }
       }, 'primary');
       button.disabled = active || !isAuthed();
-      bar.append(button, node('span', '只检查原快照，消耗验收额度。不会启动开发或自动验收。', 'review-note'));
+      bar.append(button, node('span', stepOnly ? '复验和续跑会消耗模型额度，最终交付仍由你确认。' :
+        '只检查原快照，消耗验收额度。不会启动开发或自动验收。', 'review-note'));
       section.append(bar);
     }
     container.append(section);

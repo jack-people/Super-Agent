@@ -1,4 +1,4 @@
-"""Recheck a sealed delivery. No dispatcher, worktree checkout, or developer session."""
+"""Recheck sealed files. A verified step can release the same task to its worker queue."""
 import base64
 from dataclasses import replace
 from datetime import datetime
@@ -22,7 +22,7 @@ from ..runtime.worker_checks import basic_checks
 from ..runtime.workspace_binding import resolve_task_binding
 from ..runtime.workspace_snapshot import safe_relative_posix_path
 from ..tools.cli.testing import snapshot
-from . import execution_book as book, requirements
+from . import execution_book as book, requirements, step_resume
 
 
 def blocked_step(report, plan, identity):
@@ -77,7 +77,7 @@ def replay_step(config, client, gateway, files, baseline, plan, report, cancelle
     return dict(approved=False, status="step_passed" if complete else "step_failed", plan=plan,
                 step_id=step["id"], snapshot_sha256=identity, checks=rows, items=[],
                 counts={"passed": len(verified["passed"])}, coverage=verified,
-                reason="仅复验被阻断步骤，不改变原任务或放行交付。")
+                reason="步骤复验通过，等待校验续跑条件。" if complete else "本步骤未通过，保留原快照。")
 
 LEASE_SECONDS = 600
 GRANTS = ("workspace.read", "checks.run")
@@ -315,7 +315,9 @@ class SnapshotRecheck:
             logging.warning("Snapshot recheck %s stopped (%s)", self.run_id, type(exc).__name__)
             self._interrupt()
             return
-        if not self.step_only:
+        if status == "queued":
+            self.engine.wake_workers()
+        elif not self.step_only:
             self.engine._publish_finish(self.ticket, status)
 
     def _run(self):
@@ -363,6 +365,10 @@ class SnapshotRecheck:
         approved = _approved(review, plan, identity)
         if approved != review["approved"]:
             raise UserError("复验结果不完整。")
+        if self.step_only and review["status"] == "step_passed":
+            if not step_resume.verified_step(review, plan, identity):
+                raise UserError("步骤复验缺少有效证据。")
+            step_resume.prepare(report, review, files)
         folder = directory / "rechecks"
         folder.mkdir(exist_ok=True)
         path = folder / (self.run_id + ".json")
@@ -394,9 +400,16 @@ class SnapshotRecheck:
                     ][:5]
                 db.execute("INSERT INTO artifacts(id,ticket_id,assignment_id,uri,sha256,kind,created_at) "
                            "VALUES(?,?,NULL,?,?,?,?)", (self.run_id, self.ticket, str(path), sha, "verification-report", stamp))
+                if review["status"] == "step_passed":
+                    issue = step_resume.enqueue(db, self.config, task, result, plan, review, stamp)
+                    if issue:
+                        last["continuation_error"] = issue
+                    else:
+                        status = "queued"
                 self._save(db, result)
-                self.store.log(db, self.ticket, f"原快照 {self.step['id']} 复验 {last['passed']}/{last['total']}，保持阻断。")
-                return "blocked"
+                detail = result["summary"] if status == "queued" else last.get("continuation_error", "保持阻断。")
+                self.store.log(db, self.ticket, f"原快照复验 {last['passed']}/{last['total']}，{detail}")
+                return status
             result["review_summary"] = review_summary(review)
             for check in failed:
                 product = check["status"] == "failed" and check["profile"] in ("python_compile", "node_syntax")

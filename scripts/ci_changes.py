@@ -88,6 +88,9 @@ FEATURES = (
      "*/runtime/context/storage.py */infrastructure/postgres_budget.py */runtime/output_store.py",
      "worker_scaling worker_claim_retry p1_assignment_ownership recovery_policy service_roles delivery"),
     ("*/application/*recovery* */application/inbox.py", "recovery_policy recovery_routing resume_safety"),
+    ("*/application/step_resume.py */application/recheck.py */application/dispatcher.py "
+     "*/runtime/direct_model_executor.py */runtime/context/manager.py",
+     "step_continuation snapshot_recheck"),
     ("*/application/*manager.py */application/*subscription* */application/event_bus.py",
      "subscription_policy subscription_wiring full_duplex"),
     ("*/application/*delivery* */application/outbox.py */application/reporting.py",

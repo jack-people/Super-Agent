@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from ..application import execution_book as book
+from ..application import step_resume
 from .. import model_management as models
 from ..adapters.codex_cli import CodexClient
 from ..application.requirements import approved, render
@@ -325,7 +326,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
         reconciled = False
         shared = getattr(getattr(self, "config", None), "cross_node_enabled", False)
         newer_step = not shared or checkpoint is None or int(latest.get("revision", -1)) >= checkpoint.revision
-        if newer_step and latest_snapshot and latest_ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES) and (
+        handoff = (task or {}).get("_rechecked")
+        if handoff:
+            # The failed submission is newer than the last completed step.
+            ref = "workspace_snapshot:" + handoff["snapshot_id"]
+        elif newer_step and latest_snapshot and latest_ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES) and (
                 latest_snapshot != expected or (shared and not ref.startswith(_RESTORABLE_SNAPSHOT_PREFIXES))):
             # The state committed a step but the process died before the checkpoint row
             # was updated; the committed step carries the restorable shared snapshot.
@@ -353,6 +358,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 raise RuntimeError(
                     "context_resume_blocked[snapshot_mismatch]: shared snapshot store is not configured")
             restore_kwargs: dict[str, Any] = {}
+            if handoff:
+                restore_kwargs.update(expected_digest=handoff["digest"], expected_request_id=handoff["request_id"])
             if task is not None and task.get("id"):
                 # A checkpoint snapshot_ref never grants cross-ticket access: the snapshot
                 # owner must match this task and its trusted workspace binding.
@@ -614,6 +621,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
         jit_enabled = bool(getattr(self.config, "context_management_enabled", False))
         jit_manager = None
         resume_plan: dict[str, Any] = {"status": "disabled"}
+        handoff = task.get("_rechecked") if not reviews else None
+        resumed_review = None
+        if handoff and (not jit_enabled or not v2_plan or flow or not {"workspace.read", "checks.run"} <= set(perms)):
+            return {"status": "blocked", "error": "续跑条件已变化，未启动开发。"}
         prepared = None
 
         def prepare_worktree():
@@ -645,6 +656,13 @@ class DirectModelExecutor(OpenSandboxExecutor):
             )
             resumed = jit_manager.resume()
             resume_status = str(resumed.get("status") or "")
+            if handoff:
+                if resume_status not in ("resumed", "needs_verification"):
+                    return {"status": "blocked", "error": "原执行检查点不可用，禁止从头开发。"}
+                try:
+                    resumed_review = step_resume.load(self.model_dir, task, jit_manager, v2_plan)
+                except (ValueError, OSError, TypeError, KeyError):
+                    return {"status": "blocked", "error": "无法核验原任务的续跑证据，未启动开发。"}
             if resume_status == "no_checkpoint":
                 if store.get_state(task["id"]) is None:
                     # A failed checkout must not leave a new context and lease that
@@ -688,9 +706,10 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                    "no_checkpoint": True, "epoch": claimed["epoch"]}
             elif resume_status in ("resumed", "needs_verification"):
                 # Take over execution atomically; an active lease held by another executor blocks.
-                if not flow or not flow.yielded(jit_manager):
+                if not handoff and (not flow or not flow.yielded(jit_manager)):
                     self._check_takeover(jit_manager)
-                claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""))
+                claimed = jit_manager.claim_execution(assignment=str(task.get("assignment_id") or ""),
+                                                       expected_epoch=handoff["epoch"] if handoff else None)
                 if not claimed.get("ok"):
                     raise RuntimeError(
                         f"context_resume_blocked[lease_held]: {claimed.get('reason')}")
@@ -716,10 +735,14 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 raise RuntimeError("无法完整恢复上一版送验工作区。")
         if not reviews and jit_manager is not None and resume_plan.get("status") == "resumed":
             try:
+                if handoff:
+                    state_for_review["baseline"] = self._collect_upload_files(repo_worktree)
                 resume_plan["checkpoint"] = self._restore_resume_state(
                     jit_manager, repo_worktree, task,
                     checkpoint=None if resume_plan.get("no_checkpoint") else resume_plan.get("checkpoint"))
             except (OSError, ValueError, RuntimeError) as exc:
+                if handoff:
+                    return {"status": "blocked", "error": "复验快照或预算记录无法核验，未启动开发。"}
                 if self.config.cross_node_enabled:
                     raise SharedCheckpointError("shared_workspace_restore_blocked") from exc
                 raise
@@ -758,6 +781,22 @@ class DirectModelExecutor(OpenSandboxExecutor):
         env = self._build_env()
         mark_timing("collect_start")
         upload_bundle = self._collect_upload_files(repo_worktree)
+        if resumed_review:
+            if cancelled() or stopping.is_set():
+                return {"status": "cancelled" if cancelled() else "queued", "result": task["result"]}
+            try:
+                committed = step_resume.commit(jit_manager, resumed_review, upload_bundle, state_for_review["step_probes"])
+            except ValueError:
+                return {"status": "blocked", "error": "复验步骤无法按原执行书提交，已停止续跑。"}
+            state_for_review["resumed_from"] = dict(
+                run_id=handoff["run_id"], step_id=committed["step_id"], next_step=committed["next_step"],
+                snapshot_id=handoff["snapshot_id"], report_sha256=handoff["sha256"])
+            resume_plan["checkpoint"] = jit_manager.store.get_checkpoint(task["id"])
+            resume_plan["needs_verification"] = False
+            user_prompt += (
+                "\nThe original approved files are restored. The host committed the rechecked step "
+                + committed["step_id"] + ". Continue only the remaining approved steps starting at "
+                + str(committed["next_step"]) + ". Inspect and preserve previous work. Do not replan or start over.")
         shared = self.config.cross_node_enabled
         if shared:
             head = read_repo_head(repo_worktree, git_bin=self.git)
@@ -1002,6 +1041,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
 
             if (jit_manager is not None
                     and bool(getattr(self.config, "context_restore_enabled", False))
+                    and not handoff
                     and resume_plan.get("status") == "resumed"):
                 restored = jit_manager.replay_rebuild(expected_project=jit_manager.project)
                 restore_report = {
@@ -1910,7 +1950,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
             with self._command_heartbeat(heartbeat):
                 try:
                     mark_timing("model_loop_start")
-                    if flow:
+                    if handoff and jit_manager.state.finished:
+                        # A last-step replay needs a full independent review, no further development.
+                        loop_result = dict(status="completed", task_finished=True, steps=0, tool_calls=0,
+                                           final_text="原快照末步复验已通过，提交完整交付审查。")
+                    elif flow:
                         loop_result = flow.run(
                             remote=remote_tools(self.config),
                             tools=tools, execute_tool=flow_tool, prompt=user_prompt,
@@ -2285,6 +2329,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 else ("max_steps_exceeded" if completion_error else None)
             ),
         }
+        if state_for_review.get("resumed_from"):
+            report["resumed_from"] = extra_meta["resumed_from"] = state_for_review["resumed_from"]
         if review and review.get("items"):
             from .acceptance import review_summary
             extra_meta["review_summary"] = review_summary(review)

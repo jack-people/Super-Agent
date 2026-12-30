@@ -6,6 +6,7 @@ from ..config import Config
 from ..domain.clock import now
 from ..domain.mandates import verify_mandate
 from .projects import verify_project_binding
+from . import step_resume
 from ..runtime.workspace_binding import WorkspaceBindingError, resolve_task_binding
 
 from ..ports.repositories import Repository
@@ -301,6 +302,7 @@ class Dispatcher:
                 "permissions": list(mandate_check.permissions),
                 "expires_at": mandate.get("expires_at"),
             }
+            own_anchor = {}
             if checkpoint and task["result"] and not evaluation_plan.get("agent_flow"):
                 try:
                     own_anchor = json.loads(task["result"])
@@ -316,6 +318,16 @@ class Dispatcher:
                     prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
                 task["resume_source"] = task["id"]
                 task["previous_snapshot_digest"] = str(own_anchor.get("snapshot_sha256") or "")
+            if checkpoint and checkpoint["stage"] == step_resume.RECHECK_STAGE:
+                if (not task.get("result") or evaluation_plan.get("agent_flow")
+                        or self.config.executor_mode != "direct_model" or not self.config.context_management_enabled
+                        or not self.config.executor_review_enabled or not step_resume.claim(db, task, own_anchor)):
+                    task["resume_error"] = "invalid_step_recheck"
+                # Check out the pinned baseline first. The context restore path
+                # below the executor verifies and imports the sealed files once.
+                prev_worktree = prev_snapshot_id = prev_branch = parent_conv_id = None
+                task["resume_source"] = None
+                task["resume_required"] = False
             task["parent_conversation_id"] = parent_conv_id
             task["previous_worktree"] = prev_worktree
             task["previous_branch"] = prev_branch
