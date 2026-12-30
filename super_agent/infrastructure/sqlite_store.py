@@ -25,7 +25,7 @@ class Store(StoreQueries):
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
+        if version not in range(13):
             self.db.close()
             raise UserError("unsupported database schema version")
         self._has_fts5 = False
@@ -267,7 +267,9 @@ class Store(StoreQueries):
             migrate_inbox(db)
             from .job_leases import migrate as migrate_jobs
             migrate_jobs(db, self.backend)
-            self.db.execute("PRAGMA user_version=11")
+            from .rsi_store import migrate as migrate_rsi
+            migrate_rsi(db)
+            self.db.execute("PRAGMA user_version=12")
 
     def _sync_fts_entry(self, db, entry_id: str, title: str, content: str, tags: str, status: str) -> None:
         if not self._has_fts5:

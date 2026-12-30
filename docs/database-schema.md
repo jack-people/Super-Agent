@@ -1,12 +1,22 @@
-# 数据库 Schema 说明（SQLite V11，PostgreSQL V13）
+# 数据库 Schema 说明（SQLite V12，PostgreSQL V14）
 
 本文对应包版本 **0.7.0**。数据库 Schema 版本：
 
 | 存储 | 版本标记 | 当前值 |
 | --- | --- | --- |
-| SQLite | `PRAGMA user_version` | 11 |
-| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 13 |
+| SQLite | `PRAGMA user_version` | 12 |
+| PostgreSQL | `super_agent_schema_migrations` 最大版本 | 14 |
 | 即时上下文与交互日志（SQLite/PostgreSQL 共用表） | `ctx_schema_version.version` | 6 |
+
+SQLite V12 和 PostgreSQL V14 新增 [RSI 隔离实验](rsi-lab.md) 表。升级前备份、排空旧写入端，先迁移再启动同版本进程。旧版不能写入新库。回退时先停用实验、核对未决任务，再按原版本恢复对应备份。
+
+| 表 | 作用 |
+| --- | --- |
+| `rsi_observations`、`rsi_findings` | 按仓库、项目和任务归并的结构化复盘，事件去重。 |
+| `rsi_revisions`、`rsi_bundles` | 不可就地修改的提案正文和测试包，绑定完整摘要。 |
+| `rsi_grants`、`rsi_task_link` | 单次执行资格、撤销时间和一对一工单映射。 |
+| `rsi_receipts`、`rsi_trials` | 步骤证据和按样本保存的 A/B 原始观测。 |
+| `rsi_decisions`、`rsi_audit` | 机器评估、人工裁决与过程审计。旧手工指标接口不能写入这些表。 |
 
 SQLite 状态库默认为 `log/super-agent.sqlite`（WAL 模式）。飞书收件库 `log/feishu-inbox.sqlite` 独立保存。通过 `SUPER_AGENT_DATABASE_URL` 配置 PostgreSQL 业务主库。单机兼容模式的预算账本在正式迁移前使用本地 `worker-budget.sqlite`，切换后使用同一 PostgreSQL 主库。
 

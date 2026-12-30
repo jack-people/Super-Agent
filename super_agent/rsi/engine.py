@@ -11,6 +11,14 @@ class RSIEngine:
     def snapshot(self):
         return self.store.metrics_snapshot()
 
+    def findings(self, config, actor, project=""):
+        from .observations import findings
+        return findings(self.store, config, actor, project)
+
+    def reflect(self, config, actor, project="", *, session=None):
+        from .planner import propose
+        return propose(self.findings(config, actor, project), session=session)
+
     def capture(self):
         metrics = self.snapshot()
         metrics_id = self.store.record_metrics(metrics)
@@ -31,6 +39,8 @@ class RSIEngine:
         return self.store.create_experiment(name.strip(), hypothesis.strip(), baseline_version.strip(), variant)
 
     def evaluate(self, experiment_id, baseline_metrics, variant_metrics, notes=""):
+        if str(experiment_id).startswith("rsi-"):
+            raise UserError("受管实验只接受独立验证回执")
         if not isinstance(baseline_metrics, dict) or not isinstance(variant_metrics, dict):
             raise UserError("baseline_metrics and variant_metrics must be objects")
         self.store.evaluate_experiment(experiment_id, baseline_metrics, variant_metrics, notes)

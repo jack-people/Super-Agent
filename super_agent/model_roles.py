@@ -6,6 +6,8 @@ from .domain.errors import UserError
 OPERATIONS = {
     "executor": ("任务执行", "worker", "execute_task"),
     "planner": ("需求分析与规划", "planner", "analyze_requirements"),
+    "rsi_planner": ("自我改进方案", "planner", "plan_improvement"),
+    "experiment_evaluator": ("独立实验评估", "verifier", "evaluate_experiment"),
     "router": ("意图路由与直接答复", "router", "route_intent"),
     "tool_planner": ("路由工具规划", "router", "plan_router_tool"),
     "context_review": ("执行上下文整理", "worker", "compact_context"),
@@ -54,6 +56,8 @@ def import_flat(roles, independent_planner):
         if key in roles or inherited[key] != DEFAULT:
             groups["special"][key] = roles.get(key, DEFAULT).copy()
     for key in LABELS.keys() - CORE.values() - SPECIAL.keys():
+        if key in ("rsi_planner", "experiment_evaluator") and key not in roles:
+            continue
         fallback = INHERIT if key == "context_review" else DEFAULT
         spec = roles.get(key, fallback)
         if spec != INHERIT and (key in roles or spec != inherited[key]):

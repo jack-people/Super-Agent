@@ -371,7 +371,7 @@ os._exit(0)
         upgraded = self.connect()
         row = upgraded.find("manual", event["external_id"])
         again = self.connect()
-        self.assertEqual(again.store.db.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(again.store.db.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertEqual(again.get(row["receipt_id"])["task_id"], result["task_id"])
 
     @unittest.skipUnless(os.getenv("SUPER_AGENT_TEST_INBOX_MIGRATION_DSN"), "requires an empty *_test target")

@@ -21,9 +21,9 @@ def _schema(db, postgres):
         row = db.execute(
             "SELECT max(version) AS latest, count(*) AS n, NOT pg_is_in_recovery() AS primary_ok "
             "FROM super_agent_schema_migrations WHERE version>=2").fetchone()
-        if not row["primary_ok"] or row["latest"] != 13 or row["n"] != 12:
+        if not row["primary_ok"] or row["latest"] != 14 or row["n"] != 13:
             return False
-    elif db.execute("PRAGMA user_version").fetchone()[0] != 11 or db.execute("PRAGMA query_only").fetchone()[0]:
+    elif db.execute("PRAGMA user_version").fetchone()[0] != 12 or db.execute("PRAGMA query_only").fetchone()[0]:
         return False
     return db.execute("SELECT max(version) AS v FROM ctx_schema_version").fetchone()["v"] == 6
 

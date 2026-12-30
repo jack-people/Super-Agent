@@ -538,6 +538,18 @@ class Workers:
                 if session:
                     with self.engine.store.tx() as db:
                         execution_lease.require(db)
+                from ..rsi.impact import REPOSITORY
+                if current_task.get("repository") == REPOSITORY:
+                    from ..rsi.verification import FrozenGate
+                    from ..rsi.sandbox import DataSandbox
+                    from ..domain.errors import UserError
+                    try:
+                        if not current_task.get("rsi_revision") or type(self.executor.client) is not DataSandbox:
+                            return {"status": "blocked", "error": "RSI isolation unavailable"}
+                        gate = FrozenGate(self.engine.store, self.engine.config, current_task)
+                        return self.executor.execute(dict(current_task, _rsi_gate=gate), directory, **executor_kwargs)
+                    except UserError as exc:
+                        return {"status": "blocked", "error": str(exc)}
                 return self.executor.execute(current_task, directory, **executor_kwargs)
 
         # Drain any follow-up events that arrived between claim() and execute()

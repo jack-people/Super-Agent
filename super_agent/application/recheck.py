@@ -86,6 +86,8 @@ class SnapshotRecheck:
         self.next_poll = 0
 
     def _authorize(self, db):
+        if db.execute("SELECT 1 FROM rsi_task_link WHERE task_id=?", (self.ticket,)).fetchone():
+            raise UserError("RSI 复验须使用冻结包，禁止通用探针修复")
         task, result, runnable = self.delivery._ticket(db, self.ticket, self.digest, recheck=True)
         if (not runnable or self.engine.config is not self.config or self.config.executor_mode != "direct_model"
                 or not self.config.executor_review_enabled or not set(GRANTS) <= set(self.config.verifier_permissions)

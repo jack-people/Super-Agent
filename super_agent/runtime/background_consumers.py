@@ -16,6 +16,8 @@ class BackgroundConsumers:
         self.stop = threading.Event()
         self.threads = []
         self.jobs = {}
+        if "rsi" in config.consumer_jobs:
+            self.jobs["rsi"] = (("rsi", "maintenance", "v1", config.repository), 15)
         # Retention and shared samples cover the same database as the existing
         # maintenance queries. Accounting follows the ledger, not the launch directory.
         if "cleanup" in config.consumer_jobs:
@@ -36,6 +38,9 @@ class BackgroundConsumers:
 
     def execute(self, job, lease):
         lease.check_scope(self.store, self.jobs[job][0])
+        if job == "rsi":
+            from ..rsi.observations import consume
+            return consume(self.store, self.config, lease=lease)
         if job == "monitor":
             return operational_metrics.publish_journal(self.store, lease)
         if job == "cleanup":

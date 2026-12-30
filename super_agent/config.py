@@ -294,7 +294,7 @@ class Config:
         if type(self.postgres_queue_notifications) is not bool:
             raise UserError("postgres_queue_notifications must be a boolean")
         if (not isinstance(self.consumer_jobs, (list, tuple))
-                or any(job not in ("memory", "export", "cleanup", "monitor", "reconcile") for job in self.consumer_jobs)
+                or any(job not in ("memory", "export", "cleanup", "monitor", "reconcile", "rsi") for job in self.consumer_jobs)
                 or len(set(self.consumer_jobs)) != len(self.consumer_jobs)):
             raise UserError("invalid or repeated consumer job")
         object.__setattr__(self, "consumer_jobs", tuple(self.consumer_jobs))

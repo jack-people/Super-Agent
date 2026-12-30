@@ -19,6 +19,8 @@
 
 ## 为单个环节指定模型
 
+[RSI 隔离实验](rsi-lab.md)增加自我改进方案（`rsi_planner`）和独立实验评估（`experiment_evaluator`）两个环节，分别继承规划组和验证组。配置角色不会自动启动实验。内置合批试点只用确定性模板与评分程序，模型解释不能改变机器裁决。
+
 展开 **专家设置** 即可看到已有规则。从下拉列表选择尚未单独设置的环节，点击 **添加规则**，再选模型来源和模型 ID。点击 **保存模型设置** 后生效。要取消某条规则，点击该行的 **恢复跟随** 并保存。其他环节和角色的配置会保留。
 
 例如，对话助手使用模型 A 时，可单独指定模型 B 生成对话摘要。意图路由、路由工具规划和默认的运行监控仍使用 A。若只覆盖任务执行，V1 需求分析仍跟随任务执行的基础设置。V2 在步骤验证内生成测试代码时，显式指定的用例生成模型优先，未指定时沿用当前验证客户端。生成的代码仍需接受授权检查和独立执行。
@@ -48,7 +50,7 @@
 
 使用[内部接口](internal-http-routes.md)的本机或控制台身份。对外 v1 服务不提供模型管理。
 
-1. 读取 `GET /api/settings/models`。响应含 `schema_version=2`、`revision`、`groups`、`owners`、`independent_planner` 以及展开后的 11 项 `roles`。其中 `context_review.provider=inherit` 表示跟随实际执行客户端。
+1. 读取 `GET /api/settings/models`。响应含 `schema_version=2`、`revision`、`groups`、`owners`、`independent_planner` 以及展开后的 13 项 `roles`。其中 `context_review.provider=inherit` 表示跟随实际执行客户端。
 2. 修改 `groups.core`、`groups.special` 或 `groups.overrides`。核心键是 `router`、`worker`、`verifier`、`memory`，特殊键是 `planner`、`watchdog`。覆盖键使用 `roles` 中的环节名，删除对应覆盖即可恢复默认。每个选择包含 `provider`、`deepseek` 和 `codex`。特殊角色使用 `inherit` 表示按当前协议自动选择。
 3. 向 `POST /api/settings/models` 提交完整的 `groups` 与读取时的 `revision`。模型库更新也可附带版本。收到 HTTP 409 时重新读取并核对变化，避免以旧数据直接重试。
 4. 兼容客户端可提交完整的 `roles`。启用分组保存后，修改旧格式必须带最新 `revision`，仅变化的环节成为覆盖，原有继承关系保留。旧页面无版本的修改会收到 409。

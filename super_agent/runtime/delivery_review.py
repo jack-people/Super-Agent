@@ -413,6 +413,8 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
     grants = set(config.verifier_permissions).intersection(permissions)
     if "workspace.read" not in grants or cancelled():
         return result
+    if task.get("_rsi_gate"):
+        return task["_rsi_gate"].review(result, files, baseline, permissions, client, cancelled)
     changed = sorted(p for p in files if files[p] != baseline.get(p))
     scope = set(changed).union(inspected)
     unchanged_tests = {

@@ -29,7 +29,8 @@ def defaults(config):
     verifier = config.verifier_model or worker
     values = dict.fromkeys(ROLES, evaluator)
     values.update(executor=worker, context_review=worker, planner=config.planner_model or worker,
-                  step_verifier=verifier, test_generator=verifier, verifier=verifier)
+                  step_verifier=verifier, test_generator=verifier, verifier=verifier,
+                  rsi_planner=config.planner_model or worker, experiment_evaluator=verifier)
     return values
 
 
@@ -52,7 +53,8 @@ def _check_separation(config, roles, profiles, name):
 
 def _check_cli_identity(config, role, provider, model):
     if (config.planner_model and role in ("planner", "executor", "context_review", "step_verifier",
-                                        "test_generator", "verifier") and provider == "codex" and not model):
+                                        "test_generator", "verifier", "rsi_planner", "experiment_evaluator")
+            and provider == "codex" and not model):
         raise UserError("执行书模式下请填写明确的 Codex 模型 ID，以核对规划隔离。")
 
 
@@ -76,7 +78,7 @@ def validate_roles(roles, config, profiles=None):
     for role, choice in roles.items():
         _validate_choice(choice, profiles, inherit=role == "context_review")
     if config.planner_model:
-        for role in ("executor", "context_review", "step_verifier", "test_generator", "verifier"):
+        for role in ("executor", "context_review", "step_verifier", "test_generator", "verifier", "experiment_evaluator"):
             spec = roles.get(role, _DEFAULT)
             for provider in (*_PROVIDERS, spec["provider"]) if role == "executor" else [spec["provider"]]:
                 if provider != "inherit":
@@ -216,6 +218,9 @@ def save_settings(directory, config, roles=None, *, groups=None, revision=None):
             _check_revision(revision, current_groups, generation, config, profiles)
         if groups is None:
             validate_roles(roles, config, profiles)
+            if roles.keys() == ROLES.keys() - {"rsi_planner", "experiment_evaluator"}:
+                prior = _resolve(current_groups, config, profiles)
+                roles = dict(roles, rsi_planner=prior["rsi_planner"], experiment_evaluator=prior["experiment_evaluator"])
             if roles.keys() != ROLES.keys():
                 raise UserError("请提供全部模型环节的配置。")
             before = _resolve(current_groups, config, profiles)

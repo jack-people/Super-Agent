@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from super_agent.infrastructure.postgres_store import PostgresStore
 from super_agent.infrastructure.interactions import INTERACTION_TABLES
 from super_agent.infrastructure.memory_versions import seed_baseline
+from super_agent.infrastructure.rsi_store import TABLES as RSI_TABLES
 from super_agent.runtime.context.memory_trials import seed_trial_history
 
 try:
@@ -31,7 +32,7 @@ TABLE_ORDER = (
     "thread_bindings", "draft_index", "recovery_choices", "execution_bindings", "task_baseline_migrations",
     "assignments", "assignment_attempts", "subscriptions", "evaluations", "outbox",
     "outbound_deliveries", "artifacts", "rsi_metrics", "rsi_experiments", "memory_entries",
-    "background_jobs", "realtime_events", "worker_nodes",
+    *RSI_TABLES, "background_jobs", "realtime_events", "worker_nodes",
     "task_pauses", "work_items", "work_tickets", "work_aliases", "work_focus",
     "sidebar_deletions", "delivery_checks",
     "ctx_info", "ctx_candidates", "ctx_memory_events", "ctx_memory_progress",

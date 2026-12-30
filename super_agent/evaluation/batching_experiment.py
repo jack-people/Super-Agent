@@ -9,6 +9,7 @@ model is invoked. Results are JSON-serializable for before/after comparison.
 """
 from __future__ import annotations
 
+import math
 import statistics
 import threading
 import time
@@ -102,6 +103,9 @@ class BatchWiringExperiment:
     batched_p95_ms: float
     largest_batch: int
     note: str
+    naive_peak: int
+    batched_peak: int
+    timelines: dict
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -115,7 +119,11 @@ class _SimulatedGateway:
     def __init__(self, *, base_ms: float = 30.0, per_trigger_ms: float = 8.0, concurrency_limit: int = 2):
         self.base = base_ms / 1000.0
         self.per_trigger = per_trigger_ms / 1000.0
+        if type(concurrency_limit) is not int or concurrency_limit < 1:
+            raise ValueError("expected positive integer concurrency_limit")
         self._slots = threading.Semaphore(concurrency_limit)
+        self.active = self.peak = 0
+        self.requests = []
         self._lock = threading.Lock()
         self.calls = 0
         self.largest_batch = 0
@@ -125,9 +133,18 @@ class _SimulatedGateway:
         with self._slots:
             with self._lock:
                 self.calls += 1
+                self.active += 1
+                self.peak = max(self.active, self.peak)
+                request = {"ids": list(event_ids), "dispatch": time.perf_counter()}
+                self.requests.append(request)
                 self.largest_batch = max(self.largest_batch, len(event_ids) or 1)
             # One request costs a fixed part plus a small part per extra trigger.
-            time.sleep(self.base + self.per_trigger * max(0, len(event_ids) - 1))
+            try:
+                time.sleep(self.base + self.per_trigger * max(0, len(event_ids) - 1))
+            finally:
+                with self._lock:
+                    request["response"] = time.perf_counter()
+                    self.active -= 1
         if not event_ids:
             return {"intent": "inspect", "reason": "simulated single decision", "confidence": 0.9}
         return {"decisions": [
@@ -144,24 +161,37 @@ def _percentile(values: list[float], fraction: float) -> float:
     return ordered[index]
 
 
-def _run_wiring(events: list[dict], config) -> tuple[int, int, list[float]]:
-    gateway = _SimulatedGateway()
+def _run_wiring(events, config, *, concurrency_limit, arrivals):
+    gateway = _SimulatedGateway(concurrency_limit=concurrency_limit)
     pipeline = EvaluationPipeline(model_gateway=gateway)
-    start = threading.Barrier(len(events) + 1)
+    origin = []
+    start = threading.Barrier(len(events) + 1, action=lambda: origin.append(time.perf_counter()), timeout=15)
     latencies: list[float] = [0.0] * len(events)
+    observations = [None] * len(events)
 
     def one(index: int, event: dict) -> None:
         start.wait()
+        delay = origin[0] + arrivals[index] / 1000 - time.perf_counter()
+        if delay > 0:
+            time.sleep(delay)
         t0 = time.perf_counter()
-        pipeline.evaluate(event, config)
-        latencies[index] = (time.perf_counter() - t0) * 1000.0
+        decision = pipeline.evaluate(event, config)
+        end = time.perf_counter()
+        latencies[index] = (end - t0) * 1000.0
+        observations[index] = dict(id=event["external_id"], scheduled_ms=arrivals[index],
+                                   enqueue_ms=(t0 - origin[0]) * 1000, response_ms=(end - origin[0]) * 1000,
+                                   latency_ms=latencies[index], decision=decision.decision,
+                                   fallback=decision.fallback_code)
 
     with ThreadPoolExecutor(max_workers=len(events)) as pool:
         futures = [pool.submit(one, index, event) for index, event in enumerate(events)]
         start.wait()
         for future in futures:
             future.result()
-    return gateway.calls, gateway.largest_batch, latencies
+    requests = [dict(ids=r["ids"], dispatch_ms=(r["dispatch"] - origin[0]) * 1000,
+                     response_ms=(r["response"] - origin[0]) * 1000) for r in gateway.requests]
+    return gateway.calls, gateway.largest_batch, latencies, gateway.peak, dict(
+        events=observations, requests=requests, window_ms=config.batching_wait_ms)
 
 
 def run_batching_wiring_experiment(
@@ -169,24 +199,40 @@ def run_batching_wiring_experiment(
     *,
     event_count: int = 12,
     concurrency_limit: int = 2,
+    arrivals_ms=None,
+    baseline_ms: float = 0,
+    candidate_ms: float = 25,
+    reverse: bool = False,
+    topic: str = "wiring",
 ) -> BatchWiringExperiment:
     """Measure the real ``EvaluationPipeline`` with batching disabled and enabled.
 
-    ``event_count`` independent semantic events are released at the same instant
+    ``event_count`` independent semantic events are released on a shared clock
     against a simulated provider that serves at most ``concurrency_limit`` requests
     at once and whose request time grows only slightly with batch size.
     """
+    if type(event_count) is not int or not 1 <= event_count <= 256:
+        raise ValueError("invalid event count")
+    arrivals = [0] * event_count if arrivals_ms is None else list(arrivals_ms)
+    if len(arrivals) != event_count or any(type(x) not in (float, int) or not math.isfinite(x)
+                                           or x < 0 or x > 60000 for x in [*arrivals, baseline_ms, candidate_ms]):
+        raise ValueError("invalid schedule")
     cfg = (config_factory or _default_config)()
     pool = [ev.event for ev in _eligible_events(cfg)]
     if not pool:
         raise ValueError("no batch-eligible synthetic events")
-    events = [dict(pool[index % len(pool)], external_id=f"wiring-{index}") for index in range(event_count)]
+    events = [dict(pool[index % len(pool)], external_id=f"{topic}-{index}", thread_key=f"{topic}-{index}")
+              for index in range(event_count)]
 
     def config_with(**overrides):
         return replace(cfg, **overrides)
 
-    naive_calls, _, naive_latencies = _run_wiring(events, config_with(batching_wait_ms=0.0))
-    batched_calls, largest, batched_latencies = _run_wiring(events, config_with(batching_wait_ms=25.0, batching_max_batch=4))
+    windows = [("A", baseline_ms), ("B", candidate_ms)]
+    runs = {name: _run_wiring(events, config_with(batching_wait_ms=window, batching_max_batch=4),
+                              concurrency_limit=concurrency_limit, arrivals=arrivals)
+            for name, window in (reversed(windows) if reverse else windows)}
+    naive_calls, _, naive_latencies, naive_peak, a = runs["A"]
+    batched_calls, largest, batched_latencies, batched_peak, b = runs["B"]
     return BatchWiringExperiment(
         events=event_count,
         concurrency_limit=concurrency_limit,
@@ -198,9 +244,10 @@ def run_batching_wiring_experiment(
         batched_p50_ms=round(_percentile(batched_latencies, 0.5), 2),
         batched_p95_ms=round(_percentile(batched_latencies, 0.95), 2),
         largest_batch=largest,
+        naive_peak=naive_peak, batched_peak=batched_peak, timelines={"A": a, "B": b},
         note=(
             "Both runs use the real EvaluationPipeline against an in-process simulated provider "
-            "(2 concurrent requests, fixed cost plus a small per-trigger cost). Latencies are "
-            "milliseconds from simultaneous release to decision."
+            f"({concurrency_limit} concurrent requests, fixed cost plus a small per-trigger cost). Latencies are "
+            "milliseconds from enqueue to decision."
         ),
     )

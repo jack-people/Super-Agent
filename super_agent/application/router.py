@@ -9,11 +9,10 @@ from ..config import Config
 from ..domain.clock import now
 from ..domain.errors import UserError
 from ..domain.events import clarification_from_plan, validate_event
-from ..domain.mandates import clamp_permissions, compute_expiry
+from .task_creation import issue
 from ..ports.repositories import Repository
 from .context_builder import ThreadContextBuilder, redact_sensitive_text
 from .evaluation import EvaluationPipeline, EventDecision, FastPathEvaluator
-from ..infrastructure.work_items import attach
 from . import directives, feishu_reports, work_items, requirements
 from .. import agent_flows, model_management as models
 from dataclasses import replace
@@ -846,34 +845,15 @@ class Router:
                     }
                 plan = requirements.approved(getattr(evaluated, "requirements", None))
                 task_text = plan["goal"] if plan else action_text or event["text"]
-                title = task_text.splitlines()[0][:120]
-                proj_row = (
-                    db.execute("SELECT binding_version FROM projects WHERE id=?", (effective_project_id,)).fetchone()
-                    if effective_project_id else None
-                )
-                b_ver = proj_row["binding_version"] if proj_row else 0
-                db.execute(
-                    "INSERT INTO tasks(id,event_id,repository,actor,title,text,status,created_at,updated_at,project_id,binding_version,base_commit) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (task_id, event_id, event["repository"], event["actor"], title, task_text, "queued", stamp, stamp, effective_project_id, b_ver, base_commit),
-                )
-                db.execute(
-                    "INSERT INTO tickets(id,thread_id,status,created_at,updated_at) VALUES(?,?,?,?,?)",
-                    (task_id, thread_id, "queued", stamp, stamp),
-                )
                 if decision == "inspect" or action.intent == "fresh":
                     work_id = None
-                attach(db, task_id, work_id, project_id=effective_project_id)
-                work_id = work_id or task_id
                 req_perms = getattr(evaluated, "requested_permissions", ())
                 if decision == "inspect" or event.get("read_only"):
                     req_perms = ("workspace.read", "checks.run") if "checks.run" in req_perms else ("workspace.read",)
-                permissions = list(clamp_permissions(req_perms, self.config))
-                expires_at = compute_expiry(self.config.mandate_ttl_seconds)
-                db.execute(
-                    "INSERT INTO mandates(id,ticket_id,scope,permissions_json,expires_at,created_at) VALUES(?,?,?,?,?,?)",
-                    (uuid.uuid4().hex, task_id, event["repository"], json.dumps(permissions), expires_at, stamp),
-                )
+                work_id, permissions = issue(
+                    db, self.config, task_id=task_id, event_id=event_id, thread_id=thread_id, event=event,
+                    text=task_text, stamp=stamp, project_id=effective_project_id, base_commit=base_commit,
+                    work_id=work_id, requested=req_perms)
                 verb = "reopened" if decision == "reopened" else "accepted"
                 self.store.log(db, task_id, f"Router {verb}: {reason}. Executor mode: {self.config.executor_mode}.")
                 topic = "ticket.reopened" if decision == "reopened" else "ticket.created"

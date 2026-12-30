@@ -1375,6 +1375,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return SandboxInvalid(f"{result.message or ''} {result.data or ''}".strip()) if explicit else None
 
             def execute_tool(name: str, args: dict[str, Any]) -> str:
+                if task.get("_rsi_gate"):
+                    task["_rsi_gate"].tool(name, args)
                 mark_timing("tool_start", kind=tool_kind(name))
                 tool_obj = registry.get_tool(name)
                 capabilities = tool_capabilities(tool_obj)
@@ -1750,8 +1752,9 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         step_def = {"id": step_id, "repair": True,
                                     "case_ids": [str(item) for item in (state.current_step.get("case_ids") or [])]}
                     from .step_verifier import verify_step_cases
-                    runner = self.case_verifier or verify_step_cases
-                    options = {} if self.case_verifier else {"step_probes": state_for_review["step_probes"]}
+                    verifier = task.get("_rsi_gate") or self.case_verifier
+                    runner = verifier or verify_step_cases
+                    options = {} if verifier else {"step_probes": state_for_review["step_probes"]}
                     with self._command_heartbeat(heartbeat):
                         case_results = runner(
                             self.config, self.client, self._verifier_gateway(),

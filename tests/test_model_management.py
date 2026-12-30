@@ -47,7 +47,7 @@ class ModelManagementTests(unittest.TestCase):
         self.addCleanup(cli.stop)
 
     def test_each_role_selectable_and_preferences_do_not_mutate_other_tasks(self):
-        self.assertEqual(len(self.roles), 11)
+        self.assertEqual(len(self.roles), 13)
         with models.model_session(self.root, self.cfg) as first:
             for name in self.roles:
                 self.roles[name] = dict(provider="codex", deepseek="", codex="test-" + name)
@@ -78,6 +78,7 @@ class ModelManagementTests(unittest.TestCase):
             self.assertEqual({k: session.choose(k)["model"] for k in models.ROLES}, {
                 "router": "group-router", "tool_planner": "group-router", "summary": "summary-cli",
                 "planner": "group-worker", "watchdog": "group-router", "memory": "group-memory",
+                "rsi_planner": "group-worker", "experiment_evaluator": "group-verifier",
                 "executor": "only-execute", "context_review": "only-execute",
                 "step_verifier": "group-verifier", "test_generator": "group-verifier", "verifier": "group-verifier"})
             pinned = session.choose("executor")

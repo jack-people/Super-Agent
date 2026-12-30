@@ -115,6 +115,8 @@ class Dispatcher:
             if session and getattr(ledger, "postgres", False):
                 ledger.check_policy(db)
             task = dict(row)
+            from .rsi_dispatch import claim_allowed
+            managed_allowed = claim_allowed(db, self.config, task)
             if session and task.get("project_id") and self.config.worker_worktree_gc:
                 event = db.execute("SELECT decision FROM events WHERE id=?", (task["event_id"],)).fetchone()
                 task["_inspection"] = bool(event and event["decision"] == "inspect")
@@ -125,7 +127,7 @@ class Dispatcher:
             # A recovery cursor carries unread follow-up events but is not a
             # paused continuation: the new attempt still consumes an attempt.
             recovery_cursor = checkpoint is not None and checkpoint["outcome"] == "recovery"
-            if (task["repository"] != self.config.repository
+            if (not managed_allowed or task["repository"] != self.config.repository
                     or task["actor"] not in self.config.allowed_actors
                     or ((not checkpoint or recovery_cursor)
                         and task["attempt"] >= self.config.max_attempts)):
@@ -338,6 +340,8 @@ class Dispatcher:
             if evaluation_plan.get("execution_model"):
                 task["execution_model"] = evaluation_plan["execution_model"]
             state = evaluation_plan.get("requirements")
+            if evaluation_plan.get("rsi"):
+                task["rsi_revision"] = evaluation_plan["rsi"]
             if state and state.get("event_id") == task["event_id"]:
                 task["requirements"] = state
                 task["router_plan"] = ""

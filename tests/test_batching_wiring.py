@@ -363,6 +363,20 @@ class MergedPromptTests(unittest.TestCase):
 
 
 class BaselineExperimentTests(unittest.TestCase):
+    def test_gateway_bound_and_arrival_schedule(self):
+        for cap in (1, 2):
+            report = run_batching_wiring_experiment(event_count=8, concurrency_limit=cap,
+                                                    baseline_ms=0, candidate_ms=5,
+                                                    arrivals_ms=[0] * 7 + [80], reverse=True)
+            self.assertEqual(report.naive_peak, cap)
+            self.assertTrue(1 <= report.batched_peak <= cap)
+            for trace in report.timelines.values():
+                self.assertGreaterEqual(trace["events"][-1]["enqueue_ms"], 79)
+                self.assertTrue(all(r["response_ms"] > r["dispatch_ms"] for r in trace["requests"]))
+        for cap in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                run_batching_wiring_experiment(concurrency_limit=cap)
+
     def test_wired_experiment_reports_fewer_calls(self):
         report = run_batching_wiring_experiment(
             lambda: _config(repository="eval/replay", allowed_actors=("eval-user", "eval-user-2", "eval-ci")), event_count=8)

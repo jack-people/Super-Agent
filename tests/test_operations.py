@@ -144,7 +144,7 @@ class Operations(unittest.TestCase):
         app.monitor.refresh()
         self.assertIn("schema_mismatch", self.codes(app))
         with app.store.tx() as db:
-            db.execute("PRAGMA user_version=11")
+            db.execute("PRAGMA user_version=12")
         app.monitor.refresh()
         self.assertTrue(app.monitor.ready())
         self.assertTrue(app.traffic.executor_available)

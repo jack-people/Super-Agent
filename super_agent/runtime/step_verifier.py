@@ -188,7 +188,7 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
 
 def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                       baseline: dict[str, bytes] | None, plan: dict, step: dict,
-                      permissions, cancelled, probes=None, step_probes=None) -> list[dict]:
+                      permissions, cancelled, probes=None, step_probes=None, frozen=None) -> list[dict]:
     """Return one evidence record per case required by ``step``."""
     current_snapshot = snapshot(files)
     cases = {case["id"]: case for case in plan.get("cases") or []}
@@ -256,9 +256,15 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 continue
             try:
                 scripts = step_probes.scripts if entry and step_probes is not None else probes
-                code = (scripts or {}).get("case:" + case_id) or _case_code(
-                    gateway, plan, case, criterion, dom.page_previews(files, entry) if entry else previews, entry=entry)
-                code = _importable_case(code)
+                if frozen is not None:
+                    code = frozen["scripts"]["case:" + case_id]
+                    if (entry or step_probes or not code or book.digest(code) != frozen["script_hash"]
+                            or frozen["book"] != plan["version"] or frozen["argv"] != _PROBE_ARGV):
+                        raise ValueError("invalid frozen probe")
+                else:
+                    code = (scripts or {}).get("case:" + case_id) or _case_code(
+                        gateway, plan, case, criterion, dom.page_previews(files, entry) if entry else previews, entry=entry)
+                    code = _importable_case(code)
                 if entry:
                     dom.validate_probe(code)
             except Exception as exc:  # noqa: BLE001

@@ -40,6 +40,10 @@ class DeliveryReview:
         """Publish after commit. A local export error must not retry a completed coding task."""
         try:
             with self.store.tx(write=False) as db:
+                # An isolated experiment has no business delivery directory. Its only
+                # output is a snapshot and protected experiment evidence.
+                if db.execute("SELECT 1 FROM rsi_task_link WHERE task_id=?", (ticket,)).fetchone():
+                    return
                 row = db.execute("SELECT result FROM tasks WHERE id=? AND status='ready_for_review' "
                                  "AND current_assignment_id IS NULL", (ticket,)).fetchone()
                 result = json.loads(row["result"] or "{}") if row else {}
@@ -116,6 +120,8 @@ class DeliveryReview:
         ).fetchone()
         if not row:
             raise KeyError(ticket)
+        if db.execute("SELECT 1 FROM rsi_task_link WHERE task_id=?", (ticket,)).fetchone():
+            raise UserError("隔离实验仅可通过 RSI 审核，不可导出、复验或发布到业务项目")
         config = self.engine.config
         allowed = ("blocked",) if recheck else ("ready_for_review", "accepted")
         if (row["repository"] != config.repository or row["status"] not in allowed

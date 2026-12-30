@@ -16,13 +16,15 @@ def check_schema(db):
         "SELECT max(version) AS v, count(*) AS n, NOT pg_is_in_recovery() AS primary_ok, "
         "(SELECT max(version) FROM ctx_schema_version) AS ctx "
         "FROM super_agent_schema_migrations WHERE version>=2").fetchone()
-    if not row["primary_ok"] or (row["v"], row["n"], row["ctx"]) != (13, 12, 6):
+    if not row["primary_ok"] or (row["v"], row["n"], row["ctx"]) != (14, 13, 6):
         raise UserError("Incompatible PostgreSQL schema or read-only replica")
     names = ("runtime_coordinator", "api_v1_clients", "api_v1_requests", "message_inbox",
              "interaction_events", "interaction_versions", "interaction_counters", "memory_log_sources",
              "projects", "project_access", "tasks", "tickets", "thread_bindings", "threads", "events", "worker_worktrees",
              "evaluations", "consumer_offsets", "consumer_results", "memory_log_batches",
              "memory_log_items", "memory_publishers", "interaction_access_audit", "interaction_contents")
+    from .rsi_store import TABLES
+    names += tuple(TABLES)
     found = db.execute("SELECT count(*) AS n FROM pg_catalog.pg_tables "
                        "WHERE schemaname=current_schema() AND tablename=ANY(?)", (list(names),)).fetchone()
     if found["n"] != len(names):
@@ -185,7 +187,9 @@ class PostgresStore(StoreQueries):
             db.execute(coordination_ddl)
             from .job_leases import migrate as migrate_jobs
             migrate_jobs(db, self.backend)
-            for version in range(2, 14):
+            from .rsi_store import migrate as migrate_rsi
+            migrate_rsi(db)
+            for version in range(2, 15):
                 db.execute("INSERT INTO super_agent_schema_migrations(version,applied_at) "
                            "VALUES(?,CURRENT_TIMESTAMP::text) ON CONFLICT(version) DO NOTHING", (version,))
 

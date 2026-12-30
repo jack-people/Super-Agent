@@ -12,7 +12,7 @@ from .infrastructure.postgres_ha import inspect_primary
 def check_ledger(conn, cfg):
     return bool(conn.execute(
         "SELECT 1 FROM budget_ledgers WHERE ledger_id=%s AND state='active' AND verified_at IS NOT NULL "
-        "AND schema_version=1 AND (SELECT max(version) FROM super_agent_schema_migrations)=13 "
+        "AND schema_version=1 AND (SELECT max(version) FROM super_agent_schema_migrations)=14 "
         "AND (SELECT max(version) FROM ctx_schema_version)=6", (cfg.postgres_budget_ledger_id,)).fetchone())
 
 
