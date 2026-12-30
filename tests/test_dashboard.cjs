@@ -884,6 +884,15 @@ async function scenario(test, run) {
     assert.equal(ready.posts[0].payload.text, '确认需求 ' + label);
     assert.equal(ready.posts[0].payload.actor, 'local-user');
     assert.equal(ready.posts[0].payload.source, 'manual');
+    assert.equal(ready.posts[0].payload.kind, 'comment');
+    assert.equal(ready.posts[0].payload.thread_key, 'web:card');
+
+    const stale = mountReport([]);
+    await stale.settle();
+    const oldButton = stale.elements.get('detail-body').querySelector('.report-submit');
+    await stale.elements.get('new-chat-btn').click();
+    await oldButton.click();
+    assert.equal(stale.posts.length, 0, 'a delayed confirmation cannot become a new issue');
   });
 
   // 4. Clarification flow: clarify, answer, task created, history preserved.
@@ -991,6 +1000,30 @@ async function scenario(test, run) {
     assert.equal(history.state.receipts.length, 1);
     assert.match(check.elements.get('submit-feedback').textContent, /待核实/);
     assert.equal(check.elements.get('task-text').value, '');
+  });
+
+  await scenario('pending_chat_selection_survives_reload', async () => {
+    const history = {state:null, replaceState(state) { this.state = state; }};
+    const options = {history, receipts:new Map(), holdReceipts:true};
+    const page = mountDashboard(true, options);
+    await page.settle();
+    await send(page, '第一次请求');
+    await page.elements.get('new-chat-btn').click();
+    await send(page, '单独的新请求');
+    const rows = page.elements.get('task-list').querySelectorAll('.conv-item');
+    assert.equal(rows.length, 2);
+    await rows.find(row => contains(row, '第一次请求')).click();
+    const restored = mountDashboard(true, options);
+    await restored.settle();
+    const list = restored.elements.get('task-list');
+    assert.equal(list.children.length, 2);
+    assert.equal(list.querySelectorAll('.conv-item')[0]['aria-current'], 'true');
+    assert.doesNotMatch(JSON.stringify(history.state), /第一次请求|单独的新请求/);
+    await restored.elements.get('new-chat-btn').click();
+    const blank = mountDashboard(true, options);
+    await blank.settle();
+    assert.equal(blank.elements.get('chat-title').textContent, '新对话');
+    assert.equal(blank.posts.length, 0);
   });
 
   // 6. Rejected message shows the error and restores the composer text.
@@ -1275,6 +1308,80 @@ async function scenario(test, run) {
     assert.equal(page.elements.get('chat-title').textContent, '在 A 中完成需求');
     const lastPost = page.posts[0];
     assert.equal(lastPost.payload.project_id, 'proj-a');
+  });
+
+  await scenario('return_to_processing_chat', async () => {
+    const projects = ['a','b'].map(id => ({id, display_name:id, status:'active'}));
+    const page = mountDashboard(true, {projects, holdReceipts:true, clarifyFirst:true});
+    const get = id => page.elements.get(id), list = get('task-list');
+    async function pick(id) {
+      get('project-select').value = id;
+      await get('project-select').fire('change');
+      await page.settle();
+    }
+    await page.settle();
+    await pick('a');
+    await send(page, '导出报表');
+    const original = page.posts[0].payload.thread_key;
+    get('task-text').value = '按月导出';
+    await pick('b');
+    await pick('a');
+    assert.equal(get('chat-title').textContent, '导出报表');
+    assert.equal(get('task-text').value, '按月导出');
+    assert.equal(list.children.length, 1);
+    assert.ok(contains(list, '处理中'));
+    assert.ok(list.querySelector('.conv-delete').disabled);
+    await send(page, get('task-text').value);
+    assert.equal(page.posts[1].payload.kind, 'comment');
+    assert.equal(page.posts[1].payload.thread_key, original);
+    assert.equal(get('chat-title').textContent, '导出报表');
+    assert.equal(list.children.length, 1);
+    await pick('b');
+    await list.querySelector('.conv-item').click();
+    assert.equal(get('project-select').value, 'a');
+    assert.ok(contains(get('detail-body'), '按月导出'));
+    page.release();
+    await complete(page);
+    assert.equal(list.children.length, 1);
+    assert.equal(get('chat-title').textContent, '导出报表');
+    assert.equal(get('chat-status').textContent, '排队中');
+    await pick('b');
+    await pick('a');
+    await send(page, '执行时保留标题');
+    assert.equal(page.posts[2].payload.thread_key, original);
+  });
+
+  await scenario('background_clarification_and_new_chat', async () => {
+    const projects = ['a','b'].map(id => ({id, display_name:id, status:'active'}));
+    const page = mountDashboard(true, {projects, holdReceipts:true, clarifyFirst:true});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    const [a,b] = get('project-list').querySelectorAll('.project-link');
+    await a.click();
+    await send(page, '导出报表');
+    get('task-text').value = '未发出的补充';
+    await b.click();
+    page.release();
+    await complete(page);
+    assert.equal(get('chat-title').textContent, '新对话');
+    await a.click();
+    await page.settle();
+    assert.equal(get('chat-status').textContent, '待补充');
+    assert.equal(get('task-text').value, '未发出的补充');
+    await b.click();
+    await a.click();
+    await page.settle();
+    await send(page, '按月导出');
+    assert.equal(page.posts[1].payload.thread_key, page.posts[0].payload.thread_key);
+    assert.equal(page.posts[1].payload.kind, 'comment');
+    await complete(page);
+    assert.equal(get('task-list').children.length, 1);
+    await get('new-chat-btn').click();
+    await send(page, '导出报表');
+    assert.equal(page.posts[2].payload.kind, 'issue');
+    assert.notEqual(page.posts[2].payload.thread_key, page.posts[0].payload.thread_key);
+    await complete(page);
+    assert.equal(get('task-list').children.length, 2);
   });
 
   await scenario('guide_is_optional_and_never_sends', async () => {

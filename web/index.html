@@ -1656,7 +1656,7 @@ dialog::backdrop{background:#11131842}
 'use strict';
 (() => {
   const $ = id => document.getElementById(id);
-  const labels = { paused:'已暂停', pausing:'暂停中', accepted:'已验收', queued:'排队中', running:'运行中', awaiting_clarification:'待补充', analysis_failed:'分析受阻', answered:'已答复', ready_for_review:'待验收', inspection_completed:'检查完成', blocked:'已阻断', failed:'失败', cancelled:'已取消' };
+  const labels = { processing:'处理中', paused:'已暂停', pausing:'暂停中', accepted:'已验收', queued:'排队中', running:'运行中', awaiting_clarification:'待补充', analysis_failed:'分析受阻', answered:'已答复', ready_for_review:'待验收', inspection_completed:'检查完成', blocked:'已阻断', failed:'失败', cancelled:'已取消' };
   const clarificationStatus = item => item?.analysis_failed ? 'analysis_failed' : 'awaiting_clarification';
   const modeLabels = { simulation:'模拟执行', agy_cli:'Antigravity CLI', local_process:'本地进程', opensandbox:'OpenSandbox', direct_model:'直连模型' };
   const supportedModes = new Set(Object.keys(modeLabels));
@@ -1770,15 +1770,14 @@ dialog::backdrop{background:#11131842}
     $('open-timeline').hidden = true;
     const items = draftPending();
     if (!items.length) { renderWelcome(); return; }
-    const latest = items[items.length - 1];
-    const title = (latest.text.split('\n')[0] || '新对话').slice(0, 120);
+    const first = items[0];
     $('round-picker').hidden = true;
-    $('chat-title').textContent = title;
+    $('chat-title').textContent = pendingTitle(first);
     $('chat-status').textContent = '处理中';
     $('chat-status').className = 'badge running';
     $('chat-status').hidden = false;
     const fragment = document.createDocumentFragment();
-    pendingRows(fragment, items, latest.actor);
+    pendingRows(fragment, items, first.actor);
     $('detail-body').replaceChildren(fragment);
     controls();
   }
@@ -1860,7 +1859,17 @@ dialog::backdrop{background:#11131842}
     const index = state.pending.indexOf(item);
     if (index < 0) return;
     state.pending.splice(index, 1);
+    if (data?.thread_id && (data.project_id || '') === item.projectId) {
+      // Later messages may have been queued before the first reply assigned a thread ID.
+      for (const next of state.pending) {
+        if (next.threadKey === item.threadKey && next.projectId === item.projectId && next.actor === item.actor)
+          next.threadId = data.thread_id;
+      }
+      const last = projectChats.get(item.projectId);
+      if (last?.key === item.threadKey && last.actor === item.actor) last.threadId = data.thread_id;
+    }
     savePending();
+    renderTasks();
     const decision = data && data.decision;
     const currentThread = state.detailBundle?.thread || null;
     // Stage E: a receipt for a different project must never update the current
@@ -1954,7 +1963,9 @@ dialog::backdrop{background:#11131842}
     savePending();
     if (!state.pending.length) return;
     if (!state.selectedId && !state.sequence && !$('task-text').value.trim()) {
-      const last = state.pending.filter(item => item.actor === currentActor()).pop();
+      const saved = history.state?.conversation;
+      const last = state.pending.filter(item => item.actor === currentActor() &&
+        (saved === undefined || saved === 'draft:' + item.threadKey)).pop();
       if (last) {
         state.projectId = last.projectId;
         state.draftKey = last.threadKey;
@@ -1968,6 +1979,7 @@ dialog::backdrop{background:#11131842}
       updatePendingFeedback();
       jumpToLatest();
     }
+    renderTasks();
     schedulePendingPoll(0);
   }
   async function lookupReceipt(item) {
@@ -4169,6 +4181,8 @@ dialog::backdrop{background:#11131842}
     $('retry-task').title = '仅失败任务可重试，最多执行 ' + maxAttempts + ' 次；取消会撤销授权，需要新建请求。';
     if (revision && !staleRevision) {
       $('task-text').placeholder = '描述你希望本轮成果怎样修改…';
+    } else if (draftPending().length) {
+      $('task-text').placeholder = '正在处理，可在当前对话继续补充…';
     } else if (state.detailBundle?.thread?.status === 'awaiting_clarification') {
       $('task-text').placeholder = state.detailBundle.thread_events?.at(-1)?.analysis_failed
         ? '问题解决后，可重发原需求或修改意见…' : '回复当前对话，补充问题所需的信息…';
@@ -4617,8 +4631,8 @@ dialog::backdrop{background:#11131842}
   // same input so typing can continue while a newly sent message is routed.
   const drafts = new Map();
   function draftSlot() {
-    const thread = state.detailBundle?.thread;
-    return projectScope() + (thread ? 'thread:' + thread.id : state.selectedId || '');
+    const key = threadKeyOf(state.detailBundle?.thread) || state.draftKey;
+    return projectScope() + (key ? 'topic:' + key : state.selectedId || '');
   }
   function saveDraft() {
     const value = $('task-text').value;
@@ -4652,15 +4666,34 @@ dialog::backdrop{background:#11131842}
       return;
     }
   }
+  // Return only to an unfinished chat the user actually left in this page.
+  // Never infer a destination from the title or a project's newest task.
+  const projectChats = new Map();
+  function rememberProjectChat() {
+    if (!state.projectId) return;
+    const thread = state.detailBundle?.thread;
+    if (draftPending().length || pendingForThread(thread).length ||
+        thread?.status === 'awaiting_clarification' || activeStates.has(state.detail?.status)) {
+      projectChats.set(state.projectId, {actor:currentActor(), threadId:thread?.id,
+        key:threadKeyOf(thread) || state.draftKey});
+    } else projectChats.delete(state.projectId);
+  }
   function setProject(projectId) {
     const next = projectId || '';
     if (next === state.projectId) return;
+    const last = projectChats.get(next);
+    if (last && isAuthed() && state.projects.some(p => p.id === next && p.status !== 'blocked') &&
+        last.actor === currentActor()) {
+      const row = state.tasks.find(t => (!t.project_id || t.project_id === next) &&
+        (last.threadId ? t.thread_id === last.threadId || t.id === 'thread:' + last.threadId
+                       : t.external_key === last.key)) ||
+        processingChats().find(t => t.project_id === next && t.pendingKey === last.key);
+      if (row) return openTask({...row, project_id:next});
+    }
     saveDraft();
+    rememberProjectChat();
     state.projectId = next;
     renderProjectBar();
-    // Switching projects starts a fresh context; pending items stay bound to
-    // their original project via their own contextKey/projectId.
-    state.draftKey = null;
     startNewChat();
     restoreDraft();
   }
@@ -4839,7 +4872,7 @@ dialog::backdrop{background:#11131842}
     }
   }
 
-  const activeStates = new Set(['queued','running','pausing','paused']);
+  const activeStates = new Set(['processing','queued','running','pausing','paused']);
   const waitingStates = new Set(['awaiting_clarification','analysis_failed','ready_for_review']);
   let historyView = 'all';
   for (const key of ['all','group','current']) {
@@ -4871,11 +4904,33 @@ dialog::backdrop{background:#11131842}
   }
 
   let listSignature;
+  function pendingTitle(item) {
+    return (item.text.split('\n')[0] || '正在核对此前发送的消息…').slice(0,120);
+  }
+  function processingChats() {
+    if (!isAuthed()) return [];
+    const chats = new Map();
+    for (const item of state.pending) {
+      if (item.threadId || chats.has(item.threadKey) || item.actor !== currentActor() ||
+          (item.projectId && !state.projects.some(p => p.id === item.projectId && p.status !== 'blocked')) ||
+          state.tasks.some(t => t.external_key === item.threadKey)) continue;
+      chats.set(item.threadKey, {id:'draft:' + item.threadKey, pendingKey:item.threadKey,
+        title:pendingTitle(item), project_id:item.projectId, status:'processing', updated_at:item.createdAt});
+    }
+    return [...chats.values()];
+  }
   async function openTask(task) {
     closeOverlay();
+    if (task.pendingKey && !processingChats().some(t => t.id === task.id)) return;
     if (state.selectedId === task.id && state.detailBundle) return;
     saveDraft();
+    rememberProjectChat();
     restoreProject(task);
+    if (task.pendingKey) {
+      startNewChat(task.pendingKey);
+      restoreDraft();
+      return;
+    }
     $('task-text').value = '';
     error('submit-error', '');
     $('submit-feedback').textContent = '';
@@ -4900,7 +4955,7 @@ dialog::backdrop{background:#11131842}
     $('history-current').title = projectLabel(state.projectId);
     for (const key of ['all','group','current']) $('history-' + key).setAttribute('aria-pressed',String(historyView === key));
     const groups = new Map();
-    for (const task of state.tasks) {
+    for (const task of [...processingChats(), ...state.tasks]) {
       const key = task.thread_id ? 'thread:' + task.thread_id : task.id;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(task);
@@ -4916,7 +4971,8 @@ dialog::backdrop{background:#11131842}
       if (scoped && (current.project_id || '') !== state.projectId) continue;
       const project = multi ? projectLabel(current.project_id) : '';
       if (search && !rows.some(r => [project,r.thread_title,r.title,r.id,r.work_goal,r.work_id].map(text).join(' ').toLowerCase().includes(search))) continue;
-      tasks.push({...current, project, rounds:rows.length, selected:rows.some(r => r.id === state.selectedId || 'thread:' + r.thread_id === state.selectedId),
+      tasks.push({...current, project, rounds:rows.length, selected:rows.some(r => r.id === state.selectedId || 'thread:' + r.thread_id === state.selectedId ||
+          (state.draftKey && (r.pendingKey || r.external_key) === state.draftKey)),
         active:rows.some(r => activeStates.has(r.status))});
     }
     $('task-count').textContent = filter || search || scoped ? tasks.length + ' / ' + groups.size : String(groups.size);
@@ -4951,7 +5007,7 @@ dialog::backdrop{background:#11131842}
       item.type = 'button';
       item.setAttribute('aria-current', String(task.selected));
       item.addEventListener('click', () => openTask(task));
-      const dot = node('span', undefined, 'status-dot ' + text(task.status));
+      const dot = node('span', undefined, 'status-dot ' + (task.pendingKey ? 'running' : text(task.status)));
       const meta = node('div', undefined, 'conv-meta');
       const title = task.thread_title || task.title || '未命名对话';
       item.title = [title,task.project,date(task.updated_at)].filter(Boolean).join(' · ');
@@ -4968,7 +5024,7 @@ dialog::backdrop{background:#11131842}
       const remove = node('button', '删除', 'conv-delete');
       remove.type = 'button';
       remove.disabled = deleting || !isAuthed() || task.active;
-      remove.title = !isAuthed() ? '请先认证' : task.active ? '任务尚未结束，请先取消或等待完成' : '从侧栏删除「' + title + '」';
+      remove.title = !isAuthed() ? '请先认证' : task.pendingKey ? '消息正在处理' : task.active ? '任务尚未结束，请先取消或等待完成' : '从侧栏删除「' + title + '」';
       remove.setAttribute('aria-label', remove.title);
       remove.addEventListener('click', () => !remove.disabled && deleteConversation(kind, id, title));
       row.append(item, remove);
@@ -5616,7 +5672,7 @@ dialog::backdrop{background:#11131842}
   }
 
   // Only the current version can compose feedback or request explicit approval.
-  function reportPanel(ev, approval) {
+  function reportPanel(ev, approval, canReply) {
     const report = ev.requirement_report;
     const panel = node('section', undefined, 'report-panel');
     panel.setAttribute('aria-label', report.title);
@@ -5692,7 +5748,7 @@ dialog::backdrop{background:#11131842}
         : '填入后可编辑，发送后将更新需求报告。';
     }
     function submitReport() {
-      if (submit.disabled || panel.isConnected === false || !isAuthed() || pendingForThread(state.detailBundle?.thread).length) return;
+      if (submit.disabled || panel.isConnected === false || !canReply()) return;
       const field = $('task-text');
       if (canConfirm()) {
         if (field.value.trim()) {
@@ -5846,6 +5902,9 @@ dialog::backdrop{background:#11131842}
           const meta = node('div', undefined, 'msg-meta');
           const approval = ev.clarification_prompt?.match(/通过请回复「(确认需求 V\d+-[a-f0-9]{10})」。$/);
           const latest = ev === threadEvents.at(-1) && !pendingItems.length;
+          // A delayed click on a cached card must never fall through to a new issue.
+          const canReply = () => isAuthed() && thread?.id && thread.id === state.detailBundle?.thread?.id &&
+            reportSlot === JSON.stringify([currentActor(), draftSlot()]) && !pendingForThread(thread).length;
           const report = !ev.analysis_failed && ev.requirement_report;
           meta.append(node('span', 'Super-Agent'), report && !latest
             ? node('span', '历史版本', 'badge') : badge(clarificationStatus(ev)));
@@ -5855,7 +5914,7 @@ dialog::backdrop{background:#11131842}
             if (latest && isAuthed() && (!reportOwner || reportOwner === currentActor())) {
               let saved = reportDrafts.get(reportSlot);
               if (saved?.key !== key) {
-                question.append(meta, reportPanel(ev, approval?.[1]));
+                question.append(meta, reportPanel(ev, approval?.[1], canReply));
                 saved = { key, row:question };
                 reportDrafts.set(reportSlot, saved);
               }
@@ -5890,7 +5949,7 @@ dialog::backdrop{background:#11131842}
               const confirm = node('button', '确认需求并开始执行', 'btn');
               confirm.type = 'button';
               confirm.addEventListener('click', () => {
-                if ($('task-text').value.trim()) return;
+                if (!canReply() || $('task-text').value.trim()) return;
                 $('task-text').value = approval[1];
                 controls();
                 $('new-task-form').requestSubmit();
@@ -6216,16 +6275,18 @@ dialog::backdrop{background:#11131842}
     catch (err) { if (state.selectedId === id && state.sequence === sequence) error('action-error', '读取详情失败：' + err.message); }
   }
 
-  function startNewChat() {
+  function startNewChat(pendingKey = null) {
     closeOverlay();
-    rememberSelection(null);
+    rememberSelection(pendingKey ? 'draft:' + pendingKey : null);
     error('submit-error', '');
     $('submit-feedback').textContent = '';
     $('project-feedback').textContent = '';
     closeStream(); state.liveJobs = [];
-    state.selectedId = null; state.detail = null; state.detailBundle = null; state.draftKey = null; ++state.sequence;
+    state.selectedId = null; state.detail = null; state.detailBundle = null; state.draftKey = pendingKey; ++state.sequence;
     error('action-error', ''); $('action-feedback').textContent = '';
-    renderTasks(); renderWelcome();
+    renderTasks();
+    if (pendingKey) { renderPendingView(); updatePendingFeedback(); jumpToLatest(); }
+    else renderWelcome();
     autoSizeComposer();
     $('task-text').focus();
   }
@@ -6253,7 +6314,7 @@ dialog::backdrop{background:#11131842}
       const refreshModels = settingsReady || !modelSettings || status.mode !== state.status?.mode;
       state.status = status;
       if (!isAuthed()) {
-        reportDrafts.clear(); failedDrafts.clear(); revisionTargets.clear();
+        reportDrafts.clear(); failedDrafts.clear(); revisionTargets.clear(); projectChats.clear();
       }
       if (!isAuthed()) { closeStream(); state.liveJobs = []; }
       if (refreshModels && status.model_management && isAuthed()) await loadModels();
@@ -6266,7 +6327,7 @@ dialog::backdrop{background:#11131842}
         const saved = history.state.conversation;
         const row = state.tasks.find(r => r.id === saved || 'thread:' + r.thread_id === saved);
         if (row) { restoreProject(row); state.selectedId = row.id; ++state.sequence; restoredFocus = 'latest'; }
-        else rememberSelection(null);
+        else if (!String(saved).startsWith('draft:')) rememberSelection(null);
       }
       renderStatus(); renderTasks();
       if (!isAuthed() && logDialog.open) logDialog.close();
@@ -6321,21 +6382,22 @@ dialog::backdrop{background:#11131842}
       reqKind = 'comment';
     }
     const unique = uniqueToken();
+    const slot = draftSlot(), revision = revisionTargets.get(slot);
     if (!threadKey) {
       threadKey = 'web:' + unique;
       state.draftKey = threadKey;
+      rememberSelection('draft:' + threadKey);
     }
-    const slot = draftSlot(), revision = revisionTargets.get(slot);
     const payload = { source:'manual', external_id:'manual-' + unique, repository:state.status.repository, actor,
       kind:reqKind, thread_key:threadKey, text:revisionPrefix(revision) + taskText, addressed:true };
     revisionTargets.delete(slot);
     if (!$('task-flow').hidden && !$('task-flow').disabled && $('task-flow').value) {
       payload.agent_flow_id = $('task-flow').value;
-      flowDrafts.delete(draftSlot());
+      flowDrafts.delete(slot);
     }
     if (!$('task-provider').hidden && !$('task-provider').disabled && modelSettings?.per_task) {
       payload.executor_provider = $('task-provider').value;
-      providerDrafts.delete(draftSlot());
+      providerDrafts.delete(slot);
     }
     if (state.projectId) payload.project_id = state.projectId;
     const item = {
@@ -6348,10 +6410,11 @@ dialog::backdrop{background:#11131842}
     };
     state.pending.push(item);
     savePending();
-    drafts.delete(draftSlot());
+    drafts.delete(slot);
     error('submit-error', '');
     if ($('task-text').value.trim() === taskText) { $('task-text').value = ''; autoSizeComposer(); }
     $('submit-feedback').textContent = '已收到，正在处理…';
+    renderTasks();
     rerenderCurrent();
     controls();
     jumpToLatest();
