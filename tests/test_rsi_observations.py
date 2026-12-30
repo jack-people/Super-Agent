@@ -324,6 +324,31 @@ class ObservationTests(unittest.TestCase):
             compare("new", receipt, "other")
         self.assertEqual(self.app.rsi.dataset(self.cfg, "local-user"), dataset)
 
+    def test_regression_rejects_malformed_versions_and_receipts_without_side_effects(self):
+        self.finish_case(self.task(), "blocked", diagnostic_code="signed_zero", block_reason="evaluator_review_failed")
+        while observations.consume(self.store, self.cfg):
+            pass
+        rsi = self.app.rsi
+        before = rsi.dataset(self.cfg, "local-user")
+        row, = rsi.findings(self.cfg, "local-user")
+        ref = row["evidence"]["diagnostics"]["attempts"][0]["ref"]
+        receipt = dict(cause="signed_zero", attempt_ref=ref, baseline_reproduced=True,
+                       fix="fix01", tested_revision="revision02", evidence_ref="lab-output", result="passed")
+        for change in [dict(tested_revision="   "), dict(fix="\t"), dict(evidence_ref=" \n"),
+                       dict(evidence_ref=True), dict(tested_revision=123), dict(fix=["fix01"]),
+                       dict(evidence_ref={"id": 1}), dict(result=["passed"])]:
+            with self.subTest(change=change):
+                packet = dict(receipt, **change)
+                outcome = rsi.compare_regression(self.cfg, "local-user", "", attempt_ref=ref,
+                                                 fix=packet["fix"], current=packet["tested_revision"],
+                                                 regression=packet)
+                self.assertEqual(outcome, dict(assessment="insufficient", cause="signed_zero",
+                                              attempt_ref=ref, automatic_rollout=False))
+        self.assertEqual(before, rsi.dataset(self.cfg, "local-user"))
+        with self.store.tx(write=False) as db:
+            for table in ("rsi_grants", "rsi_task_link", "rsi_decisions"):
+                self.assertFalse(db.execute("SELECT 1 FROM " + table).fetchone())
+
     def test_cluster_threshold_scope_and_read_only_history(self):
         for _ in range(3):
             self.finish_case(self.task(), "blocked", diagnostic_code="signed_zero")

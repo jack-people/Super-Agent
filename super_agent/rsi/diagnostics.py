@@ -135,10 +135,20 @@ def compare(cause, *, revision, regression):
     Callers supply the reviewed fix revision and trusted test evidence, never task or model
     output. This diagnostic cannot issue a receipt or affect any authorization decision.
     """
-    if cause not in REASONS or cause == "unknown":
+    if not isinstance(cause, str) or cause not in REASONS or cause == "unknown":
         return "unknown"
-    if (not revision or not regression or regression.get("fix") != revision
-            or regression.get("cause") != cause or not regression.get("tested_revision")
-            or not regression.get("evidence_ref") or regression.get("baseline_reproduced") is not True):
+    if not isinstance(regression, dict):
         return "insufficient"
-    return {"passed": "fix_supported", "reproduced": "reproduced"}.get(regression.get("result"), "insufficient")
+    # Test for content without normalizing identifiers into a match.
+    fields = (revision, regression.get("fix"), regression.get("tested_revision"),
+              regression.get("evidence_ref"))
+    if (not all(isinstance(value, str) and value.strip() for value in fields)
+            or regression["fix"] != revision or regression.get("cause") != cause
+            or regression.get("baseline_reproduced") is not True):
+        return "insufficient"
+    result = regression.get("result")
+    if result == "passed":
+        return "fix_supported"
+    if result == "reproduced":
+        return "reproduced"
+    return "insufficient"

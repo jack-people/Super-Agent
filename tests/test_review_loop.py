@@ -83,6 +83,48 @@ class ReviewLoopTests(TestCase):
         self.assertIsNone(repair(record, dict(self.plan, requirements=[dict(text="preserve signed zero")])))
         gateway.complete_text.assert_not_called()
 
+    def test_direction_repair_and_diagnosis_reject_ambiguous_bindings_and_sign_contracts(self):
+        from super_agent.rsi.diagnostics import executor_signal
+
+        dot = "const dot = heading[0] * delta[0] + heading[1] * delta[1];"
+        product = ("const subject = {read: () => -0};\n"
+                   "const {result: dot} = {result: subject.read()};\n")
+        prelude = "const heading = [0,-1], delta = [-1,0];\n"
+        script = self.direction_probe
+
+        def shadowed(prefix):
+            record = script("dot", prefix=prefix)
+            record["test_code"] = record["test_code"].replace(
+                "assert.equal(dot, 0);", "function check(dot){assert.equal(dot, 0);}\ncheck(-0);")
+            return record
+
+        fake_import = script()
+        fake_import["test_code"] = fake_import["test_code"].replace("const assert", "// const assert")
+        gateway = Mock()
+        for text, record in [
+            ("方向点积即使等于零也必须逐位保留 IEEE 754 符号位", script(prefix=prelude)),
+            ("读取被测对象返回的结果并进行严格相等比较",
+             script("dot", prefix=prelude + "// " + dot + "\n" + product)),
+            ("接口返回值必须严格相等，禁止规范化返回数据",
+             shadowed(prelude + "function hint(heading, delta) {" + dot + " return dot;}\n")),
+            ("retain the sign bit", script()),
+            ("保留零值的符号", script()),
+            ("比较结果", fake_import),
+            ("比较结果", script("dot", prefix="/* " + dot + " */\n" + product)),
+            ("比较结果", script("dot", prefix="const example = '" + dot + "';\n" + product)),
+            ("比较结果", script("dot", prefix="if (ready) {" + dot + "}\n" + product)),
+            ("比较结果", shadowed(prelude + dot)),
+            ("比较结果", script("dot", prefix=dot + '"""\nother = """' + product)),
+            ("比较结果", script("dot", prefix=product + "// " + dot + "\n")),
+            ("比较结果", dict(script(), frozen=True)),
+        ]:
+            with self.subTest(text=text, code=record["test_code"]):
+                ac = dict(id="AC02", text=text)
+                plan = dict(requirements=[dict(text=text)], criteria=[ac])
+                self.assertIsNone(repair_probe(gateway, plan, ac, {}, record, ""))
+                self.assertIsNone(executor_signal(None, [], dict(plan=plan, checks=[record])))
+        gateway.complete_text.assert_not_called()
+
     @unittest.skipUnless(shutil.which("node"), "requires Node for JavaScript comparison semantics")
     def test_direction_signed_zero_all_pairs_and_action_table(self):
         import ast

@@ -25,25 +25,82 @@ _DOT = (r"(?P<a>heading|vector|delta|d)(?P<x>\[0\]|\.dx)\s*\*\s*"
 _TURN = r"\{\s*turn:\s*0,\s*reverse:\s*-1,\s*straight:\s*1\s*\}\[action\]"
 _ASSERT = re.compile(r"(?<![\w.])assert\.equal\(\s*(?P<expr>" + _DOT + r"|dot)\s*,\s*(?:0|" +
                      _TURN + r")\s*[,)]")
+_DEFINITION = re.compile(r"(?<![\w$.])const\s+dot\s*=\s*" + _DOT + r"\s*;")
+_SIGN_SENSITIVE = re.compile(
+    r"signed[ _-]?zero|(?:negative|positive) zero|sign of zero|[+−-]0\b|Object\.is|"
+    r"sign[ _-]*bits?|IEEE[ -]*754|bit[ -]?(?:wise|exact)|负零|正零|正负零|"
+    r"零值?(?:的)?(?:正负|符号)|符号位|逐位|按位",
+    re.I,
+)
+
+# Only recognize the small JS subset used by verifier fixtures. An ambiguous
+# slash, escape or template before the assertion disqualifies the correction.
+_JS_PART = re.compile(
+    r"""(?P<strict>(?<![\w$.])const\s+assert\s*=\s*require\((?P<q>['"])(?:node:)?assert/strict(?P=q)\))"""
+    r"""|(?P<comment>//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)"""
+    r'''|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"'''
+    r"""|\x60(?:[^\x60\\$]|\\.|[$](?!\{)|[$]\{[\w.]+\})*\x60"""
+    r"""|(?<==)\s*/(?![*/])(?:\\.|[^/\\\r\n])+/[a-z]*\s*;"""
+    r"""|(?P<unsupported>['"\x60/\\])""",
+    re.VERBOSE,
+)
+
+
+def _fixture_prefix(code, assertion):
+    """Find a standalone assertion in one literal, never across Python strings."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            continue
+        js = node.value
+        if assertion not in js:
+            continue
+        source = ast.get_source_segment(code, node)
+        if not source or source.lstrip("rRuU") not in ('"""' + js + '"""', "'''" + js + "'''"):
+            return None
+        pos = js.index(assertion)
+        strict = False
+        masked = list(js[:pos])
+        for part in _JS_PART.finditer(js):
+            if part.start() >= pos:
+                break
+            if part.end() > pos or part["unsupported"]:
+                return None
+            if part["strict"]:
+                strict = True
+                continue
+            fill = " " if part["comment"] else "~"
+            masked[part.start():part.end()] = fill * len(part[0])
+        prefix = "".join(masked).rstrip()
+        if strict and prefix.endswith((";", "{", "}")):
+            return prefix
+        return None
+    return None
 
 
 def direction_assertion(plan, criterion, record):
     code, output = record.get("test_code"), record.get("output")
-    if (not isinstance(code, str) or len(code) > _MAX_CODE or not isinstance(output, str)
+    if (plan.get("frozen") or criterion.get("frozen") or record.get("frozen")
+            or not isinstance(code, str) or len(code) > _MAX_CODE or not isinstance(output, str)
             or record.get("status") != "failed" or not str(record.get("profile")).startswith("functional_")
             or not re.search(r"ERR_ASSERTION[\s\S]*?actual:\s*-0,\s*expected:\s*0,\s*operator:\s*'strictEqual'", output)
-            or re.search(r"signed[ -]?zero|negative zero|sign of zero|[+-]0\b|Object\.is|负零|正零|零的符号|正负零",
-                         json.dumps([plan, criterion], ensure_ascii=False), re.I)
-            or not re.search(r"const assert\s*=\s*require\(['\x22](?:node:)?assert/strict['\x22]\)", code)):
+            or _SIGN_SENSITIVE.search(json.dumps([plan, criterion], ensure_ascii=False))):
         return None
     matches = list(_ASSERT.finditer(code))
     if len(matches) != 1:
         return None
     match, = matches
+    prefix = _fixture_prefix(code, match[0])
+    if prefix is None:
+        return None
     dot = match
     if match["expr"] == "dot":
-        definitions = list(re.finditer(r"\bconst dot\s*=\s*" + _DOT + r"\s*;", code))
-        if len(definitions) != 1 or definitions[0].end() > match.start():
+        # Adjacent statements exclude intervening scopes, rebinding and shadowing.
+        definitions = list(_DEFINITION.finditer(prefix))
+        if len(definitions) != 1 or definitions[0].end() != len(prefix):
             return None
         dot = definitions[0]
     if (dot["a"] == dot["b"] or "heading" not in (dot["a"], dot["b"])
