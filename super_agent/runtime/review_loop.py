@@ -2,7 +2,7 @@
 from collections import Counter
 
 from .acceptance import assess, excerpt, finish_review, judge_batch, judgement_problem
-from .probe_repair import repair_probe
+from .probe_repair import direction_assertion, repair_probe
 
 
 def _cleanup_failed(checks):
@@ -197,7 +197,7 @@ def _recover(items, records, plan, generator, previews, browser, cancelled, hist
             if (case and case["criterion"] != key) or (not case and record["profile"] != profile):
                 continue
             name = check_key(record)
-            if (not record.get("test_code") or attempts[name] >= 2 or record.get("coverage_gap")
+            if (record.get("frozen") or not record.get("test_code") or attempts[name] >= 2 or record.get("coverage_gap")
                     or record["status"] not in ("failed", "passed", "zero_tests", "all_skipped")):
                 continue
             if case and record["status"] == "passed" and any(
@@ -232,10 +232,12 @@ def complete_review(result, evidence, visible, previews, run, gateway, generator
     attempts = Counter("functional_" + h["id"] for h in history)
     result["judge_diagnostics"] = []
     trace = result["automation"] = dict(rounds=[], stop="", final_full=False)
-    active = bool(plan.get("requirements") and allowed)
+    active = bool(plan.get("requirements") and allowed and not plan.get("frozen"))
     previous, selected, stalled, last_passed = [], None, 0, None
     expanded = set()
-    stage = "initial"
+    # A manual recheck may already have repaired this precondition before entering the loop.
+    corrected = any(direction_assertion(plan, {}, h["previous"]) for h in history if h.get("previous"))
+    stage = "incremental" if corrected else "initial"
     try:
         while True:
             if cancelled():
@@ -258,6 +260,10 @@ def complete_review(result, evidence, visible, previews, run, gateway, generator
                 else:
                     records.extend(c for c in fresh if check_key(c) not in transient)
             checks = [*records, *_group_cases(plan, records)]
+            if any(c.get("snapshot_sha256") and c["snapshot_sha256"] != result["snapshot_sha256"] for c in checks):
+                result.update(status="unavailable", approved=False, reason="检查快照不一致，需要重新验证")
+                trace["stop"] = "snapshot_mismatch"
+                break
             for record in checks:
                 record.update(snapshot_sha256=result["snapshot_sha256"], version=plan["version"])
             result["checks"] = evidence["independent_checks"] = checks
@@ -276,7 +282,7 @@ def complete_review(result, evidence, visible, previews, run, gateway, generator
             if stage == "final":
                 trace["stop"] = "final_failed"
                 break
-            if not active or result["status"] == "rejected" or _cleanup_failed(checks) or any(
+            if (not active and not result["approved"]) or result["status"] == "rejected" or _cleanup_failed(checks) or any(
                     c["status"] in ("unsupported", "denied") for c in checks):
                 trace["stop"] = "product" if result["status"] == "rejected" else "blocked"
                 break
@@ -288,7 +294,9 @@ def complete_review(result, evidence, visible, previews, run, gateway, generator
                 required = Counter(map(check_key, records))
                 records = run(probes, None, dict(items=[]))
                 if Counter(map(check_key, records)) != required:
-                    records.append(dict(profile="coverage", status="error", output="最终检查集合发生变化"))
+                    result.update(status="unavailable", approved=False, reason="最终检查集合发生变化")
+                    trace["stop"] = "incomplete"
+                    break
                 continue
             passed = result["counts"]["passed"]
             if last_passed is not None:

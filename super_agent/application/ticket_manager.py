@@ -408,6 +408,13 @@ class TicketManager:
                         break
                     repeat += 1
                 evidence["repeat_count"] = repeat
+                if status in ("failed", "blocked", "rejected") and "rsi" in self.config.consumer_jobs:
+                    try:
+                        from ..rsi.diagnostics import settlement
+                        evidence["rsi"] = settlement(result_obj, error)
+                    except Exception:
+                        # Preserve the original settlement even if diagnostic data is malformed.
+                        pass
                 effective_at = stamp if evidence["effective"] else None
                 db.execute(
                     "UPDATE assignments SET status=?,ended_at=?,heartbeat_at=?,error=?,"

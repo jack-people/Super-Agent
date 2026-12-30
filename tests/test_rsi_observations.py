@@ -14,7 +14,7 @@ from uuid import uuid4
 from super_agent.bootstrap.application import Application
 from super_agent.config import Config
 from super_agent.infrastructure import capture, journal, journal_consumer
-from super_agent.rsi import incidents, observations, replay
+from super_agent.rsi import diagnostics, incidents, observations, planner, replay
 from super_agent.runtime.background_consumers import BackgroundConsumers
 from super_agent.runtime.model_worker import run_tool_loop
 
@@ -258,6 +258,113 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(results[0]["category"], "investigate_interruption")
         self.assertEqual(results[0]["route"], "investigate")
         self.assertEqual(self.store.task(task["id"])["task"]["status"], "running")
+
+    def finish_case(self, task, status, *, error="private", **meta):
+        self.app.engine.finish(task["id"], status, result=json.dumps(dict(meta, summary="private")),
+                               error=error, assignment_id=task["assignment_id"])
+
+    def test_nine_cases_eleven_attempts_preserve_terminal_and_secondary_causes(self):
+        error = self.task()
+        with journal.for_task(self.store, error["id"], error["assignment_id"]):
+            for _ in range(2):
+                capture.invoke("executor", lambda: "private")
+            with self.assertRaises(ValueError):
+                capture.invoke("executor", Mock(side_effect=ValueError("private")))
+        self.finish_case(error, "failed", diagnostic_code="model_error")
+        self.app.engine.retry(error["id"])
+        self.finish_case(self.app.engine.claim(worker_id="worker"), "failed",
+                         error="RuntimeError: context_resume_blocked[lease_held]: private")
+        base = self.task()
+        self.finish_case(base, "failed", error="UserError: workspace snapshot ownership mismatch (base_commit) for private")
+        self.app.engine.retry(base["id"])
+        self.finish_case(self.app.engine.claim(worker_id="worker"), "failed",
+                         error="RuntimeError: context_resume_blocked[takeover_disabled]")
+        for signal in ("missing_implementation", "startup_unsupported", "signed_zero", "signed_zero"):
+            self.finish_case(self.task(), "blocked", diagnostic_code=signal, block_reason="evaluator_review_failed")
+        for reason in ("EVIDENCE_STALE", "NOT_FINISHED"):
+            self.finish_case(self.task(), "blocked", diagnostic_scope_changed=reason == "EVIDENCE_STALE",
+                             block_reason="max_steps_exceeded" if reason == "NOT_FINISHED" else None,
+                             verification=dict(final_gate=dict(ok=False, reason_code=reason)))
+        last = self.task()
+        self.finish_case(last, "blocked")
+        with self.store.tx() as db:
+            db.execute("UPDATE assignments SET status='stale' WHERE id=?", (last["assignment_id"],))
+        while observations.consume(self.store, self.cfg):
+            pass
+        report = self.report()["diagnostics"]
+        self.assertEqual(report["outcomes"], {"blocked": 7, "failed": 2})
+        self.assertEqual(report["causes"]["stale"], 1)
+        dataset = self.app.rsi.dataset(self.cfg, "local-user")
+        self.assertFalse(dataset["independently_verified"] or dataset["automatic_rollout"])
+        self.assertEqual(len(dataset["cases"]), 9)
+        self.assertEqual(sum(len(c["attempts"]) for c in dataset["cases"]), 11)
+        self.assertNotIn("private", json.dumps(dataset))
+        self.assertNotIn(error["id"], json.dumps(dataset))
+        cases = {c["cause"]: c["attempts"] for c in dataset["cases"]}
+        self.assertEqual([a["recorded_worker_calls"] for a in cases["model_error"]], [3, 0])
+        self.assertEqual(cases["model_error"][1]["codes"], ["lease_held"])
+        self.assertEqual(cases["base_mismatch"][1]["codes"], ["takeover_disabled"])
+        self.assertEqual(cases["max_steps_exceeded"][0]["codes"], ["max_steps_exceeded", "NOT_FINISHED"])
+        self.assertEqual(cases["EVIDENCE_STALE"][0]["codes"], ["EVIDENCE_STALE", "scope_changed"])
+        self.assertEqual(self.app.rsi.dataset(self.cfg, "local-user"), dataset)
+        group, = [p for p in self.app.rsi.reflect(self.cfg, "local-user") if p.get("cause") == "signed_zero"]
+        self.assertEqual((group["independent_tasks"], group["route"]), (2, "insufficient"))
+        ref = group["histories"][0]["attempts"][0]["ref"]
+        receipt = dict(cause="signed_zero", attempt_ref=ref, fix="fix", tested_revision="new",
+                       evidence_ref="test-run", baseline_reproduced=True, result="reproduced")
+
+        def compare(current, source, project=""):
+            return self.app.rsi.compare_regression(self.cfg, "local-user", project, attempt_ref=ref,
+                                                   fix="fix", current=current, regression=source)
+
+        self.assertEqual(compare("old", receipt)["assessment"], "insufficient")
+        self.assertEqual(compare("new", dict(receipt, attempt_ref="other"))["assessment"], "insufficient")
+        self.assertEqual(compare("new", receipt)["assessment"], "reproduced")
+        with self.assertRaisesRegex(ValueError, "未找到"):
+            compare("new", receipt, "other")
+        self.assertEqual(self.app.rsi.dataset(self.cfg, "local-user"), dataset)
+
+    def test_cluster_threshold_scope_and_read_only_history(self):
+        for _ in range(3):
+            self.finish_case(self.task(), "blocked", diagnostic_code="signed_zero")
+        observations.consume(self.store, self.cfg)
+        a, b, c = self.app.rsi.findings(self.cfg, "local-user")
+        a, b, c = dict(a, work_id="one"), dict(b, work_id="one"), dict(c, work_id="two")
+        groups = planner.propose([a]*10 + [b, dict(c, project="other"), dict(c, actor="other"),
+                                         dict(c, evidence=dict(c["evidence"], binding=99))])
+        self.assertEqual(sorted(g["independent_tasks"] for g in groups), [1, 1, 1, 2])
+        self.assertTrue(all(g["route"] == "insufficient" for g in groups))
+        proposal, = planner.propose([a, b, c])
+        self.assertEqual((proposal["route"], proposal["independent_work_items"]), ("investigate", 2))
+        self.assertFalse(proposal["automatic_rollout"])
+        self.assertFalse(self.app.rsi.dataset(replace(self.cfg, allowed_actors=("new",)), "local-user")["cases"])
+        with self.store.tx() as db:
+            db.execute("UPDATE rsi_findings SET observed_at='2000-01-01' WHERE repository=?", (self.cfg.repository,))
+            self.assertFalse(db.execute("SELECT 1 FROM rsi_grants").fetchone())
+        self.assertFalse(self.app.rsi.dataset(self.cfg, "local-user")["cases"])
+        self.assertEqual(self.report()["diagnostics"]["causes"], {"signed_zero": 3})
+
+    def test_bad_metadata_and_untrusted_body_cannot_change_outcome(self):
+        for obj in (dict(verification=1), dict(diagnostic_code="private"), dict(verification=dict(final_gate=[]))):
+            self.finish_case(self.task(), "failed", error="private context_resume_blocked[lease_held]", **obj)
+        observations.consume(self.store, self.cfg)
+        dataset = self.app.rsi.dataset(self.cfg, "local-user")
+        self.assertEqual([c["cause"] for c in dataset["cases"]], ["unknown"]*3)
+        self.assertNotIn("private", json.dumps(dataset))
+
+    def test_structured_startup_and_offline_regression(self):
+        for profile, status, expected in (("implementation", "failed", "missing_implementation"),
+                                          ("browser_start", "unsupported", "startup_unsupported"),
+                                          ("browser_start", "failed", "startup_failed"),
+                                          ("python_compile", "passed", None)):
+            self.assertEqual(diagnostics.executor_signal(None, [dict(profile=profile, status=status)], None), expected)
+        evidence = dict(cause="signed_zero", baseline_reproduced=True, tested_revision="current",
+                        evidence_ref="test-run", fix="fix", result="passed")
+        for revision, receipt, expected in [
+                ("", evidence, "insufficient"), ("fix", None, "insufficient"),
+                ("fix", dict(evidence, cause="other"), "insufficient"),
+                ("fix", evidence, "fix_supported"), ("fix", dict(evidence, result="reproduced"), "reproduced")]:
+            self.assertEqual(diagnostics.compare("signed_zero", revision=revision, regression=receipt), expected)
 
     def test_repeated_failures_cluster_by_independent_task(self):
         for _ in range(3):

@@ -2288,6 +2288,16 @@ class DirectModelExecutor(OpenSandboxExecutor):
         if review and review.get("items"):
             from .acceptance import review_summary
             extra_meta["review_summary"] = review_summary(review)
+        if "rsi" in self.config.consumer_jobs and (loop_error or completion_error):
+            try:
+                from ..rsi.diagnostics import executor_signal
+                extra_meta["diagnostic_code"] = executor_signal(loop_error, basic if review else (), review)
+                if (delivery_gate and delivery_gate.get("reason_code") == "EVIDENCE_STALE"
+                        and delivery_gate.get("path")):
+                    extra_meta["diagnostic_scope_changed"] = True
+            except Exception:
+                # Optional telemetry must not change the execution result.
+                pass
         if returncode == 0:
             self._maybe_capture_snapshot(task, repo_worktree, git_changes, report, extra_meta,
                                          include_unchanged=True)

@@ -1,15 +1,18 @@
 """Independent verification recovery on sealed files, using deterministic fake sandbox replies."""
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
+import unittest
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from super_agent.config import Config
-from super_agent.runtime.delivery_review import _PROBE_ARGV, _run, review_delivery
+from super_agent.runtime.delivery_review import _PROBE_ARGV, _checks, _run, review_delivery
 from super_agent.runtime.review_loop import should_revise
+from super_agent.runtime.probe_repair import repair_probe
 from super_agent.runtime.worker_checks import basic_checks
 
 
@@ -53,6 +56,143 @@ class ReviewLoopTests(TestCase):
             return review_delivery(self.config, {"text": "goal"}, dict(changed_files=list(self.files), diff_preview=""),
                                    [], "", files=self.files, baseline={}, permissions=self.permissions,
                                    client=self.client, cancelled=cancelled, plan=self.plan, revision=revision)
+
+    @staticmethod
+    def direction_probe(expr="heading[0] * delta[0] + heading[1] * delta[1]", expected="0", prefix=""):
+        script = "const assert = require('node:assert/strict');\n" + prefix + f"assert.equal({expr}, {expected});"
+        return dict(test_code=CODE + 'script = """' + script + '"""\n', profile="functional_AC02",
+                    status="failed", output="AssertionError [ERR_ASSERTION]: actual: -0, "
+                                            "expected: 0, operator: 'strictEqual'")
+
+    def test_direction_repair_requires_specific_evidence_and_preserves_signed_semantics(self):
+        gateway = Mock()
+        record = self.direction_probe()
+
+        def repair(r, p=self.plan):
+            return repair_probe(gateway, p, p["criteria"][1], {}, r, "")
+
+        fixed, reason = repair(record)
+        self.assertIn("点积", reason)
+        self.assertIn("=== 0", fixed)
+        from super_agent.rsi.diagnostics import executor_signal
+        self.assertEqual(executor_signal(None, [], dict(plan=self.plan, checks=[record])), "signed_zero")
+        for change in [dict(frozen=True), dict(profile="case_evidence"), dict(status="passed"),
+                       dict(output="AssertionError [ERR_ASSERTION]: actual: -0, expected: 0"),
+                       dict(test_code=self.direction_probe("account.balance")["test_code"])]:
+            self.assertIsNone(repair(dict(record, **change)))
+        self.assertIsNone(repair(record, dict(self.plan, requirements=[dict(text="preserve signed zero")])))
+        gateway.complete_text.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node for JavaScript comparison semantics")
+    def test_direction_signed_zero_all_pairs_and_action_table(self):
+        import ast
+        for expression, expected, prefix in [
+            ("heading[0] * delta[0] + heading[1] * delta[1]", "0", ""),
+            ("heading.dx * delta.dx + heading.dy * delta.dy", "0", ""),
+            ("dot", "{ turn: 0, reverse: -1, straight: 1 }[action]",
+             "const dot = delta[0] * heading[0] + delta[1] * heading[1];"),
+        ]:
+            record = self.direction_probe(expression, expected, prefix)
+            fixed, _ = repair_probe(Mock(), self.plan, self.plan["criteria"][1], {}, record, "")
+            js = ast.literal_eval(ast.parse(fixed).body[-1].value)
+            check = js.split(";", 1)[1]
+            if expression == "dot":
+                assertion = check.split(";", 1)[1]
+                subprocess.run(["node", "-e", "const assert = require('node:assert/strict');"
+                                "function compare(dot, action='turn') {" + assertion + "}"
+                                "compare(-0); compare(0); compare(-1,'reverse'); compare(1,'straight');"
+                                "for (const bad of ['0', NaN, Infinity, 0.01]) assert.throws(()=>compare(bad));"],
+                               check=True, timeout=8, capture_output=True)
+            subprocess.run(["node", "-e", """
+const assert = require('node:assert/strict');
+const axes = [[0,1],[1,0],[-1,0],[0,-1]];
+function step(heading, delta, action) {
+  for(const v of [heading,delta]) {v.dx=v[0]; v.dy=v[1];}
+""" + check + """
+}
+for (const h of axes) for (const d of axes) {
+  if (Math.abs(h[0]) !== Math.abs(d[0])) step(h,d,'turn');
+  else assert.throws(()=>step(h,d,'turn'), {code:'ERR_ASSERTION'});
+}
+for (const bad of [NaN, Infinity, 0.01]) assert.throws(()=>step([bad,0],[1,0],'turn'));
+"""], check=True, timeout=8, capture_output=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node for the postcondition fixtures")
+    def test_repaired_precondition_still_detects_behavior_regressions(self):
+        import ast
+        record = self.direction_probe()
+        fixed, _ = repair_probe(Mock(), self.plan, self.plan["criteria"][1], {}, record, "")
+        check = ast.literal_eval(ast.parse(fixed).body[-1].value)
+        subprocess.run(["node", "-e", """
+const heading = [0,-1], delta = [-1,0];
+""" + check + """
+function scenario(bug) {
+  let x = 3, y = 1, dx = 0, dy = -1, stopped = false, message = '';
+  let size = 398, food = 2;
+  function key(nx,ny) {
+    if (bug === 'ignore' || (bug !== 'reverse' && nx === -dx && ny === -dy)) return;
+    dx = nx; dy = ny;
+  }
+  function tick(body = []) {
+    if (stopped && bug !== 'move') return;
+    if (x+dx < 0 || body.includes(x+dx)) {
+      stopped = true; message = 'ended'; return;
+    }
+    x += dx; y += dy;
+    if (x === food) { size++; food = size === 400 && bug !== 'food' ? null : x-1; }
+  }
+  key(...delta); tick();
+  assert.deepEqual([x,y,size],[2,1,399]);
+  key(1,0); tick();
+  assert.deepEqual([x,y,size,food],[1,1,400,null]);
+  const selfHit = bug === 'self' || bug === 'move';
+  if (!selfHit) tick();
+  const last = x;
+  tick(selfHit ? [0] : []);
+  assert.equal(message,'ended');
+  tick(); tick();
+  assert.equal(x,last);
+}
+scenario('wall'); scenario('self');
+for (const bug of ['ignore','reverse','food','move']) {
+  assert.throws(() => scenario(bug), {code:'ERR_ASSERTION'});
+}
+"""], check=True, timeout=8, capture_output=True)
+
+    def test_direction_repair_must_repeat_actions_and_finish_full_review(self):
+        probe = self.direction_probe()
+        failed = dict(FAIL, stderr=probe["output"])
+        replies = [dict(code=CODE), dict(code=probe["test_code"]),
+                   dict(items=[verdict(1), verdict(2, "test_script")]), dict(items=[verdict(2)])]
+        for last in (PASS, failed):
+            with self.subTest(regression=last is failed):
+                extra = [] if last is PASS else [dict(items=[verdict(2, "test_script")])]
+                result = self.review(replies + extra, [PASS, failed, PASS, PASS, last])
+                self.assertEqual(result["approved"], last is PASS)
+                self.assertEqual(result["automation"]["rounds"][-1]["executed"],
+                                 ["functional_AC01", "functional_AC02"])
+                self.assertEqual(len(result["probe_repairs"]), 1)
+                self.assertEqual(self.client.upload_files.call_args_list[2].args[1],
+                                 self.client.upload_files.call_args_list[4].args[1])
+
+    def test_direction_replay_rejects_dropped_check_or_different_snapshot(self):
+        probe = self.direction_probe()
+        for stop in ("incomplete", "snapshot_mismatch"):
+            def mutate(*args, **kwargs):
+                rows = _checks(*args, **kwargs)
+                if kwargs.get("probes") and not kwargs.get("only"):
+                    if stop == "incomplete":
+                        rows.pop()
+                    else:
+                        rows[0]["snapshot_sha256"] = "different"
+                return rows
+
+            with patch("super_agent.runtime.delivery_review._checks", side_effect=mutate):
+                result = self.review([dict(code=CODE), dict(code=probe["test_code"]),
+                                      dict(items=[verdict(1), verdict(2, "uncertain")]), dict(items=[verdict(2)])],
+                                     [PASS, dict(FAIL, stderr=probe["output"]), PASS, PASS, PASS])
+                self.assertFalse(result["approved"])
+                self.assertEqual(result["automation"]["stop"], stop)
 
     def test_repair_only_failure_then_full_replay_no_repeated_model_calls(self):
         responses = [dict(code=CODE), dict(code=CODE), dict(items=[verdict(1), verdict(2, "test_script")]),

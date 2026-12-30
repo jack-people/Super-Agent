@@ -133,6 +133,8 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False, br
             "comparison, preserving every relevant field. For different settings use a distinguishing input "
             "or observe the actual decision process. Different settings can yield identical results on "
             "one input. Check each intended legal action against the current state and applicable rules. "
+            "For fixture geometry compare finite numeric dot products to zero using === 0. "
+            "Node strict assertions distinguish -0 and 0. Preserve sign-sensitive product requirements. "
             "For engine tests require the real module. jsdom does not implement browser layout. "
             "For coordinate-based events give the target a nonzero bounding rectangle from its viewBox "
             "in jsdom, so the actual handler and the test use the same geometry. Never override game logic. "

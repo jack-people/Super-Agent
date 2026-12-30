@@ -5,7 +5,7 @@ from ..application.projects import verify_project_binding
 from ..infrastructure import consumer_leases, journal_consumer
 from ..infrastructure.execution_lease import database_ms
 from ..infrastructure.rsi_store import encode
-from . import incidents
+from . import diagnostics, incidents
 
 OUTCOMES = {"failed", "cancelled", "queued", "blocked", "accepted", "ready_for_review",
             "rejected", "paused", "interrupted", "succeeded"}
@@ -64,6 +64,8 @@ def _refresh(db, task, when, now):
     evidence = {"refs": [r["event_id"] for r in rows], "signals": sorted(signals), "attempts": task["attempt"],
                 "incidents": issues, "coverage": coverage, "binding": task["binding_version"],
                 "first_pass": status == "accepted" and task["attempt"] == 1}
+    if status in diagnostics.FAILURES:
+        evidence["diagnostics"] = diagnostics.history(db, task)
     db.execute("INSERT INTO rsi_findings VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(repository,project,task_id) "
                "DO UPDATE SET category=excluded.category,outcome=excluded.outcome,evidence=excluded.evidence,"
                "observed_at=excluded.observed_at",
@@ -128,14 +130,19 @@ def findings(store, config, actor, project=""):
     """Restrict retrieval to an individual principal and exactly one source project."""
     with store.tx(write=False) as db:
         since = consumer_leases.shift(consumer_leases.clock(db), -7 * 86400)
-        rows = db.execute("SELECT * FROM rsi_findings WHERE repository=? AND project=? AND actor=? "
-                          "AND observed_at>=? ORDER BY observed_at DESC LIMIT 100",
+        rows = db.execute("SELECT f.*,w.work_id FROM rsi_findings f LEFT JOIN work_tickets w ON w.ticket_id=f.task_id "
+                          "WHERE f.repository=? AND f.project=? AND f.actor=? AND f.observed_at>=? "
+                          "AND NOT EXISTS (SELECT 1 FROM rsi_task_link l WHERE l.task_id=f.task_id) "
+                          "ORDER BY f.observed_at DESC,f.task_id LIMIT 100",
                           (config.repository, project, actor, since)).fetchall()
         result = []
         for row in rows:
             task = db.execute("SELECT " + TASK_FIELDS + " FROM tasks t WHERE id=?", (row["task_id"],)).fetchone()
             facts = json.loads(row["evidence"])
             if (accessible(db, config, task) and task["actor"] == actor and (task["project_id"] or "") == project
-                    and task["binding_version"] == facts["binding"]):
+                    and task["binding_version"] == facts["binding"] and task["status"] == row["outcome"]):
+                if row["outcome"] in diagnostics.FAILURES:
+                    # Re-project through the allowlist, including late metadata and legacy v2 rows.
+                    facts["diagnostics"] = diagnostics.history(db, task)
                 result.append(dict(dict(row), evidence=facts))
         return result

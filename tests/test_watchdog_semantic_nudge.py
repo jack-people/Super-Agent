@@ -6,10 +6,11 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from super_agent.config import Config
 from super_agent.core import Application
+from super_agent.infrastructure import capture, journal
 from super_agent.ports.models import SlowPathDecision
 from super_agent.runtime.model_worker import _format_log_line
 from super_agent.watchdog.service import Watchdog, detect_semantic_soft_loop
@@ -280,6 +281,77 @@ class WatchdogSemanticNudgeTests(unittest.TestCase):
             finally:
                 app.close()
 
+    @staticmethod
+    def _action(app, aid):
+        with app.store.tx(write=False) as db:
+            record, = db.execute(
+                "SELECT b.body FROM interaction_events e JOIN interaction_contents c "
+                "ON c.interaction_id=e.interaction_id JOIN interaction_bodies b ON b.content_ref=c.content_ref "
+                "WHERE e.kind='watchdog.action' AND e.assignment_id=?", (aid,)).fetchall()
+        return json.loads(record["body"])
+
+    def test_managed_expiry_does_not_imply_worker_death_or_replay_late_receipt(self):
+        app, aid, ws = self._claim(watchdog_semantic_enabled=False)
+        with app.store.tx() as db:
+            db.execute("UPDATE assignments SET lease_until_ms=1,executor_type='opensandbox' WHERE id=?", (aid,))
+            db.execute("UPDATE tasks SET workspace=? WHERE id=?", (str(ws), ws.parent.name))
+        with journal.for_task(app.store, ws.parent.name, aid):
+            call = capture.Tool("write_file", {})
+            call.start("test")
+        with patch.object(app.watchdog, "_worker_liveness", side_effect=AssertionError):
+            self.assertEqual(app.watchdog.inspect_once()[0]["action"], "ESCALATE")
+        diag = self._action(app, aid)["diagnostics"]
+        self.assertEqual((diag["managed"], diag["timeout"], diag["liveness_source"]), (True, "lease", "lease"))
+        self.assertIsNone(diag["worker_alive"])
+        self.assertEqual(diag["effect_receipt"], "unknown")
+        call.finish({"ok": True})
+        self.assertFalse(app.watchdog.inspect_once())
+        self.assertEqual(self._action(app, aid)["diagnostics"], diag)
+        with app.store.tx(write=False) as db:
+            self.assertEqual([r["kind"] for r in db.execute(
+                "SELECT kind FROM interaction_events WHERE assignment_id=? "
+                "AND kind IN ('tool.started','tool.succeeded') ORDER BY kind", (aid,))],
+                ["tool.started", "tool.succeeded"])
+
+    def test_diagnostic_and_node_probe_failure_preserve_existing_recovery(self):
+        for fail in (True, False):
+            app, aid, _ = self._claim(watchdog_semantic_enabled=False)
+            with app.store.tx() as db:
+                db.execute("UPDATE assignments SET heartbeat_at='2001-01-01',progress_at='unknown' WHERE id=?", (aid,))
+            from super_agent.watchdog import service
+            with patch.object(app.store, "is_worker_node_alive", side_effect=OSError) as probe, \
+                    patch.object(service, "_action_diagnostics", wraps=service._action_diagnostics,
+                                 side_effect=ValueError if fail else None):
+                self.assertEqual(app.watchdog.inspect_once()[0]["action"], "RECOVER")
+                self.assertFalse(app.watchdog.inspect_once())
+                probe.assert_called_once()
+            action = self._action(app, aid)
+            if fail:
+                self.assertNotIn("diagnostics", action)
+            else:
+                self.assertEqual(action["diagnostics"]["liveness_source"], "probe_error")
+                self.assertIsNone(action["diagnostics"]["worker_alive"])
+                self.assertIsNone(action["diagnostics"]["heartbeat_age_ms"])
+
+
+    def test_pause_cancel_and_live_stall_keep_distinct_dispositions(self):
+        old = "2001-01-01T00:00:00+00:00"
+        for status, cancel, expected, action in (("pausing", 0, "paused", "ESCALATE"),
+                                                  ("running", 1, "cancelled", "ESCALATE"),
+                                                  ("running", 0, "blocked", "ESCALATE_STALL")):
+            app, aid, ws = self._claim(watchdog_semantic_enabled=False, progress_timeout=1, watchdog_max_nudges=0)
+            with app.store.tx() as db:
+                db.execute("UPDATE tasks SET status=?,cancel_requested=? WHERE id=?", (status, cancel, ws.parent.name))
+                db.execute("UPDATE assignments SET progress_at=?,effective_progress_at=? WHERE id=?", (old, old, aid))
+                if action == "ESCALATE":
+                    db.execute("UPDATE assignments SET heartbeat_at=? WHERE id=?", (old, aid))
+            self.assertEqual(app.watchdog.inspect_once()[0]["action"], action)
+            self.assertFalse(app.watchdog.inspect_once())
+            event = self._action(app, aid)
+            self.assertEqual(event["task_status"], expected)
+            if action == "ESCALATE_STALL":
+                self.assertIsNone(event["diagnostics"]["timeout"])
+
     def test_remote_worker_node_lease_prevents_duplicate_recover_in_control_plane(self):
         with TemporaryDirectory(prefix="sa-wd-lease-") as tmp:
             root = Path(tmp)
@@ -301,6 +373,12 @@ class WatchdogSemanticNudgeTests(unittest.TestCase):
                 a1 = app.watchdog.inspect_once()
                 self.assertEqual(a1[0]["action"], "ESCALATE")
                 self.assertEqual(app.store.task(task_id)["task"]["status"], "blocked")
+                self.assertFalse(app.watchdog.inspect_once())
+                diag = self._action(app, claimed["assignment_id"])["diagnostics"]
+                self.assertEqual((diag["timeout"], diag["worker_alive"], diag["liveness_source"]),
+                                 ("heartbeat", True, "node"))
+                self.assertGreaterEqual(diag["heartbeat_age_ms"], 29000)
+                self.assertFalse(diag["managed"])
 
                 # Second case: remote worker stops cleanly -> assignment heartbeat expires -> RECOVER requeues safely
                 created2 = app.engine.receive(self._event("lease-2", "web:lease-2"))

@@ -9,7 +9,7 @@ import sqlite3
 
 from ..config import Config
 from ..infrastructure.consumer_leases import clock
-from . import incidents
+from . import diagnostics, incidents
 from .observations import TASK_FIELDS, accessible
 
 
@@ -50,12 +50,16 @@ def summary(db, config, actor, project=""):
                        (config.repository, actor, project)).fetchall()
     now = clock(db)
     coverage, reasons = Counter(tasks=0), Counter()
+    outcomes, causes = Counter(), Counter()
     counts = Counter({key: 0 for key in (incidents.INTERRUPTION, incidents.DUPLICATE, incidents.LOOP)})
     for task in tasks[:100]:
         if not accessible(db, config, task):
             continue
         issues, metrics = incidents.analyze(db, task, now)
         coverage["tasks"] += 1
+        if task["status"] in diagnostics.FAILURES:
+            outcomes[task["status"]] += 1
+            causes[diagnostics.history(db, task)["cause"]] += 1
         coverage.update(metrics)
         coverage["unassigned_calls"] += db.execute(
             "SELECT count(*) AS n FROM interaction_events e JOIN tool_calls c ON c.interaction_id=e.interaction_id "
@@ -66,7 +70,8 @@ def summary(db, config, actor, project=""):
         for issue in issues.values():
             reasons.update(issue["reasons"])
     return dict(schema=version, as_of=now, task_limit_reached=len(tasks) > 100, coverage=dict(coverage),
-                flagged_tasks=dict(counts), reason_tasks=dict(reasons))
+                flagged_tasks=dict(counts), reason_tasks=dict(reasons),
+                diagnostics=dict(version=diagnostics.VERSION, outcomes=dict(outcomes), causes=dict(causes)))
 
 
 def main():

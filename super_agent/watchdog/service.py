@@ -24,6 +24,29 @@ _VOLATILE_SIG_RE = re.compile(
 )
 
 
+def _action_diagnostics(current, task, db_ms, source, alive, expired):
+    """Describe only observations already available at the decision point."""
+    def age(value):
+        try:
+            instant = datetime.fromisoformat(value)
+            if instant.tzinfo is None:
+                return None
+            delta = db_ms - round(instant.timestamp() * 1000)
+            return delta if delta >= 0 else None
+        except (OverflowError, OSError, ValueError, TypeError):
+            return None
+
+    managed = current.get("lease_until_ms") is not None
+    stage = task.get("checkpoint_stage")
+    return dict(version=1, managed=managed, timeout=("lease" if managed else "heartbeat") if expired else None,
+                heartbeat_age_ms=age(current.get("heartbeat_at")),
+                progress_age_ms=age(current.get("effective_progress_at") or current.get("progress_at")),
+                liveness_source=source, worker_alive=alive if source in ("thread", "node") else None,
+                checkpoint_stage=stage if type(stage) is int and stage >= 0 else None,
+                effect_receipt="unknown")
+
+
+
 def normalize_error_signature(error_text: str | None) -> str:
     """Collapse volatile timestamps, PIDs, and hex IDs to compare root failure signatures."""
     if not error_text:
@@ -241,15 +264,15 @@ class Watchdog:
             return Path(self.workers.directory) / assignment["ticket_id"] / f"attempt-{assignment['attempt_no']}"
         return None
 
-    def _is_worker_alive(self, worker_id: str, heartbeat_cutoff: str) -> bool:
+    def _worker_liveness(self, worker_id: str, heartbeat_cutoff: str) -> tuple[bool, str]:
         if self.workers and self.workers.worker_alive(worker_id):
-            return True
+            return True, "thread"
         if hasattr(self.store, "is_worker_node_alive"):
             try:
-                return bool(self.store.is_worker_node_alive(worker_id, heartbeat_cutoff))
+                return bool(self.store.is_worker_node_alive(worker_id, heartbeat_cutoff)), "node"
             except Exception:
-                return False
-        return False
+                return False, "probe_error"
+        return False, "unavailable"
 
     @staticmethod
     def _assignment_failure_category(assignment: dict) -> str:
@@ -451,7 +474,8 @@ class Watchdog:
                 continue
 
             # A node pulse or live local thread cannot extend a dispatch.
-            worker_alive = not is_hb_stale if managed else self._is_worker_alive(assignment["worker_id"], heartbeat_cutoff)
+            worker_alive, source = ((not is_hb_stale, "lease") if managed else
+                                    self._worker_liveness(assignment["worker_id"], heartbeat_cutoff))
             # Include output produced while the semantic gateway was thinking.
             # Keep all filesystem reads outside the database transaction.
             if live_logs and llm_diag:
@@ -684,9 +708,14 @@ class Watchdog:
                     public_reason = redact_sensitive_text(str(task_err or assignment_err or ""), max_chars=240)
                     dedupe_token = normalize_error_signature(f"{failure_category}:{assignment_err}")[:120]
                     outbound = uuid.uuid4().hex
-                    decision_event, _ = scope.event(db, "watchdog.action", outbound,
-                                                    {"action": action, "reason": public_reason,
-                                                     "task_status": task_status})
+                    event = {"action": action, "reason": public_reason, "task_status": task_status}
+                    try:
+                        event["diagnostics"] = _action_diagnostics(
+                            cur_dict, dict(task), assignment.get("db_ms"), source, worker_alive, is_hb_stale)
+                    except Exception:
+                        # Recording optional evidence cannot veto the already selected recovery.
+                        pass
+                    decision_event, _ = scope.event(db, "watchdog.action", outbound, event)
                     scope.event(db, "outbox.queued", outbound, parent=decision_event)
                     db.execute(
                         "INSERT INTO outbox(id,topic,aggregate_id,payload,status,created_at) VALUES(?,?,?,?,?,?)",

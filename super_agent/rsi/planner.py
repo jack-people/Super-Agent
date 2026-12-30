@@ -28,21 +28,32 @@ INVESTIGATIONS = {
 
 
 def propose(rows, *, session=None):
-    groups = defaultdict(list)
+    groups = defaultdict(dict)
     for row in rows:
         categories = row["evidence"].get("incidents") or [row["category"]]
+        scope = (row.get("repository"), row.get("project"), row.get("actor"), row["evidence"].get("binding"))
         for category in categories:
-            groups[category].append(row)
+            detail = row["evidence"].get("diagnostics", {}) if category == "investigate_failure" else {}
+            groups[category, scope, detail.get("stage", "unknown"), detail.get("cause", "unknown")][row["task_id"]] = row
     proposals = []
-    for category, group in sorted(groups.items()):
-        count = len({r["task_id"] for r in group})
+    for (category, _, stage, cause), by_task in sorted(groups.items(), key=lambda pair: str(pair[0])):
+        group = list(by_task.values())
+        count = len(group)
         if category in ("control", "await_outcome"):
             continue
         facts = dict(category=category, independent_tasks=count,
+                     independent_work_items=len({r["work_id"] for r in group if r.get("work_id")}),
+                     unknown_work_items=sum(not r.get("work_id") for r in group),
                      signals=sorted({k for r in group for k in r["evidence"]["signals"]}))
+        if category == "investigate_failure":
+            facts.update(stage=stage, cause=cause)
         route = "investigate" if count >= 3 or category in (INTERRUPTION, DUPLICATE) else "insufficient"
         result = dict(facts, route=route, evidence=[r["evidence"]["refs"] for r in group],
                       impact=assess(), automatic_rollout=False)
+        if category == "investigate_failure":
+            from .diagnostics import REASONS
+            result.update(investigation=REASONS[cause][1],
+                          histories=[r["evidence"].get("diagnostics", {}) for r in group])
         if category in INVESTIGATIONS:
             path, check, tests = INVESTIGATIONS[category]
             incidents = [r["evidence"].get("incidents", {}).get(category) for r in group]

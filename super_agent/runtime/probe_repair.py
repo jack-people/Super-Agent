@@ -17,8 +17,61 @@ def _shape(code):
     return tests, len(re.findall(r"\bassert\w*", code))
 
 
+# Limit this correction to a verifier fixture's two-component heading test.
+# Never normalize a value produced by the subject or change a product assertion.
+_DOT = (r"(?P<a>heading|vector|delta|d)(?P<x>\[0\]|\.dx)\s*\*\s*"
+        r"(?P<b>heading|vector|delta|d)(?P=x)\s*\+\s*"
+        r"(?P=a)(?P<y>\[1\]|\.dy)\s*\*\s*(?P=b)(?P=y)")
+_TURN = r"\{\s*turn:\s*0,\s*reverse:\s*-1,\s*straight:\s*1\s*\}\[action\]"
+_ASSERT = re.compile(r"(?<![\w.])assert\.equal\(\s*(?P<expr>" + _DOT + r"|dot)\s*,\s*(?:0|" +
+                     _TURN + r")\s*[,)]")
+
+
+def direction_assertion(plan, criterion, record):
+    code, output = record.get("test_code"), record.get("output")
+    if (not isinstance(code, str) or len(code) > _MAX_CODE or not isinstance(output, str)
+            or record.get("status") != "failed" or not str(record.get("profile")).startswith("functional_")
+            or not re.search(r"ERR_ASSERTION[\s\S]*?actual:\s*-0,\s*expected:\s*0,\s*operator:\s*'strictEqual'", output)
+            or re.search(r"signed[ -]?zero|negative zero|sign of zero|[+-]0\b|Object\.is|负零|正零|零的符号|正负零",
+                         json.dumps([plan, criterion], ensure_ascii=False), re.I)
+            or not re.search(r"const assert\s*=\s*require\(['\x22](?:node:)?assert/strict['\x22]\)", code)):
+        return None
+    matches = list(_ASSERT.finditer(code))
+    if len(matches) != 1:
+        return None
+    match, = matches
+    dot = match
+    if match["expr"] == "dot":
+        definitions = list(re.finditer(r"\bconst dot\s*=\s*" + _DOT + r"\s*;", code))
+        if len(definitions) != 1 or definitions[0].end() > match.start():
+            return None
+        dot = definitions[0]
+    if (dot["a"] == dot["b"] or "heading" not in (dot["a"], dot["b"])
+            or (dot["x"], dot["y"]) not in (("[0]", "[1]"), (".dx", ".dy"))):
+        return None
+    return match
+
+
+def _direction_fix(plan, criterion, record):
+    match = direction_assertion(plan, criterion, record)
+    if not match:
+        return None
+    code = record["test_code"]
+    # Evaluate once, preserve non-zero values, NaN and types, keep the strict assertion.
+    start, end = match.span("expr")
+    revised = code[:start] + "((n) => n === 0 ? 0 : n)(" + match["expr"] + ")" + code[end:]
+    if len(revised) > _MAX_CODE or _shape(code) != _shape(revised):
+        return None
+    compile(revised, "<verifier>", "exec")
+    return revised, "方向点积的正负零等价，仅规范化探针前置条件，保留严格断言与后续交互。"
+
+
 def repair_probe(gateway, plan, criterion, previews, record, history):
     """Only accept small, unambiguous replacements within one generated unittest."""
+    if record.get("frozen") or plan.get("frozen"):
+        return None
+    if re.search(r"actual:\s*-0,|\+ -0\s+- 0", record.get("output") or ""):
+        return _direction_fix(plan, criterion, record)
     prompt = (
         "Independently diagnose this verifier test against its approved criterion. A test can exit "
         "successfully but omit a required interaction. In that case keep all existing assertions "

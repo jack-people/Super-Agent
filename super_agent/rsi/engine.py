@@ -19,6 +19,26 @@ class RSIEngine:
         from .planner import propose
         return propose(self.findings(config, actor, project), session=session)
 
+    def dataset(self, config, actor, project=""):
+        from .diagnostics import dataset
+        return dataset(self.findings(config, actor, project))
+
+    def compare_regression(self, config, actor, project, *, attempt_ref, fix, current, regression):
+        """Compare one visible failure to operator-supplied, independently reviewed evidence."""
+        from .diagnostics import compare
+        for row in self.findings(config, actor, project):
+            for attempt in row["evidence"].get("diagnostics", {}).get("attempts", []):
+                if attempt["ref"] == attempt_ref:
+                    cause = attempt["codes"][0]
+                    matched = (isinstance(regression, dict) and regression.get("attempt_ref") == attempt_ref
+                               and current and regression.get("tested_revision") == current)
+                    status = compare(cause, revision=fix, regression=regression if matched else None)
+                    result = dict(assessment=status, cause=cause, attempt_ref=attempt_ref, automatic_rollout=False)
+                    if status in ("fix_supported", "reproduced"):
+                        result.update(fix=fix, tested_revision=current, evidence_ref=regression["evidence_ref"])
+                    return result
+        raise UserError("未找到可见的复盘批次")
+
     def capture(self):
         metrics = self.snapshot()
         metrics_id = self.store.record_metrics(metrics)
