@@ -5,7 +5,8 @@ import json
 import mimetypes
 import time
 from datetime import datetime, timedelta, timezone
-from functools import wraps
+from functools import partial, wraps
+from types import BuiltinMethodType
 from pathlib import Path
 import sys
 import unittest
@@ -83,16 +84,50 @@ def track_assertions(test, observed):
             setattr(test, name, counted(getattr(test, name)))
 
 
+def adapt_listeners(emitter):
+    """Playwright stores its wrapper on the callback. Builtins are read-only.
+
+    Use the same writable callable for registration and removal. Forward all
+    arguments and exceptions, leaving the generated test and its checks intact.
+    """
+    callbacks = {}
+
+    def listener(value):
+        if isinstance(value, BuiltinMethodType):
+            return callbacks.setdefault(value, partial(value))
+        return value
+
+    def adapt(method):
+        @wraps(method)
+        def call(*args, **kwargs):
+            return method(*map(listener, args), **{k: listener(v) for k, v in kwargs.items()})
+        return call
+
+    for name in ("on", "once", "remove_listener"):
+        setattr(emitter, name, adapt(getattr(emitter, name)))
+
+
 class ObservationGap(Exception):
     """Acquisition problem. Never use this for an observed value mismatch."""
 
 
-def contract_field(page, ref, subjects, recipe):
+def contract_field(page, ref, subjects, recipe, audit, index):
     if not ref.startswith("@"):
         return page.locator(ref)
     spec = subjects[ref]
     exact = page.get_by_role(spec["role"], name=spec["name"], exact=True)
-    if exact.count() != 1 or not exact.is_visible():
+    # No selector hint can supply a missing approved identity. Distinguish
+    # that from a stale hint for a valid target, without choosing by value.
+    count = exact.count()
+    if count == 0:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+        try:
+            exact.wait_for(state="visible", timeout=1000)
+        except PlaywrightTimeout:
+            pass
+        count = exact.count()
+    if count != 1 or not exact.is_visible():
+        audit["identity_gap"] = dict(index=index, matches=count)
         raise ObservationGap(f"{ref} has no unique visible role and name")
     hint = recipe["bindings"][ref]
     if hint == "role":
@@ -114,7 +149,7 @@ def contract_trace(page, details, audit, values):
     started = None
     for index, step in enumerate(steps):
         op = step["op"]
-        field = contract_field(page, step["target"], subjects, recipe) if "target" in step else None
+        field = contract_field(page, step["target"], subjects, recipe, audit, index) if "target" in step else None
         if op in ("no_external", "no_errors"):
             values.append(None)  # closed after the last operation
             continue
@@ -318,6 +353,8 @@ def exercise(context, entry, mode):
         return 0
 
     import runpy
+    adapt_listeners(page)
+    adapt_listeners(context)
     source = Path("_sa_independent_case.py").read_text(encoding="utf-8")
     needs_resources = bool(list(resource_reads(source))) or "self.resource_names(" in source
     diagnose, bind_role, pending_reads = target_observer(page, events)

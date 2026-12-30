@@ -648,6 +648,24 @@ def repair_case_ids(plan: dict[str, Any], failed_criteria: list[str]) -> list[st
     return ids or [case["id"] for case in plan.get("cases") or []]
 
 
+def _brief_case(case):
+    lines = [
+        f"- {case['id']}（关联 {case['criterion']}，检查方式 {case['profile']}）",
+        "  前置条件：" + ("；".join(case["preconditions"]) or "无"),
+        "  操作：" + " → ".join(f"{index}) {action}" for index, action in enumerate(case["actions"], 1)),
+        "  预期结果：" + case["expected"],
+        "  必交证据：" + case["evidence"],
+    ]
+    if "contract" in case:
+        contract = case["contract"]
+        lines.append("  以下已确认的独立检查也必须满足，不能改写或省略。")
+        if contract.get("subjects"):
+            lines.append("  每个 @对象在对应操作时必须唯一可见，浏览器可访问角色和名称必须精确匹配。"
+                         "相邻文字或元素 ID 不能代替可访问名称。用关联标签或合适的可访问属性实现。")
+        lines.append("  " + json.dumps(contract, ensure_ascii=False, separators=(",", ":")))
+    return lines
+
+
 def render_repair_brief(plan: dict[str, Any], flow: dict[str, Any],
                         step: dict[str, Any]) -> str:
     """Brief for a verifier-created repair step; inherits the failed cases."""
@@ -663,11 +681,7 @@ def render_repair_brief(plan: dict[str, Any], flow: dict[str, Any],
         "本步骤继承的必验用例（修复后必须全部由独立验证通过）：",
     ]
     for case in cases:
-        lines.append(f"- {case['id']}（关联 {case['criterion']}，检查方式 {case['profile']}）")
-        lines.append("  前置条件：" + ("；".join(case["preconditions"]) or "无"))
-        lines.append("  操作：" + " → ".join(f"{index}) {action}" for index, action in enumerate(case["actions"], 1)))
-        lines.append("  预期结果：" + case["expected"])
-        lines.append("  必交证据：" + case["evidence"])
+        lines.extend(_brief_case(case))
     return "\n".join(lines)
 
 
@@ -696,11 +710,7 @@ def render_step_brief(plan: dict[str, Any], flow: dict[str, Any], step_id: str) 
         lines.append(f"- {ac['id']}（{ac['requirement']}）[{ac['method']}] {ac['verify']} → {ac['expected']}")
     lines.append("本步骤必验用例（以下全部由独立验证通过前不得进入下一步）：")
     for case in projected["cases"]:
-        lines.append(f"- {case['id']}（关联 {case['criterion']}，检查方式 {case['profile']}）")
-        lines.append("  前置条件：" + ("；".join(case["preconditions"]) or "无"))
-        lines.append("  操作：" + " → ".join(f"{index}) {action}" for index, action in enumerate(case["actions"], 1)))
-        lines.append("  预期结果：" + case["expected"])
-        lines.append("  必交证据：" + case["evidence"])
+        lines.extend(_brief_case(case))
     lines.append("退出条件：本步骤关联用例 " + "、".join(step["case_ids"])
                  + " 均有当前快照上的独立通过证据并记录检查点后，才可提交进入下一步。")
     if plan.get("questions"):

@@ -90,7 +90,7 @@ PLANNER_PROMPT = """你只负责本任务的初始规划。基于用户原始目
 "cases":[{"id":"T1","criterion":"C1","preconditions":["前置条件"],"actions":["操作步骤"],"expected":"预期结果","evidence":"所需证据","profile":"python_unittest|python_compile|inspect|dashboard_dom"}],
 "steps":[{"id":"P1","objective":"本步骤工作","requires":[],"artifacts":["相对路径"],"case_ids":["T1"]}]}
 网页交互、布局或触控验收在有浏览器的环境选择 dashboard_dom 和 method=test。步骤产物明确列出 HTML 入口，写出实际操作与可见结果。
-逐条明确操作、结果与证据。对能由程序核验的网页或 Python 行为生成 contract，即使还不知道页面 ID。用 subjects 声明含义明确的可访问角色和名称，运行时由验证器绑定。只有明确指定的 ID 才可固定。不要猜测文案、阈值、按键或改变需求。复杂动作拆成单项。
+逐条明确操作、结果与证据。对能由程序核验的网页或 Python 行为生成 contract，即使还不知道页面 ID。subjects 中的角色和名称是必须精确匹配的可访问接口，不是定位提示。仅在需求或已确认事实明确规定时固定角色和名称、ID、资源路径等实现细节。不要从功能描述推断精确文案、角色、文件名、阈值或按键。不能确定的部分保留原用例及独立评审。复杂动作拆成单项。
 格式为 {"mode":"complete","subjects":{"@add":{"role":"button","name":"新增"},"@total":{"role":"status","name":"总数"}},"repeat":1,"steps":[{"action":1,"op":"click","target":"@add"},{"action":1,"op":"text","target":"@total","cmp":"eq","value":"1"}]}。
 complete 仅用于所有前置条件、操作、预期和证据均可完整表达的情况，每个动作须包含真实操作和对应结果。仅能覆盖一部分时用 supplement，保留原脚本和独立评审。没有可靠条件时不填 contract，明确写出独立评审需核对的证据。不要用按钮可见替代点击和结果。无业务对象时 subjects 为 {}。
 网页可用 no_external、no_errors 检查全程无外部请求或页面错误，loaded 另带 path 如 /app.js 检查成功响应，screenshot 在指定阶段留存截图。这四种均用 cmp=eq 和 value=true，不带 target。全程观察放在最后一个动作。

@@ -264,6 +264,29 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 results.append(_record(case_id, "error", current_snapshot,
                                        "test name collision", profile=profile))
                 continue
+            argv = _PROBE_ARGV
+            bundle = dict(files)
+            if entry:
+                argv = dom.command(entry, "interaction" if dom.interaction(case) else "render")
+                bundle = {p: data for p, data in files.items() if dom.static_path(p) and _shareable(p)}
+
+            def observe():
+                flexible = "mode" in case["contract"] and not (frozen or plan.get("frozen") or case.get("frozen"))
+                proof, kind, reason = run_contract(
+                    config, client, plan, case, current_snapshot, bundle, entry, cancelled,
+                    gateway=_case_gateway(gateway)[1] if flexible else None,
+                    preview=inputs.get(entry, "") if entry else "", recipes=recipes)
+                if original != book.digest(plan) or cancelled():
+                    kind, reason = "interrupted", "验收中断或执行书变化"
+                if not kind and not proof.get("cleanup_failed"):
+                    return proof, None
+                failure = _record(case_id, "failed" if kind == "product" else "not_verified",
+                                  current_snapshot, reason, profile=profile)
+                failure.update(contract_failure=True, failure_kind=kind, contract_evidence=proof,
+                               cleanup_failed=bool(proof.get("cleanup_failed")), repair_stop=kind)
+                return None, failure
+
+            first_proof = None
             try:
                 scripts = step_probes.scripts_for(plan) if step_probes is not None else probes
                 inputs = dom.page_previews(files, entry) if entry else previews
@@ -276,6 +299,15 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 elif independent:
                     code = None  # Execute only the approved actions and predicates.
                 else:
+                    # Diagnose a broken delivery before generating a supplemental
+                    # script against that delivery. A repair gets a fresh trial.
+                    if case.get("contract", {}).get("mode") == "supplement":
+                        first_proof, failure = observe()
+                        if failure:
+                            if scope is not None:
+                                scope.protect_counterexample("case:" + case_id, failure)
+                            results.append(failure)
+                            continue
                     code = (scripts or {}).get("case:" + case_id) or _case_code(
                         gateway, plan, case, criterion, inputs, entry=entry)
                     code = _importable_case(code)
@@ -285,30 +317,18 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 results.append(_record(case_id, "unsupported", current_snapshot,
                                        f"独立用例生成失败 ({type(exc).__name__})", profile=profile))
                 continue
-            argv = _PROBE_ARGV
-            bundle = dict(files)
-            if entry:
-                argv = dom.command(entry, "interaction" if dom.interaction(case) else "render")
-                bundle = {p: data for p, data in files.items() if dom.static_path(p) and _shareable(p)}
-
             def execute(source):
-                if original != book.digest(plan):
-                    return _record(case_id, "not_verified", current_snapshot, "执行书已变化", profile=profile)
+                nonlocal first_proof
+                if original != book.digest(plan) or cancelled():
+                    return _record(case_id, "not_verified", current_snapshot, "执行书已变化或验收取消", profile=profile)
                 proof = None
                 if "contract" in case:
-                    proof, kind, reason = run_contract(config, client, plan, case, current_snapshot,
-                                                       bundle, entry, cancelled,
-                                                       gateway=_case_gateway(gateway)[1] if "mode" in case["contract"]
-                                                       and not (frozen or plan.get("frozen") or case.get("frozen")) else None,
-                                                       preview=inputs.get(entry, "") if entry else "", recipes=recipes)
-                    if original != book.digest(plan) or cancelled():
-                        kind, reason = "interrupted", "验收中断或执行书变化"
-                    if kind or proof.get("cleanup_failed"):
-                        failure = _record(case_id, "failed" if kind == "product" else "not_verified",
-                                          current_snapshot, reason, profile=profile)
-                        failure.update(contract_failure=True, failure_kind=kind, contract_evidence=proof,
-                                       cleanup_failed=bool(proof.get("cleanup_failed")), repair_stop=kind)
-                        return failure
+                    if first_proof is not None:
+                        proof, first_proof = first_proof, None
+                    else:
+                        proof, failure = observe()
+                        if failure:
+                            return failure
                     if independent:
                         count = len(proof["trials"])
                         row = _record(case_id, "passed", current_snapshot,

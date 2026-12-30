@@ -5343,6 +5343,12 @@ dialog::backdrop{background:#11131842}
     }
     if (last?.repaired?.length) section.append(node('p',
       '已修正验收脚本并重跑 ' + [...new Set(last.repaired)].join('、') + '，交付文件保持不变。', 'review-note'));
+    if (last?.status === 'step_failed' && Array.isArray(last.findings)) {
+      for (const finding of last.findings) section.append(node('p',
+        finding.case_id + ' · ' + finding.reason, 'review-note'));
+      if (last.findings.some(f => f.kind === 'product')) section.append(node('p',
+        '原快照不符合已确认的条件。请继续开发并提交修正后的页面或文件，复验不会改动原快照。', 'review-note'));
+    }
     if (!active) for (const item of failures) {
       const detail = disclosure(item.id);
       detail.append(node('summary', item.id + ' · ' + (labels[item.failure_kind] || '证据不足')),

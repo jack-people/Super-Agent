@@ -136,6 +136,24 @@ def _trial(client, sid, entry, contract, cancelled, recipe):
     return actual, events, observations, gap
 
 
+def _identity_failure(contract, index, finding):
+    """Describe only a trusted lookup at the next operation, using approved text."""
+    if (not isinstance(finding, dict) or type(finding.get("index")) is not int
+            or finding["index"] != index or type(finding.get("matches")) is not int
+            or finding["matches"] < 0 or index >= len(contract["steps"])):
+        return "uncertain", "无法核实界面对象的检查位置"
+    target = contract["steps"][index].get("target")
+    subject = contract["subjects"].get(target)
+    if not subject:
+        return "uncertain", "无法核实原界面对象"
+    count = finding["matches"]
+    detail = "匹配到的对象不可见" if count == 1 else f"精确匹配到 {count} 个对象"
+    reason = (f"第 {index + 1} 项 {target} 要求唯一可见的 {subject['role']}，"
+              f"可访问名称为「{subject['name']}」，{detail}。请修正交付页面的角色或标签后重新提交。")
+    # Multiple candidates are ambiguous. Never pick one to satisfy the check.
+    return ("ambiguous_target" if count > 1 else "product"), reason
+
+
 def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe):
     """Never reuse an observation across repeated trials, revisions or rechecks."""
     version = plan["version"]
@@ -180,6 +198,9 @@ def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe)
         if error:
             return proof, "product", f"第 {trial} 次独立检查{error}"
         if gap:
+            if "identity_gap" in observations:
+                kind, reason = _identity_failure(contract, len(actual), observations["identity_gap"])
+                return proof, kind, reason
             return proof, "acquisition", gap
     return proof, "", ""
 
@@ -227,4 +248,5 @@ def run_contract(config, client, plan, case, snapshot, bundle, entry, cancelled,
         if kind != "acquisition" or not flexible:
             return proof, kind, reason
     proof["attempts"] = history
-    return proof, "uncertain", "没有新的可验证取证方案，保留失败证据"
+    last_gap = next((item["reason"] for item in reversed(history) if item["outcome"] == "acquisition"), "")
+    return proof, "uncertain", (last_gap + "。" if last_gap else "") + "没有新的可验证取证方案，保留失败证据"

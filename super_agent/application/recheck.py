@@ -386,6 +386,12 @@ class SnapshotRecheck:
                     raise UserError("步骤复验不得改变交付状态。")
                 last["repaired"] = [r["case_id"] for r in review["checks"] if r["status"] == "passed" and (
                     r.get("correction") or len(r.get("contract_evidence", {}).get("attempts", [])) > 1)]
+                # Only share bounded host diagnostics, not probe source or captured page output.
+                if review["status"] == "step_failed":
+                    last["findings"] = [
+                        dict(case_id=r["case_id"], kind=r.get("failure_kind"), reason=r["actual"][:300])
+                        for r in review["checks"] if r.get("contract_failure") and r.get("actual")
+                    ][:5]
                 db.execute("INSERT INTO artifacts(id,ticket_id,assignment_id,uri,sha256,kind,created_at) "
                            "VALUES(?,?,NULL,?,?,?,?)", (self.run_id, self.ticket, str(path), sha, "verification-report", stamp))
                 self._save(db, result)

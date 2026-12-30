@@ -69,6 +69,70 @@ def gap(prefix=None, external=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_approved_operations_reach_worker_and_repair_briefs(self):
+        from tests.test_execution_book_context import make_v2_context, brief_of
+        plan = approved_form()
+        manager, _, _ = make_v2_context(self, plan=plan)
+        brief = brief_of(manager.before_request(
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "submit"}], [], 1))
+        repair = book.render_repair_brief(plan, {}, {"id": "repair", "case_ids": ["TC01"]})
+        for message in (brief, repair):
+            contract = next(line.strip() for line in message.splitlines() if line.strip().startswith("{"))
+            self.assertEqual(json.loads(contract), plan["cases"][0]["contract"])
+            self.assertIn("可访问角色和名称必须精确匹配", message)
+
+    def test_supplement_reports_missing_identity_then_runs_script_only_on_revised_page(self):
+        from tests.test_dashboard_dom import CODE, SUCCESS
+        from tests.test_execution_book_context import make_v2_context
+        from tests.test_jit_context import ReplayClient
+        from super_agent.runtime.model_worker import run_tool_loop
+        proposal = draft()
+        proposal["cases"][0]["contract"]["mode"] = "supplement"
+        plan = book.normalize(proposal, 1, "form")
+        original = copy.deepcopy(plan)
+        manager, _, _ = make_v2_context(self, plan=plan)
+        failed = json.loads(gap()["stdout"])
+        failed["observations"]["identity_gap"] = {"index": 0, "matches": 0}
+        client = client_for(response(failed), observation(), SUCCESS)
+        gateway, scope = Mock(), dom.StepProbes()
+        gateway.complete_text.side_effect = [json.dumps(ROLE), json.dumps(ROLE), json.dumps(dict(code=CODE))]
+        bad = dict(FORM)
+        bad["web/index.html"] = bad["web/index.html"].replace(b' aria-label="Delivery"', b"")
+        rows = []
+
+        def submit(name, args):
+            return json.dumps(manager.step_complete(step_id="S01", revision=manager.state.revision,
+                                                     artifact_refs=["web/index.html"], pending_checks=[]))
+
+        def check(request):
+            files = FORM if rows else bad
+            row, = verify(client, plan=plan, files=files, gateway=gateway, step_probes=scope)
+            rows.append(row)
+            return dict(case_results=[row], step_id="S01", snapshot_sha256=snapshot(files))
+
+        chat = ReplayClient([[("step_complete", {})], [("step_complete", {})]])
+        outcome = run_tool_loop(client=chat, system_prompt="test", user_prompt="submit", tools=[],
+                                execute_tool=submit, verify_step=check, context_manager=manager,
+                                max_steps=5, deadline=1e12)
+        self.assertEqual([r["status"] for r in rows], ["failed", "passed"], outcome.get("error"))
+        self.assertEqual(rows[0]["failure_kind"], "product")
+        self.assertIn("Delivery", rows[0]["actual"])
+        self.assertEqual(len(rows[0]["contract_evidence"]["attempts"]), 1)
+        self.assertNotIn("test_code", rows[0])
+        self.assertIn("test_code", rows[1])
+        self.assertTrue(manager.state.finished)
+        self.assertEqual(plan, original)
+        self.assertEqual(client.run_command.call_count, 3)
+
+    def test_invalid_identity_or_untrusted_hint_cannot_establish_product_failure(self):
+        data = json.loads(gap()["stdout"])
+        data["observations"]["identity_gap"] = {"index": 1, "matches": 0}
+        gateway = Mock()
+        gateway.complete_text.return_value = json.dumps(ROLE)
+        row, = verify(client_for(response(data)), files=FORM, plan=approved_form(), gateway=gateway)
+        self.assertEqual(row["failure_kind"], "uncertain")
+        self.assertEqual(row["status"], "not_verified")
+
     def test_proposal_locks_coverage_and_identity(self):
         plan = approved_form()
         self.assertIn("可访问名称为 Submit", book.render(plan))
@@ -233,6 +297,21 @@ class EvidenceBrowserTests(unittest.TestCase):
         self.assertEqual(row["status"], "passed", row)
         self.assertEqual(len(row["contract_evidence"]["attempts"]), 2)
         self.assertTrue(book.verified_contract(plan, plan["cases"][0], row, snapshot(FORM)))
+
+    def test_identity_mismatch_is_independent_of_proposed_id(self):
+        for before, after, subject in [(b'aria-label="Delivery"', b'', "@receipt"),
+                                       (b'>Submit<', b'>Submit report<', "@send")]:
+            files = dict(FORM)
+            files["web/index.html"] = files["web/index.html"].replace(before, after)
+            gateway = Mock()
+            gateway.complete_text.return_value = json.dumps(dict(
+                ROLE, bindings={"@send": "#publish", "@receipt": "role"}))
+            row, = verify(self.client, files=files, plan=approved_form(), gateway=gateway)
+            self.assertEqual(row["failure_kind"], "product", row)
+            self.assertIn(subject, row["actual"])
+            self.assertIn("0 个对象", row["actual"])
+            self.assertEqual(gateway.complete_text.call_count, 1)
+            self.assertFalse(dom.blocked_reason([dict(evidence=dict(case_results=[row]))]))
 
     def test_real_counterexamples(self):
         for problem, files in [

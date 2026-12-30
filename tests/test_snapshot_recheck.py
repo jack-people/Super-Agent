@@ -265,6 +265,21 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(self.report.read_bytes(), raw)
             self.assertEqual(self.client.upload_files.call_args.args[1]["_sa_independent_case.py"], code.encode())
         self.assertEqual(len(stored["rechecks"]), 2)
+        job = self.start(prior)
+        finding = dict(case_id="TC01", failure_kind="product", contract_failure=True, status="failed",
+                       actual="第 1 项未通过", test_code="private probe")
+        failure = dict(plan=plan, step_id="S01", approved=False, status="step_failed",
+                       checks=[finding], snapshot_sha256=identity)
+        with patch("super_agent.application.recheck._baseline", return_value={}), \
+                patch("super_agent.application.recheck.resolve_task_binding"), \
+                patch("super_agent.application.recheck.basic_checks", return_value=[]), \
+                patch("super_agent.application.recheck.replay_step", return_value=failure), \
+                patch("super_agent.model_management.gateway"):
+            self.assertEqual(job._run(), "blocked")
+        latest = json.loads(self.app.store.task(self.ticket)["task"]["result"])["rechecks"][-1]
+        self.assertEqual(latest["findings"], [dict(case_id="TC01", kind="product", reason="第 1 项未通过")])
+        self.assertNotIn("private probe", json.dumps(latest))
+        self.assertEqual(self.report.read_bytes(), raw)
 
     def test_tampered_report_and_revocation_fail_closed(self):
         original = self.report.read_bytes()

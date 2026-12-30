@@ -1388,6 +1388,22 @@ async function scenario(test, run) {
     assert.equal(page.posts[0].payload.digest, 'snapshot-digest');
   });
 
+  await scenario('snapshot_recheck_findings', async () => {
+    const page = mountDashboard(true, {initialTasks:[{
+      id:'reviewed', actor:'local-user', project_id:'demo', thread_id:'one', title:'Review', status:'blocked',
+      result:JSON.stringify({snapshot_id:'snap-v2-example', snapshot_sha256:'snapshot-digest', mode:'direct_model',
+        verification_step:'S01', rechecks:[{id:'first', digest:'snapshot-digest', step_id:'S01',
+          status:'step_failed', total:1, passed:0, findings:[
+            {case_id:'TC01', kind:'product', reason:'未找到要求的按钮'}]}]})
+    }]});
+    await page.settle();
+    await page.elements.get('task-list').querySelector('.conv-item').click();
+    await page.settle();
+    const body = page.elements.get('detail-body');
+    assert.ok(contains(body, 'TC01 · 未找到要求的按钮'));
+    assert.ok(contains(body, '原快照不符合已确认的条件。请继续开发并提交修正后的页面或文件，复验不会改动原快照。'));
+  });
+
   await scenario('snapshot_recheck', async () => {
     const page = mountDashboard(true, {initialTasks:[{
       id:'reviewed', actor:'local-user', project_id:'demo', thread_id:'one', title:'Review', status:'blocked',

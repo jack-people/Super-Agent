@@ -259,6 +259,22 @@ class ChromiumIntegrationTests(TestCase):
                                            api_key=os.environ.get("SA_TEST_DOM_KEY", ""))
         self.addCleanup(self.client.close)
 
+    def test_builtin_listeners_receive_real_events_and_can_be_removed(self):
+        code = CODE.replace("        page.set_viewport_size", """        requests, responses = [], []
+        page.on("request", requests.append)
+        page.context.once("response", responses.append)
+        page.reload()
+        self.assertIn("script", [r.resource_type for r in requests])
+        self.assertEqual(len(responses), 1)
+        page.remove_listener("request", requests.append)
+        old = len(requests)
+        page.reload()
+        self.assertEqual(len(requests), old)
+        self.assertEqual(len(responses), 1)
+        page.set_viewport_size""")
+        row, = verify(self.client, probes={"case:TC01": code})
+        self.assertEqual(row["status"], "passed", row)
+
     def test_clock_controls_setup_and_real_time_still_runs(self):
         plan = book()
         plan["cases"][0]["actions"] = ["press Enter"]
