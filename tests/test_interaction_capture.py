@@ -67,11 +67,11 @@ class Contract(intake.ReceiptFixture):
         self.assertEqual({r["operation"] for r in rows}, {
             "execute_task", "analyze_requirements", "route_intent", "plan_router_tool", "compact_context",
             "verify_step", "generate_test_case", "review_delivery", "summarize_thread", "extract_memory",
-            "diagnose_progress"})
-        self.assertEqual(sum(r["input_tokens"] or 0 for r in rows), 77)
+            "diagnose_progress", "plan_improvement", "evaluate_experiment"})
+        self.assertEqual(sum(r["input_tokens"] or 0 for r in rows), 7 * len(models.ROLES))
         self.assertEqual({r["status"] for r in rows}, {"succeeded", "unknown", "cancelled"})
         events = self.history()
-        self.assertEqual(len([e for e in events if e["kind"] == "model.succeeded"]), 11)
+        self.assertEqual(len([e for e in events if e["kind"] == "model.succeeded"]), len(models.ROLES))
         self.assertNotIn("invisible", str(events))
         self.assertNotIn("excluded", str(events))
         self.assertNotIn("body", self.history(bodies=False)[0])

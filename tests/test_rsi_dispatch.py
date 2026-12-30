@@ -3,7 +3,9 @@ from pathlib import Path
 import os
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from super_agent.application import execution_book as book
 from super_agent.application.rsi_dispatch import dispatch
@@ -11,6 +13,15 @@ from super_agent.rsi import lab, policy
 from super_agent.rsi.impact import TARGET
 from super_agent.rsi.verification import FrozenGate
 from super_agent.runtime.workspace_binding import read_repo_head
+
+
+def calibration(wait_ms):
+    # A known calibration input isolates grant and receipt tests from host scheduling.
+    # All post-approval pairs still run through the real, timed EvaluationPipeline.
+    return SimpleNamespace(timelines={
+        side: {"window_ms": window, "events": [{"latency_ms": 30 + window} for _ in range(2)]}
+        for side, window in (("A", 0), ("B", wait_ms))
+    })
 
 
 class LabTests(unittest.TestCase):
@@ -25,12 +36,24 @@ class LabTests(unittest.TestCase):
         self.cfg = self.app.engine.config
         self.store = self.app.store
         self.commit = read_repo_head(self.cfg.workspace_root)
-        self.m = lab.discover(self.app, "operator")
+        with patch("super_agent.evaluation.batching_experiment.run_batching_wiring_experiment",
+                   return_value=calibration(25)):
+            self.m = lab.discover(self.app, "operator")
         self.rid = self.m["revision"]
 
     def approve(self):
         policy.approve(self.store, self.cfg, "operator", self.rid, book.digest(self.m),
                        "确认需求 " + book.label(self.m["plan"]))
+
+    def test_no_latency_signal_does_not_open_an_experiment(self):
+        with self.store.tx(write=False) as db:
+            before = db.execute("SELECT count(*) AS n FROM rsi_revisions").fetchone()["n"]
+        with patch("super_agent.evaluation.batching_experiment.run_batching_wiring_experiment",
+                   return_value=calibration(0)):
+            with self.assertRaisesRegex(ValueError, "未复现稀疏等待开销"):
+                lab.discover(self.app, "operator")
+        with self.store.tx(write=False) as db:
+            self.assertEqual(db.execute("SELECT count(*) AS n FROM rsi_revisions").fetchone()["n"], before)
 
     def test_grant_idempotency_and_revocation(self):
         with self.assertRaises(ValueError):
