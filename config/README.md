@@ -21,7 +21,13 @@ For isolated projects with direct model review, a group webhook (`feishu`) can d
 
 Add the app bot to this group, subscribe to `im.message.receive_v1` and allow group mentions and [sending messages as the app](https://open.feishu.cn/document/server-docs/im-v1/message/create) (`im:message:send_as_bot`). With the `feishu` channel enabled, the bot sends pending question cards to the configured group. Reply to a card and mention the app bot. The service matches the quoted message ID to the delivered report, even with multiple projects waiting. No version or message read permission is needed for these cards.
 
-If Feishu refuses the token or the send request, the group webhook can still deliver notifications. A standard webhook response has no message ID. For older cards without an ID the app can try to [read the quoted card](https://open.feishu.cn/document/server-docs/im-v1/message/get). If that fails, mention the app bot in a **new** message and send `回复【Project name】my answer` if that project has one pending report. A numbered answer starting with `1、` works for a single pending report across all projects. If several reports have the same project name, use the dashboard or send `回复 V2-0123456789 my answer` with the actual version. Only the dashboard owner can approve execution.
+If Feishu refuses the token or the send request, the group webhook can still deliver notifications. A standard webhook response has no message ID. For older cards without an ID the app can try to [read the quoted card](https://open.feishu.cn/document/server-docs/im-v1/message/get). If the app cannot identify the card, mention the app bot in a **new** message.
+
+- If only one report is pending across all projects, start your answer with `1.`, as in `1. Use SQLite.`
+- If the project has one pending report, you can also use the project name syntax shown on the webhook card.
+- If the project name is ambiguous, use the dashboard or start your answer with the report's version, as in `V2-0123456789 Use SQLite.` Replace the example version with the one on the report.
+
+Only the dashboard owner can approve execution.
 
 ## Direct model execution
 
@@ -37,9 +43,9 @@ Only grant `commands.run` to tasks trusted to execute arbitrary commands in the 
 
 The Flash example sets evaluator_thinking to false and executor_thinking to true. Omit these fields or use null to leave the provider default unchanged. These switches target DeepSeek-compatible chat completions. Tool turns retain provider reasoning in the active conversation only.
 
-Direct-model tasks default to unlimited cumulative tokens (`executor_task_tokens: 0`). To set a shared per-task limit, open **设置 → Token 管理**, select **设置上限**, enter a positive integer and save. Choose **不限制** and save to remove the limit. This setting overrides the configuration file for workers using the same state directory. It persists in `task-token-limit` and takes effect when execution starts, retries or resumes. A running execution keeps its original limit. Changing the limit preserves previously recorded usage and leaves the model context window unchanged.
+Direct-model tasks default to unlimited cumulative tokens (`executor_task_tokens: 0`). To set a shared per-task limit, open **System settings → Tokens and usage**, select **Set limit**, enter a positive integer and save. Choose **Unlimited** and save to remove the limit. This setting overrides the configuration file for workers using the same state directory. It persists in `task-token-limit` and takes effect when execution starts, retries or resumes. A running execution keeps its original limit. Changing the limit preserves previously recorded usage and leaves the model context window unchanged.
 
-**任务用量** lists recent sidebar tasks individually. Open a task for a breakdown by provider and role. The total includes confirmed inputs and outputs across retries, approved planning drafts and other calls attributable to this task. Shared routing batches and standalone answers without a task ID have no individual task attribution. Unconfirmed requests are shown separately. Older ledger entries may have only a total.
+**Task usage** lists each recent task from the sidebar. Open a task for a breakdown by provider and role. The total includes confirmed inputs and outputs across retries, approved planning drafts and other calls attributable to this task. Shared routing batches and standalone answers without a task ID have no individual task attribution. Unconfirmed requests are shown separately. Older ledger entries may have only a total.
 
 Cost limits are independent. The example sets USD 0.10 per task (`executor_task_usd`) and USD 1.00 per host calendar day (`executor_daily_usd`) for direct workers sharing the same state directory. Set a limit to zero to disable it.
 
@@ -49,9 +55,9 @@ executor_repeat_limit stops identical consecutive rounds of tools and results. e
 
 ## Model selection
 
-Open **设置 → 模型管理** to set the default worker and independently configure requirements, routing, router tool planning, context review, step verification, test generation, delivery review, thread summaries, memory extraction and the semantic watchdog. Existing feature switches and approval requirements still apply. The DeepSeek option uses the corresponding configured HTTP connection and credentials. Leave the ID empty to use the configured model. Both providers retain separate model IDs when switching. The settings file in the state directory contains only backend selections and model IDs.
+Open **System settings → Model management** to set the default worker and independently configure requirements, routing, router tool planning, context review, step verification, test generation, delivery review, thread summaries, memory extraction and the semantic watchdog. Existing feature switches and approval requirements still apply. The DeepSeek option uses the corresponding configured HTTP connection and credentials. Leave the ID empty to use the configured model. Both providers retain separate model IDs when switching. The settings file in the state directory contains only backend selections and model IDs.
 
-Under **我的模型 → 添加模型**, choose an OpenAI-compatible API, an Ollama or LM Studio preset, or the local Codex CLI. Enter the API base URL including the version path (such as `/v1`) and an optional key. Remote endpoints require HTTPS. HTTP is only available on the service host's loopback interface. Fetch IDs from `/models` or enter one manually. Verification sends a short test prompt and can incur a charge. A text reply confirms connectivity only. The worker needs tool calling, and structured roles need JSON output. Set the context window manually if the service omits it.
+Under **My models**, select **Add model**. Choose an OpenAI-compatible API, an Ollama or LM Studio preset, or the local Codex CLI. Enter the API base URL including the version path (such as `/v1`) and an optional key. Remote endpoints require HTTPS. HTTP is only available on the service host's loopback interface. Fetch IDs from `/models` or enter one manually. Verification sends a short test prompt and can incur a charge. A text reply confirms connectivity only. The worker needs tool calling, and structured roles need JSON output. Set the context window manually if the service omits it.
 
 In direct-model mode, select any enabled model in the composer to override the worker for one manual task. The approved task keeps its selection for queued execution and retries. If a custom connection or model ID changes, reconfirm the task before using it. Changing the worker leaves other roles independent. Context review follows the worker by default.
 
@@ -67,8 +73,9 @@ Each Codex request uses an ephemeral read-only CLI turn with structured output. 
 non-empty model name to enable v2 execution books for new tasks. Planning runs once at the
 initial stage through an isolated client that reuses the evaluator endpoint and API-key
 environment variable; the worker/executor endpoint and key are never sent to the planner.
-After the user confirms `确认需求 V{number}-{digest prefix}`, the planner is never called again
-for execution, repair, verification or resume.
+To approve the execution book, copy the exact confirmation command shown at the end of the book,
+including its version label (`V{number}-{digest prefix}`), and send it in the same thread.
+After approval, the planner is no longer called for execution, repair, verification, or resume.
 
 Required composition for a non-empty `planner_model` (startup validation names every missing
 field): `executor_mode=direct_model`, `executor_review_enabled=true`,

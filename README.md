@@ -5,7 +5,7 @@
 
 Super-Agent is a self-hosted assistant for engineering tasks. Send a request in the dashboard or Feishu, add constraints while work is in progress, and review the diff, checks, and deliverables in the same thread. Workers can handle separate tasks in parallel using isolated Git workspaces.
 
-[Quick start](#quick-start) · [Real execution](#real-execution) · [Context and memory](#context-and-memory) · [Delivery and recovery](#delivery-and-recovery) · [Deployment](#deployment) · [中文指南](docs/quickstart.zh-CN.md)
+[Quick start](#quick-start) · [Real execution](#real-execution) · [Context and memory](#context-and-memory) · [Delivery and recovery](#delivery-and-recovery) · [Deployment](#deployment) · [Chinese guide](docs/quickstart.zh-CN.md)
 
 ## Dashboard tour
 
@@ -13,11 +13,19 @@ Super-Agent is a self-hosted assistant for engineering tasks. Send a request in 
 
 [![Select a project, inspect deliverables and review a configuration change](docs/media/tour.gif)](docs/media/workbench.mp4)
 
+*The dashboard is in Chinese. This guide translates the controls into English.*
+
 Choose a project in the sidebar. Press `Alt N` to start a chat or `Ctrl K` / `⌘ K` to find a previous task. Review files, diffs, previews and test results before accepting a delivery. The pulse icon opens the service overview.
 
-To investigate a failed request, select **查看错误原因** beside the message. For issues across chats, open **日志中心** in the sidebar, enable **仅看异常**, and filter by time, project, task ID or failure type. **模型调用** distinguishes provider errors from requests blocked before sending. Select **本次调用** on a model or tool entry to see the redacted input and response for each attempt, the model output, and tool arguments and results. Choose **查看关联请求** to compare related calls. The chat's **交互记录** button still opens the task or thread timeline.
+If a request fails or is blocked, select **View error details** next to the message.
 
-To remove an owned project, open **… → 删除项目** in its sidebar row and confirm the name. The dashboard uses its configured manual-channel owner. Removal retires the binding for all users and keeps local files, history and deliverables. Resolve pending messages, jobs and active or paused tasks first. Reopening the local folder creates a new project.
+- To find similar issues across chats, open **Log Center** in the sidebar and select **Issues only**. Filter by time range, project, task ID, or issue type. Under **Model calls**, check whether the provider returned an error or Super-Agent blocked the request before sending it.
+- Select **Call details** on a model or tool entry to inspect the redacted input and response for each attempt, including model output, tool arguments, and results. Select **View related requests** to compare calls and routing decisions.
+- In the chat, open **Interaction history** to see the timeline for the current task or the entire thread.
+
+To remove a project, open its **…** menu in the sidebar, choose **Delete project**, and check the name before confirming. The dashboard account for the `manual` channel must own the project. Resolve pending messages, background jobs, and queued, running, or paused tasks first.
+
+Removing a project hides it from all users. Local files, history, and deliverables stay intact. Reopening the same folder creates a new project.
 
 These 29 screenshots and the recording use a locally running, isolated dashboard with sample projects, tasks, model entries, a simulated folder picker and offline sandbox test records. The diff uses a temporary Git repository. Configuration writes affect only the demo instance.
 
@@ -109,7 +117,7 @@ These 29 screenshots and the recording use a locally running, isolated dashboard
 
 ### Configure the service
 
-Open **系统设置 → 功能管理** from the bottom left. Search all 196 `Config` fields by name or key across 13 categories. Reset individual fields, undo edits and review the changes before saving.
+In the lower-left corner, open **System settings → Feature management**. Search all 196 `Config` fields by name or key across 13 categories. Reset individual fields, undo edits and review the changes before saving.
 
 1. Any regular user with direct access to the local dashboard can edit these settings. No additional token is required. With `local_dashboard_access` enabled, anyone who can connect directly on this machine can change startup settings, including permissions, commands and network policies.
 2. Bind to `127.0.0.1` and use `config.local.json` or another `*.local.json` file. Templates are protected. Without a configuration file the first save creates `config.local.json`.
@@ -177,7 +185,7 @@ Use the printed login link. The dashboard defaults to `http://127.0.0.1:8765/`. 
 
 ## Context and memory
 
-- **Task context** tracks goals, constraints, progress, and next actions. With experimental [context management](docs/即时上下文.md) enabled, the worker decides what to keep, summarize, or archive when deduplicated input reaches 80% of the effective budget. Set `"context_management_enabled": true` in `direct_model` to opt in.
+- **Task context** tracks goals, constraints, progress, and next actions. With experimental [context management](docs/%E5%8D%B3%E6%97%B6%E4%B8%8A%E4%B8%8B%E6%96%87.md) enabled, the worker decides what to keep, summarize, or archive when deduplicated input reaches 80% of the effective budget. Set `"context_management_enabled": true` in `direct_model` to opt in.
 - **Long-term memory** uses eligible evidence from the [interaction journal](docs/journal-memory.md). Recalled memories and model repetitions do not count as fresh evidence. Background extraction is off by default. Its initial shadow mode tracks progress separately and can incur model charges. Publishing and automatic approval require explicit configuration.
 - **Model selection** shows planning, execution, and verification by default. Expand Auxiliary models for chat, memory, and monitoring. In Expert settings, [assign a model to an individual operation](docs/model-roles.md) or restore its default.
 
