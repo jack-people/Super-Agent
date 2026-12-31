@@ -766,7 +766,7 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
         }
         if case["profile"] in ("dashboard_dom", "python_unittest"):
             for key in ("entry", "test_count", "exit_code", "browser", "observation_sha256", "correction",
-                        "diagnostics", "repair_stop", "failure_kind", "sandbox_retry",
+                        "diagnostics", "repair_stop", "failure_kind", "sandbox_retry", "method_review",
                         "contract_evidence", "contract_failure"):
                 if key in row:
                     normalized[key] = row[key]
@@ -790,7 +790,7 @@ def verified_contract(plan, case, row, snapshot):
             and not row.get("contract_failure")
             and contracts.valid_evidence(plan["version"], case, snapshot, row.get("contract_evidence"), plan=plan)
             and (not contracts.prepared(row["contract_evidence"]) or (
-                row.get("test_count") == 1 and isinstance(row.get("browser"), dict)
+                type(row.get("test_count")) is int and row["test_count"] > 0 and isinstance(row.get("browser"), dict)
                 and (not contracts.scene_click(case["contract"], contracts.preparation_index(
                     case["contract"], row["contract_evidence"])) or (
                         type(row["browser"].get("scene_clicks")) is int

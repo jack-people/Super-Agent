@@ -90,6 +90,10 @@ class StubCaseGateway:
 
     def complete_text(self, system_prompt, user_prompt, *, max_tokens=384):
         payload = json.loads(user_prompt)
+        if "proposed" in payload:
+            case = next(c for c in payload["book"]["cases"] if c["id"] == payload["case_id"])
+            return json.dumps(dict(decision="equivalent", reason="fixture coverage",
+                                   coverage=case["actions"]))
         self.calls.append({"system": system_prompt, "payload": payload, "max_tokens": max_tokens})
         if self.responses:
             nxt = self.responses.pop(0)

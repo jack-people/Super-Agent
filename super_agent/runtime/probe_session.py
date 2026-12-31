@@ -1,4 +1,4 @@
-"""Bounded verifier script recovery for one execution book. Never cache verdicts."""
+"""Verifier script recovery for one execution book. Never cache execution verdicts."""
 from dataclasses import dataclass, field
 
 from ..application.execution_book import digest
@@ -14,6 +14,7 @@ class StepProbes:
     history: dict = field(default_factory=dict)
     counterexamples: set = field(default_factory=set)
     recipes: dict = field(default_factory=dict)
+    reviews: dict = field(default_factory=dict)
     _book: str = ""
 
     def scripts_for(self, plan):
@@ -23,6 +24,7 @@ class StepProbes:
             self.history.clear()
             self.counterexamples.clear()
             self.recipes.clear()
+            self.reviews.clear()
             self._book = identity
         return self.scripts
 
@@ -43,12 +45,36 @@ class StepProbes:
             return result
 
         row = initial_result if initial_result is not None else run_fresh(code)
+        # A successful runner receipt alone does not prove the approved behavior.
+        # Review the entire method, including first-generation and restored scripts.
+        bound = probe_rewrite.bound(plan, case) and not (plan.get("frozen") or case.get("frozen"))
+        review_key = (key, row.get("snapshot_sha256"), script_id(code))
+        if (bound and row["status"] == "passed" and not cancelled()
+                and not row.get("cleanup_failed") and not row.get("contract_failure")
+                and (key, row.get("snapshot_sha256")) not in self.counterexamples):
+            if review_key not in self.reviews:
+                info = {}
+                try:
+                    approved = probe_rewrite.audit(generator(), plan, case, code, code, info, evidence=row)
+                except Exception:
+                    row.update(status="not_verified", failure_kind="uncertain", repair_stop="diagnosis_error",
+                               actual="独立验收覆盖审查未完成")
+                else:
+                    if approved:
+                        self.reviews[review_key] = info["rewrite_review"]
+                    else:
+                        feedback = info.get("rewrite_feedback", "独立审查未确认覆盖全部条款")
+                        row.update(status="failed", coverage_gap=True, actual=feedback)
+            if review_key in self.reviews:
+                row["method_review"] = self.reviews[review_key]
         stop = None
         reconsider = False
-        while row["status"] in ("failed", "zero_tests"):
+        while (row["status"] in ("failed", "zero_tests") or bound and row.get("test_code") and
+               row["status"] in ("all_skipped", "timeout", "dependency_missing")):
             if (cancelled() or row.get("cleanup_failed") or row.get("contract_failure")
                     or plan.get("frozen") or case.get("frozen")
-                    or "pageerror:" in row["output"]):
+                    or row.get("counterexample") or (key, row.get("snapshot_sha256")) in self.counterexamples
+                    or (not bound and "pageerror:" in row.get("output", ""))):
                 break
             identity = script_id(code)
             existing = next((d for d in history if d["snapshot_sha256"] == row["snapshot_sha256"]
@@ -90,7 +116,7 @@ class StepProbes:
                 # Reconsider a rejected proposal only if a safe repair domain
                 # actually exists. The original failed observation stays fixed.
                 evidence = row.get("target_evidence") or {}
-                supplemental = probe_setup.eligible(plan, {"case": case}, row)
+                supplemental = not bound and probe_setup.eligible(plan, {"case": case}, row)
                 if (diagnostic["stop"] in ("invalid_patch", "protected_check")
                         and (not diagnostic.get("review_rejected") or rewrite and diagnostic.get("rewrite_feedback"))
                         and not repeated and (rewrite or len(history) < LEGACY_DIAGNOSES) and digest(plan) == self._book
@@ -123,15 +149,19 @@ class StepProbes:
             diagnostic.update(replacement_sha256=script_id(fixed), result=revised["status"],
                               result_sha256=revised.get("output_sha256", ""))
             revised.update(correction=reason, previous_status=row["status"])
+            if diagnostic.get("rewrite_review"):
+                revised["method_review"] = diagnostic["rewrite_review"]
             row = revised
             if cancelled() or digest(plan) != self._book:
                 stop = diagnostic["stop"] = "interrupted"
                 break
-            if row.get("cleanup_failed") or row["status"] not in ("passed", "failed", "zero_tests"):
+            if row.get("cleanup_failed") or row.get("contract_failure"):
                 break
             code = fixed
             if row["status"] == "passed":
                 self.scripts[key] = fixed
+                if row.get("method_review"):
+                    self.reviews[(key, row["snapshot_sha256"], script_id(code))] = row["method_review"]
         if cancelled() or digest(plan) != self._book:
             row.update(status="not_verified", actual="验收中断或执行书已变化")
             stop = "interrupted"

@@ -136,18 +136,22 @@ class SetupTests(unittest.TestCase):
                 gateway = Mock()
                 gateway.complete_text.side_effect = [
                     json.dumps(ROLE), json.dumps(dict(code=OBSERVE)),
-                    json.dumps(dict(kind="test_script", edits=[], reason="incidental")),
-                    json.dumps(dict(decision=vote, reason="independent review"))]
+                    json.dumps(dict(kind="test_script", reason="incidental",
+                                    edits=[dict(before="self.assertTrue(button.is_disabled())",
+                                                after="print(button.is_disabled())")])),
+                    json.dumps(dict(decision=vote if requirement == "Sent" else "reject",
+                                    reason="independent review", coverage=["submit and observe"])),
+                    json.dumps(dict(kind="uncertain"))]
                 row, = verify(client_for(observation(), failure, observation(), SUCCESS),
                               plan=plan, files=FORM, gateway=gateway, step_probes=dom.StepProbes())
                 self.assertEqual(row["status"], expected, row)
                 self.assertEqual(plan, original)
                 if expected == "passed":
                     audit = json.loads(gateway.complete_text.call_args.args[1])
-                    self.assertEqual(set(audit), {"book", "case_id", "original", "diff"})
+                    self.assertEqual(set(audit), {"book", "case_id", "proposed"})
                     self.assertIn("button.is_disabled()", row["test_code"])
                     self.assertIn("self.assertEqual", row["test_code"])
-                    self.assertTrue(row["diagnostics"][0]["setup_review"]["observation"])
+                    self.assertEqual(row["diagnostics"][0]["rewrite_review"]["coverage"], ["submit and observe"])
                 else:
                     self.assertEqual(row["test_code"], OBSERVE)
 
@@ -215,7 +219,8 @@ class EvidenceTests(unittest.TestCase):
         failed["observations"]["identity_gap"] = {"index": 0, "matches": 0}
         client = client_for(response(failed), observation(), SUCCESS)
         gateway, scope = Mock(), dom.StepProbes()
-        gateway.complete_text.side_effect = [json.dumps(ROLE), json.dumps(ROLE), json.dumps(dict(code=CODE))]
+        gateway.complete_text.side_effect = [json.dumps(ROLE), json.dumps(ROLE), json.dumps(dict(code=CODE)),
+            json.dumps(dict(decision="equivalent", reason="independent review", coverage=["submit and observe"]))]
         bad = dict(FORM)
         bad["web/index.html"] = bad["web/index.html"].replace(b' aria-label="Delivery"', b"")
         rows = []
@@ -501,7 +506,8 @@ class Case(unittest.TestCase):
             gateway = Mock()
             gateway.complete_text.side_effect = [
                 json.dumps(dict(bindings={"@recall": "role", "@receipt": "role"}, resources="responses")),
-                json.dumps(dict(code=code))]
+                json.dumps(dict(code=code)), json.dumps(dict(decision="equivalent", reason="repeated",
+                                                            coverage=["submit", "recall"]))]
             row, = verify(self.client, files=bundle, plan=plan, gateway=gateway, step=plan["steps"][1])
             return row
 
@@ -533,7 +539,7 @@ class Case(unittest.TestCase):
             self.assertFalse(book.verified_contract(plan, case, row, snapshot(files)))
             weak = run(script.replace("range(2)", "range(1)"), files)
             self.assertEqual(weak["status"], "failed")
-            self.assertIn("Missing real Locator", weak["output"])
+            self.assertIn("Missing real click", weak["output"])
             broken = run(script, {**files, "web/send.js": js.replace(b"'Draft'", b"'Lost'")})
             self.assertEqual(broken["failure_kind"], "product")
             never = run(script, {**files, "web/send.js": js.replace(b"'Recall'", b"'Review'")})

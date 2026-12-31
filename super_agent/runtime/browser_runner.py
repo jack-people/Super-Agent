@@ -70,18 +70,7 @@ def serve(route):
     return route.fulfill(body=path.read_bytes(), content_type=mime)
 
 
-def track_assertions(test, observed):
-    def counted(method):
-        @wraps(method)
-        def run(*args, **kwargs):
-            value = method(*args, **kwargs)
-            observed.add(method.__name__)
-            return value
-        return run
 
-    for name in vars(unittest.TestCase):
-        if name.startswith("assert") and callable(getattr(test, name)):
-            setattr(test, name, counted(getattr(test, name)))
 
 
 def adapt_listeners(emitter):
@@ -134,9 +123,13 @@ def contract_field(page, ref, subjects, recipe, audit, index):
         return exact
     # A narrower binding must still denote the independently identified object.
     candidate = page.locator(hint)
-    if candidate.count() != 1 or candidate.and_(exact).count() != 1:
+    try:
+        matches = candidate.count() == 1 and candidate.and_(exact).count() == 1
+    except Exception as exc:
+        raise ObservationGap(f"{ref} selector failed: {type(exc).__name__}") from exc
+    if not matches:
         raise ObservationGap(f"{ref} binding conflicts with approved identity")
-    return candidate.and_(exact)
+    return exact
 
 
 def element_address(field):
@@ -172,6 +165,17 @@ def prepare_scene(page, details, audit, action, target):
 def run_setup(page, details, action, loaded):
     """Execute data-only preparation separately from the protected event stream."""
     op = action["op"]
+    if op == "snapshot":
+        return page.evaluate("""() => ({html: document.documentElement.outerHTML,
+            width: innerWidth, height: innerHeight, elements: Array.from(document.querySelectorAll('*'),
+              el => ({id: el.id, box: el.getBoundingClientRect().toJSON()}))})""")
+    if op == "input":
+        # Only the input domain is exposed. No script evaluation or access to the oracle.
+        session = page.context.new_cdp_session(page)
+        try:
+            return session.send("Input." + action["method"], action["params"])
+        finally:
+            session.detach()
     if op == "wait":
         page.wait_for_timeout(action["ms"])
         return
@@ -221,7 +225,7 @@ def live_setup(page, details, audit, request, loaded):
     """Run the generator in an empty, offline browser context, never in the product or host."""
     action = request["preparation"]
     stop = action["index"]
-    target = request["subjects"].get(request["steps"][stop].get("target"))
+    target = None if "driver" in action else request["subjects"].get(request["steps"][stop].get("target"))
     start = request["first"]
     evidence = audit["preparation"]
     context = page.context.browser.new_context(offline=True, service_workers="block")
@@ -231,7 +235,7 @@ def live_setup(page, details, audit, request, loaded):
         controller.evaluate("""([source, trial]) => {
             const factory = (0, eval)('(' + source + '\\n)');
             window.stream = factory(trial);
-        }""", [action["program"], request["trial"]])
+        }""", [action.get("driver") or action["program"], request["trial"]])
         result = None
         for index in range(start, stop + 1):
             while True:
@@ -274,7 +278,7 @@ def contract_trace(page, details, audit, values):
     if action and action.get("source") == "verifier":
         setup = action.get("actions", [])
         audit["preparation"] = dict(action, actions=[], executed=0)
-        if "program" in action:
+        if "program" in action or "driver" in action:
             program = live_setup(page, details, audit, request, loaded)
     elif action:
         prepare_scene(page, details, audit, action, subjects[steps[action["index"]]["target"]])
@@ -375,31 +379,25 @@ def contract_trace(page, details, audit, values):
     return dict(values=values, observations=audit)
 
 
-def observe_scene_clicks(page, details, subject):
-    """Count the approved target in the supplemental scenario, separately from setup."""
-    from playwright.sync_api import Locator
-    target = page.get_by_role(subject["role"], name=subject["name"], exact=True)
-    witnessed = []
-
-    def wrap(method):
-        @wraps(method)
-        def click(locator, *args, **kwargs):
-            address = None
-            if locator.page == page and target.count() == 1 and target.is_visible():
-                address = element_address(target)
-            start = len(details)
-            result = method(locator, *args, **kwargs)
-            if address is not None and witnessed_click(page, details, start, address):
-                witnessed.append(start)
-            return result
-        return click
-
-    Locator.click = wrap(Locator.click)
-    Locator.tap = wrap(Locator.tap)
-    return witnessed
+def scene_clicks(browser, details, subject):
+    """Match trusted clicks against the DOM at capture time, before handlers can change it."""
+    count = 0
+    # Never execute the captured markup. Render it only for accessible-name resolution.
+    with browser.new_context(java_script_enabled=False, offline=True, service_workers="block") as isolated:
+        isolated.route("**/*", lambda route: route.abort())
+        replica = isolated.new_page()
+        for event in details:
+            if event[0] != "click":
+                continue
+            replica.set_content(event[6], wait_until="domcontentloaded")
+            target = replica.get_by_role(subject["role"], name=subject["name"], exact=True)
+            if target.count() == 1 and element_address(target) in event[5]:
+                count += 1
+    return count
 
 
 def exercise(context, entry, mode):
+    scene = globals().get("REQUIRED_SCENE")
     problems = []
     events = []
     details = []
@@ -463,7 +461,7 @@ def exercise(context, entry, mode):
         session.on("Runtime.bindingCalled", record)
         session.send("Page.addScriptToEvaluateOnNewDocument", {
             "worldName": "verifier",
-            "source": """function position(el) {
+            "source": "const captureScene = " + json.dumps(bool(scene)) + ";\n" + """function position(el) {
                 const path = [];
                 for (let n = el; n && n.parentNode; n = n.parentElement)
                     path.unshift(Array.from(n.parentNode.children).indexOf(n));
@@ -473,7 +471,7 @@ def exercise(context, entry, mode):
                 addEventListener(type, e => { if(e.isTrusted) recordInput(JSON.stringify(
                     [type, e.composedPath().map(n => n.id).filter(Boolean), e.key || '',
                      !!e.repeat, performance.now(), e.composedPath().filter(n => n instanceof Element)
-                         .map(position)])); }, true);""",
+                         .map(position), captureScene && type === 'click' ? document.documentElement.outerHTML : null])); }, true);""",
         })
     def load_entry():
         page.goto(ORIGIN + "/" + quote(entry), wait_until="load", timeout=15000)
@@ -521,9 +519,6 @@ def exercise(context, entry, mode):
         return 0
 
     import runpy
-    scene = globals().get("REQUIRED_SCENE")
-    if scene:
-        witnessed = observe_scene_clicks(page, details, scene["subject"])
     adapt_listeners(page)
     adapt_listeners(context)
     source = Path("_sa_independent_case.py").read_text(encoding="utf-8")
@@ -536,7 +531,13 @@ def exercise(context, entry, mode):
         return native
     definitions = runpy.run_path("_sa_independent_case.py")
     suite = unittest.TestSuite()
-    observed = set()
+    if callable(definitions.get("verify")):
+        def verify_page():
+            import inspect
+            outcome = definitions["verify"](page)
+            if outcome is False or inspect.isawaitable(outcome) or inspect.isgenerator(outcome) or inspect.isasyncgen(outcome):
+                raise AssertionError("verify(page) must complete its checks on the synchronous page")
+        suite.addTest(unittest.FunctionTestCase(verify_page))
     for item in definitions.values():
         if isinstance(item, type) and issubclass(item, unittest.TestCase) and item is not unittest.TestCase:
             for test in unittest.defaultTestLoader.loadTestsFromTestCase(item):
@@ -544,7 +545,6 @@ def exercise(context, entry, mode):
                 test.use_virtual_time = use_virtual_time
                 test.observed_role = bind_role
                 test.resource_names = names
-                track_assertions(test, observed)
                 suite.addTest(test)
     report = io.StringIO()
     result = unittest.TextTestRunner(stream=report, verbosity=2).run(suite)
@@ -561,8 +561,8 @@ def exercise(context, entry, mode):
     if problems:
         print(*problems[:3], sep="\n", file=sys.stderr)
         return 1
-    if not result.wasSuccessful() or not result.testsRun or result.skipped:
-        return 1 if not result.wasSuccessful() else 0
+    if not result.wasSuccessful() or result.expectedFailures or not result.testsRun or result.skipped:
+        return 1 if not result.wasSuccessful() or result.expectedFailures else 0
 
     # Wait for a paint and any pending page errors before attesting to execution.
     page.screenshot(timeout=5000)
@@ -571,16 +571,16 @@ def exercise(context, entry, mode):
         problems.append("No real user input was observed during the interaction case")
     if pending_reads:
         problems.append("Unverified observation identity: missing same-document read after real input")
-    if not observed:
-        problems.append("The browser test did not run any assertions")
-    if scene and len(witnessed) < scene["repeat"]:
-        problems.append("Missing real Locator.click or tap on the approved target in the supplemental scenario")
+    if scene:
+        witnessed = scene_clicks(context.browser, details, scene["subject"])
+        if witnessed < scene["repeat"]:
+            problems.append("Missing real click on the approved target in the supplemental scenario")
     if problems:
         print(*problems[:3], sep="\n", file=sys.stderr)
         return 1
     print("Loaded scripts:", sorted(scripts)[:10], "Input types:", sorted(set(events)), file=sys.stderr)
     if scene:
-        print(f"SCENE_OK clicks={len(witnessed)}", file=sys.stderr)
+        print(f"SCENE_OK clicks={witnessed}", file=sys.stderr)
     print(f"DOM_OK {size['width']}x{size['height']} events={len(events)}", file=sys.stderr)
     return 0
 

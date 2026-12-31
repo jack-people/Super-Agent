@@ -74,9 +74,9 @@ def validate_recipe(contract, recipe):
     bindings = recipe["bindings"]
     if (recipe["resources"] not in ("responses", "timeline")
             or not isinstance(bindings, dict) or set(bindings) != set(subjects)
-            or not all(isinstance(v, str) and (v == "role" or _TARGET.fullmatch(v))
+            or not all(isinstance(v, str) and v.strip()
                        for v in bindings.values())):
-        raise ValueError("必须覆盖原业务对象，定位仅允许 role 或简单 #id")
+        raise ValueError("必须覆盖原业务对象，定位提示必须是非空字符串")
     return copy.deepcopy(recipe)
 
 
@@ -327,6 +327,8 @@ def preparation_index(contract, proof):
     for trial in proof["trials"]:
         preparation = trial.get("observations", {}).get("preparation") or {}
         if preparation.get("source") == "verifier":
+            if "driver" in preparation:
+                return phase_target(contract)
             return preparation["index"]
     return phase_target(contract)
 
@@ -334,7 +336,7 @@ def preparation_index(contract, proof):
 def scene_click(contract, index):
     """A later named click also needs a separate witness in the continuous scenario."""
     if index is not None and contract["steps"][index]["op"] == "click":
-        return contract["subjects"][contract["steps"][index]["target"]]
+        return contract.get("subjects", {}).get(contract["steps"][index]["target"])
     return None
 
 

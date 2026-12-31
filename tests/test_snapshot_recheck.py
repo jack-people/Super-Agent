@@ -68,8 +68,13 @@ class ProbeTests(unittest.TestCase):
         self.client.create_sandbox.side_effect = ["isolated1", "isolated2"]
         self.client.run_command.side_effect = runs
         files, approved = {"page.html": b"app"}, plan()
+        replies = [json.dumps(patch_data)]
+        if patch_data["kind"] == "test_script":
+            rejected = any(e["after"] == "pass" for e in patch_data["edits"])
+            replies.append(json.dumps(dict(decision="reject" if rejected else "equivalent",
+                                           reason="independent coverage", coverage=["output"])))
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   side_effect=[json.dumps(patch_data), judge(kind)]):
+                   side_effect=[*replies, judge(kind)]):
             return review_delivery(cfg, {"text": "goal"}, dict(diff_preview="", changed_files=list(files)),
                                    [], "", files=files, baseline={}, permissions=cfg.verifier_permissions,
                                    client=self.client, cancelled=lambda: False, plan=approved,
@@ -254,8 +259,11 @@ class SnapshotTests(unittest.TestCase):
                     patch("super_agent.application.recheck.resolve_task_binding"), \
                     patch("super_agent.application.recheck.basic_checks", return_value=[]), \
                     patch("super_agent.model_management.gateway") as choose:
+                choose.return_value.complete_text.return_value = json.dumps(dict(
+                    decision="equivalent", reason="verified file", coverage=plan["cases"][0]["actions"]))
                 self.assertEqual(job._run(), "blocked")
-                choose.return_value.complete_text.assert_not_called()
+                choose.return_value.complete_text.assert_called_once()
+                self.assertEqual(json.loads(choose.return_value.complete_text.call_args.args[1])["proposed"], code)
             prior = job.run_id
             task = self.app.store.task(self.ticket)["task"]
             stored = json.loads(task["result"])

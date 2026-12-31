@@ -3,6 +3,7 @@ from collections import Counter
 
 from .acceptance import assess, excerpt, finish_review, judge_batch, judgement_problem
 from .probe_guard import script_id
+from .probe_rewrite import bound
 from .probe_repair import MAX_DIAGNOSES, direction_assertion, repair_probe
 
 
@@ -188,7 +189,8 @@ def _recover(items, records, plan, generator, previews, browser, cancelled, hist
         # A missing/malformed model answer is not a diagnosis of a faulty test.
         if not item["evidence"] and item["actual"] == "未收到完整有效的判定":
             continue
-        if browser and not cases and ac["method"] == "inspect" and attempts[profile] < 2:
+        if (browser and not cases and ac["method"] == "inspect" and
+                (not attempts[profile] or not bound(plan, ac) and attempts[profile] < 2)):
             attempts[profile] += 1
             selected.add(profile)
             observations.append(dict(item, status="unverified", failure_kind="uncertain"))
@@ -199,7 +201,8 @@ def _recover(items, records, plan, generator, previews, browser, cancelled, hist
                 continue
             name = check_key(record)
             if (record.get("frozen") or record.get("contract_failure") or record.get("repair_stop")
-                    or not record.get("test_code") or not case and (attempts[name] >= MAX_DIAGNOSES or record.get("coverage_gap"))
+                    or not record.get("test_code") or not case and not bound(plan, ac)
+                    and (attempts[name] >= MAX_DIAGNOSES or record.get("coverage_gap"))
                     or record["status"] not in ("failed", "passed", "zero_tests", "all_skipped")):
                 continue
             if case and record["status"] == "passed" and any(
@@ -213,8 +216,7 @@ def _recover(items, records, plan, generator, previews, browser, cancelled, hist
             try:
                 prior = [h for h in history if check_key(h["previous"]) == name]
                 hint = "\n".join([hint, *(h["reason"] for h in prior)])
-                diagnosed = (dict(record, coverage_gap=True) if case and record["status"] == "passed"
-                             and kind == "test_script" else record)
+                diagnosed = dict(record, coverage_gap=True) if record["status"] == "passed" else record
                 patch = repair_probe(generator, plan, dict(ac, case=case) if case else ac, previews, diagnosed, hint,
                                      previous={script_id(h["previous"]["test_code"]) for h in prior})
             except Exception:
@@ -309,7 +311,7 @@ def complete_review(result, evidence, visible, previews, run, gateway, generator
             if last_passed is not None:
                 stalled = stalled + 1 if passed <= last_passed else 0
             last_passed = passed
-            if stalled >= 2 and not plan.get("cases"):
+            if stalled >= 2 and not plan.get("cases") and not any(bound(plan, ac) for ac in plan["criteria"]):
                 trace["stop"] = "stalled"
                 break
             selected, edits, observations = _recover(

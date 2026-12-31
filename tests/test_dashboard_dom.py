@@ -69,9 +69,13 @@ def book():
 def verify(client, *, files=FILES, gateway=None, probes=None, cfg=None, plan=None, step=None,
            permissions=GRANTS, cancelled=lambda: False, step_probes=None):
     plan = plan or book()
+    def response(prompt, body, **kwargs):
+        if "proposed" in json.loads(body):
+            return json.dumps(dict(decision="equivalent", reason="counter", coverage=["real tap and count"]))
+        return json.dumps({"code": CODE})
     return verify_step_cases(
         cfg or Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS),
-        client, gateway or Mock(complete_text=Mock(return_value=json.dumps({"code": CODE}))),
+        client, gateway or Mock(complete_text=Mock(side_effect=response)),
         files=files, baseline={}, plan=plan, step=step or plan["steps"][0],
         permissions=permissions, cancelled=cancelled, probes=probes, step_probes=step_probes)
 
@@ -211,14 +215,15 @@ class BrowserAdapterTests(TestCase):
                 self.assertEqual(row["status"], expected)
         self.assertEqual(self.client.delete_sandbox.call_count, 7)
 
-    def test_empty_or_static_probe_is_rejected_before_launch(self):
-        self.gateway.complete_text.return_value = json.dumps({"code": CODE.replace("self.page", "'static'")})
+    def test_empty_probe_is_rejected_and_static_script_needs_real_execution(self):
+        self.gateway.complete_text.return_value = json.dumps({"code": ""})
         row, = verify(self.client, gateway=self.gateway)
         self.assertEqual(row["status"], "unsupported")
         self.assertEqual(self.gateway.complete_text.call_count, 2)
-        row, = verify(self.client, probes={"case:TC01": "assert True"})
-        self.assertEqual(row["status"], "unsupported")
         self.client.create_sandbox.assert_not_called()
+        self.client.run_command.return_value = dict(SUCCESS, stderr=SUCCESS["stderr"].replace("events=3", "events=0"))
+        row, = verify(self.client, probes={"case:TC01": "assert True"})
+        self.assertEqual(row["status"], "not_verified")
 
     def test_browser_cases_with_shared_profile_keep_distinct_scripts_on_final_snapshot(self):
         plan = book()
@@ -444,11 +449,20 @@ class Form(unittest.TestCase):
     def test_synthetic_click_and_unreachable_assertions_cannot_pass(self):
         fake = CODE.replace("page.locator('#up').tap()", "page.locator('#up').dispatch_event('click')")
         untested = CODE.replace("page = self.page", "page = self.page\n        page.click('#up')\n        return")
-        for source, message in [(fake, "No real user input"), (untested, "did not run any assertions")]:
-            with self.subTest(message=message):
-                row, = verify(self.client, probes={"case:TC01": source})
-                self.assertEqual(row["status"], "failed", row)
-                self.assertIn(message, row["output"])
+        row, = verify(self.client, probes={"case:TC01": fake})
+        self.assertEqual(row["status"], "failed", row)
+        self.assertIn("No real user input", row["output"])
+        from super_agent.application.execution_book import normalize
+        from tests.test_acceptance_contract import document
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = normalize(data, 1, "request")
+        gateway = Mock()
+        gateway.complete_text.side_effect = [json.dumps(dict(decision="reject", reason="unreachable assertions")),
+                                              json.dumps(dict(kind="uncertain"))]
+        row, = verify(self.client, plan=plan, gateway=gateway, probes={"case:TC01": untested})
+        self.assertEqual(row["status"], "failed", row)
+        self.assertIn("unreachable assertions", row["actual"])
 
     def test_same_origin_fixture_and_external_requests_blocked(self):
         probe = """import unittest

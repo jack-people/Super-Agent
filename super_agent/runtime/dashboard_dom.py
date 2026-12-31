@@ -1,42 +1,24 @@
 """Prepare a fixed snapshot and Playwright unittest for a V2 dashboard_dom case."""
-import ast
 from pathlib import Path, PurePosixPath
 import re
 
 from .acceptance import excerpt
 from .browser_runner import static_path
-from .probe_repair import TIMING_GUIDANCE
 from .probe_session import StepProbes as StepProbes
 from .probe_session import blocked_reason as blocked_reason
 
 BROWSER_IMAGE = "super-agent-web-checks:browser-1"
 PROMPT = """
-This is a dashboard_dom case. The host starts Playwright Chromium in a fresh offline sandbox.
-Write one unittest.TestCase class with exactly one test_ method. self.page is a ready synchronous
-Playwright Page on the delivered entry at https://project.invalid/<entry>, touch enabled, 1280x800.
-Use page = self.page, real locators and Playwright user input (click, fill, press, tap, etc.).
-Establish every stated precondition in this same page before checking its outcome. Use the
-delivered test helpers when authorized. Confirm the actual rendered outcome independently.
-Assertions must follow from the approved case, its criterion or a necessary precondition.
-Log incidental implementation details as diagnostics. Never assert optional UI states,
-exact labels, pixel equality, timings or intermediate transitions the book does not require.
-Use the exact approved accessible identities at the stage where they are required.
-When a case calls for consecutive rounds, exercise all of them within one test. Use Locator.click()
-or Locator.tap() for every specified button action in each round.
-Check explicit and implicit roles in the supplied markup. For a shared role use the intended
-element's stable unique ID or accessible name. Never choose by ordinal or by the expected result.
-Use page.set_viewport_size and reload for other viewports. Use locator.bounding_box() and real
-pointer input for canvas or SVG. Assert the approved observable results with self.assert* methods.
-Wait for asynchronous changes via locators, not sleeps. Print concise observed values, no source,
-secrets or image bytes. The runner records loaded modules. Resource Timing entries come from
-Chromium even under virtual time. Use them to inspect URLs, and response.status or observable
-behavior to verify success. A request alone cannot prove success. Never compare resource timings
-to the virtual clock or call response.finished() on routed resources.
-Do not launch or close browsers, start servers, navigate off origin, patch
-handlers, change DOM to simulate success, read source or skip assertions. Only if the case requires
-an API fixture, use page.route for that precise same-origin endpoint before reload. The delivered
-UI must always execute. External network is disabled. Do not require unspecified text or styling.
-""" + TIMING_GUIDANCE
+The host starts Chromium on a fresh offline copy at https://project.invalid/<entry>.
+Use verify(page) or unittest with self.page. A synchronous Playwright Page is already loaded
+with touch enabled, 1280x800. You decide setup, selectors, measurements, timing, grouping,
+helpers and assertions. Use real browser inputs whenever required. Respect all original
+preconditions, identities, repetitions and evidence. Do not fabricate states or results.
+Only require what the approved case and criterion specify. Raise on failure and log concise
+observations. Do not print secrets, source or image bytes. External network is disabled.
+The optional unittest helper self.use_virtual_time() reloads with time paused before inputs.
+You may use the native Playwright clock or real time as appropriate to the approved standard.
+"""
 
 
 def entry_for(files, artifacts=()):
@@ -107,19 +89,7 @@ def command(entry, mode, *, scene=None):
 
 
 def validate_probe(code):
-    """Apply the same evidence requirements to new, repaired and replayed probes."""
+    """Check loadability only. Behavior is assessed by execution and independent review."""
     if not isinstance(code, str) or not code.strip():
         raise ValueError("invalid browser test")
-    tree = ast.parse(code)
-    methods = [node for cls in tree.body if isinstance(cls, ast.ClassDef)
-               for node in cls.body if isinstance(node, ast.FunctionDef) and node.name.startswith("test")]
-    if len(methods) != 1:
-        raise ValueError("expected one browser test")
-    nodes = list(ast.walk(methods[0]))
-    if not any(isinstance(node, ast.Attribute) and node.attr == "page"
-               and isinstance(node.value, ast.Name) and node.value.id == "self" for node in nodes):
-        raise ValueError("browser test must exercise self.page")
-    if not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-               and node.func.attr.startswith("assert") and any(isinstance(v, (ast.Name, ast.Call))
-               for a in node.args for v in ast.walk(a)) for node in nodes):
-        raise ValueError("browser test requires an observable assertion")
+    compile(code, "<browser-test>", "exec")

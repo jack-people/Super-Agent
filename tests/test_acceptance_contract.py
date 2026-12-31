@@ -167,7 +167,8 @@ class ContractTests(unittest.TestCase):
                 "    def test_smoke(self): self.assertTrue(True)\n")
         for value, expected in [(4, "passed"), (3, "failed")]:
             gateway = Mock()
-            gateway.complete_text.return_value = json.dumps(dict(code=code))
+            gateway.complete_text.side_effect = [json.dumps(dict(code=code)),
+                json.dumps(dict(decision="equivalent", reason="independent stdout", coverage=["observe output"]))]
             client = Mock()
             def run(sid, argv, *args):
                 with tempfile.TemporaryDirectory() as temp:
@@ -181,7 +182,18 @@ class ContractTests(unittest.TestCase):
                           files={"main.py": f"print({value})\n".encode()})
             self.assertEqual(row["status"], expected, row)
             self.assertEqual(client.run_command.call_count, 3 if value == 4 else 1)
-            self.assertEqual(gateway.complete_text.call_count, 1)
+            self.assertEqual(gateway.complete_text.call_count, 2 if value == 4 else 1)
+
+    def test_python_function_entry_requires_real_execution(self):
+        from super_agent.runtime.delivery_review import _PROBE_ARGV
+        for outcome, expected in (("True", 0), ("False", 1), ("1 / 0", 1)):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temp:
+                Path(temp, "_sa_independent_case.py").write_text(
+                    "def verify():\n    return " + outcome + "\n", encoding="utf-8")
+                run = subprocess.run([sys.executable, *_PROBE_ARGV[1:]], cwd=temp, capture_output=True,
+                                     text=True, timeout=15)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                self.assertIn("Ran 1 test", run.stderr)
 
     def test_numeric_time_thresholds_and_baselines(self):
         for cmp, value, valid, invalid in [("le", 200, 200, 201), ("ge", 150, 150, 149),

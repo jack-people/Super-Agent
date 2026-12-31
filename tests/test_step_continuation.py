@@ -101,6 +101,14 @@ class StepContinuationTests(unittest.TestCase):
         self.report = json.loads(Path(original["artifact"]).read_text("utf8"))
         self.before = self.completed()
         self.job = SnapshotRecheck(app.delivery, self.ticket, original["snapshot_sha256"])
+        def review(prompt, body, **kwargs):
+            data = json.loads(body)
+            self.assertEqual(data["book"], self.report["acceptance_plan"])
+            case = next(c for c in data["book"]["cases"] if c["id"] == data["case_id"])
+            return json.dumps(dict(decision="equivalent", reason="real replay", coverage=case["actions"]))
+        reviewer = patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=review)
+        reviewer.start()
+        self.addCleanup(reviewer.stop)
         with patch("super_agent.application.recheck.threading.Thread.start"):
             self.job.start("")
 

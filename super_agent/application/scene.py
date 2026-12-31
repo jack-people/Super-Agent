@@ -63,7 +63,15 @@ def validate_actions(actions, first, index, target, paths):
             raise ValueError("setup must stay within its stage, in order")
         first = before - 1
         keys = set(action) - {"op", "before"}
-        if op == "wait":
+        if op == "snapshot":
+            if keys:
+                raise ValueError("snapshot takes no arguments")
+        elif op == "input":
+            if (keys != {"method", "params"} or not isinstance(action["method"], str)
+                    or not _NAME.fullmatch(action["method"]) or not isinstance(action["params"], dict)
+                    or not _data(action["params"])):
+                raise ValueError("provide a Chromium Input method and a params object")
+        elif op == "wait":
             if keys != {"ms"} or type(action["ms"]) is not int or action["ms"] < 0:
                 raise ValueError("wait needs nonnegative integer ms")
         elif op == "fixture":
@@ -91,13 +99,22 @@ def validate_actions(actions, first, index, target, paths):
 
 def verified(plan, case, preparation):
     if (not plan or not isinstance(preparation, dict)
-            or set(preparation) - {"program"} != {"index", "actions", "executed", "source"}
+            or set(preparation) - {"program", "driver"} != {"index", "actions", "executed", "source"}
             or ("program" in preparation and (not isinstance(preparation["program"], str)
                                               or not preparation["program"].strip()))
             or preparation["source"] != "verifier"):
         return False
     try:
-        validate(plan, case, preparation["index"], preparation["actions"])
+        if "driver" in preparation:
+            end = len(case["contract"]["steps"]) - 1
+            if ("program" in preparation or not isinstance(preparation["driver"], str)
+                    or not preparation["driver"].strip() or type(preparation["index"]) is not int
+                    or preparation["index"] != end or not isinstance(preparation["actions"], list)
+                    or not preparation["actions"]):
+                return False
+            validate_actions(preparation["actions"], 0, end, None, fixture_paths(plan))
+        else:
+            validate(plan, case, preparation["index"], preparation["actions"])
         return (type(preparation["executed"]) is int
                 and preparation["executed"] == len(preparation["actions"]))
     except (KeyError, ValueError, TypeError, RecursionError, AttributeError):
