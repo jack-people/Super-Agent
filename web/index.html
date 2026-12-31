@@ -914,7 +914,7 @@ dialog::backdrop{background:#11131842}
 .pref-group>.setting-line,.shortcuts>div{min-height:62px;padding:12px 0;margin:0}
 .pref-group>.setting-line>span{color:var(--muted);text-align:right;max-width:64%}
 .pref-group>*+div,.pref-group>*+label,.config-row+.config-row{border-top:1px solid var(--line)}
-#settings input:not([type=checkbox],[type=search]),#settings select,#settings textarea,#config-find{
+#settings input:not([type=checkbox],[type=search],[type=range]),#settings select,#settings textarea,#config-find{
   color:var(--text);border:1px solid var(--line-strong);background:var(--bg);padding:6px 9px;border-radius:7px;min-width:0;font-size:13px
 }
 #settings .switch{appearance:none;flex:none;width:35px;height:20px;border-radius:11px;background:var(--line-strong);margin:0;cursor:pointer;transition:background .15s}
@@ -938,6 +938,51 @@ dialog::backdrop{background:#11131842}
 .theme-grid [aria-pressed=true] i{outline:2px solid var(--accent);outline-offset:2px}
 .theme-grid i:before,.theme-grid i:after{content:"";position:absolute;left:6%;width:18%;height:5%;background:#8887;border-radius:3px;top:15%;box-shadow:0 12px #8884,0 24px #8884}
 .theme-grid i:after{left:38%;top:36%;width:54%;height:30%;border:1px solid #8886;box-shadow:none;background:#8881;border-radius:8px}
+.wallpaper-upload{display:flex;gap:18px;align-items:center;padding:16px 0}
+#wallpaper-preview{
+  flex:none;width:clamp(128px,26%,210px);aspect-ratio:16/9;border-radius:10px;
+  display:grid;place-items:center;background:var(--bg);color:var(--muted);border:1px dashed var(--line-strong);cursor:pointer
+}
+#wallpaper-group #wallpaper-preview:hover{border-color:var(--accent);color:var(--accent)}
+#wallpaper-preview .icon{width:28px;height:28px;stroke-width:1.4}
+.wallpaper-buttons{display:flex;flex-wrap:wrap;gap:8px}
+#wallpaper-hint,#wallpaper-status{font-size:12px;line-height:1.7;margin:7px 0 0}
+#wallpaper-status{color:var(--accent)}
+#wallpaper-status.err{color:var(--danger)}
+#wallpaper-status:empty{display:none}
+#wallpaper-group[data-drag=true]{outline:2px dashed var(--accent);outline-offset:2px}
+#wallpaper-opacity{flex:1;max-width:260px;accent-color:var(--accent);cursor:pointer;margin-left:auto}
+#wallpaper-value{min-width:4ch;text-align:right;font-variant-numeric:tabular-nums}
+@media(max-width:520px){
+  .wallpaper-upload{display:grid;gap:12px}
+  #wallpaper-preview{width:100%;max-height:126px}
+  .wallpaper-buttons .btn{flex:1}
+}
+
+/* Anchor each top-level surface to the viewport, including modal dialogs and the mobile drawer. */
+:root[data-wallpaper]{
+  --wallpaper-wash:color-mix(in srgb,transparent var(--wallpaper-opacity),var(--bg));
+  --wallpaper-tint:calc(48% + var(--wallpaper-opacity) * .25);
+  --wallpaper-panel:color-mix(in srgb,var(--bg) 90%,transparent);
+  --muted:light-dark(#55555f,#c4c4cc)
+}
+[data-wallpaper] :is(.app-shell,.navigation,dialog){
+  --wash:var(--wallpaper-wash);
+  background:linear-gradient(var(--wash),var(--wash)),var(--wallpaper) center / var(--wallpaper-fit) no-repeat fixed var(--bg)
+}
+[data-wallpaper] .chat-main{background:transparent}
+[data-wallpaper] .navigation{--wash:color-mix(in srgb,var(--sidebar-bg) var(--wallpaper-tint),var(--wallpaper-wash))}
+[data-wallpaper] .settings-sidebar{background:color-mix(in srgb,var(--sidebar-bg) var(--wallpaper-tint),transparent)}
+[data-wallpaper] .settings-content{background:color-mix(in srgb,var(--bg) var(--wallpaper-tint),transparent)}
+[data-wallpaper] dialog:not(#settings){--wash:color-mix(in srgb,var(--bg) 76%,var(--wallpaper-wash))}
+[data-wallpaper] #wallpaper-preview{background:var(--wallpaper) center / var(--wallpaper-fit) no-repeat var(--bg);border-style:solid}
+[data-wallpaper] #wallpaper-preview .icon{display:none}
+[data-wallpaper] :is(.chat-header,#quick-start,.starters .chip-btn,.msg-row.assistant){background:var(--wallpaper-panel)}
+[data-wallpaper] .msg-row.assistant{padding:14px 16px;border-radius:14px}
+[data-wallpaper] :is(.msg-row.user .msg-meta,.context-row:has(> :not([hidden])),.composer-foot>span:not(:empty),
+  #welcome-tip,#action-feedback:not(:empty)){
+  background:var(--wallpaper-panel);width:fit-content;max-width:100%;border-radius:9px;padding:3px 8px
+}
 #settings .preview-quote p{font-size:var(--chat-size,14px);color:var(--text-secondary);margin:7px 0 0}
 #activity-summary>div{font-size:13px;color:var(--muted);padding:16px}
 #activity-summary strong{display:block;margin-top:4px;font-size:25px;color:var(--text);font-variant-numeric:tabular-nums}
@@ -1411,7 +1456,7 @@ dialog::backdrop{background:#11131842}
   </div>
   <div id="appearance-pane" class="dialog-body" hidden>
     <h2>外观</h2>
-    <p>外观与对话显示偏好仅在当前页面有效。</p>
+    <p>界面背景保存在当前浏览器中。配色和阅读偏好仅在当前页面有效。</p>
     <h3>配色方案</h3>
     <div class="theme-grid">
       <button id="scheme-system"><i></i>跟随系统</button>
@@ -1421,6 +1466,34 @@ dialog::backdrop{background:#11131842}
     <select id="theme" hidden aria-label="外观">
       <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
     </select>
+    <h3 id="wallpaper-heading">界面背景</h3>
+    <div class="pref-group" id="wallpaper-group" role="group" aria-labelledby="wallpaper-heading">
+      <div class="wallpaper-upload">
+        <label id="wallpaper-preview" for="wallpaper-file" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 18 5-5 4 4 5-6 4 4"/></svg>
+        </label>
+        <div>
+          <div class="wallpaper-buttons">
+            <input type="file" id="wallpaper-file" accept="image/jpeg,image/png,image/webp" aria-label="选择背景图片" hidden>
+            <button class="btn" id="wallpaper-upload" aria-describedby="wallpaper-hint">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+              <span id="wallpaper-action">上传图片</span>
+            </button>
+            <button class="btn" id="wallpaper-reset" hidden>恢复默认背景</button>
+          </div>
+          <p id="wallpaper-hint">可将图片拖到这里。支持 JPG、PNG、WebP，最大 10 MB。图片仅在本机处理。</p>
+          <p id="wallpaper-status" role="status"></p>
+        </div>
+      </div>
+      <label class="setting-line" id="wallpaper-fit-row" hidden>显示方式
+        <select id="wallpaper-fit"><option value="cover">铺满屏幕</option><option value="contain">完整显示</option></select>
+      </label>
+      <div class="setting-line" id="wallpaper-opacity-row" hidden>
+        <label for="wallpaper-opacity">图片不透明度</label>
+        <input id="wallpaper-opacity" type="range" min="5" max="100" value="35">
+        <output id="wallpaper-value" for="wallpaper-opacity">35%</output>
+      </div>
+    </div>
     <h3>阅读与排版</h3>
     <div class="pref-group">
       <label class="setting-line">对话字号<select id="chat-size"><option value="13">13 px</option><option value="14" selected>14 px</option><option value="16">16 px</option><option value="18">18 px</option></select></label>
@@ -2385,6 +2458,145 @@ dialog::backdrop{background:#11131842}
   systemDark.addEventListener('change', () => applyTheme($('theme').value));
   $('appearance').addEventListener('click', () => applyTheme($('moon').hidden ? 'light' : 'dark'));
   $('theme').addEventListener('change', () => applyTheme($('theme').value));
+  setupWallpaper();
+
+  function setupWallpaper() {
+    const root = document.documentElement;
+    const group = $('wallpaper-group'), picker = $('wallpaper-file');
+    const fit = $('wallpaper-fit'), opacity = $('wallpaper-opacity');
+    let image = null, url = '', revision = 0;
+
+    function feedback(message, error = false) {
+      $('wallpaper-status').textContent = message;
+      $('wallpaper-status').className = error ? 'err' : '';
+    }
+
+    // Keep the image and its display options in a single, browser-local transaction.
+    const storage = new Promise((resolve, reject) => {
+      const request = window.indexedDB.open('super-agent-appearance', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('preferences');
+      request.onerror = request.onblocked = () => reject();
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
+    });
+    async function access(mode, action) {
+      const db = await storage;
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('preferences', mode);
+        const request = action(tx.objectStore('preferences'));
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject();
+      });
+    }
+    function displayOptions() {
+      root.style.setProperty('--wallpaper-fit', fit.value);
+      root.style.setProperty('--wallpaper-opacity', opacity.value + '%');
+      $('wallpaper-value').textContent = opacity.value + '%';
+    }
+    function displayImage(blob) {
+      const next = blob ? URL.createObjectURL(blob) : '';
+      if (url) URL.revokeObjectURL(url);
+      image = blob;
+      url = next;
+      if (image) {
+        displayOptions();
+        root.style.setProperty('--wallpaper', 'url("' + url + '")');
+        root.setAttribute('data-wallpaper', '');
+      } else {
+        root.removeAttribute('data-wallpaper');
+        for (const name of ['--wallpaper','--wallpaper-fit','--wallpaper-opacity']) root.style.removeProperty(name);
+        fit.value = 'cover';
+        opacity.value = opacity.defaultValue;
+      }
+      $('wallpaper-action').textContent = image ? '更换图片' : '上传图片';
+      for (const id of ['wallpaper-reset','wallpaper-fit-row','wallpaper-opacity-row']) $(id).hidden = !image;
+    }
+    async function save() {
+      const version = ++revision;
+      const value = image && {image, fit:fit.value, opacity:opacity.valueAsNumber};
+      feedback('正在保存…');
+      try {
+        await access('readwrite', store => value ? store.put(value, 'wallpaper') : store.delete('wallpaper'));
+        if (version === revision) feedback(value ? '已保存在当前浏览器中' : '已恢复默认背景');
+      } catch {
+        if (version === revision) feedback('无法保存。更改仅在当前页面生效，请检查浏览器的存储权限和可用空间。', true);
+      }
+    }
+    async function restore() {
+      try {
+        const saved = await access('readonly', store => store.get('wallpaper'));
+        if (!saved || revision) return;
+        if (!(saved.image instanceof Blob) || !['image/webp','image/png'].includes(saved.image.type)) {
+          throw new Error();
+        }
+        fit.value = saved.fit === 'contain' ? 'contain' : 'cover';
+        if (Number.isFinite(saved.opacity)) opacity.valueAsNumber = saved.opacity;
+        displayImage(saved.image);
+      } catch {
+        if (!revision) feedback('无法读取本地背景。仍可选择图片用于当前页面。', true);
+      }
+    }
+
+    async function upload(file) {
+      if (!file) return;
+      if (!['image/jpeg','image/png','image/webp'].includes(file.type)) return feedback('请选择 JPG、PNG 或 WebP 图片。', true);
+      if (file.size > 10 * 1024 * 1024) return feedback('图片过大，请选择不超过 10 MB 的图片。', true);
+      const version = ++revision;
+      feedback('正在处理图片…');
+      try {
+        // Store only the rendered pixels, without file names or camera metadata.
+        const bitmap = await createImageBitmap(file);
+        const canvas = document.createElement('canvas');
+        try {
+          const scale = Math.min(1, 2560 / Math.max(bitmap.width, bitmap.height));
+          canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+          canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+          canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        } finally {
+          bitmap.close();
+        }
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.92));
+        if (version !== revision) return;
+        if (!blob) throw new Error();
+        displayImage(blob);
+        await save();
+      } catch {
+        if (version === revision) feedback('无法读取这张图片，请检查文件是否完整或换一张图片。', true);
+      }
+    }
+    $('wallpaper-upload').addEventListener('click', () => picker.click());
+    picker.addEventListener('change', () => {
+      const file = picker.files[0];
+      picker.value = '';
+      return upload(file);
+    });
+    group.addEventListener('dragover', event => {
+      event.preventDefault();
+      group.setAttribute('data-drag', 'true');
+    });
+    group.addEventListener('dragleave', event => {
+      if (!group.contains(event.relatedTarget)) group.removeAttribute('data-drag');
+    });
+    group.addEventListener('drop', event => {
+      event.preventDefault();
+      group.removeAttribute('data-drag');
+      return upload(event.dataTransfer.files[0]);
+    });
+    opacity.addEventListener('input', displayOptions);
+    for (const input of [fit, opacity]) input.addEventListener('change', () => {
+      displayOptions();
+      return save();
+    });
+    $('wallpaper-reset').addEventListener('click', () => {
+      displayImage(null);
+      return save();
+    });
+    restore();
+  }
+
   $('profile').addEventListener('click', () => openSettings('general'));
   $('profile-link').addEventListener('click', () => openSettings('general'));
   $('open-activity').addEventListener('click', () => openSettings('activity'));
@@ -4313,7 +4525,7 @@ dialog::backdrop{background:#11131842}
     $('model-feedback').textContent = message;
     $('model-feedback').className = invalid ? 'invalid' : '';
   }
-  const panes = {general:'常规 身份 快捷键 使用引导 快速配置 环境检查',appearance:'外观 主题 字号 深色 浅色',token:'Token 与用量 额度 预算',
+  const panes = {general:'常规 身份 快捷键 使用引导 快速配置 环境检查',appearance:'外观 主题 字号 深色 浅色 界面背景 背景图片 自定义背景 上传图片 壁纸 透明度',token:'Token 与用量 额度 预算',
     flow:'Agent 与工作流 自定义角色 角色库 人工确认 返修 编排 流程 工具 MCP 输出要求 调试',
     skills:'插件 应用 飞书 GitHub MCP Hooks 钩子 自动触发 技能仓库 Skills 技能库 挂载 导入 导出 版本',
     model:'模型管理 模型库 角色 核心模型 辅助模型 专家设置 需求规划 任务执行 质量验收 对话助手 长期记忆 运行监控',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};

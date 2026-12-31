@@ -121,6 +121,7 @@ const fs=require('node:fs');
  const role=state.agents.find(a=>a.id==='frontend');
  assert(!('plugins' in role));
  assert.deepEqual(role.mcp,['mcp_docs_lookup']);
+ await require('./wallpaper_browser.cjs')(page, shot);
  assert.deepEqual(errors,[]);
  console.log('PASS Edge: installation, enable, role, Hook trial/save/enable, Feishu checks, MCP assignment, skill create/search, themes, keyboard, 320/390/1440, upgrade, rollback, detach, uninstall');
  } catch(e) {await shot('error'); console.log(errors,(await q('#settings').innerText()).slice(-540));throw e;}

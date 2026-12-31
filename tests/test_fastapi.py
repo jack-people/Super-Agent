@@ -298,7 +298,9 @@ class WebTests(unittest.TestCase):
                          "worker-src 'none'", "connect-src 'none'", "form-action 'none'"):
                 self.assertIn(rule, policy)
             self.assertNotIn("allow-same-origin", policy)
-            self.assertIn("frame-ancestors 'none'", self.request(server, "/")[2]["Content-Security-Policy"])
+            dashboard = self.request(server, "/")[2]["Content-Security-Policy"]
+            self.assertIn("frame-ancestors 'none'", dashboard)
+            self.assertIn("img-src 'self' blob:;", dashboard)
 
     def test_openapi_inventory_and_auth(self):
         server, _ = self.launch(local=True)

@@ -1952,6 +1952,27 @@ async function scenario(test, run) {
     await get('appearance').click();
     assert.equal(get('theme').value, 'light');
   });
+  await scenario('wallpaper_without_browser_storage', async () => {
+    const page = mountDashboard(true);
+    await page.settle();
+    const get = id => page.elements.get(id);
+    await get('nav-settings').click();
+    get('settings-search').value = '背景图片';
+    await get('settings-search').fire('input');
+    assert.equal(get('tab-appearance').hidden, false);
+    assert.equal(get('tab-general').hidden, true);
+    await get('tab-appearance').click();
+    assert.match(get('wallpaper-status').textContent, /无法读取本地背景/);
+    const input = get('wallpaper-file');
+    for (const [type, size, hint] of [['image/svg+xml', 200, /JPG/], ['image/png', 10485761, /10 MB/]]) {
+      input.files = [{type, size}];
+      await input.fire('change');
+      assert.match(get('wallpaper-status').textContent, hint);
+      assert.equal(input.value, '');
+    }
+    assert.equal(page.document.documentElement['data-wallpaper'], undefined);
+    assert.equal(page.posts.length, 0);
+  });
   await scenario('mobile_sidebar', async () => {
     const page = mountDashboard(true, { width:390, projects:[] });
     await page.settle();
