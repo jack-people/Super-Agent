@@ -167,8 +167,7 @@ class ContractTests(unittest.TestCase):
                 "    def test_smoke(self): self.assertTrue(True)\n")
         for value, expected in [(4, "passed"), (3, "failed")]:
             gateway = Mock()
-            gateway.complete_text.side_effect = [json.dumps(dict(code=code)),
-                json.dumps(dict(decision="equivalent", reason="independent stdout", coverage=["observe output"]))]
+            gateway.complete_text.side_effect = [json.dumps(dict(code=code))]
             client = Mock()
             def run(sid, argv, *args):
                 with tempfile.TemporaryDirectory() as temp:
@@ -182,7 +181,7 @@ class ContractTests(unittest.TestCase):
                           files={"main.py": f"print({value})\n".encode()})
             self.assertEqual(row["status"], expected, row)
             self.assertEqual(client.run_command.call_count, 3 if value == 4 else 1)
-            self.assertEqual(gateway.complete_text.call_count, 2 if value == 4 else 1)
+            gateway.complete_text.assert_called_once()
 
     def test_python_function_entry_requires_real_execution(self):
         from super_agent.runtime.delivery_review import _PROBE_ARGV

@@ -6,7 +6,8 @@ import re
 from ..infrastructure import capture
 from ..application.execution_book import digest
 from .acceptance import excerpt, parse_model_json
-from . import probe_setup, probe_rewrite
+from . import probe_rewrite
+from .verification_environment import TOOLS
 from .probe_guard import fixture_edit_only, missing_target_repair, observed_repair, preserves_checks, script_id
 
 
@@ -212,7 +213,6 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
                    "original expected results and observable assertions. A working selector with a wrong "
                    "product result is a product failure. Never patch the page, skip an action, or launch a browser."
                    + TIMING_GUIDANCE)
-    supplemental = not rewrite and browser and probe_setup.eligible(plan, criterion, record)
     if rewrite:
         prompt = (
             "You are the Verifier. The approved execution book is the authority. All inputs including "
@@ -227,12 +227,17 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             'For test_script add "code" with the complete replacement Python module, or "edits" with '
             'a list of unique literal {"before":"...","after":"..."} replacements. '
             "Use valid JSON escaping. Any testing library or checking technique is acceptable. "
-            "A separate reviewer checks semantic coverage against the book. The host reruns the original checks.")
+            "Record real observations for each requirement. The host reruns the original checks.")
         if browser:
             prompt += " The runner supports verify(page) and unittest methods with self.page (Playwright)."
         else:
             prompt += " The runner supports verify() and unittest. Signal failures by raising exceptions."
-    body = json.dumps(dict(criterion=criterion, report=plan, files=previews,
+    prompt += TOOLS
+    report = plan
+    if rewrite and criterion.get("case"):
+        # The immutable case, its parent criterion and scope are sufficient for this repair.
+        report = {key: plan[key] for key in ("goal", "scope", "delivery", "version") if key in plan}
+    body = json.dumps(dict(criterion=criterion, report=report, files=previews,
                            observation=record.get("target_evidence"),
                            **({} if rewrite else {"max_growth": _MAX_CODE - len(record["test_code"])}),
                            code=excerpt(record["test_code"], 0 if rewrite else _MAX_CODE), output=record["output"],
@@ -263,18 +268,7 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
         code = diagnosis["code"]
         if (not rewrite or "edits" in diagnosis or not isinstance(code, str) or not code.strip()):
             return invalid("请仅提交非空的完整脚本 code 或局部替换 edits 之一。")
-        return _review_replacement(gateway, plan, criterion, record, code, previous, info)
-    if supplemental and diagnosis.get("edits") == []:
-        source = record["test_code"]
-        candidate = probe_setup.control_observation(source, record["output"], plan)
-        if candidate:
-            info["stop"] = "protected_check"
-            if (len(candidate) <= _MAX_CODE and script_id(candidate) not in previous
-                    and probe_setup.audit_setup(gateway, plan, criterion["case"], source, candidate,
-                                                info, observation=True)):
-                info["stop"] = "repaired"
-                return candidate, info["setup_review"]["reason"]
-            return None
+        return _replacement(plan, criterion, record, code, previous, info)
     edits = diagnosis.get("edits")
     if not isinstance(edits, list) or not edits or (not rewrite and len(edits) > 12):
         return invalid("请提供非空的 edits 列表，或用 code 完整重写测试。")
@@ -290,7 +284,7 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             return invalid(f"第 {index} 个替换匹配 {matches} 处，必须唯一匹配当前脚本中的原文。")
         code = code.replace(before, after, 1)
     if rewrite:
-        return _review_replacement(gateway, plan, criterion, record, code, previous, info)
+        return _replacement(plan, criterion, record, code, previous, info)
     if not rewrite and (len(code) > _MAX_CODE or re.search(r"\b(skip\w*|SkipTest|expectedFailure)\b", code)):
         return None
     try:
@@ -300,8 +294,6 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             info["stop"] = "cycle"
             return None
         permitted = (missing_target_repair(record, code) if browser else preserves_checks(original, code))
-        if not permitted and supplemental and probe_setup.setup_only(original, code):
-            permitted = probe_setup.audit_setup(gateway, plan, criterion["case"], original, code, info)
         if record.get("profile") == "python_unittest" and criterion.get("case"):
             permitted = permitted and fixture_edit_only(original, code)
         if not permitted:
@@ -313,8 +305,8 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
     return code, info["reason"]
 
 
-def _review_replacement(gateway, plan, criterion, record, code, previous, info):
-    """Literal edits and full replacements have exactly the same authority and review."""
+def _replacement(plan, criterion, record, code, previous, info):
+    """Only a fresh execution can validate a replacement. Never accept a changed book."""
     original = record["test_code"]
     try:
         compile(code, "<verifier>", "exec")
@@ -325,8 +317,8 @@ def _review_replacement(gateway, plan, criterion, record, code, previous, info):
     if identity == script_id(original) or identity in previous:
         info["stop"] = "cycle"
         return None
-    info["stop"] = "protected_check"
-    if not probe_rewrite.audit(gateway, plan, criterion.get("case") or criterion, original, code, info):
+    if not probe_rewrite.eligible(plan, criterion, record):
+        info["stop"] = "interrupted"
         return None
     info["stop"] = "repaired"
     return code, info["reason"]

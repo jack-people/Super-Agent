@@ -202,6 +202,7 @@ class Config:
     opensandbox_image: str = "python:3.12-slim"
     opensandbox_network_policy: str = "deny_all"
     opensandbox_timeout_seconds: int | None = 300
+    verifier_prewarm: bool = True
     github_identities: dict[str, str] | None = None
 
     mcp_enabled: bool = False
@@ -772,6 +773,8 @@ class Config:
             raise UserError("opensandbox_image must be a non-empty image string of at most 200 characters")
         if self.opensandbox_network_policy not in _KNOWN_SANDBOX_NETWORK_POLICIES:
             raise UserError("opensandbox_network_policy must be deny_all, allow_llm_only, or unrestricted")
+        if type(self.verifier_prewarm) is not bool:
+            raise UserError("verifier_prewarm must be a boolean")
         if self.opensandbox_timeout_seconds is not None and (
             type(self.opensandbox_timeout_seconds) is not int or not 10 <= self.opensandbox_timeout_seconds <= 3600
         ):

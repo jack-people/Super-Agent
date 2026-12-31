@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 from threading import Lock
 
+from .verification_environment import acquire
 from .workspace_snapshot import WorkspaceSnapshotStore, safe_relative_posix_path
 from ..application.context_builder import redact_sensitive_text
 
@@ -105,8 +106,7 @@ class ToolArtifacts:
         request = self.entry_command(files, path)
         request["argv"].extend(args)
         request["stdin"] = stdin
-        sid = client.create_sandbox(image=executor.config.opensandbox_image, timeout_seconds=60,
-                                    env={}, network_policy="deny_all")
+        sid = acquire(executor.config, client, timeout=60)
         try:
             client.upload_files(sid, {**files, ".runner.py": _RUNNER, ".request": json.dumps(request).encode()})
             result = client.run_command(sid, ["python", "/workspace/.runner.py"], "/workspace", 12)

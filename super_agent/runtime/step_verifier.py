@@ -10,6 +10,7 @@ import ast
 from pathlib import PurePosixPath
 
 from ..infrastructure import journal
+from .verification_environment import TOOLS, acquire
 from ..application import execution_book as book
 from ..application import acceptance_contract as rules
 from .. import model_management as models
@@ -95,8 +96,9 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict,
         "installs or editing delivered files. The sandbox loads your Python module and runs either "
         "verify(page) for a browser, verify() for Python, or any number of unittest tests. "
         "Use any available tools, helpers, libraries and checking techniques. Raise on failure. "
-        "Include real evidence. An independent Verifier assesses coverage against the book."
+        "Report actual observations for each required behavior. The host reruns approved checks."
     )
+    prompt += TOOLS
     payload = {
         "report": {key: plan[key] for key in ("goal", "scope", "delivery", "version")},
         "case": case, "criterion": criterion, "files": previews,
@@ -156,10 +158,7 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
     try:
         if cancelled():
             return _record(case_id, "not_verified", current_snapshot, "cancelled", profile=profile)
-        sid = client.create_sandbox(
-            image=config.opensandbox_image, timeout_seconds=config.opensandbox_timeout_seconds,
-            network_policy="deny_all", env={},
-        )
+        sid = acquire(config, client)
         client.upload_files(sid, bundle)
         if cancelled():
             raise InterruptedError
@@ -414,9 +413,9 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 proven_target = (isinstance(row.get("target_evidence"), dict)
                                  and row["target_evidence"].get("kind") in ("role", "resource_names"))
                 supplement = entry and case.get("contract", {}).get("mode") == "supplement"
-                # One-shot adapter calls have no review session or retry budget.
+                # One-shot adapter calls have no retry session.
                 editable = (probe_rewrite.bound(plan, case)
-                            and (row["status"] == "passed" or probes is not None or observation_scope is not None))
+                            and (probes is not None or observation_scope is not None))
                 if (frozen is None and (editable or (proven_target or supplement and observation_scope is not None)
                                         and row["status"] in ("failed", "zero_tests"))
                         and not plan.get("frozen") and not case.get("frozen")):

@@ -1,6 +1,7 @@
 """Fixed syntax and startup probes on an offline copy. No business assertions."""
 from pathlib import PurePosixPath
 
+from .verification_environment import acquire
 from .delivery_review import _COMPILE, _run
 from . import dashboard_dom as dom
 from ..tools.cli.testing import snapshot
@@ -123,8 +124,7 @@ def _basic_checks(config, client, files, baseline, permissions, cancelled):
     try:
         if not set(permissions).intersection({"checks.run", "commands.run"}):
             return [dict(profile="startup", status="denied", output="未授权基础检查")]
-        sid = client.create_sandbox(image=config.opensandbox_image, timeout_seconds=config.opensandbox_timeout_seconds,
-                                    network_policy="deny_all", env={})
+        sid = acquire(config, client)
         client.upload_files(sid, files)
         for profile, argv in steps:
             if cancelled():

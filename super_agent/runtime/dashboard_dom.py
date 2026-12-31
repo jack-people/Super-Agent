@@ -4,6 +4,7 @@ import re
 
 from .acceptance import excerpt
 from .browser_runner import static_path
+from .verification_environment import toolkit
 from .probe_session import StepProbes as StepProbes
 from .probe_session import blocked_reason as blocked_reason
 
@@ -83,13 +84,15 @@ def command(entry, mode, *, scene=None):
         # The isolated image has no import of the host package. Ship the same validator.
         validator = Path(__file__).parents[1] / "application" / "scene.py"
         source = validator.read_text(encoding="utf-8") + "\n" + source
+    else:
+        source = toolkit() + source
     if scene:
         source = "REQUIRED_SCENE = " + repr(scene) + "\n" + source
     return ["python", "-I", "-B", "-c", source, entry, mode]
 
 
 def validate_probe(code):
-    """Check loadability only. Behavior is assessed by execution and independent review."""
+    """Check loadability only. Execution supplies evidence for the original criteria."""
     if not isinstance(code, str) or not code.strip():
         raise ValueError("invalid browser test")
     compile(code, "<browser-test>", "exec")

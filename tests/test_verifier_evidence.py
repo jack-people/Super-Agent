@@ -118,42 +118,32 @@ class SetupTests(unittest.TestCase):
             trial["steps"][0]["op"] = op
             self.assertIsNone(rules.phase_target(trial))
 
-    def test_observation_needs_real_failure_and_separate_blind_approval(self):
+    def test_replacement_runs_against_original_observation_without_model_vote(self):
         from tests.test_dashboard_dom import SUCCESS, FAILURE
-        source_error = 'File "_sa_independent_case.py", line 6, in test_submit\nAssertionError: False is not true'
-        failure = dict(FAILURE, stderr=FAILURE["stderr"].replace("AssertionError: 0 != 1", source_error))
-        for requirement, vote, expected in [
-            ("Sent", "equivalent", "passed"), ("Sent", "reject", "failed"),
-            ("Sent", "unknown", "failed"), ("Sent and disabled", "equivalent", "failed"),
-            ("发送按钮必须禁用", "equivalent", "failed"),
-        ]:
-            with self.subTest(requirement=requirement, vote=vote):
-                data = draft()
-                data["cases"][0]["contract"]["mode"] = "supplement"
-                data["cases"][0]["expected"] = requirement
-                plan = book.normalize(data, 1, "form")
-                original = copy.deepcopy(plan)
+        data = draft()
+        data["cases"][0]["contract"]["mode"] = "supplement"
+        plan = book.normalize(data, 1, "form")
+        original = copy.deepcopy(plan)
+        for actual, expected in [("Sent", "passed"), ("Wrong", "failed")]:
+            with self.subTest(actual=actual):
                 gateway = Mock()
                 gateway.complete_text.side_effect = [
                     json.dumps(ROLE), json.dumps(dict(code=OBSERVE)),
                     json.dumps(dict(kind="test_script", reason="incidental",
                                     edits=[dict(before="self.assertTrue(button.is_disabled())",
-                                                after="print(button.is_disabled())")])),
-                    json.dumps(dict(decision=vote if requirement == "Sent" else "reject",
-                                    reason="independent review", coverage=["submit and observe"])),
-                    json.dumps(dict(kind="uncertain"))]
-                row, = verify(client_for(observation(), failure, observation(), SUCCESS),
-                              plan=plan, files=FORM, gateway=gateway, step_probes=dom.StepProbes())
+                                                after="print(button.is_disabled())")]))]
+                client = client_for(observation(), FAILURE, observation(actual), SUCCESS)
+                row, = verify(client, plan=plan, files=FORM, gateway=gateway, step_probes=dom.StepProbes())
                 self.assertEqual(row["status"], expected, row)
                 self.assertEqual(plan, original)
-                if expected == "passed":
-                    audit = json.loads(gateway.complete_text.call_args.args[1])
-                    self.assertEqual(set(audit), {"book", "case_id", "proposed"})
+                self.assertEqual(gateway.complete_text.call_count, 3)
+                self.assertNotIn("method_review", row)
+                if actual == "Sent":
                     self.assertIn("button.is_disabled()", row["test_code"])
                     self.assertIn("self.assertEqual", row["test_code"])
-                    self.assertEqual(row["diagnostics"][0]["rewrite_review"]["coverage"], ["submit and observe"])
                 else:
-                    self.assertEqual(row["test_code"], OBSERVE)
+                    self.assertTrue(row["contract_failure"])
+                    self.assertEqual(row["failure_kind"], "product")
 
     def test_setup_changes_cannot_edit_verdict_or_input(self):
         from super_agent.runtime.probe_setup import control_observation, setup_only
@@ -219,8 +209,7 @@ class EvidenceTests(unittest.TestCase):
         failed["observations"]["identity_gap"] = {"index": 0, "matches": 0}
         client = client_for(response(failed), observation(), SUCCESS)
         gateway, scope = Mock(), dom.StepProbes()
-        gateway.complete_text.side_effect = [json.dumps(ROLE), json.dumps(ROLE), json.dumps(dict(code=CODE)),
-            json.dumps(dict(decision="equivalent", reason="independent review", coverage=["submit and observe"]))]
+        gateway.complete_text.side_effect = [json.dumps(ROLE), json.dumps(ROLE), json.dumps(dict(code=CODE))]
         bad = dict(FORM)
         bad["web/index.html"] = bad["web/index.html"].replace(b' aria-label="Delivery"', b"")
         rows = []
@@ -506,8 +495,7 @@ class Case(unittest.TestCase):
             gateway = Mock()
             gateway.complete_text.side_effect = [
                 json.dumps(dict(bindings={"@recall": "role", "@receipt": "role"}, resources="responses")),
-                json.dumps(dict(code=code)), json.dumps(dict(decision="equivalent", reason="repeated",
-                                                            coverage=["submit", "recall"]))]
+                json.dumps(dict(code=code))]
             row, = verify(self.client, files=bundle, plan=plan, gateway=gateway, step=plan["steps"][1])
             return row
 

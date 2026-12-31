@@ -7,6 +7,7 @@ from pathlib import Path
 import uuid
 
 from .. import model_management as models
+from .verification_environment import TOOLS, acquire
 from ..infrastructure import capture
 from ..application import acceptance_contract as rules
 from ..application import execution_book as book
@@ -43,6 +44,8 @@ You may execute your full test FIRST. Return {"code":"Python module","program":"
 separate sandbox before the host checks and must cover the complete case including all measurements.
 The program prepares the host's separate trial; the Python test gets its own fresh page and must
 perform the whole scenario itself. A passing test cannot override host checks. """ + dom.PROMPT
+    if script_first and scenario:
+        prompt += TOOLS
     raw = capture.invoke("test_generator", gateway.complete_text, prompt,
                          json.dumps(data, ensure_ascii=False), operation="generate_test_case",
                          max_tokens=8000 if scenario else 900)
@@ -192,9 +195,7 @@ def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe,
         sid = None
         error = ""
         try:
-            sid = client.create_sandbox(image=config.opensandbox_image,
-                                        timeout_seconds=config.opensandbox_timeout_seconds,
-                                        network_policy="deny_all", env={})
+            sid = acquire(config, client)
             client.upload_files(sid, bundle)
             if cancelled():
                 raise InterruptedError
@@ -279,9 +280,9 @@ def _prepare(config, client, gateway, plan, case, snapshot, bundle, entry, cance
             return proof, "uncertain", f"前置场景未完成，{exc}。{reason}"
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             detail = str(exc)[:350] if isinstance(exc, ValueError) else type(exc).__name__
-            feedback = getattr(exc, "feedback", dict(reason=detail))
+            feedback = dict(reason=detail)
             reason = feedback["reason"]
-            history.append(dict(outcome="setup_rejected", reason=reason))
+            history.append(dict(outcome="invalid_setup", reason=reason))
             if len(seen) == count and feedback in notes:
                 return proof, "uncertain", "前置场景未完成，重复无效响应。" + reason
             notes.append(feedback)

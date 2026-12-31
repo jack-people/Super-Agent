@@ -71,7 +71,7 @@ def verify(client, *, files=FILES, gateway=None, probes=None, cfg=None, plan=Non
     plan = plan or book()
     def response(prompt, body, **kwargs):
         if "proposed" in json.loads(body):
-            return json.dumps(dict(decision="equivalent", reason="counter", coverage=["real tap and count"]))
+            raise AssertionError("Unexpected method audit")
         return json.dumps({"code": CODE})
     return verify_step_cases(
         cfg or Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS),
@@ -452,17 +452,15 @@ class Form(unittest.TestCase):
         row, = verify(self.client, probes={"case:TC01": fake})
         self.assertEqual(row["status"], "failed", row)
         self.assertIn("No real user input", row["output"])
-        from super_agent.application.execution_book import normalize
-        from tests.test_acceptance_contract import document
-        data = document()
-        data["cases"][0].pop("contract")
-        plan = normalize(data, 1, "request")
+        from tests.test_acceptance_contract import approved
+        plan = approved()
         gateway = Mock()
-        gateway.complete_text.side_effect = [json.dumps(dict(decision="reject", reason="unreachable assertions")),
-                                              json.dumps(dict(kind="uncertain"))]
-        row, = verify(self.client, plan=plan, gateway=gateway, probes={"case:TC01": untested})
+        broken = {**FILES, "web/app.js": b"// does not increment"}
+        row, = verify(self.client, plan=plan, gateway=gateway, files=broken, probes={"case:TC01": untested})
         self.assertEqual(row["status"], "failed", row)
-        self.assertIn("unreachable assertions", row["actual"])
+        self.assertTrue(row["contract_failure"])
+        self.assertEqual(row["failure_kind"], "product")
+        gateway.complete_text.assert_not_called()
 
     def test_same_origin_fixture_and_external_requests_blocked(self):
         probe = """import unittest

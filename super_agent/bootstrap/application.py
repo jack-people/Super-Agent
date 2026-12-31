@@ -416,3 +416,9 @@ class Application:
         self.outbox.close()
         self.event_bus.close()
         self.workers.close()
+        # An inactive executor can also own a warm environment after a mode switch.
+        from ..runtime.verification_environment import VerificationEnvironments
+        for executor in self._executors.values():
+            client = getattr(executor, "client", None)
+            if isinstance(getattr(client, "verification_environments", None), VerificationEnvironments):
+                client.close()

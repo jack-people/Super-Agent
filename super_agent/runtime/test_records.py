@@ -2,6 +2,7 @@
 import json
 import re
 
+from .verification_environment import acquire
 from .delivery_review import _run
 from ..tools.cli.testing import snapshot
 
@@ -46,8 +47,7 @@ def collect(config, client, files, *, authorized):
     for name, path in entries.items():
         if not authorized():
             raise PermissionError("test recording not authorized")
-        sid = client.create_sandbox(image=config.opensandbox_image, timeout_seconds=config.opensandbox_timeout_seconds,
-                                    network_policy="deny_all", env={})
+        sid = acquire(config, client)
         try:
             client.upload_files(sid, bundle)
             if not authorized():

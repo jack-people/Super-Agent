@@ -5,6 +5,7 @@ import json
 import re
 import time
 
+from ...runtime.verification_environment import checkout
 from ..base import ToolBase
 from ..builtin.filesystem import safe_tool_path
 from ..result import ToolResult
@@ -57,8 +58,7 @@ class RunCheckTool(ToolBase):
         if not any(name.endswith(".py") for name in files):
             return ToolResult.failure("NOT_VERIFIED", "No Python files")
         digest = snapshot(files)
-        sid = client.create_sandbox(image=context.extras.get("check_image", "python:3.12-slim"),
-                                    timeout_seconds=120, env={}, network_policy="deny_all")
+        sid = checkout(client, context.extras.get("check_image", "python:3.12-slim"), 120)
         if sid == main_id:
             raise RuntimeError("Check requires a distinct sandbox")
         try:

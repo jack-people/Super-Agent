@@ -28,6 +28,7 @@ from .. import __version__
 from ..domain.clock import now
 from .executors import ConfiguredProcessExecutor, SimulatedExecutor
 from .workspace_snapshot import safe_relative_posix_path
+from .verification_environment import VerificationEnvironments
 
 _USER_AGENT = f"Super-Agent/{__version__}"
 _MAX_UPLOAD_FILES = 2000
@@ -184,6 +185,8 @@ class OpenSandboxSdkClient:
                 self._loop.close()
             raise RuntimeError("OpenSandbox SDK background loop failed to start")
 
+        self.verification_environments = VerificationEnvironments(self)
+
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
@@ -295,13 +298,21 @@ class OpenSandboxSdkClient:
             files[safe_rel.as_posix()] = base64.b64encode(bytes(data)).decode("ascii")
         return {"files": files, "deleted": []}
 
+    def renew_sandbox(self, sandbox_id: str, seconds: int) -> None:
+        from datetime import timedelta
+        sb = self._instances.get(sandbox_id)
+        if sb is not None:
+            self._call(sb.renew(timedelta(seconds=seconds)), timeout=self.timeout)
+
     def delete_sandbox(self, sandbox_id: str) -> None:
+        self.verification_environments.release(sandbox_id)
         sb = self._instances.pop(sandbox_id, None)
         if sb is not None:
             self._call(sb.destroy())
 
     def close(self) -> None:
         """Stop and close the background loop; called when the executor is torn down."""
+        self.verification_environments.close()
         if self._loop.is_running():
             self._loop.call_soon_threadsafe(self._loop.stop)
         self._loop_thread.join(timeout=5)

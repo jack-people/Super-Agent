@@ -73,13 +73,32 @@ def _references(checks):
     return [ref for row in checks for ref in (row["profile"], *row.get("cases", {}))]
 
 
+def _observations(record):
+    """Keep code for recovery locally. Send outcomes, not methods, to the final judge."""
+    result = {k: v for k, v in record.items()
+              if k not in ("test_code", "method_review", "diagnostics", "correction")}
+    proof = result.get("contract_evidence")
+    if isinstance(proof, dict):
+        trials = []
+        for trial in proof.get("trials", []):
+            t = dict(trial)
+            observed = dict(t.get("observations") or {})
+            prep = observed.get("preparation")
+            if isinstance(prep, dict):
+                observed["preparation"] = {k: v for k, v in prep.items() if k not in ("driver", "program")}
+                t["observations"] = observed
+            trials.append(t)
+        result["contract_evidence"] = {**{k: v for k, v in proof.items() if k != "attempts"}, "trials": trials}
+    return result
+
+
 def _batch_evidence(evidence, batch):
-    """Keep shared checks and the current batch's scripts, never unrelated generated code."""
+    """Keep shared checks and the current batch's actual evidence."""
     ids = {ac["id"] for ac in batch}
     profiles = {"functional_" + key for key in ids}
     cases = {case["id"] for case in evidence.get("approved_report", {}).get("cases", [])
              if case["criterion"] in ids}
-    checks = [c for c in evidence["independent_checks"]
+    checks = [_observations(c) for c in evidence["independent_checks"]
               if (c["case_id"] in cases if c.get("case_id") else
                   not c["profile"].startswith("functional_") or c["profile"] in profiles)]
     refs = set(_references(evidence["independent_checks"]))

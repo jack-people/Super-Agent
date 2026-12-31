@@ -6,6 +6,7 @@ import secrets
 from threading import BoundedSemaphore, Lock, Timer
 
 from ..domain.errors import UserError
+from .verification_environment import acquire
 from .tool_artifacts import ToolArtifacts
 
 # Code and user inputs never become host commands. Only the sandbox's loopback
@@ -57,8 +58,7 @@ class ReviewSandbox:
         client = executor.client
         sid = None
         try:
-            sid = client.create_sandbox(image=executor.config.opensandbox_image, timeout_seconds=330,
-                                        network_policy="deny_all", env={})
+            sid = acquire(executor.config, client, timeout=330)
             client.upload_files(sid, files)
             return client, sid
         except Exception:

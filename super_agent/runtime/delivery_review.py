@@ -1,5 +1,6 @@
 """Inspect a fixed snapshot and finish all independent checks before returning feedback."""
 from ..infrastructure import capture, journal
+from .verification_environment import TOOLS, acquire, toolkit
 from dataclasses import replace
 import hashlib
 import json
@@ -36,7 +37,7 @@ sys.exit(bool(failures))
 _REPORT_MARK = "=== Super-Agent outer unittest report ==="
 # A nested unittest in a child process inherits stderr. Buffer the outer runner
 # separately so the child's output cannot split a case name from its outcome.
-_PROBE_ARGV = ["python", "-B", "-c", f"""
+_PROBE_ARGV = ["python", "-B", "-c", toolkit() + f"""
 import io, sys, unittest
 import _sa_independent_case as module
 report = io.StringIO()
@@ -156,6 +157,7 @@ def _functional_case(gateway, plan, criterion, previews, *, web_checks=False, br
         "and any unittest tests, and treats exceptions as failures. Choose the testing tools, "
         "structure and techniques yourself. Check the legality of each intended action."
     )
+    prompt += TOOLS
     if web_checks:
         prompt += (" The offline image includes Node.js and jsdom. A distinguishing input can help "
                    "differentiate settings. For deep comparison, values may need conversion to the same realm.")
@@ -308,8 +310,7 @@ def _checks(client, config, files, changed, removed, cancelled, plan, grants, ga
                 if "_sa_independent_case.py" in files:
                     raise ValueError("test name collision")
                 bundle = {**files, **original_web, "_sa_independent_case.py": code.encode()}
-            sid = client.create_sandbox(image=config.opensandbox_image, timeout_seconds=config.opensandbox_timeout_seconds,
-                                        network_policy="deny_all", env={})
+            sid = acquire(config, client)
             client.upload_files(sid, bundle)
             record = _run(client, sid, "python_unittest" if profile in generated else profile, argv)
             record["sandbox"] = dict(sandbox)

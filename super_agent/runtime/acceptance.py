@@ -86,8 +86,9 @@ def judge_batch(gateway, evidence, criteria, visible, reads, cancelled):
         "Classify a real violation of the approved behavior as product. A broken independent probe, "
         "invalid setup or extra assumption is test_script. Unavailable tools or infrastructure are "
         "environment. Use uncertain for insufficient evidence, none for passes. A failing user-delivered "
-        "test required by the plan is a product issue. Never pass an invalid probe. If a probe was "
-        "corrected, check that the new code still exercises every required behavior and boundary. "
+        "test required by the plan is a product issue. Never pass an invalid probe. Check observed "
+        "inputs, results, repetitions and boundaries against the approved criteria. A green exit alone "
+        "cannot prove missing behavior. Request more evidence with unverified/test_script if needed. "
         "Write concise Chinese, include filenames and actual vs expected. Do not invent evidence."
     )
     while not cancelled():

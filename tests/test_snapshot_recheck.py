@@ -69,10 +69,6 @@ class ProbeTests(unittest.TestCase):
         self.client.run_command.side_effect = runs
         files, approved = {"page.html": b"app"}, plan()
         replies = [json.dumps(patch_data)]
-        if patch_data["kind"] == "test_script":
-            rejected = any(e["after"] == "pass" for e in patch_data["edits"])
-            replies.append(json.dumps(dict(decision="reject" if rejected else "equivalent",
-                                           reason="independent coverage", coverage=["output"])))
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
                    side_effect=[*replies, judge(kind)]):
             return review_delivery(cfg, {"text": "goal"}, dict(diff_preview="", changed_files=list(files)),
@@ -111,11 +107,11 @@ class ProbeTests(unittest.TestCase):
     def test_no_automatic_product_repair_for_script_or_ambiguous_failure(self):
         for kind in ("product", "test_script", "environment", "uncertain", "none"):
             with self.subTest(kind=kind):
-                review = self.review(kind, [FAIL], dict(kind=kind, reason="bad assumption", edits=[
+                review = self.review(kind, [FAIL, PASS], dict(kind=kind, reason="bad assumption", edits=[
                     dict(before="self.assertEqual(Path('page.html').read_text(), 'app')", after="pass")]))
                 self.assertFalse(review["approved"])
                 self.assertEqual(review["status"], "rejected" if kind == "product" else "unavailable")
-                self.assertEqual(self.client.run_command.call_count, 1)
+                self.assertEqual(self.client.run_command.call_count, 2 if kind == "test_script" else 1)
 
 
 class SnapshotTests(unittest.TestCase):
@@ -259,11 +255,8 @@ class SnapshotTests(unittest.TestCase):
                     patch("super_agent.application.recheck.resolve_task_binding"), \
                     patch("super_agent.application.recheck.basic_checks", return_value=[]), \
                     patch("super_agent.model_management.gateway") as choose:
-                choose.return_value.complete_text.return_value = json.dumps(dict(
-                    decision="equivalent", reason="verified file", coverage=plan["cases"][0]["actions"]))
                 self.assertEqual(job._run(), "blocked")
-                choose.return_value.complete_text.assert_called_once()
-                self.assertEqual(json.loads(choose.return_value.complete_text.call_args.args[1])["proposed"], code)
+                choose.return_value.complete_text.assert_not_called()
             prior = job.run_id
             task = self.app.store.task(self.ticket)["task"]
             stored = json.loads(task["result"])
