@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import test_direct_model_executor as dm
 from test_execution_book import StubPlanner, v2_config
-from test_execution_book_scenario import passing_case_verifier
+from test_execution_book_scenario import passing_case_verifier, final_verifier
 from test_sandbox_replacement import RepoClient
 
 from super_agent.bootstrap.application import Application
@@ -176,7 +176,7 @@ class SandboxReplacementE2ETests(unittest.TestCase):
         self.assertEqual(accepted["decision"], "accepted", accepted)
         claimed = app.engine.claim(worker_id="w-" + external_id)
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   side_effect=[dm._verdict(dm._judgment(ref="file:app.py"))]):
+                   side_effect=final_verifier([], [dm._verdict(dm._judgment(ref="file:app.py"))])):
             app.workers.execute(claimed)
         details = app.store.task(accepted["task_id"])
         result = json.loads(details["task"]["result"]) if details["task"].get("result") else {}
@@ -269,7 +269,7 @@ class SandboxReplacementE2ETests(unittest.TestCase):
         accepted = app.engine.receive(dict(event, external_id="s4-fault-approve", text=confirm))
         claimed = app.engine.claim(worker_id="w-s4fault")
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   side_effect=[dm._verdict(dm._judgment(ref="file:app.py"))]):
+                   side_effect=final_verifier([], [dm._verdict(dm._judgment(ref="file:app.py"))])):
             app.workers.execute(claimed)
         details = app.store.task(accepted["task_id"])
         result = json.loads(details["task"]["result"]) if details["task"].get("result") else {}
@@ -340,7 +340,7 @@ class SandboxReplacementE2ETests(unittest.TestCase):
         accepted = app.engine.receive(dict(event, external_id="s4-unknown-approve", text=confirm))
         claimed = app.engine.claim(worker_id="w-s4unknown")
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   side_effect=[dm._verdict(dm._judgment(ref="file:app.py"))]):
+                   side_effect=final_verifier([], [dm._verdict(dm._judgment(ref="file:app.py"))])):
             app.workers.execute(claimed)
         details = app.store.task(accepted["task_id"])
         result = json.loads(details["task"]["result"]) if details["task"].get("result") else {}
@@ -398,7 +398,7 @@ class SandboxReplacementE2ETests(unittest.TestCase):
         accepted = app.engine.receive(dict(event, external_id="s4-limit-approve", text=confirm))
         claimed = app.engine.claim(worker_id="w-s4limit")
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   side_effect=[dm._verdict(dm._judgment(ref="file:app.py"))]):
+                   side_effect=final_verifier([], [dm._verdict(dm._judgment(ref="file:app.py"))])):
             app.workers.execute(claimed)
         details = app.store.task(accepted["task_id"])
         result = json.loads(details["task"]["result"]) if details["task"].get("result") else {}

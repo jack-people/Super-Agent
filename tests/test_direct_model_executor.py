@@ -274,8 +274,18 @@ def _judgment(status="passed", fix="", ref="diff", number=1):
             "evidence": [ref] if ref else [], "fix": fix}
 
 
+def _run_test(source):
+    return json.dumps(dict(op="run", python=source + "\nunittest.main(verbosity=2)"))
+
+
+def _step_check():
+    return _verdict(dict(_judgment(ref="file:app.py"), id="check:python_compile"))
+
+
 def _verdict(*items):
-    return json.dumps({"items": list(items)})
+    decision = "revise" if any(row["status"] == "failed" for row in items) else (
+        "pass" if all(row["status"] == "passed" for row in items) else "blocked")
+    return json.dumps(dict(op="finish", items=list(items), reason="测试结论", decision=decision))
 
 
 class DirectModelExecutorTests(unittest.TestCase):
@@ -634,7 +644,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertFalse(states[2]["finished"])
             self.assertTrue(chat.requests[2]["tools"])
             self.assertEqual(states[2]["current_step"]["id"], "repair-1")
-            self.assertEqual(json.loads(gateway.call_args.args[1])["workflow"]["phase"], "verifying")
+            self.assertEqual(json.loads(gateway.call_args.args[1])["context"]["workflow"]["phase"], "verifying")
             final = report["context"]["state"]["workflow"]
             self.assertEqual(final["criteria"], {"AC01": "passed"})
             self.assertEqual(final["phase"], "ready_for_review")
@@ -655,8 +665,8 @@ class DirectModelExecutorTests(unittest.TestCase):
                 "        self.assertEqual((r['entry'],r['exit_code'],r['output'].strip()),('test-ui.js',0,'ok'))")
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[json.dumps(dict(code=code)), _verdict(_judgment(ref="case:AC01:1"))],
-        ) as verifier, patch("super_agent.runtime.direct_model_executor.basic_checks", return_value=[]), patch(
+            side_effect=[_run_test(code), _verdict(_judgment(ref="E1"))],
+        ) as verifier, patch(
             "super_agent.runtime.test_records._run", return_value=dict(exit_code=0, output="ok", status="passed"),
         ) as run:
             root = Path(tmp)
@@ -774,11 +784,13 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertEqual(steps[-1]["artifact_refs"], ["notes.md"])
             self.assertEqual(steps[-1]["scope_hashes"]["index.html"], hashlib.sha256(b"repaired").hexdigest())
 
-    def test_worker_startup_precedes_independent_executable_functional_check(self):
+    def test_verifier_chooses_startup_and_requests_worker_revision(self):
         test = "import unittest, app\nclass Verify(unittest.TestCase):\n    def test_run(self): self.assertEqual(app.run(), 'v2')"
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[json.dumps(dict(code=test)), _verdict(_judgment(ref="case:AC01:1"))]
+            side_effect=[json.dumps(dict(op="run", argv=["python", "app.py"])),
+                         _verdict(_judgment("failed", "fix startup", "E1")),
+                         _run_test(test), _verdict(_judgment(ref="E1"))]
         ) as gateway:
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
@@ -793,10 +805,11 @@ class DirectModelExecutorTests(unittest.TestCase):
             ])
             _, _, details, report = self._run(root, cfg, chat, draft=_draft(method="test"))
             first, final = report["review_history"]
-            self.assertIn("python_start", first["reason"])
-            self.assertEqual(first["stage"], "worker")
-            self.assertEqual(final["checks"][0]["cases"]["case:AC01:1"]["outcome"], "ok")
-            self.assertEqual(json.loads(gateway.call_args.args[1])["approved_report"], report["acceptance_plan"])
+            self.assertIn("broken", first["verifier"]["records"]["E1"]["result"]["stderr"])
+            self.assertEqual(first["stage"], "verifier")
+            self.assertEqual(first["decision"], "revise")
+            self.assertEqual(final["verifier"]["records"]["E1"]["result"]["exit_code"], 0)
+            self.assertEqual(json.loads(gateway.call_args.args[1])["approved"], report["acceptance_plan"])
             self.assertNotIn("run_command", [t["function"]["name"] for t in chat.requests[0]["tools"]])
             self.assertEqual(details["task"]["status"], "ready_for_review")
             self.assertFalse((Path(report["worktree"]) / "_sa_independent_case.py").exists())
@@ -806,7 +819,7 @@ class DirectModelExecutorTests(unittest.TestCase):
                        "    def test_run(self): self.assertEqual(app.run(), 'v2')")
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[json.dumps(dict(code=independent)), _verdict(_judgment(ref="case:AC01:1"))],
+            side_effect=[_run_test(independent), _verdict(_judgment("failed", "incorrect output", "E1"))],
         ):
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
@@ -828,7 +841,8 @@ class DirectModelExecutorTests(unittest.TestCase):
             self.assertNotIn("Functional tests belong exclusively", prompt)
             self.assertNotIn("run_command", [t["function"]["name"] for t in chat.requests[0]["tools"]])
             self.assertEqual((Path(report["worktree"]) / "check_app.py").read_text(), script)
-            self.assertEqual(report["evaluator_review"]["checks"][0]["status"], "failed")
+            self.assertEqual(report["evaluator_review"]["items"][0]["status"], "failed")
+            self.assertEqual(report["evaluator_review"]["verifier"]["records"]["E1"]["result"]["exit_code"], 1)
             self.assertFalse(report["evaluator_review"]["approved"])
             self.assertNotEqual(details["task"]["status"], "ready_for_review")
 
@@ -1391,7 +1405,7 @@ class DirectModelExecutorTests(unittest.TestCase):
         )
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[json.dumps(dict(code=test_code)), _verdict(_judgment(ref="case:AC01:1"))],
+            side_effect=[_step_check(), _run_test(test_code), _verdict(_judgment(ref="E1"))],
         ):
             root = Path(tmp)
             cfg = self._config(
@@ -1433,7 +1447,7 @@ class DirectModelExecutorTests(unittest.TestCase):
 
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            return_value=_verdict(_judgment(ref="file:app.py")),
+            side_effect=[_step_check(), _verdict(_judgment(ref="file:app.py"))],
         ):
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
@@ -1597,7 +1611,11 @@ class DirectModelExecutorTests(unittest.TestCase):
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
             side_effect=[
-                         '{"read":"added.py","offset":0}', _verdict(_judgment(ref="chunk:1"))]
+                         json.dumps(dict(op="run", argv=["python", "-m", "py_compile", "added.py"])),
+                         _verdict(_judgment("failed", "python_compile reported bad syntax!", "E1")),
+                         json.dumps(dict(op="read", path="added.py")),
+                         json.dumps(dict(op="run", argv=["python", "-m", "py_compile", "added.py"])),
+                         _verdict(_judgment(ref="E2"))]
         ) as reviewer, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError
         ):
@@ -1643,15 +1661,30 @@ class DirectModelExecutorTests(unittest.TestCase):
                 ])
                 _, _, details, report = self._run(root, cfg, chat)
                 self.assertEqual(details["task"]["status"], "blocked")
-                self.assertEqual(reviewer.call_count, count)
+                self.assertEqual(reviewer.call_count, count + int(isinstance(verdict, str) and "items" not in verdict))
                 self.assertEqual(len(report["review_history"]), count)
                 if count == 2:
                     self.assertIn("return v2", chat.requests[-1]["messages"][1]["content"])
 
-    def test_missing_changes_cannot_pass_on_verifier_approval(self):
+    def test_verifier_can_accept_existing_solution_without_a_repair_budget(self):
         with git_temporary_directory() as tmp, patch(
             "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-            side_effect=[_verdict(_judgment("failed", "missing", ""))] * 2,
+            side_effect=[json.dumps(dict(op="read", path="app.py")), _verdict(_judgment(ref="E1"))],
+        ) as gateway, patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError):
+            root = Path(tmp)
+            cfg = self._config(root / "repo", evaluator_mode="model_gateway",
+                               executor_review_enabled=True, verifier_max_revisions=0)
+            chat = FakeChatClient([_reply_text("Existing implementation meets the request")])
+            _, _, details, report = self._run(root, cfg, chat)
+            self.assertEqual(details["task"]["status"], "ready_for_review", details["task"].get("error"))
+            self.assertEqual(report["changed_files"], [])
+            self.assertTrue(json.loads(gateway.call_args.args[1])["context"]["missing_changes"])
+            self.assertEqual(report["evaluator_review"]["decision"], "pass")
+
+    def test_verifier_can_require_revision_on_missing_changes(self):
+        with git_temporary_directory() as tmp, patch(
+            "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
+            side_effect=[_verdict(_judgment("failed", "missing", "file_manifest"))] * 2,
         ), patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError):
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway",

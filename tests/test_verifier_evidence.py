@@ -356,7 +356,7 @@ class EvidenceTests(unittest.TestCase):
     def test_final_and_manual_reviews_replay_and_keep_negative_evidence(self):
         from super_agent.application.recheck import _approved
         from super_agent.config import Config
-        from super_agent.runtime.delivery_review import review_delivery
+        from super_agent.runtime.delivery_review import replay_legacy_review as review_delivery
         from tests.test_dashboard_dom import GRANTS
         cfg = Config(opensandbox_image=dom.BROWSER_IMAGE, verifier_permissions=GRANTS)
         plan = approved_form()

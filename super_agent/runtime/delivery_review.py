@@ -1,4 +1,8 @@
-"""Inspect a fixed snapshot and finish all independent checks before returning feedback."""
+"""Compatibility helpers for archived probe reports and frozen experiments.
+
+Live submissions, including manual rechecks of old tasks, use the autonomous Verifier.
+"""
+from .verifier import review_delivery as review_delivery
 from ..infrastructure import capture, journal
 from .verification_environment import TOOLS, acquire, toolkit
 from dataclasses import replace
@@ -416,7 +420,7 @@ def _web_case_previews(visible, previews):
     return result
 
 
-def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,
+def replay_legacy_review(config, task, changes, verification, summary, *, files, baseline, permissions,
                     client, cancelled, plan, inspected=(), missing_changes=False,
                     case_verifier=None, recheck=None, revision=None, step_probes=None):
     from ..config import post_approval_model
@@ -491,9 +495,9 @@ def review_delivery(config, task, changes, verification, summary, *, files, base
                           only=only, recheck=prior if prior is not None else recheck)
         ids = [c["id"] for c in plan.get("cases", []) if only is None or "case:" + c["id"] in only]
         if ids and not cancelled():
-            from .step_verifier import verify_step_cases
+            from .step_verifier import replay_legacy_cases
             from ..application.execution_book import verified_contract
-            verifier = case_verifier or verify_step_cases
+            verifier = case_verifier or replay_legacy_cases
             options = {} if case_verifier else {"probes": probes}
             if not case_verifier:
                 options["observation_scope"] = observations

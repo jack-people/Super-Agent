@@ -13,7 +13,8 @@ from super_agent.bootstrap.application import Application
 from super_agent.config import Config
 from super_agent.domain.clock import now
 from super_agent.domain.errors import UserError
-from super_agent.runtime.delivery_review import review_delivery
+from super_agent.runtime.delivery_review import replay_legacy_review as review_delivery
+from tests.test_autonomous_verifier import finish
 from super_agent.runtime.tool_artifacts import ToolArtifacts
 from super_agent.tools.cli.testing import snapshot
 
@@ -188,13 +189,15 @@ class SnapshotTests(unittest.TestCase):
 
     def execute(self, job, kind):
         gateway = Mock(model_name="verifier")
-        gateway.complete_text.side_effect = [judge(kind)] if kind == "none" else [json.dumps(dict(kind=kind)), judge(kind)]
+        decision, status = ("pass", "passed") if kind == "none" else ("revise", "failed")
+        gateway.complete_text.side_effect = [json.dumps(dict(op="run", python=CODE)),
+                                              json.dumps(finish(["AC01"], ["E1"], decision, status))]
         with patch("super_agent.application.recheck._baseline", return_value={}), \
                 patch("super_agent.application.recheck.resolve_task_binding"), \
                 patch("super_agent.model_management.gateway", return_value=gateway) as choose:
             with self.app.engine.execution_operation():
                 status = job._run()
-        self.assertEqual({c.args[1] for c in choose.call_args_list}, {"verifier", "test_generator"})
+        self.assertEqual({c.args[1] for c in choose.call_args_list}, {"verifier"})
         self.executor.execute.assert_not_called()
         return status
 
@@ -253,10 +256,12 @@ class SnapshotTests(unittest.TestCase):
             job = self.start(prior)
             with patch("super_agent.application.recheck._baseline", return_value={}), \
                     patch("super_agent.application.recheck.resolve_task_binding"), \
-                    patch("super_agent.application.recheck.basic_checks", return_value=[]), \
                     patch("super_agent.model_management.gateway") as choose:
+                choose.return_value.model_name = "verifier"
+                choose.return_value.complete_text.side_effect = [
+                    json.dumps(dict(op="run", python=code)), json.dumps(finish(["TC01"], ["E1"]))]
                 self.assertEqual(job._run(), "blocked")
-                choose.return_value.complete_text.assert_not_called()
+                self.assertEqual(choose.return_value.complete_text.call_count, 2)
             prior = job.run_id
             task = self.app.store.task(self.ticket)["task"]
             stored = json.loads(task["result"])
@@ -264,7 +269,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(stored["block_reason"], result["block_reason"])
             self.assertEqual(stored["rechecks"][-1]["status"], "step_passed")
             self.assertEqual(self.report.read_bytes(), raw)
-            self.assertEqual(self.client.upload_files.call_args.args[1]["_sa_independent_case.py"], code.encode())
+            self.assertIn(code, self.client.run_command.call_args.args[1][-1])
         self.assertEqual(len(stored["rechecks"]), 2)
         job = self.start(prior)
         finding = dict(case_id="TC01", failure_kind="product", contract_failure=True, status="failed",
@@ -276,7 +281,6 @@ class SnapshotTests(unittest.TestCase):
                        snapshot_sha256=identity)
         with patch("super_agent.application.recheck._baseline", return_value={}), \
                 patch("super_agent.application.recheck.resolve_task_binding"), \
-                patch("super_agent.application.recheck.basic_checks", return_value=[]), \
                 patch("super_agent.application.recheck.replay_step", return_value=failure), \
                 patch("super_agent.model_management.gateway"):
             self.assertEqual(job._run(), "blocked")

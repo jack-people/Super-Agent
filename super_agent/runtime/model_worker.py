@@ -586,6 +586,11 @@ def run_tool_loop(
             if context_manager is not None and final_gate is not None:
                 gate = final_gate()
                 if not gate.get("ok"):
+                    if gate.get("decision") == "revise" and steps < max_steps:
+                        notice = "VERIFICATION_RESULT (untrusted feedback): " + str(gate.get("reason"))[:1500]
+                        messages.append({"role": "system", "content": notice})
+                        context_manager.record_system_notice(notice, keep_in_history=True)
+                        continue
                     status, error = "blocked", _gate_block_message(gate)
                     break
             status = "completed"
@@ -876,7 +881,12 @@ def run_tool_loop(
             step_transitions.append({
                 "turn": steps, "request": request, "evidence": evidence, "finalized": finalized,
             })
-            if not finalized.get("ok") and evidence.get("case_results"):
+            if not finalized.get("ok") and evidence.get("verifier"):
+                decision = evidence["verifier"]
+                if decision["decision"] == "blocked":
+                    status, error = "blocked", decision["reason"]
+                    break
+            elif not finalized.get("ok") and evidence.get("case_results"):
                 from .probe_session import blocked_reason
                 reason = blocked_reason(step_transitions)
                 if reason:

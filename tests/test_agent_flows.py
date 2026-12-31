@@ -322,7 +322,7 @@ class FlowTests(unittest.TestCase):
         token = json.loads(first["result"])["flow_confirmation"]
         app.engine.control(self.key, "resume", confirmation=token)
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   return_value=dm._verdict(dm._judgment(ref="file:app.py"))):
+                   side_effect=scenario.final_verifier(calls, [dm._verdict(dm._judgment(ref="file:app.py"))])):
             task = self.run_next()
         self.assertEqual(task["status"], "ready_for_review", task.get("error"))
         self.assertEqual([item["step_id"] for item in calls], ["S01", "FINAL"])

@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from super_agent.config import Config
-from super_agent.runtime.delivery_review import _PROBE_ARGV, _checks, _run, review_delivery
+from super_agent.runtime.delivery_review import _PROBE_ARGV, _checks, _run, replay_legacy_review as review_delivery
 from super_agent.runtime.review_loop import should_revise
 from super_agent.runtime.probe_repair import repair_probe
 from super_agent.runtime.worker_checks import basic_checks

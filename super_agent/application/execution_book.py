@@ -22,8 +22,8 @@ MAX_STEPS = 40
 MAX_CASES = 80
 MAX_REQUIREMENTS = 40
 ALLOWED_METHODS = ("inspect", "test", "compile")
-# Execution also checks the permissions and runtime image of each profile.
-ALLOWED_PROFILES = ("python_compile", "python_unittest", "inspect", "dashboard_dom")
+# Historical profiles remain readable. New plans can delegate the method entirely.
+ALLOWED_PROFILES = ("python_compile", "python_unittest", "inspect", "dashboard_dom", "verifier")
 
 _SHORT_TEXT = 600
 _LONG_TEXT = 1200
@@ -260,7 +260,7 @@ def normalize(data: Any, number: int, event_id: str) -> dict[str, Any]:
         criterion = raw.get("criterion")
         if not isinstance(criterion, str) or not criterion.strip():
             raise ExecutionBookError(f"{path}.criterion: 必须引用验收标准临时编号")
-        profile = raw.get("profile")
+        profile = raw.get("profile", "verifier")
         if profile not in ALLOWED_PROFILES:
             raise ExecutionBookError(
                 f"{path}.profile: 不支持的检查方式 {profile!r}，允许 {','.join(ALLOWED_PROFILES)}")
@@ -764,7 +764,12 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
             "evidence_ref": str(row.get("evidence_ref") or row.get("profile") or ""),
             "executor": str(row.get("executor") or ""), "at": str(row.get("at") or ""),
         }
-        if case["profile"] in ("dashboard_dom", "python_unittest"):
+        if "verifier_receipt" in row:
+            for key in ("verifier_receipt", "version", "session", "evidence", "evidence_digests", "decision",
+                        "failure_kind", "fix", "repair_stop"):
+                if key in row:
+                    normalized[key] = row[key]
+        elif case["profile"] in ("dashboard_dom", "python_unittest"):
             for key in ("entry", "test_count", "exit_code", "browser", "observation_sha256", "correction",
                         "diagnostics", "repair_stop", "failure_kind", "sandbox_retry", "method_review",
                         "contract_evidence", "contract_failure"):
@@ -781,7 +786,24 @@ def verify_case_set(plan: dict[str, Any], step: dict[str, Any], snapshot_sha256:
             "passed": passed, "records": records}
 
 
+def verifier_receipt(row):
+    """Detect corruption in the compact evidence stored across step checkpoints."""
+    return digest({k: row.get(k) for k in ("case_id", "criterion", "profile", "executor", "version",
+                   "snapshot_sha256", "session", "decision", "status", "actual", "evidence", "evidence_digests")})
+
+
 def verified_contract(plan, case, row, snapshot):
+    if "verifier_receipt" in row or case.get("profile") == "verifier":
+        refs, hashes = row.get("evidence"), row.get("evidence_digests")
+        return (row.get("executor") == "independent_verifier" and row.get("session")
+                and row.get("version") == plan.get("version") == plan_digest(plan)
+                and row.get("snapshot_sha256") == snapshot and row.get("case_id") == case["id"]
+                and row.get("criterion") == case["criterion"] and row.get("profile") == case["profile"]
+                and row.get("decision") in ("pass", "blocked", "revise") and bool(row.get("actual"))
+                and isinstance(refs, list) and bool(refs) and all(isinstance(r, str) for r in refs)
+                and isinstance(hashes, dict) and set(hashes) == set(refs)
+                and all(isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h) for h in hashes.values())
+                and row.get("verifier_receipt") == verifier_receipt(row))
     if "contract" not in case:
         return True
     return (plan.get("version") == plan_digest(plan)
@@ -795,6 +817,30 @@ def verified_contract(plan, case, row, snapshot):
                     case["contract"], row["contract_evidence"])) or (
                         type(row["browser"].get("scene_clicks")) is int
                         and row["browser"]["scene_clicks"] >= case["contract"]["repeat"])))))
+
+
+def verifier_records_valid(log, rows, version, snapshot):
+    """Match compact citations to the original host records, including after a restart."""
+    if (not isinstance(log, dict) or not log.get("session") or log.get("version") != version
+            or log.get("snapshot_sha256") != snapshot or log.get("decision") != "pass"
+            or not isinstance(log.get("records"), dict)):
+        return False
+    records = log["records"]
+    for row in rows:
+        refs = row.get("evidence")
+        if (row.get("session") != log["session"] or row.get("version") != version
+                or row.get("snapshot_sha256") != snapshot or row.get("status") != "passed"
+                or not isinstance(refs, list) or not refs or not all(isinstance(k, str) for k in refs)
+                or not isinstance(row.get("evidence_digests"), dict)):
+            return False
+        for key in refs:
+            record = records.get(key)
+            if (not isinstance(record, dict) or record.get("id") != key or not record.get("session")
+                    or record.get("version") != version or record.get("snapshot_sha256") != snapshot
+                    or record.get("digest") != row["evidence_digests"].get(key)
+                    or record.get("digest") != digest({k: v for k, v in record.items() if k != "digest"})):
+                return False
+    return True
 
 
 def verify_plan_coverage(plan: dict[str, Any],

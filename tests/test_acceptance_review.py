@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 from super_agent.config import Config
 from super_agent.application.requirements import approved, label, report
-from super_agent.runtime.delivery_review import review_delivery
+from super_agent.runtime.delivery_review import replay_legacy_review as review_delivery
 from super_agent.runtime.worker_checks import basic_checks
 
 

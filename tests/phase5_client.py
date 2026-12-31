@@ -125,7 +125,7 @@ def worker(first):
         if not first:
             # A non-empty Git tree must not activate the approved-plan branch.
             with patch.object(p3.long_task, "round_reply", finish_step), patch.object(
-                    direct_model_executor, "basic_checks", wraps=direct_model_executor.basic_checks) as checks:
+                    direct_model_executor.verifier, "verify", wraps=direct_model_executor.verifier.verify) as checks:
                 p3.execute_managed(app, task)
                 checks.assert_not_called()
             assert len(chat.main_requests) == 16

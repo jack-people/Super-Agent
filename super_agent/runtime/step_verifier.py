@@ -1,9 +1,4 @@
-"""Independent per-case evidence for v2 execution-book steps.
-
-Every case runs in its own disposable sandbox on the fixed current snapshot.
-Worker claims are never evidence.  A profile without an available adapter is
-reported as unsupported and can never pass.
-"""
+"""Step entrypoint and legacy probe runner for historical replay and frozen RSI cases."""
 from __future__ import annotations
 
 import ast
@@ -204,7 +199,18 @@ def _run_isolated(config, client, case_id: str, profile: str, argv: list[str],
     return result
 
 
-def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
+def verify_step_cases(config, client, gateway, *, files, baseline, plan, step, permissions, cancelled,
+                      frozen=None, memory=None):
+    """Public case API. Only the sealed RSI experiment invokes the historical runner."""
+    if frozen is not None:
+        return replay_legacy_cases(config, client, gateway, files=files, baseline=baseline, plan=plan, step=step,
+                                   permissions=permissions, cancelled=cancelled, frozen=frozen)
+    from .verifier import verify
+    return verify(config, client, gateway, files=files, baseline=baseline, plan=plan, step=step,
+                  permissions=permissions, cancelled=cancelled, memory=memory)["checks"]
+
+
+def replay_legacy_cases(config, client, gateway, *, files: dict[str, bytes],
                       baseline: dict[str, bytes] | None, plan: dict, step: dict,
                       permissions, cancelled, probes=None, step_probes=None, frozen=None,
                       observation_scope=None) -> list[dict]:

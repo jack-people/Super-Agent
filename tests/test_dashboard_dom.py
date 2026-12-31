@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 from super_agent.application import requirements
 from super_agent.config import Config
 from super_agent.runtime import dashboard_dom as dom
-from super_agent.runtime.delivery_review import review_delivery
-from super_agent.runtime.step_verifier import verify_step_cases
+from super_agent.runtime.delivery_review import replay_legacy_review as review_delivery
+from super_agent.runtime.step_verifier import replay_legacy_cases as verify_step_cases
 from super_agent.runtime.worker_checks import basic_checks
 from super_agent.tools.cli.testing import snapshot
 

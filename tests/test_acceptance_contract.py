@@ -13,7 +13,7 @@ from super_agent.application import execution_book as book
 from super_agent.application import acceptance_contract as rules
 from super_agent.runtime import dashboard_dom as dom
 from super_agent.runtime.browser_targets import _unique_change, target_observer
-from super_agent.runtime.delivery_review import review_delivery
+from super_agent.runtime.delivery_review import replay_legacy_review as review_delivery
 from super_agent.runtime.probe_guard import preserves_checks
 from super_agent.runtime.probe_repair import repair_probe
 from super_agent.tools.cli.testing import snapshot

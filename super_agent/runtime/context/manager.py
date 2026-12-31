@@ -1493,6 +1493,16 @@ class JITContextManager:
                          stale=[str(evidence.get("check_id") or evidence.get("profile") or "evidence")])
 
         flow = state.workflow or {}
+        verifier = evidence.get("verifier")
+        if verifier:
+            if verifier.get("decision") != "pass":
+                revise = verifier.get("decision") == "revise"
+                return block("failed" if revise else "not_verified", "VERIFIER_REVISION" if revise else "VERIFIER_BLOCKED",
+                             redact_sensitive_text(str(evidence.get("reason", "")), max_chars=1500))
+            cited = [*evidence.get("case_results", []), *[r for r in evidence.get("checks", []) if r.get("session")]]
+            if (verifier.get("scope") != request["step_id"] or not cited
+                    or not book.verifier_records_valid(verifier, cited, flow.get("version"), snapshot_sha256)):
+                return block("not_verified", "EVIDENCE_SCOPE_MISMATCH", "Verifier evidence is incomplete")
         plan = flow.get("plan") if flow.get("schema_version") == book.SCHEMA_VERSION else None
         step_def: dict[str, Any] | None = None
         case_eval: dict[str, Any] | None = None

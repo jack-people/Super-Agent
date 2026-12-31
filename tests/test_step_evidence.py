@@ -14,7 +14,7 @@ from super_agent.config import Config
 from super_agent.runtime.context import workflow
 from super_agent.runtime.context.config import ContextSettings
 from super_agent.runtime.context.manager import JITContextManager
-from super_agent.runtime.step_verifier import _importable_case, evaluate_step_cases, verify_step_cases
+from super_agent.runtime.step_verifier import _importable_case, evaluate_step_cases, replay_legacy_cases as verify_step_cases
 from super_agent.tools.cli.testing import snapshot
 
 from test_execution_book_context import (

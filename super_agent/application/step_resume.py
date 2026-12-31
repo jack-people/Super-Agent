@@ -19,6 +19,9 @@ def verified_step(review, plan, identity):
             or not identity or review.get("stage") == "startup"):
         return False
     checks = review.get("checks", [])
+    if "verifier" in review and not book.verifier_records_valid(
+            review["verifier"], checks + review["worker_checks"], plan["version"], identity):
+        return False
     cases = {c["id"]: c for c in plan["cases"]}
     return (sorted(r.get("case_id", "") for r in checks) == sorted(step["case_ids"])
             and all(r.get("executor") == "independent_verifier" and r.get("profile") == cases[r["case_id"]]["profile"]
@@ -186,11 +189,17 @@ def commit(manager, review, files, probes):
     evidence = dict(status="passed", task_id=manager.task_id, step_id=step, scope=step,
                     instruction_version=state.instruction_version, source="trusted_check_runner",
                     snapshot_sha256=identity, scope_hashes=resume["scope_hashes"],
-                    checks=review["worker_checks"], case_results=review["checks"])
+                    checks=review["worker_checks"], case_results=review["checks"], verifier=review.get("verifier"))
     result = manager.finalize_step(verification=evidence, snapshot_sha256=identity,
                                    snapshot_ref="workspace_snapshot:" + resume["snapshot_id"])
     if not result.get("ok") or result.get("status") != "completed":
         raise ValueError("复验步骤未满足提交条件")
+    if review.get("verifier"):
+        probes.remember(review)
+        return result
+    if not hasattr(probes, "scripts_for"):
+        # Historical handoffs can resume, but their programs are never executed implicitly.
+        return result
     scripts = probes.scripts_for(review["plan"])
     scripts.update(resume.get("scripts", {}))
     for row in review["checks"]:

@@ -15,6 +15,7 @@ from test_direct_model_executor import (
 )
 import test_execution_book_scenario as scenario
 from test_execution_book import StubPlanner
+from tests.test_autonomous_verifier import finish
 
 
 class StepChat(FakeChatClient):
@@ -101,8 +102,13 @@ class StepContinuationTests(unittest.TestCase):
         self.report = json.loads(Path(original["artifact"]).read_text("utf8"))
         self.before = self.completed()
         self.job = SnapshotRecheck(app.delivery, self.ticket, original["snapshot_sha256"])
-        reviewer = patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                         side_effect=AssertionError("Restored probes must run without an audit"))
+        def recheck(prompt, payload, **kwargs):
+            data = json.loads(payload)
+            if not data["recent"]:
+                return json.dumps(dict(op="run", python="import app; assert app.run() == 'v2'"))
+            return json.dumps(finish(data["targets"], ["E1"]))
+
+        reviewer = patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=recheck)
         reviewer.start()
         self.addCleanup(reviewer.stop)
         with patch("super_agent.application.recheck.threading.Thread.start"):
@@ -142,7 +148,7 @@ class StepContinuationTests(unittest.TestCase):
         calls = []
         self.executor.case_verifier = scenario.passing_case_verifier(calls)
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   return_value=_verdict(_judgment(ref="file:app.py"))) as gateway:
+                   side_effect=scenario.final_verifier(calls, [_verdict(_judgment(ref="file:app.py"))])) as gateway:
             self.app.workers.execute(second)
         task = self.task()
         self.assertEqual(task["status"], "ready_for_review", task.get("error"))
@@ -195,7 +201,7 @@ class StepContinuationTests(unittest.TestCase):
         calls = []
         self.executor.case_verifier = scenario.passing_case_verifier(calls)
         verdicts = [_verdict(_judgment("failed", "核对返回值", "file:app.py")), _verdict(_judgment(ref="file:app.py"))]
-        with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=verdicts):
+        with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text", side_effect=scenario.final_verifier(calls, verdicts)):
             self.app.workers.execute(self.app.engine.claim(worker_id="worker-2"))
         task = self.task()
         self.assertEqual(task["status"], "ready_for_review", task.get("error"))

@@ -37,6 +37,21 @@ def scenario_proposal():
     }
 
 
+def final_verifier(calls, replies):
+    """Model double returning one explicit Verifier decision for all requested targets."""
+    pending = iter(replies)
+
+    def respond(prompt, payload, **kwargs):
+        data = json.loads(payload)
+        targets = [key for key in data["targets"] if key.startswith("TC")]
+        calls.append(dict(step_id=data["scope"], case_ids=targets))
+        answer = json.loads(next(pending))
+        answer["items"].extend(dict(answer["items"][0], id=key) for key in targets)
+        return json.dumps(answer)
+
+    return respond
+
+
 def passing_case_verifier(calls):
     """Stub independent verifier: one passed record per required case on the current snapshot."""
     def verify(config, client, gateway, *, files, baseline, plan, step, permissions, cancelled):
@@ -71,7 +86,7 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             verifier_max_revisions=2,
         )
 
-    def _run(self, root: Path, chat_replies, gateway_replies):
+    def _run(self, root: Path, chat_replies, gateway_replies, *, autonomous=False):
         repo = root / "repo"
         _init_git_repo(repo)
         cfg = self._config(repo)
@@ -79,13 +94,17 @@ class ExecutionBookScenarioTests(unittest.TestCase):
         self.addCleanup(sandbox.close)
         app = Application(root / "state", cfg)
         self.addCleanup(app.close)
-        planner = StubPlanner([scenario_proposal()])
+        proposal = scenario_proposal()
+        if autonomous:
+            proposal["cases"][0]["profile"] = "verifier"
+        planner = StubPlanner([proposal])
         app.engine.router.planner = planner
         executor = app.workers.executor
         executor.client = sandbox
         executor.chat_client = FakeChatClient(chat_replies)
         verifier_calls = []
-        executor.case_verifier = passing_case_verifier(verifier_calls)
+        if not autonomous:
+            executor.case_verifier = passing_case_verifier(verifier_calls)
         event = {
             "source": "manual", "external_id": "v2-1", "repository": "example/demo",
             "actor": "local-user", "kind": "issue", "thread_key": "test:v2",
@@ -104,7 +123,7 @@ class ExecutionBookScenarioTests(unittest.TestCase):
         self.assertEqual(claimed["id"], accepted["task_id"])
         self.assertEqual(len(planner.calls), 1, "approval must not call the planner again")
         with patch("super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                   side_effect=gateway_replies) as gateway:
+                   side_effect=gateway_replies if autonomous else final_verifier(verifier_calls, gateway_replies)) as gateway:
             app.workers.execute(claimed)
         details = app.store.task(accepted["task_id"])
         report = None
@@ -116,6 +135,35 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             "details": details, "report": report, "verifier_calls": verifier_calls,
             "claimed": claimed,
         }
+
+    def test_one_verifier_can_request_step_revision_and_use_new_evidence_at_delivery(self):
+        from tests.test_autonomous_verifier import finish
+        action = json.dumps(dict(op="run", python="import app; print(app.run()); assert app.run()=='v2'"))
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repaired = _reply_tool(("write_file", {"path": "app.py", "content": "def run(): return 'v2'"}))
+        repaired["tool_calls"][0]["id"] = "call_repair"
+        result = self._run(Path(tmp.name), [
+            _reply_tool(("write_file", {"path": "app.py", "content": "def run(): return 'draft'"})),
+            _reply_text("提交"),
+            repaired,
+            _reply_text("修复后提交"),
+        ], [
+            action, json.dumps(finish(["TC01"], ["E1"], "revise", "failed")),
+            action, json.dumps(finish(["TC01"], ["E1"])),
+            json.dumps(finish(["TC01", "AC01"], ["E1"])),
+        ], autonomous=True)
+        task, report = result["details"]["task"], result["report"]
+        self.assertEqual(task["status"], "ready_for_review", task.get("error"))
+        self.assertEqual(result["gateway"].call_count, 5)
+        attempts = report["context_step_transitions"]
+        self.assertEqual([r["request"]["step_id"] for r in attempts], ["S01", "S01"])
+        self.assertTrue(all("instruction_version" in r["request"] for r in attempts))
+        self.assertEqual([r["evidence"]["verifier"]["decision"] for r in attempts], ["revise", "pass"])
+        before, after = [r["evidence"]["verifier"]["records"]["E1"] for r in attempts]
+        self.assertNotEqual(before["snapshot_sha256"], after["snapshot_sha256"])
+        self.assertEqual([before["result"]["exit_code"], after["result"]["exit_code"]], [1, 0])
+        self.assertEqual(report["evaluator_review"]["verifier"]["records"]["E1"], after)
 
     def test_v01_v10_approved_v2_task_runs_through_worker_and_independent_review(self):
         tmp = TemporaryDirectory(prefix="sa-v2-scenario-")

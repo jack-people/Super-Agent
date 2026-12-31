@@ -592,7 +592,10 @@ class SandboxStartTests(unittest.TestCase):
         for policy in (SANDBOX_START_PARALLEL, SANDBOX_START_LAZY):
             with self.subTest(policy=policy), TemporaryDirectory() as tmp, patch(
                 "super_agent.adapters.models.HttpJsonModelGateway.complete_text",
-                side_effect=['{"read":"added.py","offset":0}', dm._verdict(dm._judgment(ref="chunk:1"))],
+                side_effect=['{"op":"run","argv":["python","-m","py_compile","added.py"]}',
+                             dm._verdict(dm._judgment("failed", "fix syntax", "E1")),
+                             '{"op":"run","argv":["python","-m","py_compile","added.py"]}',
+                             dm._verdict(dm._judgment(ref="E1"))],
             ), patch("super_agent.adapters.models.HttpJsonModelGateway.evaluate_trigger", side_effect=TimeoutError):
                 root = Path(tmp)
                 fixture = dm.DirectModelExecutorTests()
