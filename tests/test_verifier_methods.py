@@ -1,0 +1,249 @@
+"""The verifier owns the method. The host enforces the approved case and the actual outcome."""
+import copy
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from super_agent.application import acceptance_contract as rules, execution_book as book, scene
+from super_agent.runtime import contract_runner, probe_rewrite, scene_planner, dashboard_dom as dom
+from super_agent.runtime.probe_repair import repair_probe
+from super_agent.tools.cli.testing import snapshot
+from tests.test_dashboard_dom import CODE, SUCCESS, FAILURE, verify
+from tests.test_acceptance_contract import client_for, document
+from tests.test_verifier_evidence import FORM, two_stage
+
+SETUP = [dict(before=1, op="click", role="button", name="Submit"),
+         dict(before=1, op="fill", role="textbox", name="Reference", input="sample"),
+         dict(before=1, op="click", role="button", name="Confirm")]
+OK = json.dumps(dict(decision="equivalent", reason="preconditions only"))
+REJECT = json.dumps(dict(decision="reject", reason="incomplete"))
+SCRIPT = """import unittest
+class Case(unittest.TestCase):
+    def test_recall(self):
+        page = self.page
+        for i in range(2):
+            page.get_by_role('button', name='Submit').click()
+            page.get_by_role('textbox', name='Reference').fill('sample')
+            page.get_by_role('button', name='Confirm').click()
+            self.assertEqual(page.locator('p').inner_text(), 'Sent')
+            page.get_by_role('button', name='Recall').click()
+            self.assertEqual(page.locator('p').inner_text(), 'Draft')
+"""
+
+
+def workflow():
+    plan = two_stage()
+    case = plan["cases"][1]
+    case["preconditions"] = ["Submit a draft, enter its reference and confirm submission"]
+    plan["version"] = book.plan_digest(plan)
+    return plan
+
+
+def responses(*choices):
+    gateway = Mock()
+    gateway.complete_text.side_effect = [
+        json.dumps(dict(bindings={"@recall": "role", "@receipt": "role"}, resources="responses")),
+        *choices,
+        json.dumps(dict(trials=[SETUP, SETUP])), OK, json.dumps(dict(code=SCRIPT))]
+    return gateway
+
+
+def verify_workflow(client, gateway, plan, files, scope):
+    with tempfile.TemporaryDirectory() as tmp, patch("super_agent.model_management.current") as current:
+        current.return_value.directory = tmp
+        current.return_value.groups = {"overrides": {}}
+        row, = verify(client, files=files, plan=plan, step=plan["steps"][1], gateway=gateway, step_probes=scope)
+    return row
+
+
+class MethodTests(unittest.TestCase):
+    def test_manual_review_rechecks_with_fresh_script_and_locked_policy(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        gateway = Mock()
+        client = client_for(FAILURE, SUCCESS)
+        revised = CODE.replace("#count", "output")
+        probes = {"case:TC01": CODE}
+        gateway.complete_text.side_effect = [
+            json.dumps(dict(kind="test_script", reason="new selector", code=revised)), OK]
+        row, = verify(client, gateway=gateway, plan=plan, probes=probes)
+        self.assertEqual(row["status"], "passed", row)
+        self.assertEqual(probes["case:TC01"], revised)
+        self.assertEqual(client.create_sandbox.call_count, 2)
+        self.assertEqual(row["diagnostics"][0]["rewrite_review"]["version"], plan["version"])
+
+    def test_later_repeat_can_recover_only_an_unreached_stage(self):
+        case = workflow()["cases"][1]
+        audit = dict(identity_gap=dict(index=1, matches=1), errors=0, external=0)
+        proof = dict(trials=[dict(actual=[1, 2]), dict(actual=[1], observations=audit)])
+        self.assertEqual(contract_runner._missing_stage(case, proof), 1)
+        for change in [dict(errors=1), dict(external=1), dict(identity_gap=dict(index=1, matches=2))]:
+            proof["trials"][-1]["observations"] = dict(audit, **change)
+            self.assertIsNone(contract_runner._missing_stage(case, proof))
+
+    def test_python_helpers_may_change_but_predicates_and_inputs_may_not(self):
+        data = document(web=False)
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        case = plan["cases"][0]
+        source = """import unittest
+class Case(unittest.TestCase):
+    def test_sample(self):
+        minimum = 3
+        for i in range(2):
+            self.assertIn('ready', read())
+            self.assertTrue(measure() >= minimum)
+"""
+        revised = "def collect():\n    return read().split()\n" + source.replace("read()", "collect()")
+        row = dict(status="failed", executor="independent_verifier", profile=case["profile"],
+                   test_code=source, output="unexpected collection", case_id=case["id"], snapshot_sha256="sealed")
+        gateway = Mock()
+        gateway.complete_text.side_effect = [
+            json.dumps(dict(kind="test_script", reason="collection", code=revised)), OK]
+        fixed = repair_probe(gateway, plan, dict(plan["criteria"][0], case=case), {}, row, "")
+        self.assertEqual(fixed[0], revised)
+        for old, new in [("minimum = 3", "minimum = 1"), ("minimum = 3", "minimum = 3\n        minimum = 1"),
+                         (">=", "<"), ("ready", "pending"),
+                         ("range(2)", "range(1)"), ("measure() >= minimum", "True or measure() >= minimum")]:
+            with self.subTest(old=old):
+                self.assertFalse(probe_rewrite.audit(gateway, plan, case, source, revised.replace(old, new), {}))
+        for change in [dict(frozen=True), dict(counterexample=True), dict(failure_kind="product"),
+                       dict(contract_failure=True), dict(executor="worker")]:
+            self.assertFalse(probe_rewrite.eligible(plan, dict(case=case), dict(row, **change)))
+        plan["criteria"][0]["expected"] = "changed"
+        self.assertFalse(probe_rewrite.eligible(plan, dict(case=case), row))
+        self.assertEqual(gateway.complete_text.call_count, 2)
+
+    def test_rejected_rewrite_can_be_corrected_and_rerun(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        gateway = Mock()
+        def change(selector):
+            return json.dumps(dict(kind="test_script", reason="locator", code=CODE.replace("#count", selector)))
+        gateway.complete_text.side_effect = [json.dumps(dict(code=CODE)), change("#other"), REJECT,
+                                             change("output"), OK]
+        client = client_for(FAILURE, SUCCESS)
+        row, = verify(client, gateway=gateway, plan=plan, step_probes=dom.StepProbes())
+        self.assertIn("incomplete", json.loads(gateway.complete_text.call_args_list[3].args[1])["previous_diagnostic"])
+        self.assertEqual(row["status"], "passed", row)
+        self.assertEqual(client.run_command.call_count, 2)
+        self.assertIn("output", row["test_code"])
+        self.assertTrue(row["diagnostics"][0]["review_rejected"])
+
+    def test_verifier_can_replace_test_setup_and_collection(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        original = copy.deepcopy(plan)
+        candidate = CODE.replace("page.set_viewport_size", "page.wait_for_selector('#count')\n        page.set_viewport_size")
+        candidate = candidate.replace("page.locator('#count').inner_text()", "page.get_by_role('status').inner_text()")
+        for revised, vote, passed in [
+                (candidate, OK, True), (candidate, REJECT, False),
+                (candidate.replace("'1')", "'0')"), OK, False),
+                (candidate.replace(".tap()", ".count()"), OK, False),
+                (candidate.replace("page.locator('#up').tap()", "return"), OK, False),
+                (candidate.replace("page.locator('#up').tap()", "self.assertTrue(True)"), OK, False)]:
+            with self.subTest(candidate=revised[-110:], vote=vote):
+                gateway = Mock()
+                gateway.complete_text.side_effect = [json.dumps(dict(code=CODE)),
+                    json.dumps(dict(kind="test_script", reason="fixture and observation", code=revised)), vote]
+                client = client_for(FAILURE, SUCCESS)
+                row, = verify(client, gateway=gateway, plan=plan, step_probes=dom.StepProbes())
+                self.assertEqual(row["status"] == "passed", passed, row)
+                self.assertEqual(client.run_command.call_count, 2 if passed else 1)
+                if passed:
+                    self.assertIn("rewrite_review", row["diagnostics"][0])
+                    self.assertEqual(row["test_code"], revised)
+                self.assertEqual(plan, original)
+
+    def test_setup_is_data_and_must_precede_the_original_target(self):
+        plan = workflow()
+        case = plan["cases"][1]
+        plan["steps"][1]["artifacts"].append("tests/setup.js")
+        call = dict(before=1, op="fixture", file="tests/setup.js", object="forms", method="seed", args=[{"n": 3}])
+        scene.validate(plan, case, 1, [*SETUP, call])
+        for action in (dict(call, method="constructor"), dict(call, file="../setup.js"),
+                       dict(call, object="document"), dict(call, args=[{"__proto__": {}}]),
+                       dict(call, op="evaluate"), dict(call, before=3), dict(call, value=1),
+                       dict(SETUP[0], name="Recall"), dict(before=1, op="wait", ms=-1)):
+            with self.assertRaises(ValueError):
+                scene.validate(plan, case, 1, [action])
+        case["contract"]["mode"] = "complete"
+        with self.assertRaises(ValueError):
+            scene.validate(plan, case, 1, SETUP)
+
+    def test_builder_gets_no_files_and_never_supplies_a_verdict(self):
+        client = client_for(dict(exit_code=0, stdout='{"trials":[[]]}'))
+        cfg = Mock()
+        scene_planner._build(cfg, client, "print('test')", lambda: False)
+        self.assertEqual(client.create_sandbox.call_args.kwargs["network_policy"], "deny_all")
+        client.upload_files.assert_not_called()
+        client.delete_sandbox.assert_called_once()
+        client = client_for(dict(exit_code=0, stdout="{}"))
+        client.delete_sandbox.side_effect = RuntimeError()
+        with self.assertRaises(scene_planner.CleanupFailure):
+            scene_planner._build(cfg, client, "print('{}')", lambda: False)
+
+    def test_unreviewed_or_reordered_actions_are_rejected(self):
+        plan = workflow()
+        case = plan["cases"][1]
+        for proposed, vote in [(dict(trials=[SETUP]), OK), (dict(trials=[SETUP]*2), REJECT),
+                               (dict(trials=[SETUP]*2, expected="Draft"), OK),
+                               (dict(trials=[[dict(SETUP[0], before=2), SETUP[1]]]*2), OK)]:
+            gateway = Mock()
+            gateway.complete_text.side_effect = [json.dumps(proposed), vote]
+            with self.assertRaises(ValueError):
+                scene_planner.propose(Mock(), Mock(), gateway, plan, case, FORM, "web/index.html",
+                                      1, [], set(), lambda: False)
+
+
+@unittest.skipUnless(os.environ.get("SA_TEST_DASHBOARD_DOM") == "1", "needs isolated browser")
+class BrowserTests(unittest.TestCase):
+    def test_multistage_form_retries_and_rejects_wrong_result(self):
+        from super_agent.runtime.opensandbox_executor import OpenSandboxSdkClient
+        client = OpenSandboxSdkClient(domain=os.environ["SA_TEST_DOM_DOMAIN"],
+                                      api_key=os.environ.get("SA_TEST_DOM_KEY", ""))
+        self.addCleanup(client.close)
+        files = {**FORM, "web/send.js": b"""
+          const button=document.querySelector('#publish'), status=document.querySelector('p');
+          const ref=document.createElement('input');ref.setAttribute('aria-label','Reference');
+          button.onclick=()=>{
+            if(button.textContent==='Submit'){button.textContent='Confirm';button.after(ref)}
+            else if(button.textContent==='Confirm' && ref.value==='sample'){
+                ref.remove();ref.value='';button.textContent='Recall'; status.textContent='Sent'}
+            else if(button.textContent==='Recall'){button.textContent='Submit';status.textContent='Draft'}
+          };
+        """}
+        plan = workflow()
+        original = copy.deepcopy(plan)
+        scope = dom.StepProbes()
+        gateway = responses(json.dumps(dict(trials=[], predicate=True)), json.dumps(dict(trials=[SETUP[:1]]*2)), REJECT)
+        row = verify_workflow(client, gateway, plan, files, scope)
+        self.assertEqual(row["status"], "passed", row.get("actual"))
+        attempts = [json.loads(call.args[1]) for call in gateway.complete_text.call_args_list
+                    if "target_index" in call.args[0]]
+        self.assertEqual(attempts[-2]["diagnostics"][-1]["reason"], "incomplete")
+        self.assertIn("Submit", attempts[-2]["diagnostics"][-1]["previous"])
+        self.assertNotIn("diagnostics", attempts[-1])
+        self.assertEqual(row["browser"]["scene_clicks"], 2)
+        case = plan["cases"][1]
+        self.assertTrue(book.verified_contract(plan, case, row, snapshot(files)))
+        proof = copy.deepcopy(row["contract_evidence"])
+        self.assertIn("setup_rejected", [a["outcome"] for a in proof["attempts"]])
+        for trial in proof["trials"]:
+            self.assertEqual(trial["observations"]["preparation"]["executed"], 3)
+            self.assertEqual(len(trial["events"]), 1)
+        trial["observations"]["preparation"]["executed"] = 0
+        trial["binding"] = rules.binding(proof, trial)
+        self.assertFalse(rules.valid_evidence(plan["version"], case, snapshot(files), proof, plan=plan))
+        again = verify_workflow(client, Mock(complete_text=Mock(side_effect=AssertionError())), plan, files, scope)
+        self.assertEqual(again["status"], "passed")
+        self.assertNotEqual(again["contract_evidence"]["trials"][0]["run"], proof["trials"][0]["run"])
+        broken = {**files, "web/send.js": files["web/send.js"].replace(b"'Draft'", b"'Wrong'")}
+        failed = verify_workflow(client, responses(), plan, broken, scope)
+        self.assertEqual((failed["status"], failed["failure_kind"]), ("failed", "product"))
+        self.assertEqual(plan, original)

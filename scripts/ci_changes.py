@@ -111,8 +111,9 @@ FEATURES = (
      "acceptance_review step_evidence direct_model_executor"),
     ("*/runtime/probe_*.py */runtime/dashboard_dom.py */runtime/browser_runner.py "
      "*/runtime/browser_targets.py */runtime/contract_runner.py */application/acceptance_contract.py "
-     "*/runtime/step_verifier.py */runtime/*review*.py",
-     "probe_recovery dashboard_dom step_evidence review_loop snapshot_recheck acceptance_contract verifier_evidence"),
+     "*/runtime/step_verifier.py */runtime/*review*.py */application/scene.py */runtime/scene_planner.py",
+     "probe_recovery dashboard_dom step_evidence review_loop snapshot_recheck acceptance_contract "
+     "verifier_evidence verifier_methods"),
     ("*/runtime/*sandbox* scripts/opensandbox* scripts/verify_opensandbox*",
      "sandbox_start sandbox_session sandbox_replacement sandbox_pipe_recovery"),
     ("*/runtime/*workspace* */runtime/executors.py", "workspace_binding agy_executor p1_assignment_ownership"),

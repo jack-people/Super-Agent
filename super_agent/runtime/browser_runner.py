@@ -169,6 +169,52 @@ def prepare_scene(page, details, audit, action, target):
     audit["preparation"] = dict(action, event="click", missing_before=True)
 
 
+def run_setup(page, details, action, loaded):
+    """Execute data-only preparation separately from the protected event stream."""
+    op = action["op"]
+    if op == "wait":
+        page.wait_for_timeout(action["ms"])
+        return
+    if op == "fixture":
+        name, path = action["object"], action["file"]
+        if path not in loaded:
+            if page.evaluate("key => key in window", name):
+                raise ValueError("fixture collides with page global")
+            page.add_script_tag(url="/" + quote(path))
+            loaded[path] = name
+        if loaded[path] != name:
+            raise ValueError("unexpected fixture object")
+        page.evaluate("""async ([key, method, args]) => {
+            const owner = Object.getOwnPropertyDescriptor(window, key)?.value;
+            const fn = owner && Object.getOwnPropertyDescriptor(owner, method)?.value;
+            if (typeof fn !== 'function') throw Error("missing fixture API");
+            await Reflect.apply(fn, owner, args);
+        }""", [name, action["method"], action["args"]])
+        return
+    if op == "press":
+        start = len(details)
+        page.keyboard.press(action["input"])
+        page.evaluate("0")
+        if not any(d[0] == "keydown" and d[2] == action["input"] for d in details[start:]):
+            raise ValueError("missing setup key")
+        return
+    field = page.get_by_role(action["role"], name=action["name"], exact=True)
+    field.wait_for(state="visible")
+    address = element_address(field)
+    start = len(details)
+    if op == "click":
+        field.click()
+        if not witnessed_click(page, details, start, address):
+            raise ValueError("missing setup click")
+    elif op == "fill":
+        field.fill(action["input"])
+        if (field.input_value() != action["input"] or
+                not any(d[0] == "input" and address in d[5] for d in details[start:])):
+            raise ValueError("missing setup input")
+    elif op != "visible":
+        raise ValueError("unknown preparation")
+
+
 def contract_trace(page, details, audit, values):
     """Execute approved operations without importing any generated test code."""
     request = json.loads(sys.argv[3])
@@ -176,10 +222,22 @@ def contract_trace(page, details, audit, values):
     steps = request["steps"] if extended else request
     subjects = request["subjects"] if extended else {}
     recipe = request["recipe"] if extended else {}
-    if extended and (action := request.get("preparation")):
+    action = request.get("preparation") if extended else None
+    setup, loaded = [], {}
+    if action and action.get("source") == "verifier":
+        setup = action["actions"]
+        audit["preparation"] = dict(action, executed=0)
+    elif action:
         prepare_scene(page, details, audit, action, subjects[steps[action["index"]]["target"]])
     started = None
     for index, step in enumerate(steps):
+        for item in setup:
+            if item["before"] == index + 1:
+                try:
+                    run_setup(page, details, item, loaded)
+                except Exception as exc:
+                    raise ObservationGap(f"preparation {item['op']} failed at {index+1}: {type(exc).__name__}")
+                audit["preparation"]["executed"] += 1
         op = step["op"]
         field = contract_field(page, step["target"], subjects, recipe, audit, index) if "target" in step else None
         if op in ("no_external", "no_errors"):

@@ -5,7 +5,7 @@ import re
 
 from ..infrastructure import capture
 from .acceptance import excerpt, parse_model_json
-from . import probe_setup
+from . import probe_setup, probe_rewrite
 from .probe_guard import fixture_edit_only, missing_target_repair, observed_repair, preserves_checks, script_id
 
 
@@ -136,7 +136,7 @@ def _direction_fix(plan, criterion, record):
 
 
 def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnostic=None, previous=()):
-    """Only accept small, unambiguous replacements within one generated unittest."""
+    """Prefer a local repair. Independently audit whole-test replacements for approved cases."""
     info = diagnostic if diagnostic is not None else {}
     info.update(kind="uncertain", stop="invalid_patch")
     if (record.get("frozen") or plan.get("frozen") or criterion.get("frozen")
@@ -146,6 +146,7 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             or "pageerror:" in (record.get("output") or "")):
         return None
     browser = record.get("profile") == "dashboard_dom"
+    rewrite = probe_rewrite.eligible(plan, criterion, record)
     if browser and record.get("status") == "failed":
         fixed = observed_repair(record)
         if fixed and len(fixed) <= _MAX_CODE and script_id(fixed) not in previous:
@@ -161,15 +162,16 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
                 reason = "独立校准确认资源查询不可用，在隔离环境读取同一文档的原生资源时间线。"
             info.update(kind="test_script", stop="repaired", reason=reason)
             return fixed, info["reason"]
-        if ("strict mode violation" in record.get("exception", "")
-                or "Unverified observation identity" in record.get("output", "")):
+        if not rewrite and ("strict mode violation" in record.get("exception", "")
+                            or "Unverified observation identity" in record.get("output", "")):
             info.update(kind="uncertain", stop="ambiguous_target", reason="无法唯一核实观察对象")
             return None
     if re.search(r"actual:\s*-0,|\+ -0\s+- 0", record.get("output") or ""):
         patch = _direction_fix(plan, criterion, record)
         if patch:
             info.update(kind="test_script", stop="repaired", reason=patch[1])
-        return patch
+        if patch or not rewrite:
+            return patch
     prompt = (
         "Independently diagnose this verifier test against its approved criterion. A test can exit "
         "successfully but omit a required interaction. In that case keep all existing assertions "
@@ -213,15 +215,24 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             "and corresponding coordinate keys. Keep every input, observation, assertion and test loop. "
             "Independently work through the adjusted data for all required samples before proposing edits. "
             "Only repair the first observed error. Never bundle changes for hypothetical future problems.")
+    if rewrite:
+        prompt += (
+            ' Alternatively, for a test implementation error return {"kind":"test_script","reason":"...",'
+            '"code":"entire replacement unittest"} instead of edits. This mode allows rewriting test data, '
+            "preparation, helpers, selectors, waits and collection across the whole file. Retain the original "
+            "test names, assertions, expected values, inputs, order and repetition counts. "
+            "For ambiguous locators prove unique identity from semantics independent of the expected outcome. "
+            "Never select based on an expected result or position. Never synthesize outcomes. "
+            "The replacement will be independently checked against the book and rerun.")
     body = json.dumps(dict(criterion=criterion, report=plan, files=previews,
                            observation=record.get("target_evidence"),
                            max_growth=_MAX_CODE - len(record["test_code"]),
                            code=excerpt(record["test_code"], _MAX_CODE), output=record["output"],
                            previous_diagnostic=excerpt(history, 1200)), ensure_ascii=False)
     raw = capture.invoke("test_generator", gateway.complete_text, prompt, body,
-                         operation="generate_test_case", max_tokens=2000)
+                         operation="generate_test_case", max_tokens=4200 if rewrite else 2000)
     diagnosis = parse_model_json(raw)
-    if not isinstance(diagnosis, dict) or diagnosis.keys() - {"kind", "reason", "edits"}:
+    if not isinstance(diagnosis, dict) or diagnosis.keys() - {"kind", "reason", "edits", "code"}:
         return None
     kind = diagnosis.get("kind")
     if kind not in ("product", "test_script", "environment", "uncertain"):
@@ -232,6 +243,22 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
         return None
     if not isinstance(diagnosis.get("reason"), str) or not diagnosis["reason"].strip():
         return None
+    if "code" in diagnosis:
+        info["stop"] = "protected_check"
+        code = diagnosis["code"]
+        if (not rewrite or "edits" in diagnosis or not isinstance(code, str) or not 0 < len(code) <= _MAX_CODE):
+            return None
+        try:
+            compile(code, "<verifier>", "exec")
+            if script_id(code) in previous or script_id(code) == script_id(record["test_code"]):
+                info["stop"] = "cycle"
+                return None
+            if not probe_rewrite.audit(gateway, plan, criterion["case"], record["test_code"], code, info):
+                return None
+        except (ValueError, TypeError, SyntaxError, RecursionError):
+            return None
+        info["stop"] = "repaired"
+        return code, info["reason"]
     if supplemental:
         source = record["test_code"]
         candidate = probe_setup.control_observation(source, record["output"], plan)
@@ -269,6 +296,9 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             permitted = probe_setup.audit_setup(gateway, plan, criterion["case"], original, code, info)
         if record.get("profile") == "python_unittest" and criterion.get("case"):
             permitted = permitted and fixture_edit_only(original, code)
+        if not permitted and rewrite and not info.get("review_rejected"):
+            info["stop"] = "protected_check"
+            permitted = probe_rewrite.audit(gateway, plan, criterion["case"], original, code, info)
         if not permitted:
             info["stop"] = "protected_check"
             return None

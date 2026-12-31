@@ -18,7 +18,7 @@ from ..domain.clock import now
 from ..tools.cli.testing import snapshot
 from .acceptance import excerpt, generate_test_case
 from .delivery_review import _COMPILE, _PROBE_ARGV, _run
-from . import dashboard_dom as dom
+from . import dashboard_dom as dom, probe_rewrite
 from .contract_runner import run_contract
 
 _MAX_PREVIEW_CHARS = 12000
@@ -346,7 +346,7 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 command = argv
                 if entry and proof and rules.prepared(proof):
                     contract = case["contract"]
-                    target = contract["steps"][rules.phase_target(contract)]["target"]
+                    target = contract["steps"][rules.preparation_index(contract, proof)]["target"]
                     command = dom.command(entry, "interaction", scene=dict(
                         subject=contract["subjects"][target], repeat=contract["repeat"]))
                 result = _run_isolated(config, client, case_id, profile, command,
@@ -373,12 +373,15 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 proven_target = (isinstance(row.get("target_evidence"), dict)
                                  and row["target_evidence"].get("kind") in ("role", "resource_names"))
                 supplement = entry and case.get("contract", {}).get("mode") == "supplement"
-                if (frozen is None and (proven_target or supplement and observation_scope is not None)
-                        and row["status"] == "failed" and not plan.get("frozen") and not case.get("frozen")):
+                # One-shot adapter calls have no review session or retry budget.
+                editable = ((probes is not None or observation_scope is not None)
+                            and probe_rewrite.eligible(plan, dict(criterion, case=case), row))
+                if (frozen is None and (editable or proven_target or supplement and observation_scope is not None)
+                        and row["status"] in ("failed", "zero_tests") and not plan.get("frozen") and not case.get("frozen")):
                     # Final and manual runs use the same recovery and revalidation as steps.
                     repairs = observation_scope or dom.StepProbes()
                     row = repairs.run(execute, code, lambda: _case_gateway(gateway)[1],
-                                      plan, case, criterion, inputs, dom.validate_probe,
+                                      plan, case, criterion, inputs, dom.validate_probe if entry else _importable_case,
                                       cancelled, initial_result=row)
                     if probes is not None and row["status"] == "passed":
                         probes["case:" + case_id] = row["test_code"]

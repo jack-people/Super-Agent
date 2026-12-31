@@ -10,7 +10,9 @@ from .. import model_management as models
 from ..infrastructure import capture
 from ..application import acceptance_contract as rules
 from ..application import execution_book as book
+from ..application import scene
 from . import dashboard_dom as dom
+from . import scene_planner
 from .acceptance import parse_model_json
 from .probe_repair import MAX_DIAGNOSES
 
@@ -149,7 +151,7 @@ def _identity_failure(contract, index, finding):
     if not subject:
         return "uncertain", "无法核实原界面对象"
     count = finding["matches"]
-    if count <= 1 and index == rules.phase_target(contract):
+    if count <= 1 and scene.start_index(contract, index) is not None:
         return "uncertain", f"第 {index + 1} 项 {target} 的前置场景尚未核实，不能据此要求初始页面显示后续目标"
     detail = "匹配到的对象不可见" if count == 1 else f"精确匹配到 {count} 个对象"
     reason = (f"第 {index + 1} 项 {target} 要求唯一可见的 {subject['role']}，"
@@ -176,7 +178,11 @@ def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe,
             client.upload_files(sid, bundle)
             if cancelled():
                 raise InterruptedError
-            actual, events, observations, gap = _trial(client, sid, entry, contract, cancelled, recipe, preparation)
+            setup = preparation[trial-1] if isinstance(preparation, list) else preparation
+            actual, events, observations, gap = _trial(client, sid, entry, contract, cancelled, recipe, setup)
+            if setup and setup.get("source") == "verifier" and not gap:
+                if observations.get("preparation") != dict(setup, executed=len(setup["actions"])):
+                    raise ValueError("incomplete scene receipt")
             receipt = dict(index=trial, run=uuid.uuid4().hex, actual=actual, events=events)
             if recipe is not None:
                 receipt.update(recipe=recipe, observations=observations)
@@ -209,9 +215,60 @@ def _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe,
     return proof, "", ""
 
 
+def _missing_stage(case, proof):
+    if not proof["trials"]:
+        return None
+    # A later repeat can require a different setup. Every retry starts again at trial one.
+    trial = proof["trials"][-1]
+    audit = trial.get("observations", {})
+    index = len(trial["actual"])
+    if (audit.get("identity_gap") in (dict(index=index, matches=0), dict(index=index, matches=1))
+            and audit.get("errors") == audit.get("external") == 0
+            and scene.start_index(case["contract"], index) is not None):
+        return index
+    return None
+
+
+def _prepare(config, client, gateway, plan, case, snapshot, bundle, entry, cancelled, recipe, proof, index, history):
+    """Retry preparation only. A failed protected observation always terminates the search."""
+    seen, notes = set(), []
+    kind, reason = "uncertain", "未能核实后续操作的前置场景"
+    for _ in range(MAX_DIAGNOSES):
+        if cancelled() or book.plan_digest(plan) != plan["version"]:
+            return proof, "interrupted", "验收中断或执行书变化"
+        try:
+            setups = scene_planner.propose(config, client, gateway, plan, case, bundle, entry,
+                                           index, notes, seen, cancelled)
+        except scene_planner.CleanupFailure:
+            proof["cleanup_failed"] = True
+            return proof, "environment", "测试数据沙箱清理失败"
+        except InterruptedError:
+            return proof, "interrupted", "验收中断"
+        except scene_planner.ReviewRejected as exc:
+            notes.append(exc.feedback)
+            history.append(dict(outcome="setup_rejected", reason=exc.feedback["reason"]))
+            continue
+        except (ValueError, TypeError, KeyError, RecursionError) as exc:
+            detail = str(exc)[:200] if type(exc) is ValueError else "invalid setup response"
+            notes.append(dict(reason=detail))
+            history.append(dict(outcome="setup_rejected", reason=detail))
+            continue
+        except Exception:
+            return proof, "environment", "验证器场景准备服务不可用"
+        history.append(dict(outcome="incomplete_scene", reason=reason, incomplete_trials=proof["trials"]))
+        proof, kind, reason = _run(config, client, plan, case, snapshot, bundle, entry,
+                                   cancelled, recipe, setups)
+        if (proof.get("cleanup_failed") or not (kind == "acquisition" or
+                kind == "uncertain" and _missing_stage(case, proof) == index)):
+            break
+        notes.append(dict(reason=reason, trial=len(proof["trials"]),
+                          previous=json.dumps(setups, ensure_ascii=False)[:1600]))
+    return proof, kind, reason
+
+
 def run_contract(config, client, plan, case, snapshot, bundle, entry, cancelled, *,
                  gateway=None, preview="", recipes=None):
-    """Recompile only bindings and collectors. Every try replays all operations."""
+    """Recompile acquisition and setup. Every try replays all protected operations."""
     contract = case["contract"]
     if "mode" not in contract:
         return _run(config, client, plan, case, snapshot, bundle, entry, cancelled, None)
@@ -219,6 +276,7 @@ def run_contract(config, client, plan, case, snapshot, bundle, entry, cancelled,
     default = dict(bindings={k: "role" for k in contract["subjects"]}, resources="responses")
     key = (plan["version"], case["id"], snapshot, rules.CLAUSE_RUNNER)
     prior = (recipes or {}).get(key)
+    cached = (recipes or {}).get((*key, "preparation"))
     flexible = gateway and entry and (contract["subjects"] or any(
         s["op"] == "loaded" for s in contract["steps"]))
     proof = {}
@@ -239,15 +297,26 @@ def run_contract(config, client, plan, case, snapshot, bundle, entry, cancelled,
         if identity in seen:
             break
         seen.add(identity)
-        proof, kind, reason = _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe)
+        setup = cached if flexible and prior and not attempt else None
+        if setup:
+            if len(setup) != contract["repeat"]:
+                raise ValueError("inconsistent cached preparation")
+            for action in setup:
+                scene.validate(plan, case, action["index"], action["actions"])
+        proof, kind, reason = _run(config, client, plan, case, snapshot, bundle, entry, cancelled, recipe, setup)
         # Try the approved sequence first. Only its initial, otherwise clean
         # missing-target trace can authorize one separate setup action.
-        if (flexible and kind == "uncertain" and not proof.get("cleanup_failed")
+        if (flexible and not setup and kind == "uncertain" and not proof.get("cleanup_failed")
                 and rules.incomplete_scene(plan, case, snapshot, proof)):
             history.append(dict(round=attempt+1, recipe=recipe, reason=reason,
                                 outcome="incomplete_scene", incomplete_trials=proof["trials"]))
             proof, kind, reason = _run(config, client, plan, case, snapshot, bundle, entry,
                                        cancelled, recipe, rules.entry_action(plan, case))
+        if flexible and kind == "uncertain" and not proof.get("cleanup_failed"):
+            index = _missing_stage(case, proof)
+            if index is not None:
+                proof, kind, reason = _prepare(config, client, gateway, plan, case, snapshot, bundle,
+                                                entry, cancelled, recipe, proof, index, history)
         record = dict(round=attempt+1, recipe=recipe, reason=reason, outcome=kind or "passed")
         if kind == "acquisition":
             record["incomplete_trials"] = proof["trials"]
@@ -257,8 +326,21 @@ def run_contract(config, client, plan, case, snapshot, bundle, entry, cancelled,
             return proof, "environment", "独立检查沙箱清理失败"
         if not kind and recipes is not None:
             recipes[key] = copy.deepcopy(recipe)
+            recipes.pop((*key, "preparation"), None)
+            if rules.prepared(proof) and rules.valid_evidence(plan["version"], case, snapshot, proof, plan=plan):
+                cache_setup(recipes, key, proof)
         if kind != "acquisition" or not flexible:
             return proof, kind, reason
     proof["attempts"] = history
     last_gap = next((item["reason"] for item in reversed(history) if item["outcome"] == "acquisition"), "")
     return proof, "uncertain", (last_gap + "。" if last_gap else "") + "没有新的可验证取证方案，保留失败证据"
+
+
+def cache_setup(recipes, key, proof):
+    setups = []
+    for trial in proof["trials"]:
+        setup = trial["observations"].get("preparation", {})
+        if setup.get("source") != "verifier":
+            return
+        setups.append({k: copy.deepcopy(setup[k]) for k in ("index", "source", "actions")})
+    recipes[(*key, "preparation")] = setups

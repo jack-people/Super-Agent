@@ -7,6 +7,8 @@ import json
 import math
 import re
 
+from . import scene
+
 INPUTS = {"click", "fill", "press", "down", "up"}
 _NUMERIC = {"number", "count", "elapsed_ms"}
 _READS = {"text", "value", "visible"} | _NUMERIC
@@ -321,6 +323,14 @@ def prepared(proof):
     return any("preparation" in t.get("observations", {}) for t in proof["trials"])
 
 
+def preparation_index(contract, proof):
+    for trial in proof["trials"]:
+        preparation = trial.get("observations", {}).get("preparation") or {}
+        if preparation.get("source") == "verifier":
+            return preparation["index"]
+    return phase_target(contract)
+
+
 def incomplete_scene(plan, case, snapshot, proof):
     """Recognize only the old initial-page lookup, never a failed predicate."""
     if not isinstance(proof, dict) or not isinstance(proof.get("trials"), list):
@@ -354,6 +364,7 @@ def valid_evidence(version, case, snapshot, proof, *, plan=None):
     if not isinstance(trials, list) or len(trials) != case["contract"]["repeat"]:
         return False
     seen = set()
+    stages = []
     for i, trial in enumerate(trials, 1):
         if (not isinstance(trial, dict) or trial.get("index") != i
                 or not isinstance(trial.get("run"), str) or not re.fullmatch("[a-f0-9]{32}", trial["run"])
@@ -369,9 +380,14 @@ def valid_evidence(version, case, snapshot, proof, *, plan=None):
             observations = trial.get("observations")
             if not _audit_matches(case["contract"]["steps"], observations):
                 return False
-            if "preparation" in observations:
+            prep = observations.get("preparation")
+            if isinstance(prep, dict) and prep.get("source") == "verifier":
+                if not scene.verified(plan, case, prep):
+                    return False
+                stages.append(prep["index"])
+            elif "preparation" in observations:
                 action = entry_action(plan, case)
                 if not action or observations["preparation"] != dict(action, event="click", missing_before=True):
                     return False
         seen.add(trial["run"])
-    return True
+    return not stages or len(stages) == len(trials) and len(set(stages)) == 1
