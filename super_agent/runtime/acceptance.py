@@ -241,6 +241,8 @@ def review_summary(review):
     ]}
     if review.get("automation"):
         summary["automation"] = review["automation"]
+    if review.get("preview"):
+        summary["preview"] = review["preview"]
     return summary
 
 

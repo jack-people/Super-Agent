@@ -43,6 +43,11 @@ def main():
             response = connection.getresponse()
             assert response.status == 200
             assert "Super-Agent" in response.read().decode("utf-8")
+            connection.request("GET", "/preview-frame")
+            response = connection.getresponse()
+            assert response.status == 200
+            assert "sandbox allow-scripts;" in response.getheader("Content-Security-Policy", "")
+            assert b"function render(" in response.read()
             connection.request("GET", "/api/status")
             response = connection.getresponse()
             status = json.loads(response.read())

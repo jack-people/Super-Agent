@@ -668,7 +668,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             side_effect=[_run_test(code), _verdict(_judgment(ref="E1"))],
         ) as verifier, patch(
             "super_agent.runtime.test_records._run", return_value=dict(exit_code=0, output="ok", status="passed"),
-        ) as run:
+        ) as run, patch("super_agent.runtime.verifier.run_preview", return_value={"status": "passed"}) as preview:
             root = Path(tmp)
             cfg = self._config(root / "repo", evaluator_mode="model_gateway", executor_review_enabled=True,
                                context_management_enabled=True, opensandbox_image="super-agent-web-checks:1",
@@ -677,6 +677,7 @@ class DirectModelExecutorTests(unittest.TestCase):
             _, _, details, report = self._run(root, cfg, chat, draft=draft)
             self.assertEqual(details["task"]["status"], "ready_for_review", details["task"].get("error"))
             self.assertEqual(run.call_args.args[-1], ["node", "./test-ui.js"])
+            self.assertEqual(preview.call_args.args[1], "index.html")
             self.assertIn("test-entries.json", chat.requests[0]["messages"][0]["content"])
             self.assertIn("test-results.json", report["verification"]["steps"][-1]["scope_hashes"])
             self.assertEqual(report["final_gate"]["snapshot_sha256"], report["review_history"][0]["snapshot_sha256"])

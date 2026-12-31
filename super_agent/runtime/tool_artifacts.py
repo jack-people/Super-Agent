@@ -12,6 +12,15 @@ from .workspace_snapshot import WorkspaceSnapshotStore, safe_relative_posix_path
 from ..application.context_builder import redact_sensitive_text
 
 
+# Additional types are only available to the isolated, read-only preview.
+_WEB_TEXT = {".html", ".js", ".mjs", ".css", ".json", ".svg"}
+_WEB_BINARY = {
+    ".png": b"\x89PNG\r\n\x1a\n", ".gif": b"GIF8", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff",
+    ".webp": b"RIFF", ".woff": b"wOFF", ".woff2": b"wOF2", ".ttf": b"\x00\x01\x00\x00", ".otf": b"OTTO",
+    ".wav": b"RIFF", ".ogg": b"OggS", ".mp3": b"ID3", ".webm": b"\x1aE\xdf\xa3",
+}
+
+
 # No model text is interpolated into executable code or shell commands.
 _RUNNER = b"""
 import json, subprocess
@@ -44,24 +53,35 @@ class ToolArtifacts:
     def load(self, ticket, snapshot_id, digest):
         return self.entries(self.manifest(ticket, snapshot_id, digest))
 
-    def entries(self, data, *, test_records=False):
+    def entries(self, data, *, test_records=False, web=False):
         files = {}
         project = (data.get("owner") or {}).get("project_id") if data.get("format") == 2 else None
         for name, encoded in data["files"].items():
             rel = safe_relative_posix_path(name)
+            suffix = rel.suffix.lower() if rel else ""
+            if web and (suffix not in _WEB_TEXT and suffix not in _WEB_BINARY
+                        or rel.name.lower() in {"package.json", "package-lock.json", "config.json",
+                                                "test-entries.json", "test-results.json"}):
+                continue
             if (not rel or rel.as_posix() != name or ":" in name or any(p.startswith(".") for p in rel.parts)
                     or any(ord(c) < 32 for c in name) or any(p.endswith((" ", ".")) for p in rel.parts)
-                    or (rel.suffix.lower() not in {".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".txt", ".html",
+                    or (not web and suffix not in {".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".txt", ".html",
                                                    ".css", ".java", ".go", ".rs", ".cpp", ".c", ".sql"}
                         and not (test_records and name in {"test-entries.json", "test-results.json"}))
                     or re.search(r"secret|credential|password|private.key|config.local|token", name, re.I)):
                 continue
             raw = base64.b64decode(encoded, validate=True)
-            if len(raw) > 256_000 or b"\0" in raw:
+            binary = web and suffix in _WEB_BINARY
+            if binary and (not raw.startswith(_WEB_BINARY[suffix])
+                           or suffix == ".webp" and raw[8:12] != b"WEBP"
+                           or suffix == ".wav" and raw[8:12] != b"WAVE"):
+                continue
+            if len(raw) > (2_000_000 if binary else 256_000) or not binary and b"\0" in raw:
                 continue
             # Ownership, manifest and path checks still run on every export.
             # Recompute from the decoded bytes even for previously seen files.
-            key = (project, hashlib.sha256(raw).digest()) if project else None
+            # A lossy binary scan must never authorize a later UTF-8 text export.
+            key = (project, hashlib.sha256(raw).digest()) if project and not binary else None
             if key:
                 with self._screen_lock:
                     if key in self._screened:
@@ -69,7 +89,7 @@ class ToolArtifacts:
                         files[name] = raw
                         continue
             try:
-                text = raw.decode("utf-8")
+                text = raw.decode("utf-8", "replace" if binary else "strict")
             except UnicodeDecodeError:
                 continue
             # A DOM node assigned to a variable called token is not a credential.

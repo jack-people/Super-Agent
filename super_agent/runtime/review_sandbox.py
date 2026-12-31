@@ -46,6 +46,17 @@ def entries(files):
                   key=lambda p: (PurePosixPath(p).name not in ("index.html", "web.py", "server.py", "app.py"), p))
 
 
+def static_preview(files, path):
+    """Only accepts the web subset screened by ToolArtifacts.entries."""
+    if path not in entries(files) or not path.endswith(".html"):
+        raise UserError("所选网页未通过交付快照检查。")
+    if len(files) > 512 or sum(map(len, files.values())) > 8_000_000:
+        raise UserError("网页预览超过 512 个文件或 8 MB 的限制。")
+    assets = {name: base64.b64encode(raw).decode("ascii") for name, raw in files.items()
+              if not name.lower().endswith(".html")}
+    return {"html": files[path].decode("utf-8-sig"), "entry": path, "assets": assets, "session": ""}
+
+
 class ReviewSandbox:
     def __init__(self):
         self.sessions = {}
@@ -113,7 +124,7 @@ class ReviewSandbox:
         if path not in entries(files):
             raise UserError("请选择快照中的可预览文件。")
         if path.endswith(".html"):
-            return {"html": files[path].decode(), "session": ""}
+            return static_preview(files, path)
         client, sid = self._start(executor, files)
         try:
             page = self._http(client, sid, dict(ToolArtifacts.entry_command(files, path), method="GET", path="/", body=""))

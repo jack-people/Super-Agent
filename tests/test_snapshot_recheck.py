@@ -130,6 +130,9 @@ class SnapshotTests(unittest.TestCase):
         self.client = Mock()
         self.client.create_sandbox.return_value = "fresh"
         self.client.run_command.return_value = PASS
+        self.client.run_command.side_effect = lambda sid, argv, cwd, timeout: (
+            dict(exit_code=0, stdout=json.dumps({"preview": "focus"}))
+            if argv[:4] == ["python", "-I", "-B", "-c"] else self.client.run_command.return_value)
         self.executor = Mock(client=self.client, model_dir=self.root, git="git", ledger=None)
         self.executor._task_deadline.return_value = float("inf")
         artifacts = ToolArtifacts(self.root / "snapshots", lambda: self.executor)
@@ -218,6 +221,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(bundle["task"]["attempt"], 1)
         self.assertEqual([a["status"] for a in bundle["assignments"]], ["blocked"])
         self.assertEqual(len(json.loads(bundle["task"]["result"])["rechecks"]), 2)
+        self.assertEqual(json.loads(bundle["task"]["result"])["review_summary"]["preview"]["status"], "passed")
         visible = self.app.delivery.handle(self.ticket, {"action": "list", "digest": self.digest})
         self.assertEqual({f["name"] for f in visible["files"]}, set(self.files))
         with self.assertRaises(UserError):

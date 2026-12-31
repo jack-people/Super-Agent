@@ -8,6 +8,15 @@ from ..domain.errors import UserError
 from ..infrastructure.journal import label
 
 MAX_BODY = 65536
+PREVIEW_HEADERS = {
+    "Content-Security-Policy": (
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' blob:; "
+        "style-src 'unsafe-inline' blob:; img-src blob: data:; font-src blob: data:; "
+        "media-src blob: data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; "
+        "form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+    ),
+    "X-DNS-Prefetch-Control": "off",
+}
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",

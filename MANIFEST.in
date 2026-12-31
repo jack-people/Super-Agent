@@ -1,1 +1,2 @@
 include web/index.html
+include web/preview.html

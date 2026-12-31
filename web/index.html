@@ -3057,6 +3057,8 @@ dialog::backdrop{background:#11131842}
     const facts = node('div',undefined,'outcome-facts');
     if (Array.isArray(result.changed_files)) facts.append(node('span','变更 ' + result.changed_files.length + ' 个文件'));
     const checks = result.review_summary?.counts;
+    const preview = result.review_summary?.preview;
+    if (preview) facts.append(node('span', preview.status === 'passed' ? '控制台预览通过' : preview.reason));
     const latest = result.rechecks?.at(-1);
     if (latest?.total && Number.isInteger(latest.passed))
       facts.append(node('span','独立复验 ' + latest.passed + '/' + latest.total + ' 项通过'));
@@ -5486,6 +5488,7 @@ dialog::backdrop{background:#11131842}
 
   function stopPreview(ctx) {
     if (!ctx) return;
+    clearTimeout(ctx.previewTimer);
     ctx.port?.close();
     if (ctx.session) {
       const session = ctx.session;
@@ -5646,6 +5649,35 @@ dialog::backdrop{background:#11131842}
     };
   }
 
+  function startStaticPreview(ctx, frame, page, note) {
+    const channel = new MessageChannel();
+    ctx.port = channel.port1;
+    let sent = false;
+    function failed() {
+      clearTimeout(ctx.previewTimer);
+      note.dataset.preview = 'error';
+      note.textContent = '预览未完整加载，请检查入口、快照资源和脚本错误。外部网络已禁用。';
+    }
+    ctx.previewTimer = setTimeout(failed, 15000);
+    ctx.port.onmessage = ({data}) => {
+      if (review !== ctx || !frame.isConnected) return;
+      if (data === 'ready' && !sent) {
+        sent = true;
+        ctx.port.postMessage({entry:page.entry, html:page.html, assets:page.assets,
+          fit:'(' + installPreviewFit.toString() + ')();'});
+      } else if (data === 'loaded' && sent && note.dataset.preview !== 'error') {
+        clearTimeout(ctx.previewTimer);
+        note.dataset.preview = 'loaded';
+        note.textContent = '静态预览 · 只读加载当前快照，外部网络已禁用。';
+      } else failed();
+    };
+    frame.addEventListener('load', () => {
+      if (frame.isConnected && review === ctx)
+        frame.contentWindow.postMessage('preview', '*', [channel.port2]);
+    }, {once:true});
+    frame.src = '/preview-frame';
+  }
+
   function showPreview(ctx, data) {
     const panel = $('review-panel');
     if (!data.runnable) { panel.append(node('p', '需要 OpenSandbox 模式及运行测试权限。')); return; }
@@ -5655,7 +5687,7 @@ dialog::backdrop{background:#11131842}
     for (const path of data.entries) {
       const option = node('option', path); option.value = path; entry.append(option);
     }
-    const note = node('div', '支持自包含 HTML，或在隔离容器 8000 端口提供首页和 JSON 接口的 Python / Node 服务。预览最长 5 分钟。', 'review-note');
+    const note = node('div', '支持 HTML 及同一快照的样式、脚本和媒体。Python / Node 服务需监听隔离容器 8000 端口，最长运行 5 分钟。', 'review-note');
     const start = reviewButton('启动预览', async () => {
       entry.disabled = start.disabled = true;
       note.textContent = '正在启动预览…';
@@ -5667,9 +5699,9 @@ dialog::backdrop{background:#11131842}
         frame.title = '交付物隔离预览';
         frame.setAttribute('sandbox', 'allow-scripts');
         frame.setAttribute('referrerpolicy', 'no-referrer');
-        const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; form-action 'none'; base-uri 'none'";
-        let bridge = '<script>(' + installPreviewFit.toString() + ')();<\/script>';
         if (ctx.session) {
+          const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; form-action 'none'; base-uri 'none'";
+          let bridge = '<script>(' + installPreviewFit.toString() + ')();<\/script>';
           const channel = new MessageChannel();
           ctx.port = channel.port1;
           ctx.port.onmessage = async ({data:q}) => {
@@ -5681,9 +5713,11 @@ dialog::backdrop{background:#11131842}
           };
           frame.addEventListener('load', () => frame.contentWindow.postMessage('preview', '*', [channel.port2]), {once:true});
           bridge += '<script>(' + installPreviewBridge.toString() + ')();<\/script>';
+          frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + policy + '">' + bridge + page.html;
+          note.textContent = '隔离预览 · 关闭窗口将停止服务，5 分钟后自动过期。';
+        } else {
+          startStaticPreview(ctx, frame, page, note);
         }
-        frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + policy + '">' + bridge + page.html;
-        note.textContent = ctx.session ? '隔离预览 · 关闭窗口将停止服务，5 分钟后自动过期。' : '静态预览 · 外部网络与脚本资源已禁用。';
         let fit = true;
         const toggle = reviewButton('原始大小', () => {
           fit = !fit;

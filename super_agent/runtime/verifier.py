@@ -11,6 +11,7 @@ from ..config import post_approval_model
 from ..infrastructure import capture
 from ..tools.cli.testing import snapshot
 from .acceptance import excerpt, parse_model_json
+from .preview_check import preview_entry, run_preview
 from .verification_environment import TOOLS
 from .verifier_tools import CleanupError, Tools, manifest, page, redact, serial, shareable
 
@@ -284,11 +285,24 @@ def verify(config, client, gateway, *, files, baseline, plan, permissions, cance
                      version=plan["version"], snapshot_sha256=identity)
         entry["digest"] = book.digest(entry)
         tools.records["answer"] = entry
+    preview = None
     try:
         if not readable:
             raise PermissionError
         decision, reason = _conversation(gateway, tools, plan, brief, targets, history, log)
         tools.check()
+        if final and decision == "pass":
+            entry = preview_entry(tools.files, tools.baseline, plan)
+            if entry:
+                if not authorized and not cases and all(a.get("method") == "inspect" for a in criteria.values()):
+                    preview = dict(entry=entry, status="skipped", snapshot_sha256=identity,
+                                   reason="仅授权静态审阅，未执行控制台预览")
+                else:
+                    preview = run_preview(tools, entry)
+                log["preview"] = preview
+                if preview["status"] == "unverified":
+                    decision, reason = "blocked", preview["reason"]
+                tools.check()
         if identity != snapshot(files):
             raise InterruptedError
     except Exception as exc:
@@ -323,7 +337,8 @@ def verify(config, client, gateway, *, files, baseline, plan, permissions, cance
                 reason=reason, counts=counts, checks=case_rows, items=items, worker_checks=worker_checks,
                 product_feedback="\n".join([reason, *findings]), snapshot_sha256=identity, step_id=scope,
                 evidence=dict(changed_text=previews, evidence_ids=list(tools.records)),
-                verifier=log, model=getattr(gateway, "model_name", config.evaluator_model))
+                verifier=log, model=getattr(gateway, "model_name", config.evaluator_model),
+                **({"preview": preview} if preview else {}))
 
 
 def review_delivery(config, task, changes, verification, summary, *, files, baseline, permissions,

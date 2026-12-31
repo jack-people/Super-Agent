@@ -17,7 +17,7 @@ from ..application.inbox import ReceiptConflict, ReceiptUnavailable
 from ..domain.errors import DatabaseUnavailable, ProjectConflict, SettingsConflict, UserError
 from ..domain.events import validate_event
 from . import compat, dashboard, work, stream, timeline
-from .access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
+from .access import Access, PREVIEW_HEADERS, SECURITY_HEADERS, body_length, boundary_error, direct_peer
 from .schema import Error
 
 logger = logging.getLogger(__name__)
@@ -97,6 +97,8 @@ class Boundary:
                 capacity.status = message["status"]
                 headers = MutableHeaders(scope=message)
                 headers.update(SECURITY_HEADERS)
+                if scope["path"] == "/preview-frame" and message["status"] == 200:
+                    headers.update(PREVIEW_HEADERS)
                 if logger.isEnabledFor(logging.INFO):
                     # No raw paths, query strings, bodies, cookies or exception text.
                     logger.info("request_id=%s access=%s route=%s status=%s elapsed_ms=%.1f",

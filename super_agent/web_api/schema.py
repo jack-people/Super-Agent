@@ -251,6 +251,8 @@ class Manifest(StrictModel):
 class Preview(StrictModel):
     html: str
     session: str
+    entry: str = ""
+    assets: dict[str, str] = Field(default_factory=dict)
 
 
 class PreviewReply(StrictModel):

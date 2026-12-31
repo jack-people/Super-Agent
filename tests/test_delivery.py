@@ -147,6 +147,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), names)
             self.assertEqual(archive.read("app/web.py").decode(), self.files["app/web.py"])
         for data, status in (({"action": "list"}, 200), ({"action": "file", "path": "app/web.py"}, 200),
+                             ({"action": "run", "path": "app/index.html"}, 200),
                              ({"action": "zip", "digest": "0" * 64}, 400),
                              ({"action": "file", "path": "../outside"}, 400)):
             with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
@@ -155,7 +156,10 @@ class DeliveryTests(unittest.TestCase):
                 response = conn.getresponse()
                 self.assertEqual(response.status, status)
                 value = json.loads(response.read())
-                if status == 400:
+                if data["action"] == "run":
+                    self.assertEqual(value["entry"], "app/index.html")
+                    self.assertIn("assets", value)
+                elif status == 400:
                     self.assertEqual(set(value), {"error"})
                 elif data["action"] == "list":
                     self.assertEqual([f["name"] for f in value["files"]], names)
@@ -195,6 +199,21 @@ class DeliveryTests(unittest.TestCase):
         for action in ("run", "accept", "tests", "zip", "file"):
             with self.assertRaises(UserError):
                 self.call(action)
+        self.client.create_sandbox.assert_not_called()
+
+    def test_preview_assets_are_bound_to_screened_snapshot(self):
+        self.files.update({"app/game.js": "draw()", "app/styles.css": "body {display:grid}",
+                           "app/level.json": "[1,2]", "app/.local.js": "hidden",
+                           "app/unsafe.js": self.files["app/unsafe.py"], "app/fake.png": "not a PNG",
+                           "app/large.js": "x" * 256001, "another.html": "other page"})
+        target = self.create("second", {**self.event, "external_id": "second", "thread_key": "web:two"})
+        page = self.call("run", target, path="app/index.html")
+        self.assertEqual(page["entry"], "app/index.html")
+        self.assertEqual(set(page["assets"]), {"app/game.js", "app/styles.css", "app/level.json"})
+        self.assertEqual(base64.b64decode(page["assets"]["app/game.js"]), b"draw()")
+        self.assertEqual(self.call("run", path="app/index.html")["assets"], {})
+        with self.assertRaises(UserError):
+            self.call("run", target, path="../app/index.html")
         self.client.create_sandbox.assert_not_called()
 
     def test_checks_and_preview_lifecycle(self):

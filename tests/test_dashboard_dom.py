@@ -282,6 +282,25 @@ class ChromiumIntegrationTests(TestCase):
                                            api_key=os.environ.get("SA_TEST_DOM_KEY", ""))
         self.addCleanup(self.client.close)
 
+    def test_console_preview_loads_snapshot_modules_and_blocks_external_or_missing_assets(self):
+        from super_agent.runtime.preview_check import run_preview
+        from super_agent.runtime.verifier_tools import Tools
+
+        cfg = Config(opensandbox_image=dom.BROWSER_IMAGE)
+        game = {"web/index.html": b'<script defer src="../play.js"></script><canvas></canvas><p>Press Space</p>',
+                "play.js": b"""const ctx = document.querySelector('canvas').getContext('2d');
+                document.onkeydown = e => { if (e.code === 'Space') ctx.fillRect(1,1,50,50); };"""}
+        for files, expected in (
+            (game, "passed"), (FILES, "passed"),
+            ({"web/index.html": game["web/index.html"]}, "unverified"),
+            (dict(game, **{"play.js": b"void 0"}), "unverified"),
+            ({"web/index.html": b'<p>x</p><script src="https://outside.invalid/x.js"></script>'}, "unverified"),
+            ({"web/index.html": b'<p>x</p><script>fetch("/api/status")</script>'}, "unverified"),
+        ):
+            tools = Tools(cfg, self.client, files, {}, True, lambda: False, snapshot(files), "probe")
+            result = run_preview(tools, "web/index.html")
+            self.assertEqual(result["status"], expected, result)
+
     def test_builtin_listeners_receive_real_events_and_can_be_removed(self):
         code = CODE.replace("        page.set_viewport_size", """        requests, responses = [], []
         page.on("request", requests.append)

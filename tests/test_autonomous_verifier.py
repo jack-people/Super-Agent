@@ -235,6 +235,30 @@ class AutonomousVerifierTests(unittest.TestCase):
         self.assertFalse(self.run_with(gw, cancelled=lambda: True)["approved"])
         gw.complete_text.assert_not_called()
 
+    def test_final_console_check_is_separate_from_product_verdict(self):
+        from super_agent.runtime.acceptance import review_summary
+        files = {"site/index.html": b"<main>Demo</main>", "site/main.js": b"void 0", "other.py": b"pass"}
+        self.client = Mock()
+        self.client.create_sandbox.return_value = "preview"
+        for code in ("space", "resource", "blank", "script", "isolation", "unknown"):
+            self.client.run_command.return_value = dict(exit_code=0, stdout=json.dumps({"preview": code}))
+            report = self.run_with(scripted(dict(op="read", path="site/index.html"), finish(self.ids, ["E1"])),
+                                   files=files)
+            self.assertEqual(report["approved"], code == "space", report["reason"])
+            self.assertEqual(report["decision"], "pass" if code == "space" else "blocked")
+            self.assertEqual(report["preview"]["snapshot_sha256"], snapshot(files))
+            self.assertEqual(report["preview"], review_summary(report)["preview"])
+            self.assertEqual(report["counts"]["failed"], 0)
+            self.assertEqual(self.client.create_sandbox.call_args.kwargs["network_policy"], "deny_all")
+            upload = self.client.upload_files.call_args.args[1]
+            self.assertEqual(set(json.loads(upload["bundle.json"])["page"]["assets"]), {"site/main.js"})
+            self.client.delete_sandbox.assert_called_with("preview")
+        self.client.reset_mock()
+        denied = self.run_with(scripted(dict(op="read", path="site/index.html"), finish(self.ids, ["E1"])),
+                               files=files, permissions=["workspace.read"])
+        self.assertEqual(denied["preview"]["code"], "permission")
+        self.client.create_sandbox.assert_not_called()
+
     def test_manual_review_needs_new_observations(self):
         previous = self.run_with(scripted(dict(op="read", path="main.py"), finish(self.ids, ["E1"])))
         with patch("super_agent.model_management.gateway", return_value=scripted(finish(self.ids, ["E1"]))) as choose:

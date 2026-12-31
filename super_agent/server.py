@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .web_api import live, operations, queries
 from .application.timeline import check_task
-from .web_api.access import Access, SECURITY_HEADERS, body_length, boundary_error, direct_peer
+from .web_api.access import Access, PREVIEW_HEADERS, SECURITY_HEADERS, body_length, boundary_error, direct_peer
 from .application.inbox import ReceiptConflict, ReceiptUnavailable
 from .application.projects import browse_local_directories
 from .core import Application, UserError
@@ -87,12 +87,13 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
             # Do not echo user-controlled URLs or credentials to logs.
             pass
 
-        def send(self, status, value, content_type="application/json; charset=utf-8", extra_headers=None):
+        def send(self, status, value, content_type="application/json; charset=utf-8", extra_headers=None, *, preview=False):
             body = json.dumps(value, ensure_ascii=False).encode("utf-8") if isinstance(value, dict) else value
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            for name, value in SECURITY_HEADERS.items():
+            headers = SECURITY_HEADERS | PREVIEW_HEADERS if preview else SECURITY_HEADERS
+            for name, value in headers.items():
                 self.send_header(name, value)
             for name, header_value in (extra_headers or ()):
                 self.send_header(name, header_value)
@@ -194,6 +195,9 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         self.send(302, b"", "text/plain; charset=utf-8", extra_headers=extra)
                         return
                     self.send(200, WEB_FILE.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/preview-frame":
+                    self.send(200, WEB_FILE.with_name("preview.html").read_bytes(), "text/html; charset=utf-8",
+                              preview=True)
                 elif path == "/api/logs":
                     from .application.log_center import read
                     params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)

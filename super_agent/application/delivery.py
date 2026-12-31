@@ -346,6 +346,8 @@ class DeliveryReview:
                 published["excluded_files"] = len(manifest["files"]) - len(files)
             return published
         if action == "run":
+            if isinstance(path, str) and path.endswith(".html") and path in files:
+                files = self.engine.router.artifacts.entries(manifest, web=True)
             return self.sandbox.start(self.engine.router.artifacts.executor(), files, path, owner)
         if action == "console":
             stdin = data.get("stdin", "")

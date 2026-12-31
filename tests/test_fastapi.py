@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 
 from super_agent.core import Application, Config, UserError
 from super_agent.server import make_server, web_backend
-from super_agent.web_api.access import SECURITY_HEADERS
+from super_agent.web_api.access import PREVIEW_HEADERS, SECURITY_HEADERS
 from super_agent.web_api.asgi import create_app
 
 EVENT = dict(source="manual", external_id="check-1", actor="local-user", repository="example/demo",
@@ -58,7 +58,8 @@ class WebTests(unittest.TestCase):
                 conn.request("POST", path, raw, {"Content-Type": "application/json", **(headers or {})})
             response = conn.getresponse()
             body = response.read()
-            for name, value in SECURITY_HEADERS.items():
+            expected = SECURITY_HEADERS | PREVIEW_HEADERS if path == "/preview-frame" else SECURITY_HEADERS
+            for name, value in expected.items():
                 self.assertEqual(response.getheader(name), value, (path, name))
             if response.getheader("Content-Type", "").startswith("application/json"):
                 body = json.loads(body)
@@ -285,6 +286,20 @@ class WebTests(unittest.TestCase):
             self.assertEqual(export[0], 200)
             self.assertNotIn("sensitive reply", str(export[1]))
 
+    def test_preview_shell_keeps_opaque_origin_and_separate_policy_on_both_listeners(self):
+        for backend in ("fastapi", "legacy"):
+            server, _ = self.launch(backend)
+            status, shell, headers = self.request(server, "/preview-frame")
+            self.assertEqual(status, 200)
+            self.assertIn(b"function render(", shell)
+            self.assertNotIn(self.token.encode(), shell)
+            policy = headers["Content-Security-Policy"]
+            for rule in ("sandbox allow-scripts;", "default-src 'none'", "frame-ancestors 'self'",
+                         "worker-src 'none'", "connect-src 'none'", "form-action 'none'"):
+                self.assertIn(rule, policy)
+            self.assertNotIn("allow-same-origin", policy)
+            self.assertIn("frame-ancestors 'none'", self.request(server, "/")[2]["Content-Security-Policy"])
+
     def test_openapi_inventory_and_auth(self):
         server, _ = self.launch(local=True)
         self.assertEqual(self.request(server, "/openapi.json")[0], 401)
@@ -294,7 +309,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 75)
+        self.assertEqual(len(expected), 76)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:

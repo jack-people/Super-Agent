@@ -23,6 +23,11 @@ def home(request: Request):
     return HTMLResponse(server.WEB_FILE.read_bytes())
 
 
+@router.get("/preview-frame", response_class=HTMLResponse)
+def preview_frame():
+    return HTMLResponse(server.WEB_FILE.with_name("preview.html").read_bytes())
+
+
 @router.post("/api/auth/session", response_model=Session)
 def login(request: Request, response: Response, data: Login):
     access = request.app.state.access

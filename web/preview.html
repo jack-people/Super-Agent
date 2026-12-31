@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>隔离网页预览</title>
+<script>
+'use strict';
+// No task identifiers, cookies or file URLs. The shell receives one read-only
+// bundle over a private port before any untrusted page code runs.
+function attach(event) {
+  if (parent === window || event.source !== parent || event.origin !== location.origin ||
+      event.data !== 'preview' || event.ports.length !== 1) return;
+  window.removeEventListener('message', attach);
+  const port = event.ports[0];
+  port.onmessage = ({data}) => {
+    port.onmessage = null;
+    try { render(data, port); } catch { port.postMessage('error'); }
+  };
+  port.postMessage('ready');
+}
+window.addEventListener('message', attach);
+
+function render({entry, html, assets, fit}, port) {
+  const mime = {
+    css:'text/css', js:'text/javascript', mjs:'text/javascript', json:'application/json',
+    png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', gif:'image/gif', webp:'image/webp',
+    svg:'image/svg+xml', woff:'font/woff', woff2:'font/woff2', otf:'font/otf', ttf:'font/ttf',
+    wav:'audio/wav', ogg:'audio/ogg', mp3:'audio/mpeg', webm:'video/webm'
+  };
+  const bytes = name => Uint8Array.from(atob(assets[name]), c => c.charCodeAt(0));
+  const suffix = name => name.split('.').pop().toLowerCase();
+  const cache = new Map();
+  const imports = Object.create(null);
+  const pending = new Map();
+  let problem = false;
+  function warn() {
+    if (!problem) port.postMessage('error');
+    problem = true;
+  }
+  function resolve(ref, from) {
+    const raw = String(ref).trim().split(/[?#]/, 1)[0];
+    if (!raw || /^(?:[a-z][a-z0-9+.-]*:|\/\/)|[\\\x00-\x1f]/i.test(raw)) return '';
+    const parts = raw.startsWith('/') ? [] : from.split('/').slice(0, -1);
+    for (const segment of raw.split('/')) {
+      let part;
+      try { part = decodeURIComponent(segment); } catch { return ''; }
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (!parts.length) return '';
+        parts.pop();
+      } else {
+        if (/[\\/:]|\x00/.test(part) || part.startsWith('.')) return '';
+        parts.push(part);
+      }
+    }
+    const path = parts.join('/');
+    return Object.hasOwn(assets, path) ? path : '';
+  }
+  function resource(ref, from, kind, depth = 0) {
+    if (kind === 'media' && /^(?:data:|#)/i.test(ref)) return ref;
+    const path = resolve(ref, from);
+    const ext = suffix(path);
+    const type = mime[ext];
+    if (!path || !type || depth > 24 ||
+        (kind === 'style' ? ext !== 'css' : kind === 'script' ? !['js','mjs'].includes(ext) :
+          !/^(image|font|audio|video)\//.test(type))) {
+      warn();
+      return 'about:blank';
+    }
+    if (cache.has(path)) return cache.get(path);
+    cache.set(path, 'about:blank'); // Cyclic CSS imports cannot expand indefinitely.
+    const body = ext === 'css' ? css(new TextDecoder().decode(bytes(path)), path, depth + 1) : bytes(path);
+    const url = URL.createObjectURL(new Blob([body], {type}));
+    cache.set(path, url);
+    return url;
+  }
+  // Blob URLs have no directory. Resolve literal relative ES imports against
+  // the source file and give the browser a single map, including cyclic imports.
+  function moduleName(path) {
+    if (!pending.has(path)) pending.set(path, 'snapshot-module-' + pending.size);
+    return pending.get(path);
+  }
+  function moduleText(text, from) {
+    const specifier = /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|(\b(?:import\s*(?:\(\s*)?|from\s*))(['"])((?:\.{1,2}\/|\/)[^'"\r\n]+)\2/g;
+    return text.replace(specifier, (match, prefix, quote, ref) => {
+      if (!ref) return match;
+      const path = resolve(ref, from);
+      if (!path || !['js','mjs'].includes(suffix(path))) { warn(); return match; }
+      return prefix + quote + moduleName(path) + quote;
+    });
+  }
+  function css(text, from, depth = 0) {
+    return text.replace(/\/\*[\s\S]*?\*\/|(@import\s+)(?:url\(\s*)?(["']?)([^"')\s;]+)\2\s*\)?|url\(\s*(["']?)([^"')]+)\4\s*\)/gi,
+      (match, prefix, q1, sheet, q2, asset) => {
+        if (!prefix && !asset) return match;
+        const url = resource((sheet || asset).trim(), from, prefix ? 'style' : 'media', depth);
+        return (prefix || '') + 'url("' + url + '")';
+      });
+  }
+  // Parse inertly. The real parser then applies the original script order,
+  // including defer, before DOMContentLoaded. Never splice asset text into HTML.
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('base,meta[http-equiv="refresh" i]').forEach(el => el.remove());
+  for (const el of doc.querySelectorAll('script[type="module" i]')) {
+    if (!el.hasAttribute('src')) el.textContent = moduleText(el.textContent, entry);
+    else {
+      const path = resolve(el.getAttribute('src'), entry);
+      if (path && ['js','mjs'].includes(suffix(path))) moduleName(path);
+    }
+  }
+  for (const [path, key] of pending) {
+    const source = moduleText(new TextDecoder().decode(bytes(path)), path);
+    imports[key] = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+  }
+  if (pending.size) {
+    const map = doc.createElement('script');
+    map.type = 'importmap';
+    map.textContent = JSON.stringify({imports});
+    doc.head.prepend(map);
+  }
+  for (const el of doc.querySelectorAll('script[src],link[rel~="stylesheet" i],img[src],source[src],audio[src],video[src],video[poster],input[type="image"]')) {
+    const attr = el.localName === 'link' ? 'href' : 'src';
+    const kind = el.localName === 'link' ? 'style' : el.localName === 'script' ? 'script' : 'media';
+    if (el.hasAttribute(attr)) {
+      const ref = el.getAttribute(attr);
+      const key = el.type === 'module' && pending.get(resolve(ref, entry));
+      el.setAttribute(attr, key ? imports[key] : resource(ref, entry, kind));
+    }
+    if (el.hasAttribute('poster')) el.setAttribute('poster', resource(el.getAttribute('poster'), entry, 'media'));
+  }
+  for (const el of doc.querySelectorAll('style')) el.textContent = css(el.textContent, entry);
+  for (const el of doc.querySelectorAll('[style]')) el.setAttribute('style', css(el.getAttribute('style'), entry));
+  for (const el of doc.querySelectorAll('[srcset]')) {
+    const value = el.getAttribute('srcset');
+    if (!value.includes('data:')) el.setAttribute('srcset', value.replace(/(^|,)\s*([^\s,]+)/g,
+      (_, sep, path) => sep + resource(path, entry, 'media')));
+  }
+  const setup = doc.createElement('script');
+  setup.textContent = fit;
+  doc.head.prepend(setup);
+  document.open();
+  window.addEventListener('error', warn, true);
+  window.addEventListener('unhandledrejection', warn);
+  document.addEventListener('securitypolicyviolation', warn);
+  window.addEventListener('load', () => { if (!problem) port.postMessage('loaded'); }, {once:true});
+  document.addEventListener('click', event => {
+    const link = event.target.closest?.('a[href],area[href]');
+    if (link && !link.getAttribute('href').startsWith('#')) event.preventDefault();
+  }, true);
+  window.fetch = async (input, options = {}) => {
+    const path = resolve(input, entry);
+    if ((options.method || 'GET').toUpperCase() !== 'GET' || !path || suffix(path) !== 'json') {
+      warn();
+      throw new Error('仅支持读取当前网页快照内的 JSON 文件');
+    }
+    return new Response(bytes(path), {headers:{'Content-Type':'application/json'}});
+  };
+  document.write('<!doctype html>' + doc.documentElement.outerHTML);
+  document.close();
+}
+</script>
+</html>
