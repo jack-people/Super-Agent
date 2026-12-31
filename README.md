@@ -3,9 +3,13 @@
 [![CI](https://github.com/jack-people/Super-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/jack-people/Super-Agent/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Super-Agent is a self-hosted assistant for engineering tasks. Send a request in the dashboard or Feishu, add constraints while work is in progress, and review the diff, checks, and deliverables in the same thread. Workers can handle separate tasks in parallel using isolated Git workspaces.
+**Super-Agent is a self-hosted platform for software teams to work with AI agents.** Our long-term goal is an intelligent organization where people and agents share responsibility for outcomes.
 
-[Quick start](#quick-start) · [Real execution](#real-execution) · [Context and memory](#context-and-memory) · [Delivery and recovery](#delivery-and-recovery) · [Deployment](#deployment) · [Chinese guide](docs/quickstart.zh-CN.md)
+Describe a goal and its acceptance criteria in the dashboard or Feishu. Agents can design, implement, and review changes within the permissions you grant. Return to the same thread to refine the request, inspect diffs and test evidence, or ask for revisions.
+
+Today you can ask the team to fix a blank preview and verify it in the dashboard. We want you to be able to ask it to improve the first-attempt preview success rate over time. That still requires coordinating priorities across tasks, testing the combined changes, and measuring results after release. See the [product gap assessment (in Chinese)](docs/%E6%99%BA%E8%83%BD%E7%BB%84%E7%BB%87%E4%BA%A7%E5%93%81%E5%B7%AE%E8%B7%9D%E8%AF%84%E4%BC%B0.md).
+
+[Quick start](#quick-start) · [How a task works](#how-a-task-works) · [Real execution](#real-execution) · [Context and memory](#context-and-memory) · [Delivery and recovery](#delivery-and-recovery) · [Deployment](#deployment) · [Chinese guide](docs/quickstart.zh-CN.md)
 
 ## Dashboard tour
 
@@ -142,6 +146,14 @@ Open the **Dashboard** login link printed in the terminal. Keep the link private
 Watch the receipts and task status, then refresh the page and reopen the thread. **Simulation** needs no model key and does not inspect your repository, edit files, or run tests. The empty `--database-url=` overrides any PostgreSQL URL in your environment. The demo uses SQLite under `log/demo` and a free port. Press `Ctrl+C` to stop it.
 
 ## How a task works
+
+On a single-node `direct_model` deployment, start a new task in the dashboard, choose the [workflow that asks you to approve the design before coding](docs/agent-workflows.md#%E5%85%88%E8%AF%95%E7%94%A8%E4%B8%80%E6%9D%A1%E6%B5%81%E7%A8%8B), and try this request.
+
+> My multi-file website works locally, but the dashboard preview is blank. Reproduce the issue and explain the cause. Keep the isolation policy intact. After the fix, verify that styles load and buttons work in the dashboard preview.
+
+The architect proposes a design and waits for you to approve it or request changes. The developer implements the approved changes. A reviewer inspects the code with read-only access before delivery checks run. Expand a step to see what each role handed off. You can also assign [skills and plugins](docs/extensions.md) to roles.
+
+Roles work in sequence within this workflow. Separate [workers](docs/worker-scaling.md) can run independent tasks in parallel in isolated Git workspaces. Accepting a delivery confirms that snapshot. Merging and deploying are separate decisions.
 
 | Stage | What happens |
 | --- | --- |
