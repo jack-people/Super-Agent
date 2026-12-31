@@ -951,8 +951,14 @@ dialog::backdrop{background:#11131842}
 #wallpaper-status.err{color:var(--danger)}
 #wallpaper-status:empty{display:none}
 #wallpaper-group[data-drag=true]{outline:2px dashed var(--accent);outline-offset:2px}
-#wallpaper-opacity{flex:1;max-width:260px;accent-color:var(--accent);cursor:pointer;margin-left:auto}
-#wallpaper-value{min-width:4ch;text-align:right;font-variant-numeric:tabular-nums}
+#appearance-pane .setting-line:has(input[type=range]) label{min-width:6em}
+#appearance-pane input[type=range]{flex:1;max-width:260px;accent-color:var(--accent);cursor:pointer;margin-left:auto}
+#appearance-pane output{min-width:5ch;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+#sidebar-effects-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#sidebar-effects-reset:enabled{color:var(--accent)}
+#sidebar-effects-note,#sidebar-effects-status{font-size:12px;margin:7px 9px 0}
+#sidebar-effects-status{color:var(--danger)}
+#sidebar-effects-status:empty,[data-wallpaper] #sidebar-effects-note{display:none}
 @media(max-width:520px){
   .wallpaper-upload{display:grid;gap:12px}
   #wallpaper-preview{width:100%;max-height:126px}
@@ -972,14 +978,16 @@ dialog::backdrop{background:#11131842}
 }
 [data-wallpaper] .chat-main{background:transparent}
 /* Blur the image behind the entire rail, including the letterbox edges in contain mode. */
+:is([data-wallpaper],[data-sidebar-custom]) :is(.sidebar,.settings-sidebar){
+  background:color-mix(in srgb,transparent var(--sidebar-transparency,28%),light-dark(#f6f7fa,#17191f));
+  -webkit-backdrop-filter:var(--sidebar-filter,blur(32px) saturate(.75));
+  backdrop-filter:var(--sidebar-filter,blur(32px) saturate(.75))
+}
 [data-wallpaper] :is(.sidebar,.settings-sidebar){
   --line:light-dark(#15203218,#ffffff19);
   --selected:light-dark(#ffffffc9,#ffffff1e);
   --surface-muted:light-dark(#1a28400c,#ffffff0f);
-  --muted:light-dark(#626875,#afb4c0);
-  background:color-mix(in srgb,light-dark(#f6f7fa,#17191f) 72%,transparent);
-  -webkit-backdrop-filter:blur(32px) saturate(.75);
-  backdrop-filter:blur(32px) saturate(.75)
+  --muted:light-dark(#626875,#afb4c0)
 }
 [data-wallpaper] :is(.sidebar,.settings-sidebar) .search-field{
   background:light-dark(#ffffff99,#0b0f163d);border-radius:9px
@@ -1476,7 +1484,7 @@ dialog::backdrop{background:#11131842}
   </div>
   <div id="appearance-pane" class="dialog-body" hidden>
     <h2>外观</h2>
-    <p>界面背景保存在当前浏览器中。配色和阅读偏好仅在当前页面有效。</p>
+    <p>界面背景和侧边栏效果保存在当前浏览器中。配色和阅读偏好仅在当前页面有效。</p>
     <h3>配色方案</h3>
     <div class="theme-grid">
       <button id="scheme-system"><i></i>跟随系统</button>
@@ -1514,6 +1522,24 @@ dialog::backdrop{background:#11131842}
         <output id="wallpaper-value" for="wallpaper-opacity">35%</output>
       </div>
     </div>
+    <h3 id="sidebar-effects-heading">
+      <span id="sidebar-effects-title">侧边栏</span>
+      <button id="sidebar-effects-reset" class="reset-field" aria-label="恢复侧边栏默认效果" disabled>恢复默认</button>
+    </h3>
+    <div class="pref-group" role="group" aria-labelledby="sidebar-effects-title">
+      <div class="setting-line">
+        <label for="sidebar-transparency">透明度</label>
+        <input id="sidebar-transparency" type="range" min="0" max="100" value="28" aria-label="侧边栏透明度">
+        <output id="sidebar-transparency-value" for="sidebar-transparency">28%</output>
+      </div>
+      <div class="setting-line">
+        <label for="sidebar-blur">磨砂程度</label>
+        <input id="sidebar-blur" type="range" min="0" max="64" value="32" aria-label="侧边栏磨砂程度">
+        <output id="sidebar-blur-value" for="sidebar-blur">32 px</output>
+      </div>
+    </div>
+    <p id="sidebar-effects-note">纯色背景下磨砂效果不明显。上传背景图片后可在设置侧边栏实时预览。</p>
+    <p id="sidebar-effects-status" role="status"></p>
     <h3>阅读与排版</h3>
     <div class="pref-group">
       <label class="setting-line">对话字号<select id="chat-size"><option value="13">13 px</option><option value="14" selected>14 px</option><option value="16">16 px</option><option value="18">18 px</option></select></label>
@@ -2491,7 +2517,7 @@ dialog::backdrop{background:#11131842}
       $('wallpaper-status').className = error ? 'err' : '';
     }
 
-    // Keep the image and its display options in a single, browser-local transaction.
+    // The wallpaper and sidebar use separate keys so a slider change never rewrites the image.
     const storage = new Promise((resolve, reject) => {
       const request = window.indexedDB.open('super-agent-appearance', 1);
       request.onupgradeneeded = () => request.result.createObjectStore('preferences');
@@ -2615,6 +2641,55 @@ dialog::backdrop{background:#11131842}
       return save();
     });
     restore();
+    setupSidebarEffects(access);
+  }
+
+  function setupSidebarEffects(access) {
+    const root = document.documentElement;
+    const transparency = $('sidebar-transparency'), blur = $('sidebar-blur');
+    const reset = $('sidebar-effects-reset'), status = $('sidebar-effects-status');
+    const atDefaults = () => transparency.value === transparency.defaultValue && blur.value === blur.defaultValue;
+    let revision = 0;
+
+    function preview() {
+      reset.disabled = atDefaults();
+      root.toggleAttribute('data-sidebar-custom', !reset.disabled);
+      root.style.setProperty('--sidebar-transparency', transparency.value + '%');
+      root.style.setProperty('--sidebar-filter', blur.valueAsNumber === 0 ? 'none' : 'blur(' + blur.value + 'px) saturate(.75)');
+      for (const [input, unit] of [[transparency, '%'], [blur, ' px']]) {
+        const text = input.value + unit;
+        $(input.id + '-value').textContent = text;
+        input.setAttribute('aria-valuetext', text);
+      }
+    }
+    async function save() {
+      const version = ++revision;
+      preview();
+      const options = atDefaults() ? null : {transparency:transparency.valueAsNumber, blur:blur.valueAsNumber};
+      try {
+        await access('readwrite', store => options ? store.put(options, 'sidebar') : store.delete('sidebar'));
+        if (version === revision) status.textContent = '';
+      } catch {
+        if (version === revision) status.textContent = '无法保存侧边栏效果。更改仅在当前页面生效。';
+      }
+    }
+    for (const input of [transparency, blur]) {
+      input.addEventListener('input', () => { revision++; preview(); });
+      input.addEventListener('change', save);
+    }
+    reset.addEventListener('click', () => {
+      transparency.value = transparency.defaultValue;
+      blur.value = blur.defaultValue;
+      return save();
+    });
+    access('readonly', store => store.get('sidebar')).then(saved => {
+      if (!saved || revision) return;
+      if (Number.isFinite(saved.transparency)) transparency.valueAsNumber = saved.transparency;
+      if (Number.isFinite(saved.blur)) blur.valueAsNumber = saved.blur;
+      preview();
+    }).catch(() => {
+      if (!revision) status.textContent = '无法读取已保存的侧边栏效果。仍可在当前页面调节。';
+    });
   }
 
   $('profile').addEventListener('click', () => openSettings('general'));
@@ -4545,7 +4620,7 @@ dialog::backdrop{background:#11131842}
     $('model-feedback').textContent = message;
     $('model-feedback').className = invalid ? 'invalid' : '';
   }
-  const panes = {general:'常规 身份 快捷键 使用引导 快速配置 环境检查',appearance:'外观 主题 字号 深色 浅色 界面背景 背景图片 自定义背景 上传图片 壁纸 透明度',token:'Token 与用量 额度 预算',
+  const panes = {general:'常规 身份 快捷键 使用引导 快速配置 环境检查',appearance:'外观 主题 字号 深色 浅色 界面背景 背景图片 自定义背景 上传图片 壁纸 侧边栏透明度 侧边栏磨砂程度 模糊',token:'Token 与用量 额度 预算',
     flow:'Agent 与工作流 自定义角色 角色库 人工确认 返修 编排 流程 工具 MCP 输出要求 调试',
     skills:'插件 应用 飞书 GitHub MCP Hooks 钩子 自动触发 技能仓库 Skills 技能库 挂载 导入 导出 版本',
     model:'模型管理 模型库 角色 核心模型 辅助模型 专家设置 需求规划 任务执行 质量验收 对话助手 长期记忆 运行监控',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};
