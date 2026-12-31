@@ -412,6 +412,22 @@ class SQLiteTimeline(JournalContract, unittest.TestCase):
         self.assertEqual(edited["roles"], saved["roles"])
         self.assertEqual(set(edited["groups"]["overrides"]), {"summary", "memory"})
 
+    def test_cli_diagnostics_and_role_profile(self):
+        path = "/api/settings/model-library"
+        settings = self.request("/api/settings/models")
+        self.assertIn("agy", {v["id"] for v in settings["cli_adapters"]})
+        self.request(path, {"action":"inspect","profile":{"adapter_id":"agy","command":"invalid"}}, code=400)
+        with patch("super_agent.adapters.cli_registry.command", return_value=["fixture"]), \
+                patch("super_agent.adapters.cli_process.run", return_value=(0,"gemini-demo","")):
+            result = self.request(path, {"action":"refresh","profile":{"adapter_id":"agy"}})
+            self.assertEqual(result["models"], ["gemini-demo"])
+            self.assertEqual(result["source"], "live")
+            saved = self.request(path, {"action":"save","profile":{"kind":"cli","adapter_id":"agy",
+                                 "model":"gemini-demo","effort":"high","additional_models":["gemini-other"]},
+                                 "revision":settings["revision"]})
+            self.assertEqual([p["model"] for p in saved["profiles"]],["gemini-demo","gemini-other"])
+            self.assertEqual(saved["profiles"][0]["effort"], "high")
+
     def test_settings_models_and_channel_validation_do_not_echo(self):
         settings = self.request("/api/settings/models")
         self.assertEqual(self.request("/api/settings/models", {"roles": settings["roles"]}), settings)

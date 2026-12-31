@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import re
 
 from .. import model_management as models
-from ..adapters.codex_cli import CodexClient
+from ..adapters.codex_cli import StructuredCliClient
 from ..adapters.models import HttpJsonModelGateway
 from ..application import execution_book as book
 from ..config import post_approval_model
@@ -156,9 +156,9 @@ def _recent(turns):
 def _conversation(gateway, tools, plan, brief, targets, history, log):
     drafts, turns = {}, []
     original = book.digest(plan)
-    codex = isinstance(gateway, CodexClient)
-    options = {"verification": True} if codex else {}
-    can_correct = codex and tools.authorized
+    structured = isinstance(gateway, StructuredCliClient)
+    options = {"verification": True} if structured else {}
+    can_correct = structured and tools.authorized
     prompt = PROMPT
     while True:
         tools.check()

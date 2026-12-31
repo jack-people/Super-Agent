@@ -6,6 +6,7 @@ data/
 .super-agent/model-keys/
 model-library.json
 model-settings.json
+model-settings.pre-cli
 agent-flows.json
 agent-skills.json
 skill-versions/

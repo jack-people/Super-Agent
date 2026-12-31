@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 class PushGuardTests(unittest.TestCase):
     def test_model_configuration_and_cli_state_are_never_published(self):
         for name in (".codex/config.toml", "state/auth.json", "models_cache.json", "model-settings.json",
-                     "Super-Agent/log/model-library.json", ".super-agent/model-keys/example.key",
+                     "Super-Agent/log/model-library.json", "model-settings.pre-cli", ".super-agent/model-keys/example.key",
                      "Super-Agent/.CODEX/sessions/example.jsonl"):
             with self.subTest(name=name):
                 self.assertIn((0, "local-credential-file"), inspect_content(name, b"{}", set()))

@@ -109,6 +109,9 @@ def resolve_window(config, client=None) -> tuple[int, str]:
         if window and (not configured or window <= configured):
             return window, "codex_catalog" if client.requested_model else "codex_catalog_min"
         return (configured, "configured") if configured else (UNKNOWN_WINDOW, "fallback")
+    from ...adapters.vendor_cli import VendorClient
+    if isinstance(client, VendorClient):
+        return (configured, "configured") if configured else (UNKNOWN_WINDOW, "fallback")
     model = (getattr(client, "model", "") or getattr(config, "executor_model", "")
              or getattr(config, "evaluator_model", "")).strip()
     # Never combine another endpoint's credentials with the worker URL.

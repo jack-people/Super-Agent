@@ -157,7 +157,10 @@ class GroupSettings(Setting):
 class ProfileInput(Setting):
     id: str = ""
     name: str = Field(default="", max_length=60)
-    kind: Literal["api", "codex"] = "api"
+    kind: Literal["api", "codex", "cli"] = "api"
+    adapter_id: str = ""
+    effort: str = ""
+    additional_models: list[str] = Field(default_factory=list, max_length=63)
     model: str = ""
     base_url: str = Field(default="", max_length=500)
     enabled: bool = True
@@ -167,7 +170,8 @@ class ProfileInput(Setting):
 
 
 class LibraryRequest(Setting):
-    action: Literal["save", "remove", "discover", "verify"]
+    action: Literal["save", "remove", "discover", "verify", "inspect", "refresh",
+                    "verify_plan", "verify_tools", "verify_review"]
     profile: ProfileInput
     revision: Revision | None = None
 
@@ -175,7 +179,9 @@ class LibraryRequest(Setting):
 class PublicProfile(StrictModel):
     id: str
     name: str
-    kind: Literal["api", "codex"]
+    kind: Literal["api", "codex", "cli"]
+    adapter_id: str
+    effort: str
     model: str
     base_url: str
     enabled: bool
@@ -183,7 +189,32 @@ class PublicProfile(StrictModel):
     has_key: bool
 
 
+class CliAdapter(StrictModel):
+    id: str
+    name: str
+    command: str
+    login: str
+    docs: str
+    installed: bool
+    efforts: list[str]
+    discovery: bool
+
+
+class CliStatus(StrictModel):
+    installed: bool
+    login_state: Literal["yes", "no", "unknown"]
+    version: str
+
+
+class CliModels(StrictModel):
+    models: list[str]
+    source: Literal["cache", "live", "manual"]
+    notice: str
+
+
 class ModelSettings(StrictModel):
+    cli_adapters: list[CliAdapter]
+    codex_windows: dict[str, int | None]
     schema_version: Literal[2]
     groups: ModelGroups
     revision: Revision

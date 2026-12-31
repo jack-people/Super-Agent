@@ -530,6 +530,36 @@ dialog[open]{display:flex;flex-direction:column}
 #task-provider:hover{background:var(--surface-muted)}
 .model-row{display:grid;align-items:center;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.4fr);gap:3px 12px;padding:14px 0;border-bottom:1px solid var(--line)}
 .model-row select,.model-row input{width:100%;padding:6px 8px;font-size:13px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface)}
+#settings .model-row input.model-choice:enabled,#settings #agent-model.model-choice:enabled{cursor:pointer;text-overflow:ellipsis;padding-right:27px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 51%),linear-gradient(135deg,var(--muted) 50%, transparent 51%);background-position:calc(100% - 15px) 51%,calc(100% - 10px) 51%;background-size:5px 5px;background-repeat:no-repeat}
+#model-menu{position:fixed;inset:auto;margin:0;padding:8px;border:1px solid var(--line-strong);border-radius:13px;color:var(--text);background:var(--surface);box-shadow:0 8px 36px #0003;width:min(350px,calc(100vw - 20px));max-height:min(390px,85dvh);font-size:13px}
+#model-menu:popover-open{display:flex;flex-direction:column;gap:6px}
+#model-query,#cli-search{padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--surface);width:100%}
+#model-options,#cli-checklist{min-height:0;max-height:220px;overflow:auto;overscroll-behavior:contain}
+#model-menu button,.cli-pick,.cli-action{padding:8px 10px;text-align:left;border-radius:7px;overflow-wrap:anywhere;line-height:1.45}
+#model-options button,.cli-pick{display:flex;align-items:center;gap:8px;width:100%;justify-content:space-between}
+#model-options button.active,.cli-pick:hover,#model-menu button:hover,.cli-action:hover{background:var(--surface-muted)}
+#model-menu button[aria-selected=true],#model-manual,.cli-action,.cli-pick.selected{color:var(--accent)}
+#model-menu small,.cli-pick small,#cli-info,#cli-guide,#cli-detected{font-size:12px;color:var(--muted);line-height:1.6}
+#model-menu small{padding:0 8px;overflow-wrap:anywhere}
+#model-menu .library-controls{border-top:1px solid var(--line);justify-content:space-between;flex-wrap:wrap;gap:2px}
+#profile-modes,.cli-controls,.model-tools{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+#profile-modes{padding:4px;background:var(--surface-muted);border-radius:10px}
+#profile-modes button{padding:7px 4px;flex:1;border-radius:7px;font-size:13px;white-space:nowrap}
+#profile-modes button[aria-pressed=true]{background:var(--surface);box-shadow:0 1px 4px #0001;color:var(--accent);font-weight:600}
+#cli-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:6px;margin-top:9px}
+.cli-pick{border:1px solid var(--line);font-size:13px}
+.cli-pick small{flex:none}
+.cli-pick.selected{border-color:var(--accent)}
+#cli-info{margin:10px 0 0;padding:11px 13px;background:var(--surface-muted);border-radius:10px;overflow-wrap:anywhere}
+#cli-info code{color:var(--text);user-select:all}
+#cli-info a{color:var(--accent)}
+#profile-editor #cli-checklist label{display:flex;gap:8px;align-items:center;padding:7px;overflow-wrap:anywhere}
+#profile-editor #cli-checklist input{flex:none;width:auto}
+#cli-checklist label:hover{background:var(--surface-muted)}
+#cli-checklist:empty{display:none}
+.model-entry:has(.cli-action){flex-wrap:wrap}
+.model-entry:has(.cli-action)>div{flex:1 1 145px}
+#model-main>.model-status{flex-wrap:wrap}
 .model-row input::placeholder{color:var(--muted);opacity:1}
 .model-row input:disabled{opacity:.8}
 .model-row > span{font-size:14px;font-weight:550}
@@ -1498,15 +1528,13 @@ dialog::backdrop{background:#11131842}
   <div class="dialog-body" id="model-pane" hidden>
     <div id="model-main">
     <h2>模型管理</h2>
-    <div class="model-status"><strong>我的模型</strong><button id="library-add" class="btn primary">＋ 添加模型</button></div>
+    <div class="model-status"><strong>我的模型</strong><div class="model-tools"><button id="library-cli" class="btn">＋ 添加 CLI</button><button id="library-add" class="btn primary">＋ 添加模型</button></div></div>
     <p id="library-help">启用后，可在任务输入框和下方设置中选择。</p>
     <input type="search" id="library-search" aria-label="搜索模型" placeholder="搜索名称或模型 ID" hidden>
     <div class="model-stack" id="library-list"></div>
     <form id="model-form">
       <div class="model-status"><strong>核心模型</strong></div>
       <p>新任务默认使用以下模型。确认需求后，重试仍沿用原执行模型。</p>
-      <datalist id="deepseek-ids"></datalist>
-      <datalist id="codex-ids"></datalist>
       <div id="model-rows"></div>
     </form>
     <p style="margin:14px 0 0">内置模型 ID 留空时使用原配置。修改模型不会开启已关闭的功能。</p>
@@ -1514,7 +1542,22 @@ dialog::backdrop{background:#11131842}
     <form id="profile-editor" autocomplete="off" hidden>
       <div class="model-status"><button type="button" id="profile-back" class="btn">‹ 返回模型库</button><strong id="profile-heading">添加模型</strong></div>
       <fieldset id="profile-fields">
-        <label>供应商模板<select id="profile-kind">
+        <div class="wide" id="profile-modes"><button type="button" id="mode-cloud">云端 API</button><button type="button" id="mode-local">本地服务</button><button type="button" id="mode-cli">CLI 命令行</button></div>
+        <section class="wide" id="cli-panel" hidden>
+          <input id="cli-search" type="search" placeholder="搜索厂商、CLI 或命令，如 Google、反重力" aria-label="搜索 CLI" autocomplete="off">
+          <div id="cli-grid"></div>
+          <div id="cli-info">
+            <strong id="cli-heading"></strong>
+            <div id="cli-guide"></div>
+            <div class="cli-controls">
+              <code id="cli-login"></code><button type="button" class="cli-action" id="cli-copy">复制登录命令</button>
+              <a id="cli-docs" target="_blank" rel="noopener noreferrer">安装与使用 ↗</a>
+              <button type="button" class="btn" id="cli-inspect">重新检测</button>
+            </div>
+            <div id="cli-detected" role="status"></div>
+          </div>
+        </section>
+        <label id="preset-field">供应商模板<select id="profile-kind">
           <option value="api">自定义 · OpenAI 兼容 API</option>
         </select></label>
         <label>显示名称<input id="profile-alias" maxlength="60" placeholder="留空使用模型 ID"></label>
@@ -1531,13 +1574,21 @@ dialog::backdrop{background:#11131842}
           <span class="profile-hint">由服务账户保存在项目目录外，保存后不会回显。更换服务地址需要重新授权。</span>
           <label id="profile-clear-field" hidden><input id="profile-clear" type="checkbox"> 清除已保存的密钥</label>
         </div>
-        <div id="profile-cli" class="wide profile-hint" hidden>使用运行 Super-Agent 的本机 Codex CLI 登录。所选环节的内容会发送给该账号对应的服务。</div>
+        <div id="profile-cli" class="wide profile-hint" hidden>模型使用服务端 CLI 的登录账号。所选角色的内容将发送给对应服务，部分 CLI 会保存会话。只使用您信任的工具和独立的服务账号。</div>
+        <label id="cli-effort-field" hidden>推理强度<select id="cli-effort"></select></label>
         <div class="wide"><label for="profile-model">模型 ID</label>
           <div class="library-controls"><input id="profile-model" list="profile-options" maxlength="120" required placeholder="手动填写或获取模型列表" spellcheck="false">
             <button type="button" class="btn" id="profile-discover">获取模型</button></div>
           <datalist id="profile-options"></datalist>
+          <div id="cli-catalog" class="profile-hint" hidden></div>
+          <div id="cli-checklist"></div>
+          <label id="cli-extra-field" hidden>同时添加其他模型（可选）<input id="cli-extra" maxlength="7800" placeholder="输入其他模型 ID，以逗号分隔" autocomplete="off"></label>
           <select id="profile-select" aria-label="选择获取的模型" hidden></select>
         </div>
+        <label id="cli-check-field" hidden>验证范围（每次发送一条测试消息）
+          <select id="cli-check"><option value="verify">连接与文本回复</option><option value="verify_plan">规划 · 结构化输出</option><option value="verify_tools">执行 · 工具请求</option><option value="verify_review">验收 · 操作协议</option></select>
+        </label>
+        <div id="cli-result" class="wide profile-hint" hidden></div>
         <label>上下文窗口 · Token<input id="profile-window" type="number" min="1024" max="2147483647" step="1" placeholder="自动识别"></label>
         <label style="align-self:center"><input type="checkbox" id="profile-enabled" checked> 启用此模型</label>
         <div class="wide profile-hint">请确认服务可信。验证会发送一条简短测试消息，可能产生少量费用。执行任务还需要模型支持工具调用。</div>
@@ -1549,6 +1600,12 @@ dialog::backdrop{background:#11131842}
         </div>
       </fieldset>
     </form>
+  </div>
+  <div id="model-menu" popover>
+    <div class="library-controls"><input type="search" id="model-query" aria-label="搜索或输入模型 ID" placeholder="搜索或手动输入模型 ID" autocomplete="off" maxlength="120" role="combobox" aria-controls="model-options" aria-expanded="true"><button id="model-refresh" type="button">刷新</button></div>
+    <small id="model-caption" role="status"></small>
+    <div id="model-options" role="listbox" aria-label="模型候选"></div>
+    <div class="library-controls"><button id="model-manual" type="button">手动输入</button><button id="model-default" type="button">使用默认</button><button id="model-configure" type="button">配置 CLI</button></div>
   </div>
   <div id="model-actions" class="setting-line" hidden>
     <span id="model-feedback" role="status"></span>
@@ -2685,6 +2742,9 @@ dialog::backdrop{background:#11131842}
     const source = $('agent-source').value;
     const field = $('agent-model');
     field.disabled = !['codex','deepseek'].includes(source);
+    bindChoice(field,() => ({key:$('agent-source').value,role:'executor',change:id => {
+      flowEdit.model = id; flowDirty = true; $('flow-report').replaceChildren();
+    }}));
     $('agent-model-field').hidden = field.disabled;
     field.value = field.disabled ? (findProfile(source)?.model || '') : flowEdit.model;
     field.placeholder = source === 'inherit' ? '跟随本次任务执行模型' : '留空沿用已配置的模型';
@@ -3139,7 +3199,10 @@ dialog::backdrop{background:#11131842}
     select.replaceChildren(...keys.map(key => {
       const option = node('option', modelLabel(key));
       option.value = key;
-      option.disabled = (key === 'codex' || findProfile(key)?.kind === 'codex') && !modelSettings.codex_available;
+      const p = findProfile(key);
+      option.disabled = ((key === 'codex' || p?.kind === 'codex') && !modelSettings.codex_available)
+        || (p?.kind === 'cli' && !cliFor(p.adapter_id)?.installed);
+      if (option.disabled) option.textContent += ' · 服务端未检测到 CLI';
       return option;
     }));
   }
@@ -3170,6 +3233,12 @@ dialog::backdrop{background:#11131842}
       taskSources = signature;
     }
     picker.value = known || missing ? selected : modelSettings.roles.executor.provider;
+    for (const option of Array.from(picker.options)) {
+      if (option.disabled) continue;
+      const key = option.value;
+      const id = findProfile(key)?.model || modelSettings.roles.executor[key] || (key === 'deepseek' ? modelSettings.defaults.executor : '');
+      option.textContent = modelLabel(key) + (id && id !== modelLabel(key) ? ' · ' + id : '');
+    }
     picker.disabled = Boolean(active || (draft && !$('task-flow').hidden && $('task-flow').disabled && $('task-flow').value));
     picker.title = active ? '正在执行的任务沿用原模型' : '本次任务执行模型 · ' +
       (findProfile(picker.value)?.model || modelSettings.roles.executor[picker.value] ||
@@ -3182,6 +3251,8 @@ dialog::backdrop{background:#11131842}
       ? '启用后，可在任务输入框和下方设置中选择。'
       : '当前模式可以保存和分配模型。切换到直连模型模式后，可为每次任务单独选择。';
     $('library-add').disabled = libraryBusy || !data;
+    $('library-cli').hidden = !cliVendors().length;
+    $('library-cli').disabled = libraryBusy;
     $('library-search').hidden = modelProfiles().length < 4;
     const query = $('library-search').hidden ? '' : $('library-search').value.trim().toLowerCase();
     const entries = [];
@@ -3208,6 +3279,11 @@ dialog::backdrop{background:#11131842}
       row.append(node('span', mark, 'model-mark' + (profile ? ' api' : '')), info);
       if (!profile) {
         row.append(node('span', status, 'badge' + (mark === 'CLI' && data.codex_available ? ' accepted' : '')));
+        if (mark === 'CLI' && cliFor('codex')) {
+          const button = node('button','配置','cli-action');
+          button.addEventListener('click',() => openCli('codex',null,data.roles.executor.codex || ''));
+          row.append(button);
+        }
       } else {
         const edit = node('button', '编辑', 'btn');
         edit.setAttribute('aria-label', '编辑 ' + name);
@@ -3230,8 +3306,9 @@ dialog::backdrop{background:#11131842}
              data.codex_available ? '已检测到 CLI' : '未检测到 CLI');
     for (const p of modelProfiles()) {
       const provider = presetForUrl(p.base_url)?.name || 'API';
-      const kind = p.kind === 'codex' ? 'Codex CLI' : provider + (p.has_key ? ' · 已配置密钥' : ' · 无密钥');
-      addEntry(p.name, p.model + ' · ' + kind, p.kind === 'codex' ? 'CLI' : 'API', p);
+      const kind = p.kind === 'api' ? provider + (p.has_key ? ' · 已配置密钥' : ' · 无密钥')
+        : (cliFor(p.adapter_id)?.name || 'Codex CLI') + (p.effort ? ' · ' + p.effort : '');
+      addEntry(p.name, p.model + ' · ' + kind, p.kind === 'api' ? 'API' : 'CLI', p);
     }
     $('library-list').replaceChildren(...(entries.length ? entries : [node('div','没有匹配的模型','sidebar-empty')]));
   }
@@ -3306,8 +3383,153 @@ dialog::backdrop{background:#11131842}
     $('profile-message').className = 'wide' + (invalid ? ' invalid' : '');
     $('profile-message').textContent = msg;
   }
+  const cliVendors = () => modelSettings?.cli_adapters || [];
+  const cliFor = id => cliVendors().find(v => v.id === id);
+  const cliKey = kind => kind === 'codex' ? 'codex' : kind.startsWith('cli:') ? kind.slice(4) : '';
+  const cliKind = key => key === 'codex' ? key : 'cli:' + key;
+  const cliCatalogs = new Map(), cliStatus = new Map(), cliChecks = new Map();
+  const checkNames = {verify:'连接', verify_plan:'规划', verify_tools:'执行', verify_review:'验收'};
+  function checkKey(p) { return JSON.stringify([p.adapter_id,p.model,p.effort]); }
+  function showChecks() {
+    const draft = profileDraft();
+    $('cli-result').hidden = !draft.adapter_id;
+    const results = cliChecks.get(checkKey(draft)) || {};
+    $('cli-result').textContent = '本次设置 · ' + Object.entries(checkNames).map(([k,label]) =>
+      label + (results[k] ?? '未测')).join('　');
+  }
+  let additional = new Set(), assignAfterSave = null;
+  function catalogue(key) {
+    return cliCatalogs.get(key) || {models:key === 'codex' ? modelSettings?.codex_models || [] : [], source:'cache'};
+  }
+  function cliSummary(key) {
+    const data = catalogue(key);
+    const label = {live:'最新查询',cache:'本地缓存',manual:'手动填写'}[data.source] || '候选';
+    return [data.notice, data.models.length ? label + ' · ' + data.models.length + ' 个模型' : '',
+      data.time, data.models.length ? '候选不代表账号权限' : '可以按 CLI 内的模型菜单填写 ID'].filter(Boolean).join(' · ');
+  }
+  async function cliRequest(action,key) {
+    const result = await api('/api/settings/model-library',{action,profile:{adapter_id:key}},{timeoutMs:40000});
+    if (action === 'inspect') cliStatus.set(key,result);
+    else cliCatalogs.set(key,{...result,time:new Date().toLocaleTimeString()});
+    return result;
+  }
+  function drawCliGrid() {
+    const needle = $('cli-search').value.trim().toLowerCase();
+    const list = [...cliVendors()].sort((a,b) => Number(b.installed)-Number(a.installed));
+    const buttons = list.filter(v => (v.name + ' ' + v.id + ' ' + v.command).toLowerCase().includes(needle)).map(v => {
+      const active = cliKey($('profile-kind').value) === v.id;
+      const button = node('button',v.name,'cli-pick' + (active ? ' selected' : ''));
+      button.type = 'button';
+      button.setAttribute('aria-pressed',String(active));
+      button.append(node('small',(cliStatus.get(v.id)?.installed ?? v.installed) ? '已检测到' : '安装指引'));
+      button.addEventListener('click', () => { if (!active) selectKind(cliKind(v.id)); });
+      return button;
+    });
+    $('cli-grid').replaceChildren(...(buttons.length ? buttons : [node('small','没有匹配项，可使用自定义 ACP 接入。')]));
+  }
+  function drawCliModels(key) {
+    const ids = catalogue(key).models;
+    $('cli-catalog').hidden = false;
+    $('cli-catalog').textContent = cliSummary(key) + (!editingProfile && ids.length ? '。勾选可批量保存。' : '');
+    const list = $('cli-checklist');
+    list.replaceChildren();
+    const current = $('profile-model').value;
+    for (const id of ids) {
+      const label = node('label');
+      const check = node('input');
+      check.type = editingProfile ? 'radio' : 'checkbox';
+      if (editingProfile) check.name = 'cli-model';
+      check.checked = id === current || additional.has(id);
+      check.addEventListener('change', () => {
+        const old = $('profile-model').value.trim();
+        if (editingProfile || !old) $('profile-model').value = id;
+        else if (check.checked) additional.add(id);
+        else if (old === id) {
+          $('profile-model').value = [...additional][0] || '';
+          additional.delete($('profile-model').value);
+        } else additional.delete(id);
+        showChecks();
+        profileFeedback();
+      });
+      label.append(check,node('span',id));
+      list.append(label);
+    }
+  }
+  function cliInfo(key) {
+    const v = cliFor(key);
+    if (!v) return;
+    drawCliGrid();
+    const status = cliStatus.get(key), found = status?.installed ?? v.installed;
+    $('cli-heading').textContent = v.name + ' · ' + (found ? '已检测到' : '服务端未检测到');
+    $('cli-guide').textContent = key === 'acp'
+      ? '管理员在服务环境中设置 SUPER_AGENT_ACP_EXECUTABLE 为已隔离、禁用原生工具的 ACP 可执行文件绝对路径。'
+      : '请在运行 Super-Agent 的主机或容器中，用同一系统用户安装并登录。打开终端运行下方命令，完成后重新检测。';
+    $('cli-login').textContent = v.login;
+    $('cli-copy').hidden = !v.login;
+    $('cli-docs').href = v.docs;
+    $('cli-detected').textContent = !found ? '安装后请确认服务进程的 PATH 已更新。' :
+      (status?.version ? '版本 ' + status.version + ' · ' : '') +
+      ({yes:'已登录',no:'需要登录',unknown:'无法单独确认登录，请获取模型或验证连接'}[status?.login_state] || '登录状态未检查');
+    $('profile-discover').hidden = !v.discovery;
+    $('profile-discover').disabled = !found;
+    $('profile-verify').disabled = !found;
+    if (!found) $('cli-detected').textContent += ' 可先取消启用并保存模型。';
+    $('profile-discover').textContent = '刷新模型';
+    $('profile-alias').placeholder = '例如 ' + (v.command || 'ACP') + ' · 日常执行';
+    $('cli-effort-field').hidden = !v.efforts.length;
+    $('cli-effort').replaceChildren(...['',...v.efforts].map(value => {
+      const o = node('option',value || '使用 CLI 默认值'); o.value = value; return o;
+    }));
+    $('cli-effort').value = '';
+    drawCliModels(key);
+  }
+  function selectKind(kind) {
+    $('profile-kind').value = kind;
+    setEditorKind(true);
+  }
+  function openCli(key = 'codex', assign = null, initial = '') {
+    if (libraryBusy) return;
+    openEditor();
+    assignAfterSave = assign;
+    selectKind(cliKind(key));
+    $('profile-model').value = initial;
+    drawCliModels(key);
+    showChecks();
+    initialProfile = JSON.stringify(profileDraft());
+    $('cli-search').focus();
+  }
+  $('cli-search').addEventListener('input',drawCliGrid);
+  $('cli-copy').addEventListener('click',async () => {
+    try { await window.navigator.clipboard.writeText($('cli-login').textContent); profileFeedback('已复制登录命令。'); }
+    catch { profileFeedback('请选中上方命令自行复制。'); }
+  });
+  $('cli-inspect').addEventListener('click',async () => {
+    const key = cliKey($('profile-kind').value), version = editorVersion;
+    $('cli-inspect').disabled = true;
+    profileFeedback('正在检测服务端 CLI…');
+    const effort = $('cli-effort').value;
+    try {
+      const status = await cliRequest('inspect',key);
+      if (version !== editorVersion) return;
+      const v = cliFor(key);
+      if (v) v.installed = status.installed;
+      if (key === 'codex') modelSettings.codex_available = status.installed;
+      cliInfo(key);
+      $('cli-effort').value = effort;
+      profileFeedback();
+    } catch (err) { if (version === editorVersion) profileFeedback(err.message,true); }
+    finally { $('cli-inspect').disabled = false; }
+  });
+  $('library-cli').addEventListener('click',() => openCli());
+  $('mode-cloud').addEventListener('click',() => selectKind('api'));
+  $('mode-local').addEventListener('click',() => selectKind('ollama'));
+  $('mode-cli').addEventListener('click',() => selectKind('codex'));
+
   function clearChoices() {
     $('profile-options').replaceChildren();
+    $('cli-checklist').replaceChildren();
+    $('cli-catalog').hidden = true;
+    additional.clear();
     $('profile-select').replaceChildren();
     $('profile-select').hidden = true;
     profileFeedback();
@@ -3315,11 +3537,23 @@ dialog::backdrop{background:#11131842}
   function setEditorKind(reset) {
     const kind = $('profile-kind').value;
     const preset = presets.get(kind);
-    const cli = kind === 'codex';
+    const key = cliKey(kind);
+    const cli = Boolean(key);
+    const local = ['ollama','lmstudio'].includes(kind);
+    $('profile-modes').hidden = !cliVendors().length;
+    for (const [id,value] of [['cloud',!cli && !local],['local',local],['cli',cli]])
+      $('mode-'+id).setAttribute('aria-pressed',String(value));
+    $('preset-field').hidden = cli && !!cliFor(key);
+    $('cli-panel').hidden = !cli || !cliFor(key);
+    $('cli-effort-field').hidden = true;
+    $('profile-discover').hidden = $('profile-discover').disabled = $('profile-verify').disabled = false;
+    $('profile-discover').textContent = '获取模型';
+    $('profile-alias').placeholder = '留空使用模型 ID';
+    if (reset) editorVersion++;
     $('profile-url-field').hidden = $('profile-key-field').hidden = cli;
     $('profile-cli').hidden = !cli;
     $('profile-url').required = !cli;
-    $('profile-clear-field').hidden = !editingProfile?.has_key;
+    $('profile-clear-field').hidden = cli || !editingProfile?.has_key;
     if (reset) {
       $('profile-url').value = preset?.url || '';
       $('profile-key').value = '';
@@ -3338,6 +3572,12 @@ dialog::backdrop{background:#11131842}
       : (preset?.docs ? '填写该平台的 API Key' : '无需认证的服务可留空');
     $('profile-key').disabled = $('profile-clear').checked;
     clearChoices();
+    $('cli-extra-field').hidden = !cli || !!editingProfile || !cliFor(key);
+    $('cli-extra').value = '';
+    $('cli-check-field').hidden = !cli || !cliFor(key);
+    $('cli-check').value = 'verify';
+    if (cli) cliInfo(key);
+    showChecks();
   }
   function modelUsers(id) {
     const roles = flowData?.agents.filter(a => a.provider === id) || [];
@@ -3359,10 +3599,15 @@ dialog::backdrop{background:#11131842}
     if (libraryBusy) return;
     editorVersion++;
     editingProfile = p;
+    assignAfterSave = null;
+    $('cli-search').value = '';
+    for (const v of cliVendors()) {
+      if (!presets.has(cliKind(v.id))) addPresetGroup('CLI',[{id:cliKind(v.id),name:v.name}]);
+    }
     $('model-main').hidden = $('model-actions').hidden = true;
     $('profile-editor').hidden = false;
     $('profile-heading').textContent = p ? '编辑模型' : '添加模型';
-    $('profile-kind').value = presetForUrl(p?.base_url)?.id || p?.kind || 'api';
+    $('profile-kind').value = p?.kind === 'cli' ? cliKind(p.adapter_id) : presetForUrl(p?.base_url)?.id || p?.kind || 'api';
     $('profile-alias').value = p?.name || '';
     $('profile-url').value = p?.base_url || '';
     $('profile-key').value = '';
@@ -3372,9 +3617,11 @@ dialog::backdrop{background:#11131842}
     $('profile-enabled').checked = p?.enabled ?? true;
     $('profile-remove').hidden = !p;
     setEditorKind(false);
+    $('cli-effort').value = p?.effort || '';
+    showChecks();
     initialProfile = JSON.stringify(profileDraft());
     $('model-pane').scrollTop = 0;
-    $('profile-kind').focus();
+    ($('preset-field').hidden ? $('cli-search') : $('profile-kind')).focus();
   }
   function closeEditor() {
     initialProfile = null;
@@ -3387,8 +3634,12 @@ dialog::backdrop{background:#11131842}
     clearChoices();
   }
   function profileDraft() {
-    const cli = $('profile-kind').value === 'codex';
-    return {id:editingProfile?.id || '', name:$('profile-alias').value.trim(), kind:cli ? 'codex' : 'api',
+    const cli = cliKey($('profile-kind').value);
+    const extra = ($('cli-extra').value || '').split(/[,，\s]+/).filter(Boolean);
+    const more = [...new Set([...additional,...extra])].filter(v => v !== $('profile-model').value.trim());
+    return {id:editingProfile?.id || '', name:$('profile-alias').value.trim(), kind:!cli ? 'api' : cli === 'codex' ? 'codex' : 'cli',
+      ...(cli && cliFor(cli) ? {adapter_id:cli, effort:$('cli-effort').value || ''} : {}),
+      ...(cli && more.length ? {additional_models:more} : {}),
       base_url:cli ? '' : $('profile-url').value.trim(), model:$('profile-model').value.trim(),
       key:cli ? '' : $('profile-key').value.trim(), clear_key:cli || $('profile-clear').checked,
       window:Number($('profile-window').value || 0), enabled:$('profile-enabled').checked};
@@ -3408,6 +3659,23 @@ dialog::backdrop{background:#11131842}
     $('model-apply').disabled = true;
     feedback(action === 'verify' ? '正在验证连接…' : '正在处理…');
     try {
+      const previous = new Set(modelProfiles().map(p => p.id));
+      if (action === 'discover' && profile.adapter_id) {
+        await cliRequest('refresh',profile.adapter_id);
+        if (editorVersion === version) {
+          drawCliModels(profile.adapter_id);
+          profileFeedback();
+        }
+        return;
+      }
+      if (action === 'save' && profile.adapter_id && !profile.name) {
+        const title = (profile.adapter_id + ' · ' + profile.model).slice(0,54);
+        let name = title, n = 1;
+        while (modelProfiles().some(p => p.id !== profile.id && p.name.toLowerCase() === name.toLowerCase()))
+          name = title + ' ' + (++n);
+        profile.name = name;
+      }
+      if (checkNames[action]) delete profile.additional_models;
       const result = await api('/api/settings/model-library', {action, profile, revision:editingRoles?.revision}, {timeoutMs:50000});
       if (action === 'save' || action === 'remove') {
         modelSettings = result;
@@ -3426,8 +3694,11 @@ dialog::backdrop{background:#11131842}
         usageSignature = '';
         taskPicker();
         if (version === editorVersion) {
+          const created = modelProfiles().find(p => p.id === profile.id || (!previous.has(p.id) && p.model === profile.model));
+          const assign = assignAfterSave && created?.enabled && action === 'save';
+          if (assign) assignAfterSave.provider = created.id;
           closeEditor();
-          modelFeedback(action === 'remove' ? '已删除模型' : '已保存，可在任务或环节中选择');
+          modelFeedback(action === 'remove' ? '已删除模型' : assign ? '已加入当前角色草稿，请保存模型设置。' : '已保存，可在任务或环节中选择');
         }
       } else if (version === editorVersion && action === 'discover') {
         const names = result.models || [];
@@ -3438,9 +3709,21 @@ dialog::backdrop{background:#11131842}
         $('profile-select').replaceChildren(placeholder, ...options());
         $('profile-select').hidden = !names.length;
         feedback(names.length ? '已获取 ' + names.length + ' 个模型' : '未找到候选模型，请手动填写 ID。');
-      } else if (version === editorVersion) feedback('连接成功，模型已返回文本。');
+      } else if (version === editorVersion) {
+        if (profile.adapter_id) {
+          const id = checkKey(profile);
+          cliChecks.set(id,{...cliChecks.get(id),[action]:'通过'});
+          showChecks();
+        }
+        feedback(action === 'verify' ? '连接成功，模型已返回文本。' : checkNames[action] + '协议检查通过，未执行实际操作。');
+      }
     } catch (err) {
-      if (version === editorVersion) feedback(err.message, true);
+      if (version === editorVersion && checkNames[action] && profile.adapter_id) {
+        const id = checkKey(profile);
+        cliChecks.set(id,{...cliChecks.get(id),[action]:'失败'});
+        showChecks();
+      }
+      if (version === editorVersion) feedback(err.message + (action === 'discover' && profile.adapter_id ? ' 已保留当前选择。' : ''), true);
     } finally {
       libraryBusy = $('profile-fields').disabled = false;
       if (modelSettings) renderModelSettings();
@@ -3458,7 +3741,11 @@ dialog::backdrop{background:#11131842}
     setEditorKind(false);
   });
   $('profile-key').addEventListener('input', clearChoices);
-  $('profile-model').addEventListener('input', () => profileFeedback());
+  $('profile-model').addEventListener('input', () => {
+    profileFeedback();
+    const key = cliKey($('profile-kind').value);
+    if (key) { additional.clear(); drawCliModels(key); showChecks(); }
+  });
   $('profile-select').addEventListener('change', () => {
     if ($('profile-select').value) $('profile-model').value = $('profile-select').value;
     profileFeedback();
@@ -3468,7 +3755,16 @@ dialog::backdrop{background:#11131842}
     $('profile-key').disabled = $('profile-clear').checked;
     clearChoices();
   });
-  $('profile-verify').addEventListener('click', () => libraryAction('verify', profileDraft()));
+  $('cli-effort').addEventListener('change',showChecks);
+  $('profile-verify').addEventListener('click', () => {
+    const p = profileDraft();
+    if (p.adapter_id && (!p.model || !window.confirm('将通过 ' + cliFor(p.adapter_id).name + ' 向 ' + p.model +
+        ' 发送一条简短测试消息，可能产生费用。继续吗？'))) {
+      if (!p.model) profileFeedback('请先选择模型。',true);
+      return;
+    }
+    return libraryAction(p.adapter_id ? $('cli-check').value : 'verify', p);
+  });
   $('profile-discover').addEventListener('click', () => libraryAction('discover', profileDraft()));
   $('profile-editor').addEventListener('submit', event => {
     event.preventDefault();
@@ -3791,6 +4087,129 @@ dialog::backdrop{background:#11131842}
       modelFeedback('读取失败，' + err.message, true);
     }
   }
+  const modelMenu = $('model-menu'), modelQuery = $('model-query');
+  let picking = null, matches = [], highlighted = -1;
+  function roleConflict(role, id) {
+    if (!modelSettings?.independent_planner || !editingRoles?.groups) return '';
+    const {core,special,overrides} = editingRoles.groups;
+    const actual = s => (findProfile(s.provider)?.model || s[s.provider] || '').toLowerCase();
+    const name = id.toLowerCase();
+    if (!name) return '';
+    if (role === 'planner') {
+      if (actual(overrides.executor || core.worker) === name) return '与任务执行冲突';
+      if (actual(overrides.verifier || core.verifier) === name) return '与质量验收冲突';
+    } else if (['executor','verifier','step_verifier','context_review','experiment_evaluator','test_generator'].includes(role)) {
+      if (name === actual(overrides.planner || special.planner)) return '与需求规划冲突';
+      if (/(^|[-_/.:])pro($|[-_/.:])/.test(name)) return '执行书模式限制 Pro';
+    }
+    return '';
+  }
+  function drawChoices() {
+    const {key,field,role} = picking;
+    const query = modelQuery.value.trim();
+    const saved = modelProfiles().filter(p => p.enabled && p.adapter_id === key).map(p => p.model);
+    const list = key === 'deepseek' ? Object.values(modelSettings.defaults) : [...catalogue(key).models,...saved];
+    const ids = [...new Set(list.filter(Boolean))];
+    const current = field.value;
+    const missing = current && !ids.includes(current);
+    if (missing) ids.unshift(current);
+    matches = ids.filter(name => name.toLowerCase().includes(query.toLowerCase()));
+    const rows = matches.map((id,i) => {
+      const button = node('button',(current === id ? '✓  ' : '') + id,i === highlighted ? 'active' : '');
+      button.id = 'candidate-' + i;
+      button.type = 'button';
+      button.setAttribute('role','option');
+      button.setAttribute('aria-selected',String(current === id));
+      const size = key === 'codex' && modelSettings.codex_windows?.[id];
+      const note = roleConflict(role,id) || (missing && current === id ? '当前未列出' : size ? size.toLocaleString() + ' Token' : '');
+      if (note) button.append(node('small',note));
+      button.addEventListener('click',() => applyChoice(id));
+      return button;
+    });
+    $('model-options').replaceChildren(...rows);
+    $('model-caption').textContent = !rows.length ? '没有匹配项，可手动填写 ID。' :
+      key !== 'deepseek' ? cliSummary(key) : '服务默认值与当前选择';
+    $('model-manual').textContent = query ? '使用输入的 ID' : '手动输入 ID';
+    modelQuery.setAttribute('aria-activedescendant',highlighted >= 0 ? 'candidate-' + highlighted : '');
+    if (highlighted >= 0) rows[highlighted]?.scrollIntoView({block:'nearest'});
+  }
+  function applyChoice(id) {
+    if (!picking) return;
+    const {field,change} = picking;
+    if (id && !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(id)) {
+      $('model-caption').textContent = '模型 ID 格式无效。'; return;
+    }
+    modelMenu.hidePopover();
+    if (change(id) !== false) {
+      field.value = id;
+      field.focus();
+    }
+  }
+  function bindChoice(field, read) {
+    if (field.choiceBound) return;
+    field.choiceBound = true;
+    field.className = 'model-choice';
+    field.setAttribute('aria-haspopup','listbox');
+    field.readOnly = typeof modelMenu.showPopover === 'function';
+    function show() {
+      if (field.disabled || !field.readOnly) return;
+      picking = {...read(),field};
+      highlighted = -1;
+      modelQuery.value = '';
+      const isCli = !!cliFor(picking.key);
+      $('model-refresh').hidden = !isCli;
+      $('model-configure').hidden = !isCli || !picking.spec;
+      $('model-default').hidden = Boolean(picking.fixed) || modelSettings.independent_planner &&
+        ['planner','executor','verifier','step_verifier','context_review','rsi_planner','experiment_evaluator','test_generator'].includes(picking.role);
+      drawChoices();
+      modelMenu.showPopover();
+      $('model-options').scrollTop = 0;
+      const anchor = field.getBoundingClientRect();
+      const height = window.innerHeight || 700;
+      const above = anchor.top > height - anchor.bottom;
+      modelMenu.style.left = Math.max(10,anchor.right - modelMenu.offsetWidth) + 'px';
+      modelMenu.style.top = above ? 'auto' : (anchor.bottom + 5) + 'px';
+      modelMenu.style.bottom = above ? (height - anchor.top + 5) + 'px' : 'auto';
+      modelMenu.style.maxHeight = Math.min(390,(above ? anchor.top : height-anchor.bottom) - 14) + 'px';
+      modelQuery.focus();
+    }
+    field.addEventListener('click',show);
+    field.addEventListener('keydown',e => {
+      if (field.readOnly && ['Enter','ArrowDown',' '].includes(e.key)) { e.preventDefault(); show(); }
+    });
+  }
+  modelQuery.addEventListener('input',() => { highlighted = -1; drawChoices(); });
+  modelQuery.addEventListener('keydown',e => {
+    if (e.isComposing) return;
+    if (['ArrowDown','ArrowUp'].includes(e.key) && matches.length) {
+      e.preventDefault();
+      highlighted = (highlighted + (e.key === 'ArrowDown' ? 1 : highlighted < 0 ? 0 : -1) + matches.length) % matches.length;
+      drawChoices();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const id = matches[highlighted] || modelQuery.value.trim();
+      if (id) applyChoice(id);
+    }
+  });
+  $('model-default').addEventListener('click',() => applyChoice(''));
+  $('model-manual').addEventListener('click',() => {
+    if (modelQuery.value.trim()) applyChoice(modelQuery.value.trim());
+    else modelQuery.focus();
+  });
+  $('model-configure').addEventListener('click',() => {
+    modelMenu.hidePopover();
+    openCli(picking.key,picking.spec,picking.field.value);
+  });
+  $('model-refresh').addEventListener('click',async () => {
+    const active = picking;
+    $('model-refresh').disabled = true;
+    $('model-caption').textContent = '正在查询模型…';
+    try {
+      await cliRequest('refresh',active.key);
+      if (picking === active) { highlighted = -1; drawChoices(); }
+    } catch (err) { if (picking === active) $('model-caption').textContent = err.message + ' 已保留上次候选。'; }
+    finally { $('model-refresh').disabled = false; }
+  });
   function renderModelSettings() {
     const data = modelSettings;
     $('model-apply').disabled = !isAuthed() || !data || savingModels || libraryBusy;
@@ -3799,14 +4218,6 @@ dialog::backdrop{background:#11131842}
       {groups:data.groups, revision:data.revision} : {roles:data.roles}));
     renderLibrary();
 
-    for (const [key, candidates] of [['deepseek', Object.values(data.defaults)], ['codex', data.codex_models || []]]) {
-      const options = [...new Set(candidates.filter(Boolean))].map(name => {
-        const option = node('option');
-        option.value = name;
-        return option;
-      });
-      $(key + '-ids').replaceChildren(...options);
-    }
     const rows = [], refresh = [];
     const groups = editingRoles.groups;
     const names = {planner:'需求规划', worker:'任务执行', verifier:'质量验收',
@@ -3833,6 +4244,16 @@ dialog::backdrop{background:#11131842}
       select.setAttribute('aria-label', accessible + '来源');
       fillSources(select, inherit);
       if (inherit) select.options[0].textContent = inherit;
+      if (cliVendors().length) {
+        const create = node('option','＋ 添加 CLI 模型…');
+        create.value = 'add-cli';
+        select.append(create);
+        for (const v of cliVendors().filter(v => v.id !== 'codex' && v.installed)) {
+          const item = node('option','＋ ' + v.name);
+          item.value = 'add-cli:' + v.id;
+          select.append(item);
+        }
+      }
       select.value = spec.provider;
       const field = node('input');
       field.maxLength = 120;
@@ -3840,8 +4261,9 @@ dialog::backdrop{background:#11131842}
       field.setAttribute('aria-label', accessible + '模型 ID');
       function showModel() {
         const profile = findProfile(spec.provider);
-        field.disabled = Boolean(profile) || spec.provider === 'inherit' || savingModels;
-        field.setAttribute('list', spec.provider + '-ids');
+        field.disabled = Boolean(profile && (profile.kind === 'api' || !cliFor(profile.adapter_id) || !field.readOnly))
+          || spec.provider === 'inherit' || savingModels;
+        field.title = profile ? '此项绑定模型库条目。如需更换，请切换来源或另存为新模型。' : '点击浏览全部候选或手动填写';
         field.value = profile?.model || spec[spec.provider] || '';
         field.placeholder = spec.provider === 'codex' ? 'CLI 默认模型' : data.defaults[role] || '服务默认模型';
       }
@@ -3849,19 +4271,58 @@ dialog::backdrop{background:#11131842}
         modelFeedback('');
         refresh.forEach(fn => fn());
       }
+      function setRoleModel(id) {
+        const current = findProfile(spec.provider);
+        if (!current) {
+          spec[spec.provider] = id;
+        } else if (id !== current.model) {
+          const saved = modelProfiles().find(p => p.enabled && p.adapter_id === current.adapter_id &&
+            p.model === id && p.effort === current.effort && p.window === current.window);
+          if (!saved) {
+            openCli(current.adapter_id,spec,id);
+            $('cli-effort').value = current.effort || '';
+            $('profile-window').value = current.window || '';
+            profileFeedback('另存为新模型，仅回填当前角色，原条目不变。');
+            return false;
+          }
+          spec.provider = select.value = saved.id;
+          showModel();
+        }
+        changed();
+      }
+      bindChoice(field,() => {
+        const fixed = findProfile(spec.provider);
+        return {key:fixed?.adapter_id || spec.provider,role,spec,fixed,change:setRoleModel};
+      });
       select.addEventListener('change', () => {
+        if (select.value === 'add-cli' || select.value.startsWith('add-cli:')) {
+          const key = select.value.split(':')[1] || 'codex';
+          select.value = spec.provider;
+          openCli(key,spec);
+          return;
+        }
         spec.provider = select.value;
         showModel();
         changed();
       });
-      field.addEventListener('input', () => { spec[spec.provider] = field.value.trim(); changed(); });
+      field.addEventListener('input', () => setRoleModel(field.value.trim()));
       select.disabled = savingModels;
       showModel();
       row.append(node('span', label), select, field);
       if (inherit) refresh.push(() => {
         if (spec.provider === 'inherit') field.placeholder = inheritedModel ? inheritedModel() : '跟随本次执行';
       });
-      if (hint) row.append(node('small', hint));
+      const detail = node('small',hint || '');
+      if (hint || !rule) row.append(detail);
+      refresh.push(() => {
+        const reason = roleConflict(role,field.value);
+        const p = findProfile(spec.provider);
+        const note = p ? p.kind === 'api' ? '固定模型 · 在来源中更换' : (cliFor(p.adapter_id)?.name || 'CLI') : '';
+        if (reason || note || hint) {
+          detail.textContent = [hint,reason,note].filter(Boolean).join(' · ');
+          detail.style.color = reason ? 'var(--danger)' : '';
+        } else detail.textContent = '';
+      });
       return row;
     }
     function section(key, title, detail, active = false) {
@@ -4092,6 +4553,7 @@ dialog::backdrop{background:#11131842}
     editingRoles = null;
     $('model-rows').replaceChildren();
     $('library-search').value = '';
+    cliChecks.clear();
     modelFeedback('');
     settingsTab(section);
     $('settings').showModal();

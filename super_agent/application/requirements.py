@@ -141,9 +141,9 @@ def analyze(config, inputs, *, planner=None, allow_project_context=True):
         text = str(response_text or "").strip()
     else:
         from ..model_management import worker_client
-        from ..adapters.codex_cli import CodexClient
+        from ..adapters.codex_cli import StructuredCliClient
         client = worker_client(config, "planner", None, worker_chat)
-        options = {"response_schema": _report_schema()} if isinstance(client, CodexClient) else {}
+        options = {"response_schema": _report_schema()} if isinstance(client, StructuredCliClient) else {}
         response = capture.invoke("planner", client.complete, [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},

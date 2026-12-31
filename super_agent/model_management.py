@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 from . import model_library as library
 from . import model_roles as mapping
-from .adapters import codex_cli
+from .adapters import codex_cli, cli_registry
+from .adapters.vendor_cli import VendorClient
 from .domain.errors import ModelSettingsConflict, UserError
 from .infrastructure.process_lock import StateLock
 
@@ -141,11 +142,13 @@ def settings(directory, config):
         profiles = library.read(directory)
         groups, generation, _, _ = _load(directory, config, profiles)
         roles = _resolve(groups, config, profiles)
+        catalogue = codex_cli.catalog()
         return dict(roles=roles, groups=groups, schema_version=2, owners=mapping.OWNERS,
                     revision=_revision(groups, generation, config, profiles),
                     independent_planner=bool(config.planner_model),
                     labels=ROLES, defaults=defaults(config), codex_available=bool(codex_cli.executable()),
-                    codex_models=list(codex_cli.catalog()), profiles=library.public(profiles),
+                    codex_models=list(catalogue), profiles=library.public(profiles),
+                    cli_adapters=cli_registry.inventory(), codex_windows=catalogue,
                     per_task=config.executor_mode == "direct_model")
 
 
@@ -168,7 +171,11 @@ def _check_revision(revision, groups, generation, config, profiles):
 
 
 def manage(directory, config, action, data, *, revision=None):
-    if action in ("discover", "verify"):
+    if action in ("inspect", "refresh"):
+        if not isinstance(data, dict) or set(data) != {"adapter_id"} or not isinstance(data["adapter_id"], str):
+            raise UserError("请只提供 CLI 类型。")
+        return (cli_registry.inspect if action == "inspect" else cli_registry.discover)(data["adapter_id"])
+    if action in ("discover", "verify", "verify_plan", "verify_tools", "verify_review"):
         return library.probe(directory, action, data)
     if action not in ("save", "remove"):
         raise UserError("不支持的模型操作。")
@@ -244,6 +251,10 @@ def save_settings(directory, config, roles=None, *, groups=None, revision=None):
         if any(row["provider"] == "codex" or profiles.get(row["provider"], {}).get("kind") == "codex"
                for section in groups.values() for row in section.values()) and not codex_cli.executable():
             raise UserError("当前服务未检测到 Codex CLI，请检查安装和 PATH。")
+        for spec in resolved.values():
+            profile = profiles.get(spec["provider"])
+            if profile and profile["kind"] == "cli" and not cli_registry.command(profile["adapter_id"]):
+                raise UserError(f"服务端未检测到 {profile['adapter_id']}，请检查安装和服务账号。")
         path = Path(directory) / "model-settings.json"
         if legacy is not None:
             backup = path.parent / "model-settings.v1" / path.name
@@ -342,6 +353,12 @@ class ModelSession:
         cfg = self.config
         if p["kind"] == "codex":
             client = self.codex(p["model"], worker=worker, observe=observe)
+            client.effort = p["effort"]
+        elif p["kind"] == "cli":
+            client = VendorClient(p["adapter_id"], p["model"], effort=p["effort"],
+                                  max_tokens=cfg.executor_max_tokens if worker else cfg.evaluator_max_tokens,
+                                  timeout=cfg.executor_llm_timeout if worker else cfg.evaluator_timeout,
+                                  cancelled=self.cancelled, deadline=self.deadline, observe=observe)
         else:
             url = p["base_url"] + "/chat/completions"
             key = library.read_key(self.directory, p)
@@ -413,7 +430,7 @@ def worker_client(config, role, original, factory, choice=None):
         return ctx.custom_client(choice, worker=True, observe=observe)
     if choice["provider"] == "codex":
         return ctx.codex(choice["model"], worker=True, observe=observe)
-    if original and not getattr(original, "profile_id", None) and not isinstance(original, codex_cli.CodexClient) and (
+    if original and not getattr(original, "profile_id", None) and not isinstance(original, codex_cli.StructuredCliClient) and (
             choice["model"] == getattr(original, "model", None) or
             (role == "executor" and choice["model"] == (config.executor_model or config.evaluator_model))):
         return original

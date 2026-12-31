@@ -291,6 +291,8 @@ function mountDashboard(initialAuthed, options = {}) {
       if (url === '/api/settings/model-library') {
         const {action, profile} = payload;
         options.onLibrary?.(payload);
+        if (action === 'inspect') return result({installed:true,login_state:'no',version:'1.0.0'});
+        if (action === 'refresh') return result({models:['first','second'],source:'live'});
         if (action === 'discover') return result({models:['demo-local:1']});
         if (action === 'verify') return result({ok:true});
         const {key, clear_key, ...fields} = profile;
@@ -2215,6 +2217,73 @@ async function scenario(test, run) {
     await send(page, '用本地模型执行');
     assert.equal(page.posts.at(-1).payload.executor_provider, id);
     assert.doesNotMatch(JSON.stringify(page.posts), /temporary|11434/);
+  });
+  await scenario('cli_role_selector_and_vendor_setup',async () => {
+    const calls = [];
+    const modelData = {
+      codex_models:Array.from({length:9},(_,i) => 'demo-'+i),
+      cli_adapters:['codex','agy','claude','copilot','gemini','qwen','kimi','acp'].map(id => ({
+        id, name:id === 'agy' ? 'Google · Antigravity CLI（反重力）' : id, login:id, command:id, docs:'https://example.invalid',
+        installed:['codex','agy'].includes(id), efforts:['low','high'],discovery:true
+      }))
+    };
+    const page = mountDashboard(true,{models:true,grouped:true,modelData,onLibrary:x=>calls.push(x)});
+    const get = id => page.elements.get(id);
+    await page.settle();
+    await get('nav-settings').click();
+    await get('tab-models').click();
+    const [planner, worker, verifier] = get('model-rows').children;
+    worker.children[1].value = 'codex';
+    await worker.children[1].fire('change');
+    const field = worker.children[2];
+    field.value = 'demo-3'; await field.fire('input');
+    await field.click();
+    assert.equal(get('model-query').value,'');
+    assert.equal(get('model-options').children.length,9);
+    get('model-query').value = 'demo-8';
+    await get('model-query').fire('input');
+    assert.equal(get('model-options').children.length,1);
+    assert.equal(field.value,'demo-3');
+    await get('model-options').children[0].click();
+    assert.equal(field.value,'demo-8');
+    assert.equal(verifier.children[2].value,'');
+    await field.click();
+    assert.equal(get('model-options').children.length,9);
+    await get('model-refresh').click();
+    assert.equal(calls.at(-1).action,'refresh');
+    assert.equal(field.value,'demo-8');
+    get('model-menu').hidePopover();
+    planner.children[1].value = 'add-cli';
+    await planner.children[1].fire('change');
+    assert.equal(get('cli-grid').children.length,8);
+    get('cli-search').value = '反重力';
+    await get('cli-search').fire('input');
+    assert.equal(get('cli-grid').children.length,1);
+    await get('cli-grid').children[0].click();
+    assert.equal(get('profile-kind').value,'cli:agy');
+    assert.equal(get('profile-key-field').hidden,true);
+    await get('cli-inspect').click();
+    assert.match(get('cli-detected').textContent,/需要登录/);
+    await get('profile-discover').click();
+    assert.equal(get('cli-checklist').children.length,2);
+    for (const row of get('cli-checklist').children) {
+      row.children[0].checked = true; await row.children[0].fire('change');
+    }
+    get('cli-effort').value = 'high';
+    await get('profile-editor').requestSubmit();
+    const saved = calls.at(-1).profile;
+    assert.deepEqual([saved.kind,saved.adapter_id,saved.model,saved.effort],['cli','agy','first','high']);
+    assert.deepEqual(saved.additional_models,['second']);
+    assert.equal(saved.key,'');
+    assert.equal(get('model-rows').children[0].children[1].value,'custom-' + '1'.repeat(32));
+    assert.equal(get('model-rows').children[1].children[2].value,'demo-8');
+    await get('model-rows').children[0].children[2].click();
+    assert.equal(get('model-options').children.length,2);
+    assert.equal(get('model-default').hidden,true);
+    await get('model-options').children[0].click();
+    await get('model-form').requestSubmit();
+    assert.equal(page.posts.at(-1).payload.groups.core.worker.codex,'demo-8');
+    assert.equal(page.posts.at(-1).payload.groups.special.planner.provider,'custom-' + '1'.repeat(32));
   });
   await scenario('role_defaults_and_overrides', async () => {
     const page = mountDashboard(true, {models:true, grouped:true, width:390});

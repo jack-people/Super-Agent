@@ -24,7 +24,7 @@ from typing import Any
 from ..application import execution_book as book
 from ..application import step_resume
 from .. import model_management as models
-from ..adapters.codex_cli import CodexClient
+from ..adapters.codex_cli import StructuredCliClient
 from ..application.requirements import approved, render
 from ..domain.clock import now
 from ..domain.mandates import verify_mandate
@@ -611,7 +611,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
         # The HTTP client reports actual usage even with every quota disabled.
         chat = state_for_review["chat"]
         if (flow or getattr(getattr(self, "ledger", None), "postgres", False)
-                or isinstance(chat, (OpenAICompatibleChatClient, CodexClient)) or budget_config.executor_task_tokens
+                or isinstance(chat, (OpenAICompatibleChatClient, StructuredCliClient)) or budget_config.executor_task_tokens
                 or budget_config.executor_task_usd or budget_config.executor_daily_usd):
             # Workers allocate <state>/workspaces/<task>/<attempt> across retries and continuations.
             # The ledger object is created only after resume verification so a missing

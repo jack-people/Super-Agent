@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 from .. import __version__
 from .worker_budget import BudgetExceeded, WorkerBudget
-from ..adapters.codex_cli import CodexClient
+from ..adapters.codex_cli import StructuredCliClient
 from ..adapters.models import chat_token_limit_field
 
 _USER_AGENT = f"Super-Agent/{__version__}"
@@ -405,7 +405,7 @@ def run_tool_loop(
                     review_budget = copy(budget)
                     review_budget.role = "context_review"
                     review_budget.provider = getattr(reviewer, "profile_id", None) or (
-                        "codex" if isinstance(reviewer, CodexClient) else "deepseek")
+                        "codex" if isinstance(reviewer, StructuredCliClient) else "deepseek")
                 options = {"budget": review_budget} if review_budget else {}
                 if type(reviewer) is OpenAICompatibleChatClient:
                     options["retry"] = False
@@ -478,7 +478,7 @@ def run_tool_loop(
             try:
                 prior = steps
                 limits = {}
-                if (isinstance(budget, WorkerBudget) and type(client) in (OpenAICompatibleChatClient, CodexClient)
+                if (isinstance(budget, WorkerBudget) and (type(client) is OpenAICompatibleChatClient or isinstance(client, StructuredCliClient))
                         and any(m.get("tool_calls") for m in messages)):
                     available = budget.task_byte_limit(client.max_tokens)
                     if available is not None:

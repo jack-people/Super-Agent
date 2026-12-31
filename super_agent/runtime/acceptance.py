@@ -27,11 +27,11 @@ def parse_model_json(raw):
 
 def generate_test_case(role, gateway, prompt, payload):
     """Ask for executable source without embedding a second JSON object in Codex's content string."""
-    from ..adapters.codex_cli import CodexClient
+    from ..adapters.codex_cli import StructuredCliClient
 
     body = json.dumps(payload, ensure_ascii=False)
     tokens = 8000 if "case" in payload else 3000
-    if isinstance(gateway, CodexClient):
+    if isinstance(gateway, StructuredCliClient):
         schema = {
             "type": "object", "additionalProperties": False,
             "properties": {"code": {"type": "string"}, "unsupported": {"type": "string"}},

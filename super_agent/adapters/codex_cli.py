@@ -160,12 +160,28 @@ def _read_events(stream, report):
     return json.loads(last), usage or {}
 
 
-class CodexClient:
+class StructuredCliClient:
+    """Common contract for clients that return host-dispatched tool requests."""
+    @capture.transport
+    def complete_text(self, system_prompt, user_prompt, *, max_tokens=384, verification=False):
+        reply = self.complete([{"role": "system", "content": system_prompt},
+                               {"role": "user", "content": user_prompt}], max_tokens=max_tokens,
+                              verification=verification)
+        return reply["content"]
+
+    @capture.transport
+    def evaluate_trigger(self, prompt_bundle, slow_input):
+        return self.complete_text(prompt_bundle["system_prompt"], prompt_bundle["user_prompt"],
+                                  max_tokens=prompt_bundle.get("max_tokens_override", self.max_tokens))
+
+
+class CodexClient(StructuredCliClient):
     provider = "codex"
     endpoint = ""
 
     def __init__(self, model, *, max_tokens, timeout, cancelled=None, deadline=None, observe=None):
         self.requested_model = model
+        self.effort = ""
         self.model = self.model_name = model or "codex-default"
         self.max_tokens = max_tokens
         self.timeout = timeout or 600
@@ -230,6 +246,8 @@ class CodexClient:
                     "--output-schema", str(schema)]
             if self.requested_model:
                 args.extend(["--model", self.requested_model])
+            if self.effort:
+                args.extend(["-c", f'model_reasoning_effort="{self.effort}"'])
             args.append("-")
             manifest = {"instructions": instructions, "stdin": request,
                         "internal_prompt": "unknown"}
@@ -306,15 +324,3 @@ class CodexClient:
                     raise ModelWorkerError("Codex CLI 进程或临时文件操作失败，请检查程序路径和目录权限。") from exc
                 except (ValueError, KeyError, TypeError, AttributeError) as exc:
                     raise ModelWorkerError("Codex 回复与指定的结构化输出格式不符，工具未执行。") from exc
-
-    @capture.transport
-    def complete_text(self, system_prompt, user_prompt, *, max_tokens=384, verification=False):
-        reply = self.complete([{"role": "system", "content": system_prompt},
-                               {"role": "user", "content": user_prompt}], max_tokens=max_tokens,
-                              verification=verification)
-        return reply["content"]
-
-    @capture.transport
-    def evaluate_trigger(self, prompt_bundle, slow_input):
-        return self.complete_text(prompt_bundle["system_prompt"], prompt_bundle["user_prompt"],
-                                  max_tokens=prompt_bundle.get("max_tokens_override", self.max_tokens))

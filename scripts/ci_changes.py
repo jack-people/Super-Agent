@@ -73,6 +73,8 @@ FEATURES = (
     ("super_agent/domain/* super_agent/ports/*", "authorization_chain channel_scope repository_contract"),
     ("*/adapters/github* */adapters/channels.py", "github_and_notifications channel_scope"),
     ("*/adapters/feishu.py", "feishu channel_scope"),
+    ("*/adapters/cli_*.py */adapters/vendor_cli.py */adapters/codex_cli.py */model_management.py */model_library.py",
+     "cli_adapters model_library model_management agent_flows"),
     ("*/adapters/models.py */adapters/codex_cli.py */model_management.py */model_library.py */runtime/model_worker.py",
      "model_management model_library model_gateways direct_model_executor worker_controls context_window"),
     ("*/runtime/worker_budget.py", "worker_controls model_management sidebar_api"),

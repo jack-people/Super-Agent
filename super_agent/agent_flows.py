@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from . import model_management as models, skill_library
-from .adapters import codex_cli
+from .adapters import codex_cli, cli_registry
 from .domain.errors import ModelSettingsConflict, UserError
 from .domain.mandates import effective_permission_ceiling
 
@@ -245,6 +245,10 @@ def check(ctx, flow, revision):
                 cli_available = bool(codex_cli.executable())
             if not cli_available:
                 warnings.append(prefix + " 未检测到 Codex CLI。")
+        elif ctx.profiles.get(provider, {}).get("kind") == "cli":
+            adapter = ctx.profiles[provider]["adapter_id"]
+            if not cli_registry.command(adapter):
+                warnings.append(prefix + f" 服务端未检测到 {adapter} CLI。")
         if any(not policies[key]["available"] for key in node.get("mcp", {})):
             warnings.append(prefix + " 的部分 MCP 工具在当前权限下不可用。")
         if role["permission"] == "write" and ("workspace.write" not in grants or

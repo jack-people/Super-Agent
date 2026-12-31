@@ -30,7 +30,7 @@ FIXTURES = {
 SENSITIVE_NAME = re.compile(r"(?:key|token|secret|password)$", re.I)
 PLACEHOLDER = re.compile(r"replace|example|placeholder|<[^>]+>", re.I)
 BLOCKED_FILES = {"config.local.json", ".env", ".env.local", "id_rsa", "id_ed25519",
-                 "model-library.json", "model-settings.json", "models_cache.json", "auth.json"}
+                 "model-library.json", "model-settings.json", "model-settings.pre-cli", "models_cache.json", "auth.json"}
 
 
 def git(repo, *args):

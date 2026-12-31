@@ -84,7 +84,7 @@ def set_roles(request: Request, data: schema.RoleSettings | schema.GroupSettings
 
 
 @router.post("/settings/model-library",
-             response_model=schema.ModelSettings | schema.FoundModels | schema.Confirmation)
+             response_model=schema.ModelSettings | schema.FoundModels | schema.Confirmation | schema.CliStatus | schema.CliModels)
 def library(request: Request, data: schema.LibraryRequest):
     return operations.settings(request.app.state.runtime, "model-library", data.model_dump(exclude_unset=True))
 
