@@ -971,8 +971,28 @@ dialog::backdrop{background:#11131842}
   background:linear-gradient(var(--wash),var(--wash)),var(--wallpaper) center / var(--wallpaper-fit) no-repeat fixed var(--bg)
 }
 [data-wallpaper] .chat-main{background:transparent}
-[data-wallpaper] .navigation{--wash:color-mix(in srgb,var(--sidebar-bg) var(--wallpaper-tint),var(--wallpaper-wash))}
-[data-wallpaper] .settings-sidebar{background:color-mix(in srgb,var(--sidebar-bg) var(--wallpaper-tint),transparent)}
+/* Blur the image behind the entire rail, including the letterbox edges in contain mode. */
+[data-wallpaper] :is(.sidebar,.settings-sidebar){
+  --line:light-dark(#15203218,#ffffff19);
+  --selected:light-dark(#ffffffc9,#ffffff1e);
+  --surface-muted:light-dark(#1a28400c,#ffffff0f);
+  --muted:light-dark(#626875,#afb4c0);
+  background:color-mix(in srgb,light-dark(#f6f7fa,#17191f) 72%,transparent);
+  -webkit-backdrop-filter:blur(32px) saturate(.75);
+  backdrop-filter:blur(32px) saturate(.75)
+}
+[data-wallpaper] :is(.sidebar,.settings-sidebar) .search-field{
+  background:light-dark(#ffffff99,#0b0f163d);border-radius:9px
+}
+[data-wallpaper] :is(.sidebar,.settings-sidebar) .search-field:focus-within{box-shadow:0 0 0 1px var(--accent)}
+[data-wallpaper] :is(.sidebar-top,.sidebar-list){padding-inline:12px}
+[data-wallpaper] .sidebar-footer{margin-inline:12px;padding-inline:6px;gap:7px}
+[data-wallpaper] .sidebar-footer .icon-btn{color:var(--text-secondary)}
+[data-wallpaper] :is(.workspace-nav button,.settings-tabs button,.project-link){border-radius:9px}
+[data-wallpaper] :is(.workspace-nav button,.settings-tabs button)[aria-pressed=true],
+[data-wallpaper] .app-shell:has(.welcome) #new-chat-btn{font-weight:600}
+[data-wallpaper] .list-heading{padding-inline:10px 6px}
+[data-wallpaper] #task-count{padding-inline:6px;background:var(--surface-muted);border-radius:6px}
 [data-wallpaper] .settings-content{background:color-mix(in srgb,var(--bg) var(--wallpaper-tint),transparent)}
 [data-wallpaper] dialog:not(#settings){--wash:color-mix(in srgb,var(--bg) 76%,var(--wallpaper-wash))}
 [data-wallpaper] #wallpaper-preview{background:var(--wallpaper) center / var(--wallpaper-fit) no-repeat var(--bg);border-style:solid}
