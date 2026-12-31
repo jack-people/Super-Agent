@@ -59,6 +59,85 @@ def verify_workflow(client, gateway, plan, files, scope):
 
 
 class MethodTests(unittest.TestCase):
+    def test_explicit_failure_reaches_review_and_still_requires_real_evidence(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        before = copy.deepcopy(plan)
+        replacement = """import unittest
+class Revised(unittest.TestCase):
+    def test_increment(self):
+        def observe():
+            count = self.page.locator('#count')
+            if not count.is_visible():
+                self.fail('No visible result')
+            return count.inner_text()
+        self.page.locator('#up').tap()
+        self.assertEqual(observe(), '1')
+"""
+        vote = dict(decision="equivalent", reason="observe actual count", actions=[9], assertions=[10])
+        for decision, expected in [(vote, True), (dict(vote, actions=[7]), False),
+                                   (dict(vote, assertions=[7]), False), (dict(vote, decision="reject"), False)]:
+            with self.subTest(decision=decision):
+                gateway = Mock()
+                gateway.complete_text.side_effect = [
+                    json.dumps(dict(code=CODE)),
+                    json.dumps(dict(kind="test_script", reason="wrong setup", code=replacement)),
+                    json.dumps(decision), json.dumps(dict(kind="uncertain", reason="no other method"))]
+                client = client_for(FAILURE, SUCCESS)
+                row, = verify(client, gateway=gateway, plan=plan, step_probes=dom.StepProbes())
+                review = json.loads(gateway.complete_text.call_args_list[2].args[1])
+                self.assertEqual(review["book"], before)
+                self.assertNotIn(7, review["call_lines"])
+                self.assertEqual(review["assertion_lines"], [10])
+                self.assertEqual(row["status"] == "passed", expected, row)
+                self.assertEqual(client.run_command.call_count, 2 if expected else 1)
+                self.assertEqual(plan, before)
+        for code in [replacement.replace("self.fail(", "self.skipTest("),
+                     replacement.replace("def test_increment", "def fail(self, msg): pass\n    def test_increment"),
+                     replacement.replace("self.fail(", "self.fail = print\n                self.fail("),
+                     replacement.replace("self.assertEqual(observe(), '1')", "observe()")]:
+            with self.subTest(code=code):
+                gateway = Mock()
+                info = {}
+                self.assertFalse(probe_rewrite.audit(gateway, plan, plan["cases"][0], CODE, code, info, redesign=True))
+                self.assertTrue(info["rewrite_feedback"])
+                gateway.complete_text.assert_not_called()
+
+    def test_bad_proposal_and_review_can_be_corrected_without_reusing_a_verdict(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        before = copy.deepcopy(plan)
+        gateway = Mock()
+        def replace(selector):
+            return json.dumps(dict(kind="test_script", reason="selector", code=CODE.replace("#count", selector)))
+        gateway.complete_text.side_effect = [
+            json.dumps(dict(code=CODE)), '{"kind":"test_script","code":"bad "quotes""}',
+            json.dumps(dict(kind="test_script", reason="anchor", edits=[dict(before="#count", after="output")])),
+            replace("output"), "not a review", replace("output"), OK]
+        client = client_for(FAILURE, SUCCESS)
+        row, = verify(client, gateway=gateway, plan=plan, step_probes=dom.StepProbes())
+        self.assertEqual(row["status"], "passed", row)
+        self.assertEqual(client.run_command.call_count, 2)
+        for index, message in [(2, "第 1 行"), (3, "匹配 2 处"), (5, "独立审查未返回有效 JSON")]:
+            payload = json.loads(gateway.complete_text.call_args_list[index].args[1])
+            self.assertIn(message, payload["previous_diagnostic"])
+            self.assertEqual(payload["code"], CODE)
+        self.assertEqual(plan, before)
+
+    def test_repeated_bad_json_stops_without_approving_or_running_a_replacement(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        gateway = Mock()
+        gateway.complete_text.side_effect = [json.dumps(dict(code=CODE)), "{", "{"]
+        client = client_for(FAILURE)
+        row, = verify(client, gateway=gateway, plan=plan, step_probes=dom.StepProbes())
+        self.assertEqual((row["status"], row["repair_stop"]), ("failed", "invalid_patch"))
+        self.assertEqual(len(row["diagnostics"]), 2)
+        self.assertEqual(client.run_command.call_count, 1)
+
     def test_redesign_uses_original_case_instead_of_previous_implementation(self):
         data = document()
         data["cases"][0].pop("contract")

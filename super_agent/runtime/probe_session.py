@@ -73,7 +73,13 @@ class StepProbes:
                                      previous={d["script_sha256"] for d in history
                                                if d["snapshot_sha256"] == row["snapshot_sha256"]})
                 if patch:
-                    validate(patch[0])
+                    try:
+                        validate(patch[0])
+                    except (ValueError, SyntaxError) as exc:
+                        if not rewrite:
+                            raise
+                        diagnostic.update(stop="invalid_patch", rewrite_feedback=excerpt(f"测试入口校验失败。{exc}", 500))
+                        patch = None
             except Exception:
                 diagnostic.update(kind="uncertain", stop="diagnosis_error")
                 patch = None
@@ -182,13 +188,7 @@ def blocked_reason(transitions):
         if actionable and stop in ("protected_check", "invalid_patch", "uncertain", "ambiguous_target"):
             continue
         if stop and row["status"] != "passed" and row.get("failure_kind") != "product":
-            message = {"limit": "验收脚本已达诊断上限", "cycle": "验收脚本修复重复",
-                       "protected_check": "修复会改变受保护的检查", "environment": "验收环境异常",
-                       "ambiguous_target": "多个候选元素的身份无法核实",
-                       "conflict": "同一交付快照存在相互矛盾的独立证据",
-                       "uncertain": "证据不足，无法判断失败原因", "interrupted": "验收中断"}.get(
-                           stop, "未获得有效的验收脚本修复")
-            return f"用例 {row['case_id']} {message}，保留失败证据"
+            return f"用例 {row['case_id']} {stop_message(row)}，保留失败证据"
     if not rows or len(transitions) < 2 or not current.get("snapshot_sha256"):
         return ""
     prior = transitions[-2]
@@ -205,3 +205,16 @@ def blocked_reason(transitions):
     if failed and failed == failures(previous):
         return "用例 " + "、".join(sorted(failed)) + " 在相同快照上连续两次未通过，已停止重复提交"
     return ""
+
+
+def stop_message(row):
+    """Host-authored summary only. Never copy script output or model text into the dashboard."""
+    return {"limit": "验收脚本已达诊断上限", "cycle": "验收脚本修复重复",
+            "protected_check": "修复方案未通过原验收条款的覆盖检查",
+            "invalid_patch": "验收脚本修复方案格式或校验未通过",
+            "diagnosis_error": "验收脚本诊断未完成",
+            "environment": "验收环境异常", "ambiguous_target": "多个候选元素的身份无法核实",
+            "conflict": "同一交付快照存在相互矛盾的独立证据",
+            "product": "交付结果未满足验收要求",
+            "uncertain": "证据不足，无法判断失败原因", "interrupted": "验收中断"}.get(
+                row.get("repair_stop"), "未获得有效的验收脚本修复")

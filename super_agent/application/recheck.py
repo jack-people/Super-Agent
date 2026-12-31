@@ -17,6 +17,7 @@ from ..domain.errors import UserError
 from ..infrastructure import journal
 from ..runtime.acceptance import review_summary
 from ..runtime.delivery_review import review_delivery
+from ..runtime.probe_session import stop_message
 from ..runtime.worker_budget import task_token_limit
 from ..runtime.worker_checks import basic_checks
 from ..runtime.workspace_binding import resolve_task_binding
@@ -395,8 +396,11 @@ class SnapshotRecheck:
                 # Only share bounded host diagnostics, not probe source or captured page output.
                 if review["status"] == "step_failed":
                     last["findings"] = [
-                        dict(case_id=r["case_id"], kind=r.get("failure_kind"), reason=r["actual"][:300])
-                        for r in review["checks"] if r.get("contract_failure") and r.get("actual")
+                        dict(case_id=r["case_id"], kind=r.get("failure_kind"),
+                             reason=r["actual"][:300] if r.get("contract_failure") and r.get("actual")
+                             else stop_message(r))
+                        for r in review["checks"] if r.get("case_id") and r.get("status") != "passed"
+                        and (r.get("contract_failure") or r.get("repair_stop"))
                     ][:5]
                 db.execute("INSERT INTO artifacts(id,ticket_id,assignment_id,uri,sha256,kind,created_at) "
                            "VALUES(?,?,NULL,?,?,?,?)", (self.run_id, self.ticket, str(path), sha, "verification-report", stamp))

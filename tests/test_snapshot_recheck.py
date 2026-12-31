@@ -269,7 +269,10 @@ class SnapshotTests(unittest.TestCase):
         finding = dict(case_id="TC01", failure_kind="product", contract_failure=True, status="failed",
                        actual="第 1 项未通过", test_code="private probe")
         failure = dict(plan=plan, step_id="S01", approved=False, status="step_failed",
-                       checks=[finding], snapshot_sha256=identity)
+                       checks=[finding, dict(case_id="TC02", status="failed", failure_kind="test_script",
+                                             actual="private probe output", repair_stop="invalid_patch"),
+                               dict(case_id="TC03", status="passed", repair_stop="uncertain")],
+                       snapshot_sha256=identity)
         with patch("super_agent.application.recheck._baseline", return_value={}), \
                 patch("super_agent.application.recheck.resolve_task_binding"), \
                 patch("super_agent.application.recheck.basic_checks", return_value=[]), \
@@ -277,7 +280,9 @@ class SnapshotTests(unittest.TestCase):
                 patch("super_agent.model_management.gateway"):
             self.assertEqual(job._run(), "blocked")
         latest = json.loads(self.app.store.task(self.ticket)["task"]["result"])["rechecks"][-1]
-        self.assertEqual(latest["findings"], [dict(case_id="TC01", kind="product", reason="第 1 项未通过")])
+        self.assertEqual(latest["findings"], [
+            dict(case_id="TC01", kind="product", reason="第 1 项未通过"),
+            dict(case_id="TC02", kind="test_script", reason="验收脚本修复方案格式或校验未通过")])
         self.assertNotIn("private probe", json.dumps(latest))
         self.assertEqual(self.report.read_bytes(), raw)
 

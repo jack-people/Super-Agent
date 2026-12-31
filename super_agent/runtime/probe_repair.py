@@ -148,6 +148,12 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
         return None
     browser = record.get("profile") == "dashboard_dom"
     rewrite = probe_rewrite.eligible(plan, criterion, record)
+
+    def invalid(message):
+        if rewrite:
+            info.update(stop="invalid_patch", rewrite_feedback=excerpt(message, 500))
+        return None
+
     if browser and record.get("status") == "failed":
         fixed = observed_repair(record)
         if fixed and len(fixed) <= _MAX_CODE and script_id(fixed) not in previous:
@@ -219,7 +225,9 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             'Return JSON {"kind":"product|environment|uncertain|test_script","reason":"specific reason"}. '
             'For test_script add "code" with the complete replacement Python unittest, or "edits" with '
             'a list of unique literal {"before":"...","after":"..."} replacements. '
-            "A separate reviewer checks coverage against the book. The host reruns the original checks.")
+            "Use valid JSON escaping for source code. Use self.fail(message) for missing observations "
+            "if useful, and assert the observed outcomes explicitly. A separate reviewer checks coverage "
+            "against the book. The host reruns the original checks.")
         if browser:
             prompt += " Use the preloaded Playwright self.page in one unittest method." + TIMING_GUIDANCE
     body = json.dumps(dict(criterion=criterion, report=plan, files=previews,
@@ -230,23 +238,29 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
     raw = capture.invoke("test_generator", gateway.complete_text, prompt, body,
                          operation="generate_test_case", max_tokens=8000 if rewrite else 2000)
     info["proposal_sha256"] = digest(str(raw))
-    diagnosis = parse_model_json(raw)
+    try:
+        diagnosis = parse_model_json(raw)
+    except ValueError as exc:
+        if not rewrite:
+            raise
+        location = f"第 {exc.lineno} 行第 {exc.colno} 列" if isinstance(exc, json.JSONDecodeError) else ""
+        return invalid(f"修复方案 JSON {location}无法解析，请正确转义引号、反斜杠和换行，或提交局部 edits。")
     if not isinstance(diagnosis, dict) or diagnosis.keys() - {"kind", "reason", "edits", "code"}:
-        return None
+        return invalid("修复方案仅允许 kind、reason 和测试脚本的 code 或 edits，不得提交验收条款。")
     kind = diagnosis.get("kind")
     if kind not in ("product", "test_script", "environment", "uncertain"):
-        return None
+        return invalid("修复方案缺少有效的 kind 分类。")
     info.update(kind=kind, reason=excerpt(diagnosis.get("reason"), 500))
     if kind != "test_script":
         info["stop"] = kind
         return None
     if not isinstance(diagnosis.get("reason"), str) or not diagnosis["reason"].strip():
-        return None
+        return invalid("请在 reason 中给出脚本错误的具体依据。")
     if "code" in diagnosis:
         info["stop"] = "protected_check"
         code = diagnosis["code"]
         if (not rewrite or "edits" in diagnosis or not isinstance(code, str) or not code.strip()):
-            return None
+            return invalid("请仅提交非空的完整脚本 code 或局部替换 edits 之一。")
         try:
             compile(code, "<verifier>", "exec")
             if script_id(code) in previous or script_id(code) == script_id(record["test_code"]):
@@ -254,8 +268,8 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
                 return None
             if not probe_rewrite.audit(gateway, plan, criterion["case"], record["test_code"], code, info, redesign=True):
                 return None
-        except (ValueError, TypeError, SyntaxError, RecursionError):
-            return None
+        except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
+            return invalid(f"替换脚本校验失败。{exc}")
         info["stop"] = "repaired"
         return code, info["reason"]
     if supplemental and diagnosis.get("edits") == []:
@@ -271,16 +285,17 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
             return None
     edits = diagnosis.get("edits")
     if not isinstance(edits, list) or not edits or (not rewrite and len(edits) > 12):
-        return None
+        return invalid("请提供非空的 edits 列表，或用 code 完整重写测试。")
     original = code = record["test_code"]
-    for edit in edits:
+    for index, edit in enumerate(edits, 1):
         if not isinstance(edit, dict) or edit.keys() != {"before", "after"}:
-            return None
+            return invalid(f"第 {index} 个替换必须只包含 before 和 after。")
         before, after = edit["before"], edit["after"]
         if not isinstance(before, str) or not isinstance(after, str) or not before.strip() or (not rewrite and not after.strip()):
-            return None
-        if code.count(before) != 1 or (not rewrite and len(before) + len(after) > 3200):
-            return None
+            return invalid(f"第 {index} 个替换必须使用字符串且原文不能为空。")
+        matches = code.count(before)
+        if matches != 1 or (not rewrite and len(before) + len(after) > 3200):
+            return invalid(f"第 {index} 个替换匹配 {matches} 处，必须唯一匹配当前脚本中的原文。")
         code = code.replace(before, after, 1)
     if not rewrite and (len(code) > _MAX_CODE or re.search(r"\b(skip\w*|SkipTest|expectedFailure)\b", code)):
         return None
@@ -301,7 +316,7 @@ def repair_probe(gateway, plan, criterion, previews, record, history, *, diagnos
         if not permitted:
             info["stop"] = "protected_check"
             return None
-    except (SyntaxError, ValueError, RecursionError):
-        return None
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        return invalid(f"修改脚本校验失败。{exc}")
     info["stop"] = "repaired"
     return code, info["reason"]
