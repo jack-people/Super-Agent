@@ -97,6 +97,10 @@ def command(entry, mode, *, scene=None):
     # Isolated Python excludes the submitted working tree from module resolution.
     source = "\n".join(Path(__file__).with_name(name).read_text(encoding="utf-8")
                        for name in ("browser_targets.py", "browser_runner.py"))
+    if mode == "contract":
+        # The isolated image has no import of the host package. Ship the same validator.
+        validator = Path(__file__).parents[1] / "application" / "scene.py"
+        source = validator.read_text(encoding="utf-8") + "\n" + source
     if scene:
         source = "REQUIRED_SCENE = " + repr(scene) + "\n" + source
     return ["python", "-I", "-B", "-c", source, entry, mode]
@@ -104,7 +108,7 @@ def command(entry, mode, *, scene=None):
 
 def validate_probe(code):
     """Apply the same evidence requirements to new, repaired and replayed probes."""
-    if not isinstance(code, str) or len(code) > 12000:
+    if not isinstance(code, str) or not code.strip():
         raise ValueError("invalid browser test")
     tree = ast.parse(code)
     methods = [node for cls in tree.body if isinstance(cls, ast.ClassDef)

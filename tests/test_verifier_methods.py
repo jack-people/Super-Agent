@@ -59,6 +59,105 @@ def verify_workflow(client, gateway, plan, files, scope):
 
 
 class MethodTests(unittest.TestCase):
+    def test_redesign_uses_original_case_instead_of_previous_implementation(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        before = copy.deepcopy(plan)
+        original = CODE.replace("110)", "500)")
+        replacement = """import unittest
+class Revised(unittest.TestCase):
+    def test_increment(self):
+        page = self.page
+        page.get_by_role('button', name='Add').click()
+        self.assertEqual(page.locator('output').inner_text(), '1')
+"""
+        vote = dict(decision="equivalent", reason="real input and result; no width in the book",
+                    actions=[5], assertions=[6])
+        for decision, expected in [(vote, True), (dict(vote, actions=[]), False),
+                                   (dict(vote, assertions=[5]), False), (dict(vote, expected="zero"), False)]:
+            with self.subTest(decision=decision):
+                gateway = Mock()
+                gateway.complete_text.side_effect = [json.dumps(dict(code=original)),
+                    json.dumps(dict(kind="test_script", reason="wrong assumption", code=replacement)),
+                    json.dumps(decision), json.dumps(dict(kind="uncertain", reason="no further evidence"))]
+                client = client_for(FAILURE, SUCCESS)
+                row, = verify(client, gateway=gateway, plan=plan, step_probes=dom.StepProbes())
+                self.assertEqual(row["status"] == "passed", expected, row)
+                self.assertEqual(client.run_command.call_count, 2 if expected else 1)
+                payload = json.loads(gateway.complete_text.call_args_list[2].args[1])
+                self.assertNotIn("original", payload)
+                self.assertEqual(payload["book"], before)
+                self.assertEqual(plan, before)
+
+    def test_repair_can_take_more_than_three_distinct_revisions(self):
+        data = document()
+        data["cases"][0].pop("contract")
+        plan = book.normalize(data, 1, "request")
+        gateway = Mock()
+        responses = [json.dumps(dict(code=CODE))]
+        for selector in ("#a", "#b", "#c", "output"):
+            responses.extend([json.dumps(dict(kind="test_script", reason="wrong selector",
+                                               code=CODE.replace("#count", selector))), OK])
+        gateway.complete_text.side_effect = responses
+        client = client_for(FAILURE, FAILURE, FAILURE, FAILURE, SUCCESS)
+        row, = verify(client, gateway=gateway, plan=plan, step_probes=dom.StepProbes())
+        self.assertEqual(row["status"], "passed", row)
+        self.assertEqual(len(row["diagnostics"]), 4)
+        self.assertEqual(client.create_sandbox.call_count, 5)
+
+    def test_first_script_does_not_override_a_rejected_method(self):
+        plan = workflow()
+        gateway = Mock()
+        gateway.complete_text.side_effect = [json.dumps(dict(code=SCRIPT, program="function* () {}")),
+                                             REJECT, json.dumps(dict(unsupported=True))]
+        client = client_for(SUCCESS)
+        row = verify_workflow(client, gateway, plan, FORM, dom.StepProbes())
+        self.assertEqual(client.run_command.call_count, 1)
+        self.assertEqual(row["status"], "not_verified", row)
+        self.assertEqual(row["test_code"], SCRIPT)
+        self.assertIn("incomplete", row["actual"])
+
+    def test_no_fixed_action_count_size_or_wait_ceiling(self):
+        plan = workflow()
+        case = plan["cases"][1]
+        for count in (85, 96, 1200):
+            actions = [dict(before=1, op="visible", role="button", name="Submit") for _ in range(count)]
+            actions.append(dict(before=1, op="wait", ms=16001))
+            scene.validate(plan, case, 1, actions)
+            receipt = dict(index=1, source="verifier", actions=actions, executed=len(actions))
+            self.assertTrue(scene.verified(plan, case, receipt))
+            self.assertFalse(scene.verified(plan, case, dict(receipt, executed=count)))
+
+    def test_distinct_proposals_after_three_rejections_still_run(self):
+        plan = workflow()
+        before = copy.deepcopy(plan)
+        case = plan["cases"][1]
+        gateway = Mock()
+        program = "function* (trial) { yield {op:'wait', ms:trial}; }"
+        gateway.complete_text.side_effect = [json.dumps({"trials": [[a]]}) for a in SETUP] + [
+            json.dumps({"program": program}), REJECT, json.dumps({"program": program+" "}), OK]
+        with patch.object(contract_runner, "_run", return_value=(dict(trials=[]), "", "")) as runner:
+            result, kind, reason = contract_runner.run_contract(
+                Mock(), Mock(), plan, case, snapshot(FORM), FORM, "web/index.html", lambda: False, gateway=gateway)
+        self.assertEqual((kind, reason), ("", ""))
+        self.assertEqual(len(result["attempts"]), 5)
+        self.assertEqual(runner.call_count, 1)
+        self.assertEqual(plan, before)
+
+    def test_cycle_preserves_exact_reason_and_never_runs(self):
+        plan = workflow()
+        case = plan["cases"][1]
+        gateway = Mock()
+        gateway.complete_text.return_value = json.dumps({"trials": [SETUP]})
+        with patch.object(contract_runner, "_run") as runner:
+            _, kind, reason = contract_runner.run_contract(
+                Mock(), Mock(), plan, case, snapshot(FORM), FORM, "web/index.html", lambda: False, gateway=gateway)
+        runner.assert_not_called()
+        self.assertEqual(kind, "uncertain")
+        self.assertIn("one setup per required trial", reason)
+        self.assertEqual(gateway.complete_text.call_count, 2)
+
     def test_manual_review_rechecks_with_fresh_script_and_locked_policy(self):
         data = document()
         data["cases"][0].pop("contract")
@@ -203,6 +302,69 @@ class Case(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("SA_TEST_DASHBOARD_DOM") == "1", "needs isolated browser")
 class BrowserTests(unittest.TestCase):
+    def test_live_program_isolated_from_target_and_replayed_for_each_repeat(self):
+        from super_agent.runtime.opensandbox_executor import OpenSandboxSdkClient
+        client = OpenSandboxSdkClient(domain=os.environ["SA_TEST_DOM_DOMAIN"],
+                                      api_key=os.environ.get("SA_TEST_DOM_KEY", ""))
+        self.addCleanup(client.close)
+        files = {**FORM, "web/send.js": b"""
+          const button=document.querySelector('#publish'), status=document.querySelector('p');
+          button.onclick=()=>{
+            if(button.textContent==='Submit') {
+                setTimeout(()=>{button.textContent='Recall';status.textContent='Sent'},50)
+            } else {button.textContent='Submit';status.textContent='Draft'}
+          };
+        """}
+        plan = two_stage()
+        original = copy.deepcopy(plan)
+        program = """function* (trial) {
+          if(document.querySelector('#publish')) throw Error('not isolated');
+          for(let i=0;i<95+trial;i++) yield {op:'wait',ms:1};
+          const start=yield {op:'click',role:'button',name:'Submit'};
+          for(;;) {
+            const reading=yield {op:'read',role:'status',name:'Delivery',field:'text'};
+            if (reading.value==='Sent' && reading.time>=start.time) break;
+            yield {op:'wait',ms:10};
+          }
+          yield 'next';
+          yield {op:'visible',role:'button',name:'Recall'};
+        }"""
+        script = "\n".join(line for line in SCRIPT.splitlines() if "Confirm" not in line and "Reference" not in line)
+        script = script.replace("            self.assertEqual(page.locator('p').inner_text(), 'Sent')",
+                                "            page.get_by_role('button', name='Recall').wait_for()\n"
+                                "            self.assertEqual(page.locator('p').inner_text(), 'Sent')")
+        gateway = Mock()
+        gateway.complete_text.side_effect = [json.dumps(dict(program=program, code=script)), OK]
+        scope = dom.StepProbes()
+        row = verify_workflow(client, gateway, plan, files, scope)
+        self.assertEqual(row["status"], "passed", row.get("actual"))
+        self.assertEqual(gateway.complete_text.call_count, 2)
+        self.assertEqual(row["test_code"], script)
+        proof = row["contract_evidence"]
+        self.assertEqual(len(proof["attempts"]), 1)
+        for trial in proof["trials"]:
+            prep = trial["observations"]["preparation"]
+            self.assertEqual(prep["program"], program)
+            self.assertGreater(prep["executed"], 96)
+            self.assertEqual(len(trial["events"]), 1)
+        self.assertEqual(row["browser"]["scene_clicks"], 2)
+        self.assertEqual(plan, original)
+        again = verify_workflow(client, gateway, plan, files, scope)
+        self.assertEqual(again["status"], "passed", again.get("actual"))
+        self.assertNotEqual(again["contract_evidence"]["trials"][0]["run"], proof["trials"][0]["run"])
+        for altered in ["function*(){yield {op:'click',role:'button',name:'Recall'}}",
+                        "function*(){yield {op:'replace',value:'Draft'}}"]:
+            gateway.complete_text.side_effect = [json.dumps(dict(program=altered)), OK,
+                                                 json.dumps(dict(unsupported=True))]
+            bad = verify_workflow(client, gateway, plan, files, dom.StepProbes())
+            self.assertEqual(bad["status"], "not_verified")
+            self.assertIn("program at step", bad["actual"])
+        gateway.complete_text.side_effect = [json.dumps(dict(program=program, code=script)), OK]
+        broken = {**files, "web/send.js": files["web/send.js"].replace(b"'Draft'", b"'Wrong'")}
+        # Ask for both channels from scratch. An existing session already has its own test.
+        bad = verify_workflow(client, gateway, plan, broken, dom.StepProbes())
+        self.assertEqual((bad["status"], bad["failure_kind"]), ("failed", "product"))
+
     def test_multistage_form_retries_and_rejects_wrong_result(self):
         from super_agent.runtime.opensandbox_executor import OpenSandboxSdkClient
         client = OpenSandboxSdkClient(domain=os.environ["SA_TEST_DOM_DOMAIN"],

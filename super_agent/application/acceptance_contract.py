@@ -331,6 +331,13 @@ def preparation_index(contract, proof):
     return phase_target(contract)
 
 
+def scene_click(contract, index):
+    """A later named click also needs a separate witness in the continuous scenario."""
+    if index is not None and contract["steps"][index]["op"] == "click":
+        return contract["subjects"][contract["steps"][index]["target"]]
+    return None
+
+
 def incomplete_scene(plan, case, snapshot, proof):
     """Recognize only the old initial-page lookup, never a failed predicate."""
     if not isinstance(proof, dict) or not isinstance(proof.get("trials"), list):

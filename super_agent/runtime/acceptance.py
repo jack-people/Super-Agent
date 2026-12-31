@@ -30,6 +30,7 @@ def generate_test_case(role, gateway, prompt, payload):
     from ..adapters.codex_cli import CodexClient
 
     body = json.dumps(payload, ensure_ascii=False)
+    tokens = 8000 if "case" in payload else 3000
     if isinstance(gateway, CodexClient):
         schema = {
             "type": "object", "additionalProperties": False,
@@ -40,11 +41,11 @@ def generate_test_case(role, gateway, prompt, payload):
             {"role": "system", "content": prompt + " Return source in code, or a reason in unsupported. "
              "Set the unused field to the empty string."},
             {"role": "user", "content": body},
-        ], operation="generate_test_case", response_schema=schema, max_tokens=3000)
+        ], operation="generate_test_case", response_schema=schema, max_tokens=tokens)
         return json.loads(response["content"])
     prompt += ' Return JSON only: {"code":"..."} or {"unsupported":"reason"}.'
     raw = capture.invoke(role, gateway.complete_text, prompt, body,
-                         operation="generate_test_case", max_tokens=3000)
+                         operation="generate_test_case", max_tokens=tokens)
     return parse_model_json(raw)
 
 

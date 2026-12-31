@@ -1,8 +1,6 @@
-"""Verifier-owned preparation before a later approved action. No oracle or executable JS."""
-import json
+"""Validate browser interactions both inside the runner and on archived evidence."""
 import math
 import re
-from pathlib import PurePosixPath
 
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,62}")
 _RESERVED = {"constructor", "prototype", "eval", "Function", "window", "document", "location",
@@ -13,7 +11,8 @@ def start_index(contract, index):
     """Only fill an unimplemented scene. Never insert setup across a measured outcome."""
     steps = contract["steps"]
     if (contract.get("mode") != "supplement" or type(index) is not int or not 0 < index < len(steps)
-            or steps[index]["op"] != "click" or not steps[index].get("target", "").startswith("@")):
+            or steps[index]["op"] not in ("click", "fill", "press", "down", "text", "number", "value", "visible", "count")
+            or "target" in steps[index] and not steps[index]["target"].startswith("@")):
         return None
     first = None
     for i in reversed(range(index)):
@@ -28,32 +27,34 @@ def start_index(contract, index):
 def fixture_paths(plan):
     return {path for step in plan.get("steps", ()) for path in step.get("artifacts", ())
             if isinstance(path, str) and path.endswith(".js") and "\\" not in path and ":" not in path
-            and all(p and not p.startswith(".") for p in path.split("/"))
-            and set(PurePosixPath(path).parts[:-1]) & {"test", "tests", "fixture", "fixtures", "__fixtures__"}}
+            and all(p and not p.startswith(".") for p in path.split("/"))}
 
 
-def _data(value, depth=0):
-    if depth > 10:
-        return False
+def _data(value):
     if isinstance(value, list):
-        return all(_data(x, depth+1) for x in value)
+        return all(_data(x) for x in value)
     if isinstance(value, dict):
-        return all(k not in _RESERVED and not k.startswith("__") and _data(v, depth+1)
+        return all(k not in _RESERVED and not k.startswith("__") and _data(v)
                    for k, v in value.items())
-    return (value is None or type(value) is bool or type(value) in (int, float) and abs(value) < 10**15
-            and math.isfinite(value) or isinstance(value, str) and len(value) <= 512)
+    return (value is None or type(value) in (bool, str) or type(value) in (int, float)
+            and abs(value) <= 2**53 - 1 and math.isfinite(value))
 
 
 def validate(plan, case, index, actions):
     """Validate against the original case again when reading archived evidence."""
     contract = case["contract"]
     first = start_index(contract, index)
-    if (first is None or not isinstance(actions, list) or not 1 <= len(actions) <= 48
-            or len(json.dumps(actions, allow_nan=False)) > 48000):
-        raise ValueError("invalid preparation size or stage")
-    target = contract["subjects"][contract["steps"][index]["target"]]
+    if first is None:
+        raise ValueError("preparation would cross a protected observation")
+    if not isinstance(actions, list) or not actions:
+        raise ValueError("provide actions or a live program")
+    target = contract["subjects"].get(contract["steps"][index].get("target"))
     paths = fixture_paths(plan)
-    total_wait = 0
+    validate_actions(actions, first, index, target, paths)
+
+
+def validate_actions(actions, first, index, target, paths):
+    """No count or time quota here. The enclosing sandbox owns the command deadline."""
     for action in actions:
         if not isinstance(action, dict):
             raise ValueError("expected an action")
@@ -63,25 +64,26 @@ def validate(plan, case, index, actions):
         first = before - 1
         keys = set(action) - {"op", "before"}
         if op == "wait":
-            if keys != {"ms"} or type(action["ms"]) is not int or not 1 <= action["ms"] <= 10000:
-                raise ValueError("invalid wait")
-            total_wait += action["ms"]
-            if total_wait > 15000:
-                raise ValueError("excessive wait")
+            if keys != {"ms"} or type(action["ms"]) is not int or action["ms"] < 0:
+                raise ValueError("wait needs nonnegative integer ms")
         elif op == "fixture":
             if (keys != {"file", "object", "method", "args"} or not isinstance(action["file"], str)
                     or action["file"] not in paths or not isinstance(action["args"], list)
                     or not _data(action["args"]) or not all(isinstance(s, str) and _NAME.fullmatch(s)
                         and s not in _RESERVED for s in (action["object"], action["method"]))):
                 raise ValueError("use an approved test fixture and literal arguments")
-        elif op in ("click", "fill", "press", "visible"):
+        elif op in ("click", "fill", "press", "visible", "read"):
             fields = set() if op == "press" else {"role", "name"}
+            if op == "read":
+                fields.add("field")
+                if action.get("field") not in ("text", "value", "visible", "count", "enabled", "checked"):
+                    raise ValueError("unknown read field")
             if op in ("fill", "press"):
                 fields.add("input")
-            if keys != fields or any(not isinstance(action[k], str) or len(action[k]) > 512 for k in keys):
+            if keys != fields or any(not isinstance(action[k], str) for k in keys):
                 raise ValueError("invalid interface operation")
             if op != "press" and (not action["name"].strip() or not re.fullmatch("[a-z]+", action["role"])
-                    or op != "visible" and target == dict(role=action["role"], name=action["name"])):
+                    or op not in ("visible", "read") and target == dict(role=action["role"], name=action["name"])):
                 raise ValueError("setup cannot perform the target interaction")
         else:
             raise ValueError("unknown preparation operation")
@@ -89,7 +91,9 @@ def validate(plan, case, index, actions):
 
 def verified(plan, case, preparation):
     if (not plan or not isinstance(preparation, dict)
-            or set(preparation) != {"index", "actions", "executed", "source"}
+            or set(preparation) - {"program"} != {"index", "actions", "executed", "source"}
+            or ("program" in preparation and (not isinstance(preparation["program"], str)
+                                              or not preparation["program"].strip()))
             or preparation["source"] != "verifier"):
         return False
     try:

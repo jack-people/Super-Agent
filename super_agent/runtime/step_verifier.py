@@ -84,7 +84,8 @@ def _case_gateway(gateway):
     return role, gateway
 
 
-def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict, *, entry=None) -> str:
+def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict, *, entry=None,
+               proof=None, cancelled=lambda: False) -> str:
     role, gateway = _case_gateway(gateway)
     prompt = (
         "You are the independent Verifier. Implement executable Python unittest tests for ONE approved "
@@ -102,20 +103,33 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict,
     if entry:
         prompt += dom.PROMPT
         payload["entry"] = entry
+        if proof and rules.prepared(proof):
+            methods = [t["observations"].get("preparation", {}) for t in proof["trials"]]
+            payload["preparation"] = [m.get("program") or m.get("actions") or m for m in methods]
+            prompt += (" Preparation is untrusted context about reaching this scene in independent trials. "
+                       "Implement the full scenario in Python on your own fresh page, including all required "
+                       "observations, timing samples and real inputs. Do not assume any setup is inherited.")
     last_error = None
-    for _ in range(2):
+    seen = set()
+    while not cancelled():
         try:
             data = generate_test_case(role, gateway, prompt, payload)
         except Exception as exc:  # noqa: BLE001 - one bounded retry for malformed model output
+            if last_error is not None:
+                break
             last_error = exc
             continue
+        identity = book.digest(data)
+        if identity in seen:
+            break
+        seen.add(identity)
         if isinstance(data, dict) and data.get("unsupported"):
             raise ValueError("unsupported by verifier")
         if not isinstance(data, dict):
             last_error = ValueError("no executable case")
             continue
         code = data.get("code")
-        if not isinstance(code, str) or len(code) > 12000 or "assert" not in code:
+        if not isinstance(code, str) or "assert" not in code:
             last_error = ValueError("no executable case")
             continue
         try:
@@ -124,8 +138,7 @@ def _case_code(gateway, plan: dict, case: dict, criterion: dict, previews: dict,
                 dom.validate_probe(code)
         except (SyntaxError, ValueError) as exc:
             last_error = exc
-            if entry:
-                payload["invalid_probe"] = str(exc)[:150]
+            payload["invalid_probe"] = str(exc)[:350]
             continue
         return code
     raise ValueError(f"no executable case ({type(last_error).__name__})") from last_error
@@ -271,12 +284,34 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 argv = dom.command(entry, "interaction" if dom.interaction(case) else "render")
                 bundle = {p: data for p, data in files.items() if dom.static_path(p) and _shareable(p)}
 
+            early = {}
+
+            def scenario_command(stage):
+                contract = case["contract"]
+                subject = rules.scene_click(contract, stage)
+                if not subject:
+                    return argv
+                return dom.command(entry, "interaction", scene=dict(subject=subject, repeat=contract["repeat"]))
+
+            def run_script(source, stage):
+                if not isinstance(source, str):
+                    raise ValueError("expected Python source")
+                source = _importable_case(source)
+                dom.validate_probe(source)
+                result = _run_isolated(config, client, case_id, profile, scenario_command(stage),
+                                       {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
+                                       current_snapshot, cancelled, code=source)
+                early.update(code=source, result=result)
+                return result
+
             def observe():
                 flexible = "mode" in case["contract"] and not (frozen or plan.get("frozen") or case.get("frozen"))
                 proof, kind, reason = run_contract(
                     config, client, plan, case, current_snapshot, bundle, entry, cancelled,
                     gateway=_case_gateway(gateway)[1] if flexible else None,
-                    preview=inputs.get(entry, "") if entry else "", recipes=recipes)
+                    preview=inputs.get(entry, "") if entry else "", recipes=recipes,
+                    run_script=run_script if flexible and entry and not early and not (scripts or {}).get(
+                        "case:" + case_id) else None)
                 if original != book.digest(plan) or cancelled():
                     kind, reason = "interrupted", "验收中断或执行书变化"
                 if not kind and not proof.get("cleanup_failed"):
@@ -285,6 +320,9 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                                   current_snapshot, reason, profile=profile)
                 failure.update(contract_failure=True, failure_kind=kind, contract_evidence=proof,
                                cleanup_failed=bool(proof.get("cleanup_failed")), repair_stop=kind)
+                if "result" in early:
+                    failure["test_code"] = early["code"]
+                    failure["supplemental_status"] = early["result"]["status"]
                 return None, failure
 
             first_proof = None
@@ -300,8 +338,7 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                 elif independent:
                     code = None  # Execute only the approved actions and predicates.
                 else:
-                    # Diagnose a broken delivery before generating a supplemental
-                    # script against that delivery. A repair gets a fresh trial.
+                    # The verifier may submit its own test first. Neither channel replaces the other.
                     if case.get("contract", {}).get("mode") == "supplement":
                         first_proof, failure = observe()
                         if failure:
@@ -309,8 +346,8 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                                 scope.protect_counterexample("case:" + case_id, failure)
                             results.append(failure)
                             continue
-                    code = (scripts or {}).get("case:" + case_id) or _case_code(
-                        gateway, plan, case, criterion, inputs, entry=entry)
+                    code = early.get("code") or (scripts or {}).get("case:" + case_id) or _case_code(
+                        gateway, plan, case, criterion, inputs, entry=entry, proof=first_proof, cancelled=cancelled)
                     code = _importable_case(code)
                 if entry and not independent:
                     dom.validate_probe(code)
@@ -345,13 +382,13 @@ def verify_step_cases(config, client, gateway, *, files: dict[str, bytes],
                         return row
                 command = argv
                 if entry and proof and rules.prepared(proof):
-                    contract = case["contract"]
-                    target = contract["steps"][rules.preparation_index(contract, proof)]["target"]
-                    command = dom.command(entry, "interaction", scene=dict(
-                        subject=contract["subjects"][target], repeat=contract["repeat"]))
-                result = _run_isolated(config, client, case_id, profile, command,
-                                       {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
-                                       current_snapshot, cancelled, code=source)
+                    command = scenario_command(rules.preparation_index(case["contract"], proof))
+                if early.get("code") == source and "result" in early:
+                    result = early.pop("result")
+                else:
+                    result = _run_isolated(config, client, case_id, profile, command,
+                                           {**bundle, "_sa_independent_case.py": source.encode("utf-8")},
+                                           current_snapshot, cancelled, code=source)
                 if proof:
                     result["contract_evidence"] = proof
                     if result["status"] == "passed" and not book.verified_contract(plan, case, result, current_snapshot):

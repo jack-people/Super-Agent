@@ -184,13 +184,12 @@ def run_setup(page, details, action, loaded):
             loaded[path] = name
         if loaded[path] != name:
             raise ValueError("unexpected fixture object")
-        page.evaluate("""async ([key, method, args]) => {
+        return page.evaluate("""async ([key, method, args]) => {
             const owner = Object.getOwnPropertyDescriptor(window, key)?.value;
             const fn = owner && Object.getOwnPropertyDescriptor(owner, method)?.value;
             if (typeof fn !== 'function') throw Error("missing fixture API");
-            await Reflect.apply(fn, owner, args);
+            return await Reflect.apply(fn, owner, args);
         }""", [name, action["method"], action["args"]])
-        return
     if op == "press":
         start = len(details)
         page.keyboard.press(action["input"])
@@ -199,6 +198,9 @@ def run_setup(page, details, action, loaded):
             raise ValueError("missing setup key")
         return
     field = page.get_by_role(action["role"], name=action["name"], exact=True)
+    if op == "read":
+        return {"text": field.inner_text, "value": field.input_value, "visible": field.is_visible,
+                "count": field.count, "enabled": field.is_enabled, "checked": field.is_checked}[action["field"]]()
     field.wait_for(state="visible")
     address = element_address(field)
     start = len(details)
@@ -215,28 +217,85 @@ def run_setup(page, details, action, loaded):
         raise ValueError("unknown preparation")
 
 
+def live_setup(page, details, audit, request, loaded):
+    """Run the generator in an empty, offline browser context, never in the product or host."""
+    action = request["preparation"]
+    stop = action["index"]
+    target = request["subjects"].get(request["steps"][stop].get("target"))
+    start = request["first"]
+    evidence = audit["preparation"]
+    context = page.context.browser.new_context(offline=True, service_workers="block")
+    try:
+        context.route("**/*", lambda route: route.abort())
+        controller = context.new_page()
+        controller.evaluate("""([source, trial]) => {
+            const factory = (0, eval)('(' + source + '\\n)');
+            window.stream = factory(trial);
+        }""", [action["program"], request["trial"]])
+        result = None
+        for index in range(start, stop + 1):
+            while True:
+                part = controller.evaluate("async data => await window.stream.next(data)", result)
+                result = None
+                if part["done"]:
+                    if part.get("value") is not None:
+                        raise ValueError("only the host may decide the outcome")
+                    return
+                if part["value"] == "next":
+                    if index == stop:
+                        raise ValueError("finish the program before the protected target")
+                    break
+                item = part["value"]
+                if not isinstance(item, dict) or "before" in item:
+                    raise ValueError("yield an operation without before, or 'next'")
+                item["before"] = index + 1
+                validate_actions([item], start, stop, target, request["fixtures"])
+                value = run_setup(page, details, item, loaded)
+                evidence["actions"].append(item)
+                evidence["executed"] += 1
+                result = dict(value=value, time=page.evaluate("performance.now()"))
+            yield
+    finally:
+        context.close()
+
+
 def contract_trace(page, details, audit, values):
     """Execute approved operations without importing any generated test code."""
-    request = json.loads(sys.argv[3])
+    raw = sys.argv[3]
+    if raw == "@request":
+        raw = Path(".sa-contract-request.json").read_text(encoding="utf-8")
+    request = json.loads(raw)
     extended = isinstance(request, dict)
     steps = request["steps"] if extended else request
     subjects = request["subjects"] if extended else {}
     recipe = request["recipe"] if extended else {}
     action = request.get("preparation") if extended else None
-    setup, loaded = [], {}
+    setup, loaded, program = [], {}, None
     if action and action.get("source") == "verifier":
-        setup = action["actions"]
-        audit["preparation"] = dict(action, executed=0)
+        setup = action.get("actions", [])
+        audit["preparation"] = dict(action, actions=[], executed=0)
+        if "program" in action:
+            program = live_setup(page, details, audit, request, loaded)
     elif action:
         prepare_scene(page, details, audit, action, subjects[steps[action["index"]]["target"]])
     started = None
     for index, step in enumerate(steps):
+        if program is not None and request["first"] <= index <= action["index"]:
+            try:
+                next(program)
+            except StopIteration:
+                program = None
+                if not audit["preparation"]["executed"]:
+                    raise ObservationGap("empty program: yield an operation or use the default recipe")
+            except Exception as exc:
+                raise ObservationGap(f"program at step {index+1}: {type(exc).__name__}: {str(exc)[:110]}") from exc
         for item in setup:
             if item["before"] == index + 1:
                 try:
                     run_setup(page, details, item, loaded)
                 except Exception as exc:
                     raise ObservationGap(f"preparation {item['op']} failed at {index+1}: {type(exc).__name__}")
+                audit["preparation"]["actions"].append(item)
                 audit["preparation"]["executed"] += 1
         op = step["op"]
         field = contract_field(page, step["target"], subjects, recipe, audit, index) if "target" in step else None
@@ -396,7 +455,7 @@ def exercise(context, entry, mode):
         session.send("Runtime.enable")
         session.send("Runtime.addBinding", {"name": "recordInput", "executionContextName": "verifier"})
         def record(event):
-            if event["name"] == "recordInput" and len(events) < 500:
+            if event["name"] == "recordInput":
                 data = json.loads(event["payload"])
                 details.append(data)
                 events.append(data[0])
