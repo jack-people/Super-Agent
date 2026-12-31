@@ -1,8 +1,10 @@
 """A Verifier owns a complete test conversation. The host only transports tools and seals its report."""
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import re
 
 from .. import model_management as models
+from ..adapters.codex_cli import CodexClient
 from ..adapters.models import HttpJsonModelGateway
 from ..application import execution_book as book
 from ..config import post_approval_model
@@ -44,6 +46,19 @@ action in fix. Choose pass only when all targets are met. Choose revise for conf
 (mark them failed), blocked for unresolved issues. Diagnose and correct your own tests directly.
 If unable to continue, finish blocked, giving specific reasons. Do not grant final user approval.
 """ + TOOLS
+
+
+_EMPTY_TOOLS = re.compile(
+    r"工具(?:列表|清单)\s*(?:为|是)?空|未提供(?:任何)?(?:可用)?工具|没有(?:任何)?可用(?:的)?工具"
+    r"""|\btools\b["']?\s*[:=]\s*\[\s*\]|\bempty tool list\b|\btools?(?: list)? (?:is|are) empty\b"""
+    r"|\bno tools (?:(?:are|were) )?(?:available|provided)\b",
+    re.IGNORECASE,
+)
+_RUN_REMINDER = (
+    'can_run is true. The host accepts JSON operations independently of native tools. '
+    'Request the needed check with {"op":"run","python":"..."} or {"op":"run","argv":[...]}. '
+    'Use the returned observations before judging the result.'
+)
 
 
 @dataclass
@@ -140,6 +155,10 @@ def _recent(turns):
 def _conversation(gateway, tools, plan, brief, targets, history, log):
     drafts, turns = {}, []
     original = book.digest(plan)
+    codex = isinstance(gateway, CodexClient)
+    options = {"verification": True} if codex else {}
+    can_correct = codex and tools.authorized
+    prompt = PROMPT
     while True:
         tools.check()
         if book.digest(plan) != original:
@@ -147,7 +166,8 @@ def _conversation(gateway, tools, plan, brief, targets, history, log):
         payload = dict(brief, approved=plan, targets=targets, findings=drafts, note=log.get("note", ""),
                        evidence=_index(tools.records), history=_index(history), recent=_recent(turns))
         role = "verifier" if brief["scope"] == "FINAL" else "step_verifier"
-        raw = capture.invoke(role, gateway.complete_text, PROMPT, serial(payload), max_tokens=8000)
+        raw = capture.invoke(role, gateway.complete_text, prompt, serial(payload), max_tokens=8000, **options)
+        prompt = PROMPT
         tools.check()
         if book.digest(plan) != original:
             raise InterruptedError
@@ -158,10 +178,20 @@ def _conversation(gateway, tools, plan, brief, targets, history, log):
             op = action["op"]
             if op in ("report", "finish"):
                 updates = _findings(action.get("items", []), targets, tools.records)
-                drafts.update(updates)
-                log["items"] = list(drafts.values())
+                # Incomplete finishes may supply valid findings in several batches.
+                previous = drafts
+                drafts = {**drafts, **updates}
                 if op == "finish":
-                    return _finish(action, targets, drafts)
+                    decision, reason = _finish(action, targets, drafts)
+                    if can_correct and decision == "blocked" and _EMPTY_TOOLS.search(reason):
+                        # Discard the mistaken finish, preserving earlier drafts and evidence.
+                        drafts = previous
+                        can_correct = False
+                        log["empty_tools_retry"] = True
+                        prompt = PROMPT + "\n" + _RUN_REMINDER
+                        continue
+                    log["items"] = list(drafts.values())
+                    return decision, reason
                 result = {"saved": list(updates)}
             elif op == "note":
                 log["note"] = excerpt(action.get("text"), 4000)
@@ -172,6 +202,8 @@ def _conversation(gateway, tools, plan, brief, targets, history, log):
                     raise ValueError("unknown record")
                 result = page(serial(tools.records.get(key) or history[key]), action.get("offset", 0))
             elif op in ("read", "list", "run"):
+                if op == "run":
+                    can_correct = False
                 row = tools.perform(action)
                 result = dict(id=row["id"], observation=excerpt(serial(row["result"]), 14000))
             else:

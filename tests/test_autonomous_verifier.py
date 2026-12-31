@@ -1,9 +1,11 @@
 """Protocol, sandbox boundaries, provenance and the independent Verifier lifecycle."""
 from copy import deepcopy
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
+from super_agent.adapters.codex_cli import CodexClient
 from super_agent.application import execution_book as book
 from super_agent.application.recheck import _approved
 from super_agent.config import Config
@@ -41,6 +43,94 @@ class AutonomousVerifierTests(unittest.TestCase):
 
     def run_with(self, gateway, **options):
         return verifier.verify(self.config, self.client, gateway, **{**self.options, **options})
+
+    def test_codex_step_corrects_empty_tools_then_runs_and_returns_evidence(self):
+        blocked = finish(["TC01"], [], "blocked", "unverified")
+        blocked["reason"] = "本次请求的工具列表为空，无法执行测试。"
+        run = dict(op="run", python="print('observed from sandbox')")
+        replies = iter([blocked, run, finish(["TC01"], ["E1"])])
+        requests = []
+
+        def launch(args, **opts):
+            schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text(encoding="utf-8"))
+            prompt = opts["stdin"].read().decode()
+            instructions, body = prompt.rsplit("\n", 1)
+            request = json.loads(body)
+            requests.append((instructions, request, schema))
+            reply = dict(content=json.dumps(next(replies)))
+            events = [dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(reply))),
+                      dict(type="turn.completed", usage=dict(input_tokens=20, output_tokens=10))]
+            for event in events:
+                opts["stdout"].write((json.dumps(event) + "\n").encode())
+            return Mock(returncode=0, poll=lambda: 0)
+
+        observe = Mock()
+        gateway = CodexClient("test", max_tokens=8000, timeout=10, observe=observe)
+        with patch("super_agent.adapters.codex_cli.executable", return_value="codex"), \
+                patch("super_agent.adapters.codex_cli.Popen", side_effect=launch):
+            result = self.run_with(gateway, step=self.step)
+        self.assertEqual(result["status"], "step_passed", result["reason"])
+        self.assertFalse(result["approved"])
+        self.assertTrue(result["verifier"]["empty_tools_retry"])
+        self.assertEqual(len(self.client.commands_run), 1)
+        self.assertEqual(observe.call_count, 3)
+        self.assertEqual(len(requests), 3)
+        for instructions, request, schema in requests:
+            self.assertNotIn("Choose only tools", instructions)
+            self.assertIn('op="run"', instructions)
+            self.assertNotIn("tools", request)
+            self.assertEqual(schema["required"], ["content"])
+        systems = [request["messages"][0]["content"] for _, request, _ in requests]
+        self.assertEqual([verifier._RUN_REMINDER in text for text in systems], [False, True, False])
+        payload = json.loads(requests[-1][1]["messages"][1]["content"])
+        self.assertTrue(payload["can_run"])
+        self.assertEqual(payload["findings"], {})
+        self.assertIn("observed from sandbox", payload["recent"][0]["result"]["observation"])
+        self.assertEqual(result["checks"][0]["evidence"], ["E1"])
+
+    def test_codex_verification_rejects_native_calls_even_with_valid_content(self):
+        gateway = CodexClient("test", max_tokens=8000, timeout=10)
+        reply = dict(content=json.dumps(finish(self.ids, ["file:main.py"])),
+                     tool_calls=[dict(name="run", arguments="{}")])
+        with patch("super_agent.adapters.codex_cli.executable", return_value="codex"), \
+                patch("super_agent.adapters.codex_cli.Popen", return_value=Mock(returncode=0, poll=lambda: 0)), \
+                patch("super_agent.adapters.codex_cli._read_events", return_value=(reply, {})):
+            result = self.run_with(gateway)
+        self.assertEqual(result["decision"], "blocked")
+        self.assertEqual(result["verifier"]["error"], "ModelWorkerError")
+        self.assertFalse(self.client.created_sandboxes)
+
+    def test_codex_final_retries_only_once_and_preserves_block(self):
+        blocked = finish(self.ids, [], "blocked", "unverified")
+        blocked["reason"] = "The tool list is empty."
+        gateway = CodexClient("test", max_tokens=8000, timeout=10)
+        with patch.object(gateway, "complete_text", side_effect=[json.dumps(blocked)] * 2) as call:
+            result = self.run_with(gateway)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(result["reason"], blocked["reason"])
+        self.assertEqual(result["decision"], "blocked")
+        self.assertFalse(result["approved"])
+        self.assertFalse(self.client.created_sandboxes)
+
+    def test_no_correction_without_grants_after_execution_or_for_other_blocks(self):
+        blocked = finish(self.ids, [], "blocked", "unverified")
+        blocked["reason"] = '请求中 "tools": []'
+        for grants, actions in [
+            (["workspace.read"], [blocked]),
+            (GRANTS, [dict(blocked, reason="浏览器无法启动")]),
+            (GRANTS, [dict(op="run", argv=["missing-tool"]), blocked]),
+        ]:
+            with self.subTest(grants=grants, actions=actions):
+                gateway = CodexClient("test", max_tokens=8000, timeout=10)
+                with patch.object(gateway, "complete_text", side_effect=list(map(json.dumps, actions))) as call:
+                    result = self.run_with(gateway, permissions=grants)
+                self.assertEqual(call.call_count, len(actions))
+                self.assertEqual(result["reason"], actions[-1]["reason"])
+                self.assertNotIn("empty_tools_retry", result["verifier"])
+        other = scripted(blocked)
+        self.assertEqual(self.run_with(other)["reason"], blocked["reason"])
+        other.complete_text.assert_called_once()
+        self.assertNotIn("verification", other.complete_text.call_args.kwargs)
 
     def test_two_independent_setups_and_self_correction_in_one_session(self):
         first = dict(op="run", python="print('setup left, vacancy=0, score=4')")
