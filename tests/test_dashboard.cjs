@@ -249,6 +249,12 @@ function mountDashboard(initialAuthed, options = {}) {
   async function fetch(url, fetchOptions = {}) {
     if (options.requests) options.requests.push(url);
     if (url === '/api/dependencies') return result(options.dependencies);
+    if (url === '/api/settings/extensions' && options.extensions) return result(options.extensions);
+    if (url === '/api/settings/hooks' && options.extensions) {
+      const payload=JSON.parse(fetchOptions.body);
+      posts.push({url,payload});
+      return result(payload.action==='trial' ? {matched:true,action:'record',reason:'条件匹配'} : options.extensions.hooks);
+    }
     if (url === '/api/settings/skills' && options.skills) {
       if (fetchOptions.body) {
         const payload = JSON.parse(fetchOptions.body);
@@ -2529,6 +2535,34 @@ async function scenario(test, run) {
       }
     }
   });
+  await scenario('extension_directory_and_hook_trial', async () => {
+    const extensions={local:true,projects:{'':'未绑定项目'},errors:{},channels:[],
+      plugins:{items:[],directory:[]},skills:{items:[]},mcp:{enabled:false,items:[]},
+      apps:{items:[{id:'feishu',name:'飞书',description:'消息',features:[]}]},
+      hooks:{items:[],revision:'one',templates:{},events:{'ticket.status_changed':['blocked']}}};
+    const page=mountDashboard(true,{models:true,flows:{revision:'one',agents:[],flows:[]},extensions});
+    const get=id=>page.elements.get(id);
+    await page.settle();
+    await get('nav-settings').click();
+    await page.settle();
+    await get('tab-skills').click();
+    const tab = i=>get('ext-tabs').children[i].click();
+    assert.equal(get('ext-tabs').children.length,5);
+    await tab(1);
+    assert.ok(contains(get('ext-body'),'飞书'));
+    get('ext-search').value='none';
+    await get('ext-search').fire('input');
+    assert.ok(!contains(get('ext-body'),'飞书'));
+    await tab(4);
+    const button = label=>get('ext-body').querySelectorAll('.btn').find(b=>b.textContent===label);
+    await button('新建 Hook').click();
+    await button('试运行').click();
+    assert.equal(page.posts.at(-1).payload.action,'trial');
+    assert.match(get('ext-message').textContent,/条件匹配/);
+    await tab(1);
+    assert.equal(get('ext-search').value,'none');
+  });
+
   await scenario('skills_and_agent_trial', async () => {
     const legacy = {id:'reader',name:'分析',permission:'read',provider:'inherit',model:'',instructions:'梳理需求'};
     const flows = {revision:'one',agents:[legacy],flows:[]};

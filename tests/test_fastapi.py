@@ -309,7 +309,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         paths = {(method.upper(), path) for path, methods in spec["paths"].items() for method in methods}
         expected = set(re.findall(r"^\| (GET|POST) \| \x60([^\x60]+)\x60", ROUTES.read_text("utf-8"), re.M))
-        self.assertEqual(len(expected), 76)
+        self.assertEqual(len(expected), 81)
         self.assertEqual(paths, expected)
         self.assertNotIn(self.token, json.dumps(spec))
         with self.assertLogs("super_agent.web_api.asgi", level="INFO") as logs:

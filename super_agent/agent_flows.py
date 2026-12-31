@@ -114,7 +114,7 @@ def _validate(data):
             names.add(row["name"].casefold())
     agents = {row["id"]: row for row in data["agents"]}
     for role in agents.values():
-        if (set(role) - {"skills", "tools", "mcp", "output"} != {
+        if (set(role) - {"skills", "tools", "mcp", "plugins", "output"} != {
                 "id", "name", "permission", "instructions", "provider", "model"}
                 or role["permission"] not in ("read", "write", "review")
                 or not _valid(role["instructions"], 4000)
@@ -124,6 +124,9 @@ def _validate(data):
                                             or not models.library.valid_model(role["model"])))):
             raise UserError("请检查角色权限、职责（1–4000 字）和模型 ID。")
         _extras(role)
+        if "plugins" in role:
+            from .plugin_library import bindings
+            bindings(role)
     for flow in data["flows"]:
         if (set(flow) != {"id", "name", "nodes", "max_repairs"}
                 or type(flow["max_repairs"]) is not int or not 0 <= flow["max_repairs"] <= 2
@@ -177,7 +180,12 @@ def save(directory, config, data):
         ctx = models.ModelSession(directory, config)
         for agent in data["agents"]:
             if agent not in current["agents"]:
-                resolve_agent(ctx, agent, None, "", pin=False)
+                resolved = resolve_agent(ctx, agent, None, "", pin=False)
+                if resolved.get("inactive_plugins"):
+                    previous = next((r for r in current["agents"] if r["id"] == agent["id"]), {})
+                    if any(ref not in previous.get("plugins", []) for ref in agent["plugins"]
+                           if ref["id"] in resolved["inactive_plugins"]):
+                        raise UserError("请启用插件后再新增或修改绑定。")
         models._atomic_write(Path(directory) / "agent-flows.json",
                              _encode({key: data[key] for key in ("agents", "flows")}))
         return catalog(directory)
@@ -191,6 +199,10 @@ def available(config):
 def resolve_agent(ctx, agent, default, request, *, pin):
     node = dict(name=agent["name"], permission=agent["permission"], instructions=agent["instructions"],
                 choice=_choice(ctx, agent, default))
+    node["role_id"] = agent["id"]
+    if agent.get("plugins"):
+        from .plugin_library import resolve
+        agent, node["plugins"], node["inactive_plugins"] = resolve(ctx.directory, ctx.config, agent)
     for key in ("tools", "output"):
         if key in agent:
             node[key] = agent[key]
@@ -229,6 +241,8 @@ def check(ctx, flow, revision):
         prefix = f"第 {i} 步「{role['name']}」"
         try:
             node = resolve_agent(ctx, role, default, "", pin=False)
+            if node.get("inactive_plugins"):
+                warnings.append(prefix + " 已停用插件：" + "、".join(node["inactive_plugins"]))
             preload = 0
             for skill in node.get("skills", []):
                 digest = skill["version"]
@@ -292,6 +306,8 @@ def freeze(ctx, flow_id, default, request=""):
         summary = {k: node[k] for k in ("name", "permission", "choice") if k in node}
         if node.get("skills"):
             summary["skills"] = [{k: s[k] for k in ("name", "version", "mode")} for s in node["skills"]]
+        if node.get("plugins"):
+            summary["plugins"] = node["plugins"]
         public.append(summary)
     return dict(flow, version=version, nodes=public)
 

@@ -416,6 +416,12 @@ class Application:
         self.outbox.close()
         self.event_bus.close()
         self.workers.close()
+        if (self.budget_dir / "agent-hooks.sqlite").is_file():
+            from ..application import hooks
+            try:
+                hooks.flush()
+            except (RuntimeError, TimeoutError):
+                pass
         # An inactive executor can also own a warm environment after a mode switch.
         from ..runtime.verification_environment import VerificationEnvironments
         for executor in self._executors.values():

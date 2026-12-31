@@ -50,6 +50,21 @@ class Roles(unittest.TestCase):
         self.addCleanup(cleanup_temporary_directory, temp)
         self.state = Path(temp.name)
 
+    def test_closed_owner_stops_commit_even_if_server_still_reports_lock(self):
+        from contextlib import nullcontext
+        from super_agent.infrastructure.coordinator import Coordinator
+
+        owner = Coordinator.__new__(Coordinator)
+        owner.lost, owner.repo, owner.instance, owner.generation = False, "repo", "first", 1
+        owner.conn = Mock(closed=False)
+        pool, db = Mock(), Mock()
+        pool.transaction.return_value = nullcontext(db)
+        db.execute.return_value.fetchone.return_value = (1,)
+        with self.assertRaises(DatabaseUnavailable):
+            with owner.transaction(pool):
+                owner.conn.closed = True
+        self.assertTrue(owner.lost)
+
     def test_api_rejects_unprepared_local_storage_without_side_effects(self):
         for value in (None, "", "sqlite:///other"):
             with self.assertRaises(UserError):

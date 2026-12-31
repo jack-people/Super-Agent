@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import logging
 import threading
 import time
+from uuid import uuid4
 from typing import Any
 
 from .builtin.artifacts import archive, cached_execute
@@ -70,6 +71,18 @@ class ToolDispatcher:
                 ToolResult.failure(TIMEOUT, "task deadline exceeded"),
                 output_chars=0,
             )
+        hooks = context.extras.get("hooks")
+        if hooks:
+            uid = uuid4().hex
+            try:
+                denied = hooks.before(uid, name)
+            except Exception:
+                denied = True
+            if denied or context.remaining_seconds() <= 0 or context.is_cancelled():
+                return self._finish(context, name, started,
+                                    ToolResult.failure(PERMISSION_DENIED, "Hook 拦截或前置检查未完成。"),
+                                    output_chars=0)
+            remaining = context.remaining_seconds()
         timeout = min(float(tool.timeout_seconds), remaining)
         dispatch = capture.authorized(name, arguments, context.permissions)
         result, exc, timed_out = self._run_with_timeout(cached_execute, (context, tool, arguments), timeout)
@@ -91,6 +104,11 @@ class ToolDispatcher:
         if name != "read_artifact" and not result.artifact_id and self._output_size(result) > tool.max_output_chars:
             from .result import serialize_for_model
             result.artifact_id = archive(context, serialize_for_model(result), tool.required_permissions)
+        if hooks:
+            try:
+                hooks.after(uid, name, result)
+            except Exception:
+                self.logger.warning("PostToolUse observation unavailable")
         capture.returned(dispatch, result)
         bounded = bound_result(result, tool.max_output_chars)
         bounded.duration_ms = result.duration_ms

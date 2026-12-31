@@ -230,8 +230,12 @@ def _users(directory):
     from .agent_flows import catalog
     users = {}
     for role in catalog(directory)["agents"]:
-        for item in role.get("skills", []):
-            users.setdefault(item["id"], []).append(role["name"])
+        ids = {s["id"] for s in role.get("skills", [])}
+        for ref in role.get("plugins", []):
+            from .plugin_library import version as plugin_version
+            ids.update(s["id"] for s in plugin_version(directory, ref["version"])["skills"])
+        for key in ids:
+            users.setdefault(key, []).append(role["name"])
     return users
 
 

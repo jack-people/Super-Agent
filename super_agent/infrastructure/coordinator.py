@@ -107,12 +107,14 @@ class Coordinator:
     @contextmanager
     def transaction(self, pool):
         with pool.transaction(write=True) as db:
-            if self.lost:
+            if self.lost or self.conn.closed:
+                self.lost = True
                 raise DatabaseUnavailable("coordinator stopped")
             yield db
             # Serialize the commit with replacing the generation. Keep the shared
             # row lock only at the end, never across provider calls or long work.
-            if self.lost or not db.execute(
+            # The server may still show the advisory lock after a local disconnect.
+            if self.lost or self.conn.closed or not db.execute(
                     _CURRENT + " AND c.instance=? AND c.generation=? FOR SHARE OF c",
                     (self.repo, *LOCK, self.instance, self.generation)).fetchone():
                 self.lost = True

@@ -69,6 +69,7 @@ class Boundary:
             elif path != "/api/auth/session" and not request.state.authorized:
                 return error(401, "valid session or X-Super-Agent-Token required")
         elif (path in ("/api/settings/models", "/api/settings/agent-flows", "/api/settings/skills",
+                       "/api/settings/extensions", "/api/settings/hooks/history",
                        "/api/settings/advanced", "/api/fs/dirs",
                        "/api/route-traces", "/api/logs", "/api/receipts", "/api/dependencies")
               or path.startswith(("/api/receipts/", "/api/timeline/")) or path == "/api/timeline"

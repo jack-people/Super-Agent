@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
 import threading
 from typing import Any
@@ -139,6 +140,12 @@ class OutboxDispatcher:
             self.notify(event)
             if hasattr(self.store, "enqueue_outbound_delivery"):
                 self._enqueue_channel_records(event)
+            if not getattr(self.config, "cross_node_enabled", False):
+                try:
+                    from .hooks import observe
+                    observe(self.store, event, self.channel_map, self.policy)
+                except Exception:
+                    logging.getLogger(__name__).warning("Hook event observation unavailable")
             self.store.acknowledge_outbox(event["id"])
             delivered += 1
         self._pump_channel_deliveries()

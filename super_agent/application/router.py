@@ -854,6 +854,9 @@ class Router:
                     db, self.config, task_id=task_id, event_id=event_id, thread_id=thread_id, event=event,
                     text=task_text, stamp=stamp, project_id=effective_project_id, base_commit=base_commit,
                     work_id=work_id, requested=req_perms)
+                if not self.config.cross_node_enabled:
+                    from .hooks import pin
+                    pin(getattr(self.store, "model_settings_dir", None), task_id, effective_project_id)
                 verb = "reopened" if decision == "reopened" else "accepted"
                 self.store.log(db, task_id, f"Router {verb}: {reason}. Executor mode: {self.config.executor_mode}.")
                 topic = "ticket.reopened" if decision == "reopened" else "ticket.created"

@@ -46,6 +46,29 @@ def save_advanced(request: Request, response: Response, data: dict) -> dict:
     return _advanced(request, response, data)
 
 
+def _extensions(request, response, data=None):
+    from ..extension_catalog import handle
+    state = request.app.state
+    response.status_code, result = handle(
+        state.runtime, request.scope["path"].removeprefix("/api/settings/"),
+        local=request.state.loopback and request.state.authorized,
+        github=bool(state.access.webhook_secret), data=data, query=query(request))
+    return result
+
+
+@router.get("/settings/extensions")
+@router.get("/settings/hooks/history")
+def extensions(request: Request, response: Response) -> dict:
+    return _extensions(request, response)
+
+
+@router.post("/settings/plugins")
+@router.post("/settings/extensions/check")
+@router.post("/settings/hooks")
+def change_extensions(request: Request, response: Response, data: dict) -> dict:
+    return _extensions(request, response, data)
+
+
 @router.get("/settings/skills")
 def skills(request: Request) -> dict:
     return operations.skills(request.app.state.runtime)

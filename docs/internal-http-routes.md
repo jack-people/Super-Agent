@@ -118,6 +118,11 @@
 | GET | `/api/settings/advanced` | 已获访问权限且直连本机的普通控制台用户 | 无 | 200 功能管理配置目录、版本与生效范围，401 未登录，403 不可用 | 系统设置 |
 | POST | `/api/settings/advanced` | 同上 | revision、changes | 200 保存后目录，400 无效配置，409 并发冲突 | 系统设置 |
 | GET | `/api/settings/agent-flows` | 本机 | 无 | 200 [角色与顺序流程](agent-workflows.md)、版本及支持状态 | 网页 |
+| GET | `/api/settings/extensions` | 本机 | 无 | 200 五类扩展、允许的本地操作与分类错误 | 网页 |
+| POST | `/api/settings/extensions/check` | 已授权直连本机 | type、id | 200 本地配置检查，不启动进程或外发 | 网页 |
+| POST | `/api/settings/plugins` | 已授权直连本机 | action、manifest 或 id，写入带 revision | 200 预览或目录，409 冲突 | 网页 |
+| POST | `/api/settings/hooks` | 已授权直连本机 | action、rule 或 id，写入带 revision | 200 试运行或规则，409 冲突 | 网页 |
+| GET | `/api/settings/hooks/history` | 已授权直连本机 | 可选 id、before | 200 按项目过滤的最近 50 条触发记录 | 网页 |
 | GET | `/api/settings/skills` | 本机 | 无 | 200 技能目录、引用、版本和可选 MCP 工具 | 网页 |
 | POST | `/api/settings/skills` | 本机 | action 为 load、save、delete、rollback、import 或 export，写入附 revision | 200 目录或技能数据，400 输入无效，409 版本冲突 | 网页 |
 | POST | `/api/settings/agent-test` | 本机 | agent、prompt | 200 隔离调试结果和用量，400 配置或输入无效 | 网页 |

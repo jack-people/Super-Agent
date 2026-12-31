@@ -1098,6 +1098,56 @@ dialog::backdrop{background:#11131842}
 #flow-editor .tool-list input{width:16px;height:16px;margin:0;flex:none;accent-color:var(--accent)}
 #agent-result,#skill-message,#skill-files{overflow-wrap:anywhere;font-size:14px}
 #agent-result .pre{background:var(--surface-subtle);padding:12px;border-radius:10px;margin-top:10px}
+.ext-head,.ext-bar,.ext-actions,#ext-tabs{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ext-head,.ext-bar{justify-content:space-between;gap:16px;margin-bottom:20px}
+.ext-head h2{margin:0!important}
+.ext-head p{margin:6px 0 0!important}
+.ext-bar input{width:min(258px,100%)}
+#ext-tabs{gap:3px}
+#ext-tabs button{color:var(--muted);border:0;padding:8px 10px;background:transparent;font-size:15px;border-radius:9px}
+#ext-tabs button:hover,#ext-tabs [aria-pressed=true]{background:var(--surface-muted);color:var(--text)}
+#ext-tabs [aria-pressed=true]{font-weight:600}
+#ext-tabs small{display:inline;font-size:13px;margin-left:6px}
+.ext-row{display:flex;align-items:center;gap:16px;padding:18px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.ext-row .ext-open{display:flex;gap:14px;align-items:center;text-align:left;min-width:0;flex:1;background:none;color:inherit;border:0;padding:4px;font:inherit}
+.ext-open:hover strong{text-decoration:underline}
+#ext-body>.btn{margin:16px 8px 0 0}
+#ext-body>.ext-actions{margin:0 0 12px}
+#ext-body h3{color:var(--text);font-size:16px;font-weight:600;padding:0}
+#ext-body .ext-detail>.btn{justify-self:start}
+.ext-note{border-radius:10px;padding:12px 14px;background:var(--surface-subtle);line-height:1.65}
+.ext-chip[data-kind=apps]{color:light-dark(#2062b7,#8bc0ff);background:light-dark(#edf5ff,#1a304b)}
+.ext-chip[data-kind=plugins]{color:light-dark(#6651b6,#c7b6ff);background:light-dark(#f2effd,#31284d)}
+.ext-chip[data-kind=hooks]{color:light-dark(#14735f,#72d4b5);background:light-dark(#ebf8f4,#113b33)}
+.ext-chip[data-kind=mcp]{color:light-dark(#a4640b,#ebbd7b);background:light-dark(#fff5e7,#402d12)}
+.ext-copy{display:grid;gap:4px;flex:1;min-width:0;font-size:15px}
+.ext-chip{display:grid;place-items:center;background:var(--surface-subtle);border:1px solid var(--line);border-radius:12px;width:44px;height:44px;flex:none;font-weight:650;color:var(--text-secondary)}
+.ext-chip svg{width:24px;height:24px}
+.ext-switch{width:42px;height:24px;background:var(--line-strong);border:0;border-radius:99px;position:relative;flex:none}
+.ext-switch:before{content:"";position:absolute;top:3px;left:3px;background:white;width:18px;height:18px;border-radius:50%;box-shadow:0 1px 3px #0002}
+.ext-switch[aria-checked=true]{background:#1682ef}
+.ext-switch[aria-checked=true]:before{left:21px}
+.ext-detail{padding:20px;border:1px solid var(--line);border-radius:16px;display:grid;gap:16px;overflow-wrap:anywhere}
+.ext-detail h3,.ext-detail p{margin:0!important}
+.ext-detail label{display:grid;gap:7px;font-size:14px}
+.ext-detail :is(input,select){width:100%}
+.ext-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));gap:16px}
+.ext-menu{position:relative}
+.ext-menu>div{position:absolute;top:calc(100% + 6px);right:0;box-shadow:0 8px 24px #0002;background:var(--surface);padding:6px;border-radius:12px;z-index:3;border:1px solid var(--line);min-width:186px}
+.ext-menu>div button{width:100%;border:0;text-align:left;display:block}
+#ext-message:empty{display:none}
+#ext-message{margin:8px 0;overflow-wrap:anywhere}
+@media(max-width:620px){
+  .ext-row{gap:8px;flex-wrap:wrap}
+  .ext-row .ext-open{flex-basis:65%;gap:8px}
+  .ext-row>small{width:100%;order:3;padding-left:56px}
+  .ext-menu>div{right:auto;left:-82px}
+  .ext-actions{max-width:100%}
+  #ext-body .ext-actions>*{min-width:0;max-width:100%}
+  .ext-bar input{width:100%}
+  .ext-detail{padding:12px}
+  #ext-tabs button{font-size:14px;padding:6px}
+}
 #skill-library,#skill-editor{padding:0;border:0;min-width:0;margin:0;font-size:14px}
 #skill-editor label{display:grid;gap:7px}
 #skill-search{flex:3;min-width:130px}
@@ -1326,7 +1376,7 @@ dialog::backdrop{background:#11131842}
       <button id="tab-tokens" aria-pressed="false" aria-controls="token-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 10h18M7 15h3"/></svg>Token 与用量</button>
       <button id="tab-models" aria-pressed="false" aria-controls="model-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>模型管理</button>
       <button id="tab-flow" aria-pressed="false" aria-controls="flow-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="6" rx="2"/><rect x="14" y="15" width="7" height="6" rx="2"/><path d="M7 9v6q0 3 3 3h4"/></svg>Agent 与工作流</button>
-      <button id="tab-skills" aria-pressed="false" aria-controls="skills-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 4v16M13 5l5-1 3 15-5 1zM4 8h4"/></svg>技能仓库</button>
+      <button id="tab-skills" aria-pressed="false" aria-controls="skills-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 4v16M13 5l5-1 3 15-5 1zM4 8h4"/></svg>插件</button>
       <button id="tab-activity" aria-pressed="false" aria-controls="activity-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行概览</button>
       <button id="tab-advanced" aria-pressed="false" aria-controls="advanced-pane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h10m4 0h2M9 5h4v4H9zM14 15h4v4h-4z"/></svg>功能管理</button>
       <span id="settings-no-match" hidden>没有匹配的页面</span>
@@ -1415,9 +1465,26 @@ dialog::backdrop{background:#11131842}
     <div class="review-bar"><span id="config-error" class="err" role="alert"></span><button class="btn primary" id="config-save">确认保存</button></div>
   </dialog>
   <div class="dialog-body" id="skills-pane" hidden>
-    <h2>技能仓库</h2>
-    <p>选择目标角色，再从下方添加技能。保存角色后对新任务生效。</p>
+    <div class="ext-head">
+      <div><h2>插件</h2><p>管理插件、应用、MCP、技能和 Hooks</p></div>
+      <div class="ext-actions">
+        <button class="btn" id="ext-browse">浏览目录</button>
+        <div class="ext-menu">
+          <button class="btn primary" id="ext-add" aria-expanded="false" aria-controls="ext-menu">添加 ⌄</button>
+          <div id="ext-menu" hidden></div>
+        </div>
+      </div>
+    </div>
+    <div class="ext-bar">
+      <div id="ext-tabs" role="group" aria-label="扩展分类"></div>
+      <input id="ext-search" type="search" aria-label="搜索扩展" placeholder="搜索插件">
+    </div>
+    <div id="ext-message" role="status"></div>
+    <div id="ext-body"></div>
+    <input id="ext-file" type="file" accept=".json" hidden>
+    <div id="ext-skills" hidden>
     <button class="btn" id="skill-back" hidden>← 返回角色配置</button>
+    <p>选择目标角色，再从下方添加技能。保存角色后对新任务生效。</p>
     <p id="skill-message" role="status"></p>
     <fieldset id="skill-library">
       <div class="flow-toolbar">
@@ -1451,6 +1518,7 @@ dialog::backdrop{background:#11131842}
         <button class="btn danger" id="skill-delete">删除</button>
       </div>
     </fieldset>
+    </div>
   </div>
   <div class="dialog-body" id="flow-pane" hidden>
     <h2>Agent 与工作流</h2>
@@ -1472,11 +1540,13 @@ dialog::backdrop{background:#11131842}
         <label>使用模型<select id="agent-source"></select></label>
         <label>角色指令<textarea id="agent-instructions" maxlength="4000" placeholder="说明工作范围、应交给下一步的内容和注意事项。请勿填写密钥。"></textarea></label>
         <h3>技能</h3>
+        <div id="agent-plugins"></div>
         <div id="agent-skills"></div>
         <div class="flow-controls">
           <select id="agent-skill-add" aria-label="添加技能"></select>
           <button class="btn" id="agent-create-skill">新建技能</button>
           <button class="btn" id="agent-library">技能仓库</button>
+          <button class="btn" id="agent-plugin-library">管理插件</button>
         </div>
         <small id="agent-skill-tip"></small>
         <label>操作权限<select id="agent-permission"><option value="read">只读 · 分析与建议</option><option value="write">编辑 · 读取、创建和修改文件</option><option value="review">评审 · 只读，可要求返修</option></select></label>
@@ -1488,6 +1558,7 @@ dialog::backdrop{background:#11131842}
           <p>未单独限制时，沿用角色权限内的工具。实际可用范围还受任务授权限制。</p>
           <button class="btn" id="agent-tools-reset">跟随角色权限</button>
           <h3>只读 MCP 工具</h3>
+          <button class="btn" id="agent-mcp-library">管理 MCP</button>
           <div class="tool-list" id="agent-mcp"></div>
           <p>仅可选择管理员允许的工具。启用独立执行评审时，工作流禁用 MCP。</p>
           <label>输出要求<textarea id="agent-output" maxlength="2000" placeholder="例如，按严重程度列出问题、依据和建议。评审角色仍须遵守系统判定格式。"></textarea></label>
@@ -2324,6 +2395,460 @@ dialog::backdrop{background:#11131842}
   let libraryBusy = false, editorVersion = 0;
   const providerNames = {deepseek:'DeepSeek', codex:'Codex', inherit:'跟随执行模型'};
   const providerDrafts = new Map();
+  // The extension directory only projects existing settings. Changes use each owner's revision.
+  const extLabels = {plugins:'插件',apps:'应用',mcp:'MCP',skills:'技能',hooks:'Hooks'};
+  const extTerms = {}, extPath = '/api/settings/';
+  const extBody = $('ext-body');
+  let extData = null, extKind = 'plugins', extBusy = false, extDirty = false, extSeq = 0;
+  const eventLabels = {PreToolUse:'工具调用前',PostToolUse:'工具调用后',
+    'ticket.status_changed':'任务状态变化','thread.clarification_needed':'需要澄清'};
+  const actionLabels = {record:'记录摘要',alert:'控制台提醒',deny:'拒绝调用',feishu:'飞书群通知',webhook:'通用 Webhook'};
+  const hookLabels = {success:'成功',failure:'失败（含超时）',timeout:'超时',failed:'失败',blocked:'受阻',ready_for_review:'待验收'};
+  function extNote(message='', fail=false) {
+    $('ext-message').textContent = message;
+    $('ext-message').className = fail ? 'err' : '';
+  }
+  function extAllowed() {
+    return !extBusy && !skillBusy && (!extDirty || window.confirm('放弃尚未保存的扩展编辑？'));
+  }
+  function extMenu(show=false) {
+    $('ext-menu').hidden = !show;
+    $('ext-add').setAttribute('aria-expanded',String(show));
+  }
+  function extTabs() {
+    $('ext-tabs').replaceChildren(...Object.entries(extLabels).map(([key,label]) => {
+      const b = reviewButton(label,() => extSwitch(key));
+      const count = key === 'skills' && skillData ? skillData.skills.length : extData?.[key]?.items?.length;
+      b.append(node('small',count ?? '–'));
+      b.setAttribute('aria-pressed',String(extKind === key));
+      return b;
+    }));
+  }
+  function extPage(kind) {
+    extDirty = false;
+    extKind = kind;
+    extMenu();
+    extNote();
+    extTabs();
+    extBody.replaceChildren();
+    $('ext-skills').hidden = kind !== 'skills';
+    $('ext-search').hidden = kind === 'skills';
+    $('ext-search').value = extTerms[kind] || '';
+    $('ext-search').placeholder = '搜索' + extLabels[kind];
+    $('skills-pane').scrollTop = 0;
+  }
+  async function extSwitch(kind, refresh=false) {
+    if (!extAllowed()) return false;
+    if (kind !== 'skills' && skillEdit) {
+      if (skillDirty && !window.confirm('放弃技能修改？')) return false;
+      closeSkill();
+    }
+    const seq = ++extSeq;
+    extPage(kind);
+    if (kind === 'skills') {
+      skillTargets();
+      $('skill-back').hidden = flowKind !== 'agents' || !flowEdit;
+      await loadSkills();
+      if (seq !== extSeq) return false;
+    }
+    if (refresh || !extData) {
+      if (kind !== 'skills') extNote('正在读取扩展…');
+      try {
+        const data = await api(extPath+'extensions');
+        if (seq !== extSeq || !isAuthed()) return false;
+        if (!data?.plugins?.items) throw new Error('目录暂时不可用。');
+        extData = data;
+        extNote();
+        extTabs();
+        drawAgentOptions();
+      } catch (err) {
+        if (seq === extSeq && kind !== 'skills') {
+          extNote(err.message,true);
+          extBody.replaceChildren(reviewButton('重新加载',() => extSwitch(kind,true)));
+        }
+        return kind === 'skills';
+      }
+    }
+    extList();
+    return true;
+  }
+  function extActions(...buttons) {
+    const el = node('div',undefined,'ext-actions');
+    el.append(...buttons);
+    return el;
+  }
+  function extDetail(title, back=() => extSwitch(extKind)) {
+    extMenu();
+    extNote();
+    $('ext-search').hidden = true;
+    $('ext-skills').hidden = true;
+    const box = node('section',undefined,'ext-detail');
+    const top = extActions(reviewButton('‹ 返回',back),node('h3',title));
+    box.append(top);
+    extBody.replaceChildren(box);
+    $('skills-pane').scrollTop = 0;
+    return box;
+  }
+  function extSelect(box,title,choices,value) {
+    const field = node('label',title);
+    const select = node('select');
+    select.append(...choices.map(([v,t]) => flowOption(v,t)));
+    if (value !== undefined) select.value = value;
+    field.append(select);
+    box.append(field);
+    return select;
+  }
+  async function extRun(fn) {
+    if (extBusy) return;
+    extBusy = true;
+    extBody.inert = true;
+    extNote('正在处理…');
+    try { await fn(); }
+    catch (e) { extNote(e.message,true); }
+    finally { extBusy = extBody.inert = false; }
+  }
+  function extSave(kind,body,success) {
+    return extRun(async () => {
+      extData[kind] = await api(extPath+kind,{...body,revision:extData[kind].revision});
+      extPage(kind);
+      extList();
+      drawAgentOptions();
+      extNote(success || '已保存');
+    });
+  }
+  function extToggle(item) {
+    if (!extData.local) return;
+    const enable = !item.enabled;
+    if (!window.confirm((enable ? '启用' : '停用')+'「'+item.name+'」？'+
+        (extKind === 'plugins' ? '已绑定角色将在新任务中使用此设置。' :
+        eventLabels[item.event]+' · '+actionLabels[item.action]+' · '+extData.projects[item.project]+'。已锁定的前置限制继续有效。'))) return;
+    return extSave(extKind,{action:enable?'enable':'disable',id:item.id},enable?'已启用':'已停用');
+  }
+  function extRow(box,kind,item,description,status,open,toggle=false) {
+    const row = node('div',undefined,'ext-row');
+    const button = reviewButton('',open);
+    button.className = 'ext-open';
+    const copy = node('span',undefined,'ext-copy');
+    copy.append(node('strong',item.name),node('small',description));
+    const glyph = node('span',undefined,'ext-chip');
+    glyph.setAttribute('data-kind',kind);
+    const icons = {plugins:'M4 5h5a3 3 0 1 1 6 0h4v5a3 3 0 1 0 0 6v4h-5a3 3 0 1 0-6 0H4v-4a3 3 0 1 0 0-6Z',
+      apps:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+      mcp:'M8 6l-6 6 6 6m8-12 6 6-6 6M14 3l-4 18',
+      hooks:'M5 4v10a6 6 0 0 0 12 0V5m-4 4 4-4 4 4M3 4a2 2 0 1 0 4 0 2 2 0 1 0-4 0'};
+    if (document.createElementNS) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+      svg.setAttribute('viewBox','0 0 24 24');
+      const path = document.createElementNS('http://www.w3.org/2000/svg','path');
+      for (const [k,v] of Object.entries({d:icons[kind],fill:'none',stroke:'currentColor','stroke-width':'1.7','stroke-linejoin':'round','stroke-linecap':'round'})) path.setAttribute(k,v);
+      svg.append(path); glyph.append(svg);
+    }
+    button.append(glyph,copy);
+    row.append(button);
+    if (status) row.append(node('small',status));
+    if (toggle && extData.local) {
+      const sw = reviewButton('',() => extToggle(item));
+      sw.className = 'ext-switch';
+      sw.setAttribute('role','switch');
+      sw.setAttribute('aria-checked',String(item.enabled));
+      sw.setAttribute('aria-label',item.name);
+      row.append(sw);
+    }
+    const more = reviewButton('›',open);
+    more.setAttribute('aria-label','查看'+item.name);
+    row.append(more);
+    box.append(row);
+  }
+  function extList() {
+    if (extKind === 'skills' || !extData) return;
+    const kind = extKind, group = extData[kind];
+    const term = (extTerms[kind] || '').trim().toLowerCase();
+    extBody.replaceChildren();
+    const rows = group.items.filter(x => [x.id,x.name,x.description,x.source,eventLabels[x.event],x.tool,
+      ...(x.tools||[]).map(t=>t.name),...(x.used_by||[])].join(' ').toLowerCase().includes(term));
+    if (extData.errors[kind]) extNote(extData.errors[kind],true);
+    if (kind === 'mcp') extBody.append(extActions(node('small','MCP 总开关 · '+(group.enabled?'开启':'关闭')+(group.pending?' · 待重启':'')),
+      reviewButton('配置',() => extConfig('mcp_enabled')),reviewButton('登记说明',extMcpHelp)));
+    if (kind === 'hooks') {
+      extBody.append(extActions(reviewButton('新建 Hook',() => extHook()),reviewButton('触发记录',()=>extHistory())));
+      if (!Object.keys(extData.projects).length) extNote('请使用已授权的本机控制台。多用户环境需指定身份且拥有可用项目。');
+      const recent = group.items.filter(h=>h.last?.outcome==='控制台提醒').sort((a,b)=>b.last.stamp.localeCompare(a.last.stamp));
+      if (recent.length) extBody.append(node('p','最近提醒 · '+recent[0].name+' · '+date(recent[0].last.stamp),'ext-note'));
+    }
+    if (term) extBody.append(node('small','匹配 '+rows.length+' 项'));
+    for (const item of rows) {
+      if (kind === 'plugins') extRow(extBody,kind,item,item.description,item.missing.length?'缺少依赖':item.version,()=>extPlugin(item),true);
+      if (kind === 'apps') {
+        const enabled = item.features.filter(f=>!f.status.startsWith('未开启'));
+        const status = item.features.some(f=>f.status.includes('待重启'))?'待重启':
+          enabled.some(f=>f.status.includes('异常'))?'投递异常':
+          enabled.some(f=>f.status.startsWith('缺少'))?'缺少配置':enabled.length?'已配置 '+enabled.length+' 项':'未配置';
+        extRow(extBody,kind,item,item.description,status,()=>extConnection(kind,item));
+      }
+      if (kind === 'mcp') extRow(extBody,kind,item,item.description,item.reason||'已登记',()=>extConnection(kind,item));
+      if (kind === 'hooks') extRow(extBody,kind,item,[eventLabels[item.event],actionLabels[item.action],extData.projects[item.project],
+        item.role, item.tool, hookLabels[item.status], item.plugin && '来自 '+item.plugin,
+        item.last && date(item.last.stamp)+' '+item.last.outcome].filter(Boolean).join(' · '),
+        item.active?'已启用':item.enabled?'插件不可用':'已停用',()=>extHook(item),true);
+    }
+    if (!rows.length && !extData.errors[kind]) {
+      extBody.append(node('p',term?'没有匹配项，试试其他关键词。':'尚未添加'+extLabels[kind]+'。'));
+      if (!term && kind === 'plugins') {
+        extBody.append(node('h3','推荐插件'));
+        extRecommended(extBody);
+        extBody.append(reviewButton('查看已有技能',()=>extSwitch('skills')));
+      }
+    }
+    extBody.append(reviewButton('刷新',()=>extSwitch(kind,true)));
+  }
+  function extRecommended(box) {
+    for (const item of extData.plugins.directory || []) {
+      const installed = extData.plugins.items.find(i=>i.id===item.id);
+      extRow(box,'plugins',item,item.description,installed?'已安装':'查看并安装',()=>installed?extPlugin(installed):extPreview(item));
+    }
+  }
+  function extConfig(key) {
+    $('config-group').value = $('config-filter').value = '';
+    $('config-find').value = key;
+    settingsTab('advanced');
+    renderConfig();
+  }
+  function extMcpHelp() {
+    const box = extDetail('登记 MCP 服务');
+    box.append(node('p','仅支持可信的本地 stdio 服务。程序以宿主机用户身份运行。请管理员通过运维流程登记绝对路径、允许工具、参数结构及最小权限，配置依赖后重启服务。'),
+      node('small','服务定义受保护。此处不接收命令、凭据或网址。'),
+      extActions(reviewButton('查看 MCP 设置',()=>extConfig('mcp_enabled')),reviewButton('刷新已登记服务',()=>extSwitch('mcp',true))));
+  }
+  function extRoles(box) {
+    const current = flowKind === 'agents' && flowEdit;
+    const roles = (flowData?.agents || []).filter(a=>a.id!==current?.id && !flowReturn);
+    if (current) roles.unshift(current);
+    return extSelect(box,'目标角色',[['','请选择角色'],...roles.map(a=>[a.id,a.name])],current?.id || '');
+  }
+  function extAttach(id,item,plugin) {
+    const current = flowKind === 'agents' && flowEdit?.id === id;
+    const role = current ? flowEdit : flowData?.agents.find(a=>a.id===id);
+    if (!role || flowBusy || (!current && (flowDirty || flowReturn))) return extNote('请选择角色并先保存其他草稿。',true);
+    if (!plugin && role.mcp?.includes(item.id)) return extNote('该角色已选择此工具。');
+    const overlap = plugin ? item.skills.filter(s=>role.skills?.some(m=>m.id===s.id)).map(s=>s.id) : [];
+    const changes = plugin ? [item.skills.map(s=>s.id).join('、'),...item.mcp_tools].filter(Boolean).join('、') : item.permissions.join('、');
+    if (!window.confirm('将「'+item.name+'」加入 '+role.name+' 的草稿？\n'+changes+(overlap.length?'\n保留已有挂载：'+overlap.join('、'):''))) return;
+    if (!current) {flowKind='agents'; editFlow(role);}
+    if (plugin) flowEdit.plugins = [...(flowEdit.plugins||[]).filter(p=>p.id!==item.id),item.binding];
+    else (flowEdit.mcp ||= []).push(item.id);
+    flowDirty = true;
+    settingsTab('flow');
+    drawAgentOptions();
+    flowMessage('已更新角色草稿，保存角色后对新任务生效。');
+  }
+  function extConnection(kind,item) {
+    const box = extDetail(item.name);
+    box.append(node('p',item.description));
+    if (kind === 'apps') {
+      for (const f of item.features) {
+        const row=extActions(node('strong',f.name),node('small',f.status));
+        if (f.key && extData.local) row.append(reviewButton('去配置',()=>extConfig(f.key)));
+        box.append(row,node('small',f.hint));
+      }
+    } else {
+      if (item.reason) box.append(node('p',item.reason));
+      const role = extRoles(box);
+      for (const tool of item.tools) {
+        const add = reviewButton('添加到角色',()=>extAttach(role.value,tool,false));
+        add.disabled = !!tool.reason;
+        box.append(extActions(node('strong',tool.name),node('small',tool.reason||'可选'),add),
+          node('small',tool.permissions.join(' · ')+'　使用角色：'+(tool.used_by.join('、')||'无')));
+      }
+    }
+    if (extData.local) box.append(reviewButton('检查配置',()=>extRun(async()=>{
+      const result = await api(extPath+'extensions/check',{type:kind,id:item.id});
+      Object.assign(item,result);
+      extConnection(kind,item);
+      extNote('已完成本地检查，未连接外部服务。');
+    })));
+  }
+  function extSummary(box,item) {
+    box.append(node('p',item.description),node('small',item.id+' · '+item.version),
+      node('span','技能　'+(item.skills.map(s=>s.id+' ('+s.mode+')').join('、')||'无')),
+      node('span','MCP　'+(item.mcp_tools.join('、')||'无')),
+      node('span','所需权限　'+(item.permissions?.join('、')||'无额外权限')),
+      node('span','Hooks　'+(item.hooks.map(t=>t.template_id).join('、')||'无')));
+    if (item.missing.length) box.append(node('small','依赖不可用：'+item.missing.join('、')));
+    for (const app of item.related_apps) box.append(reviewButton('查看关联应用 · '+app,async()=>{
+      if (await extSwitch('apps')) {
+        const match=extData.apps.items.find(a=>a.id===app);
+        if (match) extConnection('apps',match);
+      }
+    }));
+  }
+  function extPreview(manifest) {
+    return extRun(async()=>{
+      const item = await api(extPath+'plugins',{action:'preview',manifest});
+      const old = extData.plugins.items.find(p=>p.id===item.id);
+      const box = extDetail((old?'升级预览 · ':'安装预览 · ')+item.name);
+      extSummary(box,item);
+      if (old) {
+        box.append(node('small','当前 '+old.version+' · 已绑定：'+(old.used_by.join('、')||'无')+'。升级不自动迁移已有角色。'));
+        const fields = p => new Set([...p.skills.map(s=>'技能 '+s.id+' ('+s.mode+')'),
+          ...p.mcp_tools.map(k=>'MCP '+k), ...p.related_apps.map(k=>'应用 '+k),
+          ...p.hooks.map(h=>'Hook '+h.template_id), ...(p.permissions||[]).map(k=>'权限 '+k)]);
+        const previous=fields(old), next=fields(item);
+        const diff=(a,b)=>[...a].filter(k=>!b.has(k)).join('、')||'无';
+        box.append(node('span','新增　'+diff(next,previous)),node('span','移除　'+diff(previous,next)));
+      }
+      box.append(node('small','安装不会授予工具权限或启用 Hook。请先核对来源及内容。'),
+        reviewButton(old?'确认升级':'安装插件',()=>extSave('plugins',{action:old?'upgrade':'install',manifest},old?'版本已添加，重新分配后生效。':'安装完成，请启用后分配角色。'),'primary'));
+      extNote();
+    });
+  }
+  function extVersions(box,item,kind) {
+    const versions = kind === 'plugins' ? Object.entries(item.versions) : item.versions.map(v=>[v,v.slice(0,10)]);
+    if (versions.length < 2) return;
+    const target = extSelect(box,'历史版本',versions,kind==='plugins'?item.binding.version:item.version);
+    box.append(reviewButton('恢复此版本',()=>{
+      if (window.confirm('确认恢复所选版本？')) return extSave(kind,{action:'rollback',id:item.id,version:target.value});
+    }));
+  }
+  function extPlugin(item) {
+    const box = extDetail(item.name+' · '+item.source);
+    extSummary(box,item);
+    box.append(node('small','已绑定角色：'+(item.used_by.join('、')||'无')));
+    if (item.enabled && !item.missing.length) {
+      const role = extRoles(box);
+      box.append(reviewButton('添加或更新到角色',()=>extAttach(role.value,item,true),'primary'));
+    }
+    if (!extData.local) return;
+    for (const hook of item.enabled ? item.hooks : []) {
+      const template = extData.hooks.templates?.[hook.template_id];
+      if (template) box.append(reviewButton('创建 Hook · '+template.name,async()=>{
+        if (await extSwitch('hooks')) extHook({...template,plugin:item.id});
+      }));
+    }
+    extVersions(box,item,'plugins');
+    const uninstall = reviewButton('卸载',()=>{
+      if (window.confirm('卸载「'+item.name+'」？保留共享技能和历史记录。')) return extSave('plugins',{action:'uninstall',id:item.id});
+    },'danger');
+    uninstall.disabled = !!item.used_by.length;
+    box.append(extActions(reviewButton(item.enabled?'停用':'启用',()=>extToggle(item)),
+      reviewButton('导入新版本',()=>$('ext-file').click()),uninstall));
+  }
+  function extHook(item={}) {
+    if (!Object.keys(extData.projects).length || !extData.hooks.events) return extNote('请使用指定身份的本机控制台。',true);
+    const box = extDetail(item.id?'编辑 Hook':'新建 Hook');
+    const grid = node('div',undefined,'ext-grid');
+    box.append(grid);
+    const label = node('label','规则名称'), name = node('input');
+    name.maxLength = 48; name.value = item.name||''; name.placeholder='例如，任务受阻提醒';
+    label.append(name); grid.append(label);
+    const project = extSelect(grid,'作用项目',Object.entries(extData.projects),
+      item.project ?? (Object.hasOwn(extData.projects,state.projectId) ? state.projectId : Object.keys(extData.projects)[0]));
+    project.disabled = !!item.id;
+    const event = extSelect(grid,'触发事件',Object.entries(eventLabels),item.event||'ticket.status_changed');
+    const role = extSelect(grid,'工作流角色',[['','全部适用角色'],...(flowData?.agents||[]).map(a=>[a.id,a.name])],item.role||'');
+    const toolLabel = node('label','工具标识（留空匹配全部）'), tool = node('input');
+    tool.placeholder='例如 read_file'; tool.value=item.tool||''; toolLabel.append(tool); grid.append(toolLabel);
+    const status = extSelect(grid,'条件',[]), action = extSelect(grid,'动作',[]);
+    function update() {
+      const ev = event.value, useTool = ev.endsWith('ToolUse');
+      toolLabel.hidden = role.disabled = !useTool;
+      const statuses = extData.hooks.events[ev];
+      status.replaceChildren(...statuses.map(k=>flowOption(k,hookLabels[k]||'全部')));
+      status.value = ev===item.event && statuses.includes(item.status)?item.status:statuses[0];
+      const allowed = ev==='PreToolUse'?['record','deny']:['record','alert',...(useTool?[]:extData.channels)];
+      action.replaceChildren(...allowed.map(k=>flowOption(k,actionLabels[k])));
+      action.value=allowed.includes(item.action)?item.action:allowed[0];
+    }
+    event.addEventListener('change',update);update();
+    if (item.plugin) {
+      box.append(node('small','来源插件：'+item.plugin+'。仅在使用此插件的指定角色执行时触发。'));
+      event.disabled = action.disabled = status.disabled = tool.disabled = true;
+    }
+    grid.addEventListener('input',()=>{extDirty=true;});
+    const rule = () => ({name:name.value.trim(),project:project.value,event:event.value,
+      role:role.disabled?'':role.value,tool:role.disabled?'':tool.value.trim(),status:status.value,action:action.value,plugin:item.plugin||''});
+    box.append(node('small','保存后默认停用。试运行只模拟匹配，不调用工具或外发。飞书与 Webhook 复用已有通知，控制台提醒可在触发记录查看。'));
+    const simulate = node('details');
+    simulate.append(node('summary','自定义模拟条件'));
+    const sample = node('div',undefined,'ext-grid');
+    simulate.append(sample);box.append(simulate);
+    const sampleTool = node('input');
+    sampleTool.placeholder='工具名（留空跟随规则）';
+    sampleTool.setAttribute('aria-label','模拟工具名');
+    sample.append(sampleTool);
+    const sampleStatus=extSelect(sample,'模拟结果',[['','跟随规则'],...Object.entries(hookLabels)]);
+    const actions = extActions(reviewButton('试运行',()=>extRun(async()=>{
+      const probe = {};
+      if (sampleTool.value.trim()) probe.tool=sampleTool.value.trim();
+      if (sampleStatus.value) probe.status=sampleStatus.value;
+      const r = await api(extPath+'hooks',{action:'trial',rule:rule(),sample:probe});
+      extNote(r.reason+(r.matched?'，预计动作：'+actionLabels[r.action]:'')+'。未执行实际动作。');
+    })),reviewButton('保存规则',()=>extSave('hooks',{action:'save',id:item.id||'',rule:rule()},'已保存，请核对范围后启用。'),'primary'));
+    box.append(actions);
+    if (item.id) {
+      actions.append(reviewButton('复制',()=>{if (extAllowed()){extDirty=false;extHook({...rule(),name:name.value+' 副本'});}}),
+        reviewButton('触发记录',()=>{if (extAllowed()){extDirty=false;extHistory(item.id);}}),
+        reviewButton('删除',()=>{if (window.confirm('删除此规则？已锁定的前置限制将继续生效。')) return extSave('hooks',{action:'delete',id:item.id});},'danger'));
+      extVersions(box,item,'hooks');
+    }
+  }
+  function extHistory(id='',before='') {
+    return extRun(async()=>{
+      const data = await api(extPath+'hooks/history?id='+encodeURIComponent(id)+(before?'&before='+before:''));
+      const box = extDetail('触发记录');
+      if (!data.items.length) box.append(node('p','暂无记录。'));
+      for (const r of data.items) {
+        const name = extData.hooks.items.find(h=>h.id===r.rule)?.name || '历史规则';
+        box.append(node('strong',name+' · '+r.outcome),node('small',[date(r.stamp),eventLabels[r.event],
+          r.tool,hookLabels[r.result],actionLabels[r.action],r.duration+' ms',r.version.slice(0,8)].filter(Boolean).join(' · ')));
+      }
+      if (data.items.length===50) box.append(reviewButton('更早记录',()=>extHistory(id,data.items.at(-1).seq)));
+      extNote();
+    });
+  }
+  $('ext-search').addEventListener('input',()=>{extTerms[extKind]=$('ext-search').value;extList();});
+  $('ext-file').addEventListener('change',async()=>{
+    const file=$('ext-file').files?.[0];$('ext-file').value='';
+    if (!file) return;
+    try {
+      if (file.size>65536) throw new Error('清单超过 64 KiB。');
+      await extPreview(JSON.parse(await file.text()));
+    } catch {extNote('请提供 64 KiB 以内的有效 JSON 清单。',true);}
+  });
+  $('ext-add').addEventListener('click',()=>{
+    if (!$('ext-menu').hidden) return extMenu();
+    const choice = (label,kind,fn)=>reviewButton(label,async()=>{extMenu();if (await extSwitch(kind)) fn?.();});
+    $('ext-menu').replaceChildren(choice('安装插件清单','plugins',()=>$('ext-file').click()),
+      choice('接入应用','apps'),choice('登记 MCP 服务','mcp',extMcpHelp),
+      choice('新建技能','skills',()=>openSkill()),choice('导入技能','skills',()=>$('skill-file').click()),
+      choice('新建 Hook','hooks',()=>extHook()));
+    extMenu(true);
+  });
+  $('ext-browse').addEventListener('click',async()=>{
+    if (!await extSwitch('plugins')) return;
+    const box = extDetail('浏览目录');
+    extRecommended(box);
+    box.append(extActions(...['apps','skills','mcp'].map(k=>reviewButton('查看'+extLabels[k],()=>extSwitch(k)))));
+    for (const t of Object.values(extData.hooks.templates||{})) box.append(reviewButton('新建 Hook · '+t.name,async()=>{
+      if (await extSwitch('hooks')) extHook(t);
+    }));
+  });
+  function extOpen(kind) {
+    settingsTab('skills',kind);
+  }
+  function extBindings() {
+    const box = $('agent-plugins');
+    box.replaceChildren();
+    for (const ref of flowEdit.plugins||[]) {
+      const item = extData?.plugins.items.find(i=>i.id===ref.id);
+      box.append(extActions(node('small',(item?.name||ref.id)+' · '+(item?.versions[ref.version]||ref.version.slice(0,8))+(item&&!item.enabled?' · 已停用':'')),
+        reviewButton('解除绑定',()=>{
+          flowEdit.plugins=flowEdit.plugins.filter(p=>p.id!==ref.id);
+          if (!flowEdit.plugins.length) delete flowEdit.plugins;
+          flowDirty = true;drawAgentOptions();
+        })));
+    }
+  }
+
   const skillRoute = '/api/settings/skills';
   const skillSources = {builtin:'内置',custom:'自建',imported:'已导入'};
   let skillData = null, skillEdit = null, skillDirty = false, skillBusy = false, skillRequest = 0;
@@ -2393,6 +2918,7 @@ dialog::backdrop{background:#11131842}
   }
   function showSkillData(data) {
     skillData = data;
+    if (data) extTabs();
     for (const id of ['skill-new','skill-import','skill-folder']) $(id).disabled = !data;
     skillList();
     if (data) drawAgentOptions();
@@ -2516,11 +3042,13 @@ dialog::backdrop{background:#11131842}
     if (window.confirm('确认删除这个技能？已锁定的任务会保留原版本。'))
       return skillAction(() => changeSkill('delete',skillEdit));
   });
-  $('agent-library').addEventListener('click',() => settingsTab('skills'));
+  $('agent-library').addEventListener('click',() => settingsTab('skills','skills'));
+  $('agent-plugin-library').addEventListener('click',() => extOpen('plugins'));
+  $('agent-mcp-library').addEventListener('click',() => extOpen('mcp'));
   $('agent-create-skill').addEventListener('click',async () => {
     if (skillBusy || !flowEdit) return;
     const origin = flowEdit.id;
-    await settingsTab('skills');
+    await settingsTab('skills','skills');
     if (skillEdit) return skillMessage('请先完成当前技能编辑。',true);
     if (!skillData || skillEdit || $('skills-pane').hidden || flowEdit?.id !== origin) return;
     await openSkill();
@@ -2577,6 +3105,7 @@ dialog::backdrop{background:#11131842}
   });
   function drawAgentOptions() {
     if (flowKind !== 'agents' || !flowEdit) return;
+    extBindings();
     const list = $('agent-skills');
     const mounted = flowEdit.skills || [];
     const available = new Map((skillData?.skills || []).map(s => [s.id,s]));
@@ -2618,11 +3147,12 @@ dialog::backdrop{background:#11131842}
   });
   function activityText(data) {
     const names = (data.skills || []).map(s => s.name + ' (' + s.version.slice(0,8) + ')');
-    return '已加载技能 · ' + (names.join('、') || '无') + '　调用工具 · ' + (data.tools?.join(' → ') || '无');
+    const plugins = (data.plugins||[]).map(p=>p.name+' ('+p.version.slice(0,8)+')');
+    return (plugins.length?'插件 · '+plugins.join('、')+'　':'')+'已加载技能 · ' + (names.join('、') || '无') + '　调用工具 · ' + (data.tools?.join(' → ') || '无');
   }
   let testedRole = '', testOwner = '';
   function trialSignature() {
-    return JSON.stringify([flowEdit, (flowEdit?.skills || []).map(s =>
+    return JSON.stringify([flowEdit, flowEdit?.plugins?.map(p=>extData?.plugins.items.find(i=>i.id===p.id)?.enabled), (flowEdit?.skills || []).map(s =>
       skillData?.skills.find(d => d.id === s.id)?.version)]);
   }
   function updateTrialNotice() {
@@ -3785,7 +4315,7 @@ dialog::backdrop{background:#11131842}
   }
   const panes = {general:'常规 身份 快捷键 使用引导 快速配置 环境检查',appearance:'外观 主题 字号 深色 浅色',token:'Token 与用量 额度 预算',
     flow:'Agent 与工作流 自定义角色 角色库 人工确认 返修 编排 流程 工具 MCP 输出要求 调试',
-    skills:'技能仓库 Skills 技能库 挂载 导入 导出 版本',
+    skills:'插件 应用 飞书 GitHub MCP Hooks 钩子 自动触发 技能仓库 Skills 技能库 挂载 导入 导出 版本',
     model:'模型管理 模型库 角色 核心模型 辅助模型 专家设置 需求规划 任务执行 质量验收 对话助手 长期记忆 运行监控',activity:'运行概览 服务 渠道 状态',advanced:'功能管理 配置 权限 数据库 记忆 Agent'};
   const tabFor = key => $('tab-' + (['token','model'].includes(key) ? key + 's' : key));
   function filterSettings() {
@@ -3802,7 +4332,11 @@ dialog::backdrop{background:#11131842}
   $('settings-search').addEventListener('keydown', e => {
     if (e.key === 'Enter') Object.keys(panes).map(tabFor).find(tab => !tab.hidden)?.click();
   });
-  function settingsTab(key) {
+  function settingsTab(key,kind) {
+    if (key !== 'skills' && !$('skills-pane').hidden) {
+      if (!extAllowed()) return;
+      extDirty=false;extSeq++;extMenu();
+    }
     for (const name of Object.keys(panes)) {
       tabFor(name).setAttribute('aria-pressed', String(name === key));
       $(name + '-pane').hidden = name !== key;
@@ -3814,9 +4348,10 @@ dialog::backdrop{background:#11131842}
     if (key === 'flow' && !flowDirty && !flowBusy && !flowReturn) editFlow(flowData?.[flowKind].find(i => i.id === flowEdit?.id));
     if (key === 'skills') {
       $('skills-pane').scrollTop = 0;
-      skillTargets();
-      $('skill-back').hidden = flowKind !== 'agents' || !flowEdit;
-      return loadSkills();
+      const search = $('settings-search').value.trim().toLowerCase();
+      if (!kind && search) kind = /技能|skill/.test(search)?'skills':/hook|钩子|触发/.test(search)?'hooks':/mcp/.test(search)?'mcp':/应用|飞书|github/.test(search)?'apps':'plugins';
+      if (!kind) kind=extKind;
+      return extSwitch(Object.hasOwn(extLabels,kind)?kind:'plugins',true);
     }
     if (key === 'activity') renderActivity();
     $(key + '-pane').scrollTop = 0;
@@ -3855,13 +4390,14 @@ dialog::backdrop{background:#11131842}
     $('config-message').className = failed ? 'err' : '';
   }
   function dirtyConfig() {
-    return !savingConfig && !flowBusy && !skillBusy && !savingModels && !libraryBusy &&
+    return !extBusy && !savingConfig && !flowBusy && !skillBusy && !savingModels && !libraryBusy &&
       (!settingsChanged() || window.confirm('放弃尚未保存的配置更改？'));
   }
   function settingsChanged() {
-    return edits.size || flowDirty || flowReturn?.dirty || skillDirty || assignmentsChanged() || profileChanged();
+    return extDirty || edits.size || flowDirty || flowReturn?.dirty || skillDirty || assignmentsChanged() || profileChanged();
   }
   function resetConfig() {
+    extSeq++; extData=null; extDirty=false; extBody.replaceChildren(); extMenu();
     closeEditor();
     skillRequest++;
     closeSkill();

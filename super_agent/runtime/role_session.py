@@ -12,6 +12,8 @@ class RoleSession:
         self.directory = directory
         self.execute_tool = execute_tool
         self.trace = {"skills": [], "tools": []}
+        if node.get("plugins"):
+            self.trace["plugins"] = node["plugins"]
         self.write = writable and node["permission"] == "write"
         allowed = agent_flows.READ_TOOLS | (agent_flows.WRITE_TOOLS if self.write else set())
         if "tools" in node:

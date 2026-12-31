@@ -949,6 +949,11 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 executor_mode=self.config.executor_mode,
                 permission_verifier=self._permission_verifier(task, perms, cancelled),
             )
+            if not self.config.cross_node_enabled and getattr(self, "model_dir", None):
+                from ..hook_library import path as hook_path
+                if hook_path(self.model_dir).is_file():
+                    from ..application.hooks import ToolHooks
+                    context.extras["hooks"] = ToolHooks(self.model_dir, task)
             register_mcp(registry, self.config, context)
             if jit_manager is not None:
                 register_context_tools(registry, manager=jit_manager, context=context)
@@ -1967,7 +1972,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                            final_text="原快照末步复验已通过，提交完整交付审查。")
                     elif flow:
                         loop_result = flow.run(
-                            remote=remote_tools(self.config),
+                            remote=remote_tools(self.config), hooks=context.extras.get("hooks"),
                             tools=tools, execute_tool=flow_tool, prompt=user_prompt,
                             system=role_system, writable=writable, client_for=role_client,
                             budget_for=role_budget,

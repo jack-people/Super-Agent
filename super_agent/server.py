@@ -226,6 +226,13 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                         self.send(401, {"error": "authentication required"})
                         return
                     self.send(200, queries.traces(app))
+                elif path in ("/api/settings/extensions", "/api/settings/hooks/history"):
+                    from .extension_catalog import handle
+                    if not self.local_dashboard(path) and not self.is_authenticated():
+                        return self.send(401, {"error": "authentication required"})
+                    peer = direct_peer(self.headers, self.client_address[0])
+                    self.send(*handle(app, path.removeprefix("/api/settings/"), local=access.loopback(peer),
+                                      github=bool(webhook_secret), query=parse_qs(urlsplit(self.path).query)))
                 elif path == "/api/settings/advanced":
                     from .web_api.advanced import handle
                     peer = direct_peer(self.headers, self.client_address[0])
@@ -386,6 +393,11 @@ def make_legacy_server(app, port, token, webhook_secret="", *, host="127.0.0.1")
                 if path == "/api/auth/logout":
                     self.send(200, {"authenticated": False}, extra_headers=[("Set-Cookie", access.session_cookie_header(clear=True))])
                     return
+                if path in ("/api/settings/plugins", "/api/settings/extensions/check", "/api/settings/hooks"):
+                    from .extension_catalog import handle
+                    peer = direct_peer(self.headers, self.client_address[0])
+                    return self.send(*handle(app, path.removeprefix("/api/settings/"), local=access.loopback(peer),
+                                             github=bool(webhook_secret), data=data))
                 if path == "/api/settings/advanced":
                     from .web_api.advanced import handle
                     peer = direct_peer(self.headers, self.client_address[0])

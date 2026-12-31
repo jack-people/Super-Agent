@@ -177,7 +177,7 @@ class FlowRun:
                                       "remaining": self.definition["max_repairs"] - data["repairs"]})}
 
     def run(self, *, tools, execute_tool, prompt, system, writable, client_for, budget_for,
-            read_files, max_steps, deadline, cancelled, remote=None, **options):
+            read_files, max_steps, deadline, cancelled, remote=None, hooks=None, **options):
         data = self.data
         while data["cursor"] < len(self.nodes):
             index = data["cursor"]
@@ -191,6 +191,8 @@ class FlowRun:
                 continue
             if time.monotonic() >= deadline or data["totals"]["steps"] >= max_steps:
                 return self.stop("已达到本次流程的时间或步数上限。", status="blocked")
+            if hooks:
+                hooks.select(node)
             role = RoleSession(node, self.directory, tools, writable, execute_tool, remote=remote)
             data.setdefault("activity", {})[str(index)] = role.trace
             review = node["permission"] == "review"
