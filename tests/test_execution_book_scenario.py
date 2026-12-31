@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -69,6 +70,20 @@ def passing_case_verifier(calls):
     return verify
 
 
+class SubmissionWorker(FakeChatClient):
+    """Use the revision and step actually projected to the Worker."""
+
+    def complete(self, messages, tools=None):
+        answer = super().complete(messages, tools)
+        state = json.loads(messages[1]["content"].split("\n", 1)[1])
+        for i, call in enumerate(answer.get("tool_calls", [])):
+            call["id"] = f"call_{len(self.requests)}_{i}"
+            if call["name"] == "step_complete":
+                call["arguments"] = json.dumps(dict(step=state["current_step"]["id"], revision=state["revision"],
+                                                     artifact_refs=["START.md"], pending_checks=[]))
+        return answer
+
+
 class ExecutionBookScenarioTests(unittest.TestCase):
     def _config(self, repo: Path):
         return v2_config(
@@ -86,10 +101,10 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             verifier_max_revisions=2,
         )
 
-    def _run(self, root: Path, chat_replies, gateway_replies, *, autonomous=False):
+    def _run(self, root: Path, chat_replies, gateway_replies, *, autonomous=False, **limits):
         repo = root / "repo"
         _init_git_repo(repo)
-        cfg = self._config(repo)
+        cfg = replace(self._config(repo), **limits)
         sandbox = LocalSandboxClient()
         self.addCleanup(sandbox.close)
         app = Application(root / "state", cfg)
@@ -101,7 +116,8 @@ class ExecutionBookScenarioTests(unittest.TestCase):
         app.engine.router.planner = planner
         executor = app.workers.executor
         executor.client = sandbox
-        executor.chat_client = FakeChatClient(chat_replies)
+        executor.chat_client = (chat_replies if isinstance(chat_replies, FakeChatClient)
+                                else FakeChatClient(chat_replies))
         verifier_calls = []
         if not autonomous:
             executor.case_verifier = passing_case_verifier(verifier_calls)
@@ -136,6 +152,85 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             "claimed": claimed,
         }
 
+    def test_missing_artifact_at_limit_gets_repaired_and_rechecked_before_delivery(self):
+        from tests.test_autonomous_verifier import finish
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        def submit():
+            return _reply_tool(("step_complete", {}))
+
+        worker = SubmissionWorker([
+            _reply_tool(("write_file", {"path": "app.py", "content": "def run(): return 'v2'"})),
+            submit(),
+            _reply_tool(("write_file", {"path": "START.md", "content": "Open the app"})),
+            submit(),
+        ])
+        run = self._run(Path(tmp.name), worker, [
+            json.dumps(finish(["TC01"], ["file:START.md"])),
+            json.dumps(finish(["TC01", "AC01"], ["file:START.md"])),
+        ], autonomous=True, executor_max_steps=2, executor_step_repair_calls=2, verifier_max_revisions=0)
+        task, report = run["details"]["task"], run["report"]
+        self.assertEqual(task["status"], "ready_for_review", task.get("error"))
+        self.assertEqual((report["steps"], report["step_repair_calls"]), (4, 2))
+        self.assertEqual(run["gateway"].call_count, 2)
+        rejected, accepted = report["context_step_transitions"]
+        self.assertEqual(rejected["finalized"]["reason_code"], "ARTIFACT_REFS_MISSING")
+        self.assertEqual(rejected["finalized"]["missing"], ["START.md"])
+        self.assertFalse(rejected["evidence"]["case_results"])
+        self.assertTrue(accepted["finalized"]["ok"])
+        self.assertEqual(accepted["evidence"]["snapshot_sha256"], report["evaluator_review"]["snapshot_sha256"])
+        states = [json.loads(req["messages"][1]["content"].split("\n", 1)[1]) for req in worker.requests]
+        self.assertEqual([s["max_calls_left_including_this"] for s in states], [2, 1, 2, 1])
+        self.assertEqual([s["step_repair"]["active"] for s in states], [False, False, True, True])
+        self.assertTrue(worker.requests[2]["tools"])
+        self.assertIn("missing artifact refs", str(worker.requests[2]["messages"]))
+        self.assertNotIn("missing required case evidence", str(worker.requests[2]["messages"]))
+
+    def test_repeated_invalid_submissions_never_refill_repair_calls(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        worker = SubmissionWorker([_reply_tool(("step_complete", {})) for _ in range(3)])
+        run = self._run(Path(tmp.name), worker, [], autonomous=True,
+                        executor_max_steps=1, executor_step_repair_calls=2)
+        task, report = run["details"]["task"], run["report"]
+        self.assertEqual(task["status"], "blocked", task.get("error"))
+        self.assertEqual(report["stop_reason"], "step_repair_exhausted")
+        self.assertIn("START.md", task["error"])
+        self.assertEqual(report["step_recovery"]["used"], 2)
+        self.assertEqual(len(worker.requests), 3)
+        run["gateway"].assert_not_called()
+
+    def test_late_missing_file_then_text_revision_share_one_repair_allowance(self):
+        from tests.test_autonomous_verifier import finish
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        worker = SubmissionWorker([
+            _reply_tool(("write_file", {"path": "app.py", "content": "def run(): return 'v2'"})),
+            *[_reply_tool(("read_file", {"path": "app.py" if i % 2 else "README.md"})) for i in range(21)],
+            _reply_tool(("step_complete", {})),
+            _reply_text("请验收"),
+            _reply_tool(("write_file", {"path": "START.md", "content": "Run the app"})),
+            _reply_tool(("step_complete", {})),
+            _reply_text("已补充启动说明"),
+        ])
+        run = self._run(Path(tmp.name), worker, [
+            json.dumps(finish(["TC01"], ["file:app.py"], "revise", "failed", actual="launch notes missing")),
+            json.dumps(finish(["TC01"], ["file:START.md"])),
+            json.dumps(finish(["TC01", "AC01"], ["file:START.md"])),
+        ], autonomous=True, executor_max_steps=24, verifier_max_revisions=0)
+        task, report = run["details"]["task"], run["report"]
+        self.assertEqual(task["status"], "ready_for_review", task.get("error"))
+        self.assertEqual((report["steps"], report["step_repair_calls"]), (27, 3))
+        requests = worker.requests[22:]
+        states = [json.loads(r["messages"][1]["content"].split("\n", 1)[1]) for r in requests]
+        self.assertEqual([s["max_calls_left_including_this"] for s in states], [2, 6, 5, 4, 1])
+        self.assertEqual([s["step_repair"]["reason_code"] for s in states],
+                         ["", "ARTIFACT_REFS_MISSING", "VERIFIER_REVISION", "VERIFIER_REVISION", ""])
+        self.assertIn("START.md", str(requests[1]["messages"]))
+        self.assertIn("launch notes missing", str(requests[2]["messages"]))
+        self.assertNotIn("launch notes missing", str(requests[-1]["messages"]))
+        self.assertFalse(requests[-1]["tools"])
+
     def test_one_verifier_can_request_step_revision_and_use_new_evidence_at_delivery(self):
         from tests.test_autonomous_verifier import finish
         action = json.dumps(dict(op="run", python="import app; print(app.run()); assert app.run()=='v2'"))
@@ -152,10 +247,12 @@ class ExecutionBookScenarioTests(unittest.TestCase):
             action, json.dumps(finish(["TC01"], ["E1"], "revise", "failed")),
             action, json.dumps(finish(["TC01"], ["E1"])),
             json.dumps(finish(["TC01", "AC01"], ["E1"])),
-        ], autonomous=True)
+        ], autonomous=True, executor_max_steps=2, executor_step_repair_calls=2)
         task, report = result["details"]["task"], result["report"]
         self.assertEqual(task["status"], "ready_for_review", task.get("error"))
         self.assertEqual(result["gateway"].call_count, 5)
+        self.assertEqual(report["step_repair_calls"], 2)
+        self.assertTrue(report["context_metrics"][2]["step_repair"])
         attempts = report["context_step_transitions"]
         self.assertEqual([r["request"]["step_id"] for r in attempts], ["S01", "S01"])
         self.assertTrue(all("instruction_version" in r["request"] for r in attempts))

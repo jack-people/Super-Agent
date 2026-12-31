@@ -154,7 +154,8 @@ _PROMPT_WRITABLE_RULES = (
 _CONTEXT_TOOL_RULES = (
     "Context step tools:\n"
     "- max_calls_left_including_this is an upper bound. Leave time for step_complete and a final "
-    "text answer. Avoid rereading unchanged files. Report any unfinished work honestly.\n"
+    "text answer. Budget for remaining_business_steps. Write missing deliverables before submission. "
+    "Avoid rereading unchanged files. Report any unfinished work honestly.\n"
     "- WORKING STATE is authoritative; use its revision for update_task_state/step_complete and re-read it after VERSION_CONFLICT.\n"
     "- step_complete(step, revision, artifact_refs, pending_checks): artifact_refs must list existing workspace-relative file paths changed by this step (for example app.py), never tool_output-... context IDs. pending_checks must list check profile IDs returned by run_check (for example python_compile) or be empty; do not put acceptance prose there. The program runs checks on the current snapshot and returns VERIFICATION_RESULT; fix the reported cause and resubmit when it is not verified.\n"
 )
@@ -1717,7 +1718,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         "case_results": [], "snapshot_sha256": "", "scope_hashes": {},
                         "instruction_version": state.instruction_version,
                         "source": "trusted_check_runner",
-                        "reason": "sandbox unreadable; verification not performed",
+                        "reason_code": "SANDBOX_UNREADABLE", "reason": "sandbox unreadable; verification not performed",
                     }
                 recording_error = ""
                 if record_tests and test_records.ENTRIES in files:
@@ -1789,7 +1790,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                                 context=dict(artifacts=request.get("artifact_refs") or [], recording_error=recording_error))
                             case_results = submission["checks"]
                             records = submission["worker_checks"]
-                if tracked and not records and step_def is None:
+                if tracked and not missing and not records and step_def is None:
                     # Legacy books without step tests only seal the snapshot. Acceptance happens at FINAL.
                     records = [dict(profile="submission", status="passed", snapshot_sha256=current_snapshot)]
                 if tracked:
@@ -1839,7 +1840,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 return {
                     "status": status, "task_id": task["id"], "sequence": checked["sequence"],
                     "step_id": request.get("step_id"), "scope": request.get("step_id"),
-                    "reason_code": reason_code,
+                    "reason_code": reason_code, "missing_artifacts": missing,
                     "profile": records[0].get("profile") if records else "",
                     "check_id": records[0].get("check_id") if records else "",
                     "checks": records, "required_checks": required,
@@ -1859,7 +1860,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
                     return gate
                 current_snapshot = snapshot(files)
                 state = jit_manager.state
-                latest = None
+                result = None
                 if (managed or flow) and not state.finished and not state.suspended and not state.pending_completion:
                     # A plain answer submits the active step to the same trusted checks as step_complete.
                     request = jit_manager.step_complete(step_id=state.current_step.get("id"),
@@ -1880,13 +1881,18 @@ class DirectModelExecutor(OpenSandboxExecutor):
                         if result.get("ok"):
                             commit_step_snapshot(result)
                         if evidence.get("verifier"):
-                            latest = dict(request=request, evidence=evidence, finalized=result)
-                            checked.setdefault("implicit", []).append(latest)
+                            checked.setdefault("implicit", []).append(
+                                dict(request=request, evidence=evidence, finalized=result))
                 gate = jit_manager.final_gate(snapshot_sha256=current_snapshot,
                                               file_hashes=_file_hashes(files))
-                if not gate.get("ok") and latest and not latest["finalized"].get("ok"):
-                    gate["reason"] = latest["finalized"].get("reason", gate.get("reason"))
-                    gate["decision"] = latest["evidence"]["verifier"]["decision"]
+                if result and gate.get("reason_code") == "NOT_FINISHED":
+                    # A lease, authorization or version failure at the gate always takes priority.
+                    fields = ("ok", "status", "step_id", "reason_code", "reason", "missing")
+                    gate["step_result"] = {k: result.get(k) for k in fields}
+                    if not result.get("ok"):
+                        gate.update(reason_code=result.get("reason_code"), reason=result.get("reason"))
+                        if result.get("reason_code") == "VERIFIER_REVISION":
+                            gate["decision"] = "revise"
                 context.extras["final_gate"] = gate
                 return gate
 
@@ -1986,6 +1992,8 @@ class DirectModelExecutor(OpenSandboxExecutor):
                             tools=tools,
                             execute_tool=execute_tool,
                             max_steps=max_steps,
+                            step_repair_calls=(self.config.executor_step_repair_calls
+                                               if tracked and writable and not task.get("_rsi_gate") else 0),
                             reserve_repair_summary=reserve_repair_summary,
                             budget=budget,
                             repeat_limit=self.config.executor_repeat_limit,
@@ -2141,11 +2149,15 @@ class DirectModelExecutor(OpenSandboxExecutor):
                 reason = _STOP_REASONS.get(stop_reason, stop_reason)
                 if stop_reason == "max_steps_exceeded":
                     reason = f"达到最大步数上限（{max_steps} 步），仍有执行步骤未提交或未通过检查"
+                if stop_reason == "step_repair_exhausted":
+                    repair = loop_result["step_recovery"]
+                    reason = (f"步骤 {repair['step_id']} 的返修额度已用尽（本轮共 {repair['used']} 次），"
+                              f"最后一次返修原因 [{repair['reason_code']}] {repair['reason']}")
                 if stop_reason == "task_tokens" and reservation_failure:
                     reason += (f"（剩余 {reservation_failure['remaining']:,}，"
                                f"按请求字节数和最大输出需预留 {reservation_failure['required']:,}）")
                 completion_error = (
-                    f"{reason}。已停止并回收本轮成果，"
+                    f"{reason.rstrip('。')}。已停止并回收本轮成果，"
                     f"完成 {steps} 轮，调用工具 {tool_calls} 次，变更 {len(git_changes['changed_files'])} 个文件，尚未验收。"
                 )
             elif loop_result is not None and loop_result.get("status") == "max_steps":
@@ -2162,7 +2174,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             return violation
 
         totals = state_for_review["totals"]
-        for field in ("steps", "tool_calls", "prompt_tokens", "completion_tokens", "pending_reviews"):
+        for field in ("steps", "step_repair_calls", "tool_calls", "prompt_tokens", "completion_tokens", "pending_reviews"):
             totals[field] = (0 if flow else totals.get(field, 0)) + int((loop_result or {}).get(field, 0))
         review = None
         missing_changes = bool(writable and not git_changes["changed_files"]
@@ -2248,6 +2260,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "context_restore": restore_report,
             "context_metrics": list((loop_result or {}).get("context_metrics") or []),
             "context_tool_pairing": (loop_result or {}).get("tool_pairing"),
+            "step_recovery": (loop_result or {}).get("step_recovery", {}),
             "context_completion": jit_completion,
             "context_step_transitions": sorted(
                 [*(loop_result or {}).get("step_transitions", []), *checked.get("implicit", [])],
@@ -2309,6 +2322,7 @@ class DirectModelExecutor(OpenSandboxExecutor):
             "changed_files": git_changes["changed_files"],
             "sandbox_id": sandbox_id,
             "steps": totals["steps"],
+            "step_repair_calls": totals["step_repair_calls"],
             "tool_calls": totals["tool_calls"],
             "revision_count": revisions,
             "budget": usage,

@@ -21,6 +21,7 @@ from .session_log import (
     SessionLog, compare_requests, visible_digest, visible_digest_legacy,
     encode_checkpoint_history,
 )
+from .step_recovery import StepRecovery
 from .storage import ContextStore, InstructionLeaseLost, SessionLogConflict
 from .working_set import (
     REPLAY_REVIEW, Assembly, ContextBudgetError, WorkingSetBuilder, verify_tool_pairing,
@@ -50,7 +51,7 @@ _INSTRUCTION_ALLOWED = frozenset({
 })
 _CHECK_FAILURE_CODES = {
     "failed": "CHECK_FAILED",
-    "error": "CHECK_FAILED",
+    "error": "CHECK_ERROR",
     "zero_tests": "ZERO_TESTS",
     "timeout": "CHECK_TIMEOUT",
     "dependency_missing": "DEPENDENCY_MISSING",
@@ -769,6 +770,7 @@ class JITContextManager:
         hook = self.builder.pressure
         return {
             "calls_used": self.calls_used,
+            "step_recovery": self.builder.step_recovery.snapshot(),
             "observed": {key: [value[0], value[1]] for key, value in hook.observed.items()},
             "notes": dict(hook.notes),
             "choices": {key: list(value) for key, value in hook.choices.items()},
@@ -1398,7 +1400,7 @@ class JITContextManager:
                 else:
                     passed.append(check_id)
             else:
-                failed[check_id] = _CHECK_FAILURE_CODES.get(status, "CHECK_FAILED")
+                failed[check_id] = _CHECK_FAILURE_CODES.get(status, "CHECK_ERROR")
             normalized.append({
                 "check_id": check_id, "profile": record.get("profile") or check_id,
                 "status": status, "snapshot_sha256": rec_snapshot,
@@ -1458,6 +1460,9 @@ class JITContextManager:
             if not cleared.get("ok") and cleared.get("error") == "LEASE_LOST":
                 return {"ok": False, "status": "blocked", "reason_code": "LEASE_LOST",
                         "reason": "lease lost before verification commit", "step_id": request["step_id"]}
+            if not cleared.get("ok"):
+                return {"ok": False, "status": "version_conflict", "reason_code": "VERSION_CONFLICT",
+                        "reason": "state changed during verification", "step_id": request["step_id"]}
             self.store.record_event(
                 f"verification-blocked:{self.task_id}:{request['step_id']}:{state.revision}",
                 self.task_id, "verification_blocked",
@@ -1492,6 +1497,17 @@ class JITContextManager:
             return block("stale", "EVIDENCE_STALE", "evidence predates the current snapshot",
                          stale=[str(evidence.get("check_id") or evidence.get("profile") or "evidence")])
 
+        # Report the prerequisite that stopped the runner before evaluating absent cases.
+        if evidence.get("reason_code") == "SANDBOX_UNREADABLE":
+            return block("not_verified", "SANDBOX_UNREADABLE", "sandbox unreadable; verification not performed")
+        if evidence.get("reason_code") == "ARTIFACT_REFS_MISSING":
+            return block(
+                "not_verified", "ARTIFACT_REFS_MISSING",
+                redact_sensitive_text(str(evidence.get("reason") or
+                                          "artifact_refs must be existing workspace file paths"), max_chars=1500),
+                missing=[redact_sensitive_text(str(path), max_chars=240)
+                         for path in (evidence.get("missing_artifacts") or [])[:20]],
+            )
         flow = state.workflow or {}
         verifier = evidence.get("verifier")
         if verifier:
@@ -1549,21 +1565,20 @@ class JITContextManager:
                              missing=[], failed=case_eval["failed"])
 
         records = self._check_records(evidence)
-        if str(evidence.get("reason_code") or "") == "ARTIFACT_REFS_MISSING":
-            return block(
-                "not_verified", "ARTIFACT_REFS_MISSING",
-                str(evidence.get("reason") or "artifact_refs must be existing workspace file paths"),
-                missing=[], failed={}, checks=records,
-            )
         if case_eval is not None and not effective_required:
             # Non-case program checks (syntax/startup) reported by the trusted runner still
             # apply: a failed basic check can never be overridden by passing cases alone.
             evidence_status = str(evidence.get("status") or "").strip()
             if evidence_status and evidence_status != "passed":
+                failed_profiles = [str(r.get("check_id") or r.get("profile")) for r in records
+                                   if r.get("status") != "passed"]
+                reason = f"program check evidence status is {evidence_status}"
+                if failed_profiles:
+                    reason += ": " + ", ".join(failed_profiles)
                 return block(
                     "failed" if evidence_status == "failed" else "not_verified",
                     "BASIC_CHECK_FAILED",
-                    f"program check evidence status is {evidence_status}",
+                    redact_sensitive_text(reason, max_chars=1000),
                     failed={"program_checks": "BASIC_CHECK_FAILED"} if evidence_status == "failed" else {},
                     checks=records,
                 )
@@ -1582,12 +1597,13 @@ class JITContextManager:
                              missing=evaluated["missing"], failed=evaluated["failed"],
                              checks=evaluated["records"])
             if evaluated["failed"]:
-                priority = ("DEPENDENCY_MISSING", "CHECK_TIMEOUT", "ZERO_TESTS", "CHECK_FAILED")
+                priority = ("DEPENDENCY_MISSING", "CHECK_TIMEOUT", "ZERO_TESTS", "CHECK_MISSING", "CHECK_ERROR")
                 code = next((item for item in priority if item in evaluated["failed"].values()),
                             "CHECK_FAILED")
-                status = "not_verified" if code in ("ZERO_TESTS", "CHECK_TIMEOUT", "DEPENDENCY_MISSING") else "failed"
+                status = "failed" if code == "CHECK_FAILED" else "not_verified"
+                failures = [f"{name} [{failure}]" for name, failure in sorted(evaluated["failed"].items())]
                 return block(status, code,
-                             "required checks failed: " + ",".join(sorted(evaluated["failed"])),
+                             redact_sensitive_text("required checks failed: " + ", ".join(failures), max_chars=1000),
                              missing=[], failed=evaluated["failed"], checks=evaluated["records"])
             final_status = "passed"
             stored_checks = evaluated["records"]
@@ -1673,6 +1689,7 @@ class JITContextManager:
             return {"ok": False, "status": "version_conflict", "reason_code": "VERSION_CONFLICT",
                     "reason": "state changed during verification commit", **updated}
         state = self.state
+        self.builder.step_recovery.clear_step()
         self.store.replace_workset(self.task_id, completed, [])
         self._session("step_committed", {
             "step_id": completed, "revision": updated["revision"],
@@ -2036,6 +2053,7 @@ class JITContextManager:
         """Seed the pressure hook from a persisted snapshot (replay only; no model calls)."""
         calls = snapshot.get("calls_used")
         self.calls_used = calls if type(calls) is int and calls > 0 else 0
+        self.builder.step_recovery = StepRecovery.restore(snapshot.get("step_recovery"), self.calls_used)
         hook = self.builder.pressure
         hook.task = self.task_id
         observed: dict[str, Any] = {}

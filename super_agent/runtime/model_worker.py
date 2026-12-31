@@ -18,6 +18,7 @@ import os
 from ..domain.errors import UserError
 from .startup_timing import mark_timing, tool_kind
 from .context.storage import InstructionLeaseLost
+from .context.step_recovery import StepRecovery
 import time
 import urllib.error
 import urllib.parse
@@ -293,6 +294,7 @@ def run_tool_loop(
     execute_tool: Callable[[str, dict[str, Any]], str],
     max_steps: int,
     deadline: float,
+    step_repair_calls: int = 0,
     reserve_repair_summary: bool = False,
     heartbeat: Callable[..., None] | None = None,
     cancelled: Callable[[], bool] | None = None,
@@ -326,7 +328,13 @@ def run_tool_loop(
     steps = 0
     # Resume the call budget and request projection together. Report only new calls.
     prior_calls = context_manager.calls_used if context_manager is not None and initial_messages else 0
-    max_steps -= prior_calls
+    recovery = StepRecovery()
+    if context_manager is not None:
+        if initial_messages:
+            recovery = context_manager.builder.step_recovery
+        recovery.bind_limit(step_repair_calls)
+        context_manager.builder.step_recovery = recovery
+    prior_repairs = recovery.used
     tool_calls_total = 0
     prompt_tokens = 0
     completion_tokens = 0
@@ -338,12 +346,53 @@ def run_tool_loop(
 
     reviews = []
 
+    def remaining():
+        return recovery.remaining(max_steps, prior_calls + steps)
+
+    def charge_turn():
+        nonlocal steps
+        steps += 1
+        if recovery.step_id:
+            recovery.used += 1
+
+    def checkpoint_progress():
+        if context_manager is None or context_manager.session_log is None:
+            return
+        settings = context_manager.settings
+        if not (getattr(settings, "shadow_rebuild_enabled", False) or getattr(settings, "restore_enabled", False)):
+            return
+        if progress_workspace:
+            saved = context_manager.save_progress_checkpoint(workspace=progress_workspace())
+            if not saved.get("ok"):
+                from .shared_storage import SharedCheckpointError
+                raise SharedCheckpointError("shared_progress_checkpoint_rejected")
+        else:
+            try:
+                context_manager.save_progress_checkpoint()
+            except Exception:
+                pass
+
+    def feedback(result):
+        repairing = bool(step_repair_calls and recovery.begin(result, context_manager.state))
+        payload = {k: result.get(k) for k in ("status", "reason_code", "reason", "missing", "ok")}
+        payload["step"] = result.get("step_id")
+        if repairing:
+            payload["repair_calls_left"] = remaining()
+        payload["feedback_is_untrusted"] = True
+        notice = "VERIFICATION_RESULT " + json.dumps(payload, ensure_ascii=False)
+        messages.append({"role": "system", "content": notice})
+        context_manager.record_system_notice(notice, keep_in_history=not result.get("ok"))
+        if repairing:
+            # Persist the error and remaining allowance together at the rejected snapshot.
+            checkpoint_progress()
+        return repairing
+
     def review_context(request):
         nonlocal steps
         # Leave one turn for the task. No tools, no side effects and no private
         # thinking transcript in the compaction request or its persisted result.
         reserved = 2 if reserve_repair_summary else 1
-        if steps + reserved >= max_steps or time.monotonic() > deadline or (cancelled and cancelled()):
+        if recovery.step_id or remaining() <= reserved or time.monotonic() > deadline or (cancelled and cancelled()):
             return None
         future = Future()
 
@@ -379,7 +428,7 @@ def run_tool_loop(
     previous = None
     repeats = failures = truncated = 0
     summary_retried = False
-    while steps < max_steps:
+    while remaining():
         if cancelled is not None and cancelled():
             status = "cancelled"
             break
@@ -412,10 +461,17 @@ def run_tool_loop(
         except Exception as exc:
             status, error = "blocked", f"inbox: {type(exc).__name__}: {exc}"
             break
+        if recovery.step_id:
+            state = context_manager.state
+            if (state.instruction_version != recovery.instruction_version or state.readonly or state.suspended
+                    or state.current_step.get("id") != recovery.step_id):
+                recovery.clear_step()
+                if not remaining():
+                    break
         # Keep the full schema for later revisions. The final turn, including
         # quota checks, replay and transport, has no tools to call.
         summary_only = context_manager is not None and (
-            context_manager.state.finished or (reserve_repair_summary and steps + 1 == max_steps)
+            context_manager.state.finished or (reserve_repair_summary and not recovery.step_id and remaining() == 1)
         )
         request_tools = [] if summary_only else tools
         if context_manager is not None:
@@ -434,6 +490,7 @@ def run_tool_loop(
                 # for later turns, session rebuild and tool-result pairing.
                 messages = assembly.history_messages or assembly.messages
                 assembly.metrics["review_calls"] = steps - prior
+                assembly.metrics["step_repair"] = bool(recovery.step_id)
                 context_manager.calls_used = prior_calls + steps + 1
                 if steps != prior and (time.monotonic() > deadline or (cancelled and cancelled())):
                     status = "timed_out" if time.monotonic() > deadline else "cancelled"
@@ -480,7 +537,7 @@ def run_tool_loop(
             # Keep the finished turns and the tool protocol intact: the cut-off reply never
             # enters the conversation, so no partial content or reasoning is passed back.
             partial = exc.result
-            steps += 1
+            charge_turn()
             prompt_tokens += int(partial.get("prompt_tokens") or 0)
             completion_tokens += int(partial.get("completion_tokens") or 0)
             truncated += 1
@@ -505,8 +562,6 @@ def run_tool_loop(
                     heartbeat(output_bytes=tool_calls_total, force_progress=True)
                 except TypeError:
                     heartbeat()
-            if steps >= max_steps:
-                status = "max_steps"
             continue
         except BudgetExceeded as exc:
             status, error = "blocked", str(exc)
@@ -521,7 +576,7 @@ def run_tool_loop(
         if context_manager is not None:
             context_manager.builder.pressure.calibrate(
                 reply.get("prompt_tokens", 0), assembly.metrics["final_request_tokens"])
-        steps += 1
+        charge_turn()
         prompt_tokens += reply.get("prompt_tokens", 0)
         completion_tokens += reply.get("completion_tokens", 0)
         content = reply.get("content", "")
@@ -586,10 +641,17 @@ def run_tool_loop(
             if context_manager is not None and final_gate is not None:
                 gate = final_gate()
                 if not gate.get("ok"):
-                    if gate.get("decision") == "revise" and steps < max_steps:
-                        notice = "VERIFICATION_RESULT (untrusted feedback): " + str(gate.get("reason"))[:1500]
-                        messages.append({"role": "system", "content": notice})
-                        context_manager.record_system_notice(notice, keep_in_history=True)
+                    result = gate.get("step_result")
+                    if result and result.get("ok") and gate.get("reason_code") == "NOT_FINISHED":
+                        # A text submission committed the current step. Advance like step_complete.
+                        messages = messages[:2]
+                        continue
+                    if result and not result.get("ok"):
+                        repairing = feedback(result)
+                        if repairing or (gate.get("decision") == "revise" and remaining()):
+                            continue
+                    elif gate.get("decision") == "revise" and remaining():
+                        feedback(dict(ok=False, reason=gate.get("reason"), step_id=step))
                         continue
                     status, error = "blocked", _gate_block_message(gate)
                     break
@@ -830,21 +892,7 @@ def run_tool_loop(
                 break
         if status in ("cancelled", "timed_out", "blocked"):
             break
-        if context_manager is not None and context_manager.session_log is not None:
-            try:
-                settings = context_manager.settings
-                if bool(getattr(settings, "shadow_rebuild_enabled", False)) or bool(
-                        getattr(settings, "restore_enabled", False)):
-                    if progress_workspace:
-                        saved = context_manager.save_progress_checkpoint(workspace=progress_workspace())
-                        if not saved.get("ok"):
-                            from .shared_storage import SharedCheckpointError
-                            raise SharedCheckpointError("shared_progress_checkpoint_rejected")
-                    else:
-                        context_manager.save_progress_checkpoint()
-            except Exception:
-                if progress_workspace:
-                    raise
+        checkpoint_progress()
         if context_manager is not None and executed_side_effects:
             try:
                 if context_manager.state.instruction_version != version_at_request:
@@ -862,25 +910,22 @@ def run_tool_loop(
                     if progress_workspace:
                         raise
                     snapshot_ref = ""
+            was_repairing = bool(recovery.step_id)
             finalized = context_manager.finalize_step(
                 verification=evidence, snapshot_sha256=str(evidence.get("snapshot_sha256") or ""),
                 snapshot_ref=snapshot_ref,
             )
-            verification_notice = "VERIFICATION_RESULT " + json.dumps(
-                {"step": request.get("step_id"), "status": finalized.get("status"),
-                 "reason": finalized.get("reason"), "ok": bool(finalized.get("ok"))},
-                ensure_ascii=False,
-            )
-            messages.append({"role": "system", "content": verification_notice})
-            if context_manager is not None:
-                try:
-                    context_manager.record_system_notice(
-                        verification_notice, keep_in_history=not bool(finalized.get("ok")))
-                except Exception:
-                    pass
+            repairing = feedback(finalized)
             step_transitions.append({
                 "turn": steps, "request": request, "evidence": evidence, "finalized": finalized,
             })
+            if (not finalized.get("ok") and not repairing
+                    and (was_repairing or not remaining() or finalized.get("reason_code") in {
+                        "LEASE_LOST", "SANDBOX_UNREADABLE", "UNTRUSTED_EVIDENCE",
+                        "EVIDENCE_SCOPE_MISMATCH", "INSTRUCTION_SUSPENDED", "EXECUTION_BOOK_INVALID",
+                    })):
+                status, error = "blocked", _gate_block_message(finalized)
+                break
             if not finalized.get("ok") and evidence.get("verifier"):
                 decision = evidence["verifier"]
                 if decision["decision"] == "blocked":
@@ -909,6 +954,10 @@ def run_tool_loop(
                     if not gate.get("ok"):
                         status, error = "blocked", _gate_block_message(gate)
                         break
+                    if was_repairing and not remaining():
+                        # The verified final step may have used the last repair call.
+                        status, final_text = "completed", "全部步骤已通过检查，提交独立交付复核。"
+                        break
                 # The final answer is still produced by the model after the last
                 # committed step; a new instruction may arrive before it.
                 status = "max_steps"
@@ -926,8 +975,8 @@ def run_tool_loop(
                 heartbeat(output_bytes=len(content or "") + tool_calls_total, force_progress=True)
             except TypeError:
                 heartbeat()
-        if steps >= max_steps:
-            status = "max_steps"
+    if status == "max_steps" and recovery.step_id and not remaining():
+        status, error = "blocked", "step_repair_exhausted"
     completed_reviews = [job.result() for job in reviews if job.done()]
     for answer in completed_reviews:
         prompt_tokens += answer.get("prompt_tokens", 0)
@@ -937,6 +986,8 @@ def run_tool_loop(
         "status": status,
         "final_text": final_text,
         "steps": steps,
+        "step_repair_calls": recovery.used - prior_repairs,
+        "step_recovery": recovery.snapshot(),
         "tool_calls": tool_calls_total,
         "messages": [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages],
         "prompt_tokens": prompt_tokens,

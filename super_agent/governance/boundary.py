@@ -4,7 +4,7 @@ from ..domain.errors import UserError
 BUDGET = frozenset({
     "executor_task_tokens", "executor_task_usd", "executor_daily_usd", "memory_shadow_daily_tokens",
     "executor_input_usd_per_million", "executor_output_usd_per_million", "executor_max_tokens",
-    "executor_max_steps", "evaluator_max_tokens", "memory_shadow_daily_calls",
+    "executor_max_steps", "executor_step_repair_calls", "evaluator_max_tokens", "memory_shadow_daily_calls",
 })
 PERMISSIONS = frozenset({"mandate_permissions", "worker_permissions", "router_permissions", "verifier_permissions"})
 # These settings can change the authority, identity or execution boundary itself.

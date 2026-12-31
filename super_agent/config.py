@@ -67,6 +67,7 @@ class Config:
     executor_repeat_limit: int = 3
     executor_stall_limit: int = 4
     executor_max_steps: int = 24
+    executor_step_repair_calls: int = 6
     executor_max_tokens: int = 4096
     executor_llm_timeout: float | None = 120.0
     # S2 start policy for the direct_model main sandbox: eager | parallel | lazy.
@@ -512,6 +513,8 @@ class Config:
             raise UserError("Worker USD budgets require positive input and output prices")
         if type(self.executor_max_steps) is not int or not 1 <= self.executor_max_steps <= 100:
             raise UserError("executor_max_steps must be between 1 and 100")
+        if type(self.executor_step_repair_calls) is not int or not 0 <= self.executor_step_repair_calls <= 24:
+            raise UserError("executor_step_repair_calls must be between 0 and 24")
         if type(self.executor_max_tokens) is not int or not 256 <= self.executor_max_tokens <= 32768:
             raise UserError("executor_max_tokens must be between 256 and 32768")
         if self.executor_llm_timeout is not None and (

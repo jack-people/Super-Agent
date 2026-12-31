@@ -29,6 +29,7 @@
   "executor_repeat_limit": 3,
   "executor_stall_limit": 4,
   "executor_max_steps": 24,
+  "executor_step_repair_calls": 6,
   "executor_max_tokens": 4096,
   "executor_llm_timeout": 120.0,
   "direct_model_sandbox_start": "eager",
